@@ -9,7 +9,7 @@
 [![GitHub Release](https://img.shields.io/github/v/release/DarrenLuo/rustdeck?style=flat-square&color=0EA5E9)](https://github.com/DarrenLuo/rustdeck/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/DarrenLuo/rustdeck?style=flat-square&color=F59E0B)](https://github.com/DarrenLuo/rustdeck/stargazers)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-10B981?style=flat-square)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.88%2B%20%7C%20Axum%20%2B%20SeaORM-F97316?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.94%2B%20%7C%20Axum%20%2B%20SeaORM%202-F97316?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-06B6D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
 [![Database](https://img.shields.io/badge/Database-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL-38BDF8?style=flat-square)](#multi-db)
 
@@ -250,7 +250,7 @@ Copy-Item .env.example .env
 
 环境要求：
 - **Node.js >= 20**（推荐 Node 22 LTS）
-- **Rust >= 1.88**（项目使用 Rust `edition = "2024"`）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
+- **Rust >= 1.94**（项目使用 Rust `edition = "2024"` 与 SeaORM 2.0）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
 
 #### 编译生产版单二进制（先构建前端，再编译 Rust）
 

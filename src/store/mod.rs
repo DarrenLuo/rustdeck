@@ -109,6 +109,7 @@ impl Store {
             DatabaseBackend::Sqlite => "sqlite",
             DatabaseBackend::Postgres => "postgres",
             DatabaseBackend::MySql => "mysql",
+            _ => "unknown",
         }
     }
 

@@ -17,7 +17,7 @@ COPY web/ ./
 RUN npm run build
 
 # =============================================================================
-# Stage 2: Rust Builder (Rust edition = "2024" requires Rust >= 1.88)
+# Stage 2: Rust Builder (SeaORM 2.0 + Rust edition = "2024" requires Rust >= 1.94)
 # rust:1-bookworm ships with latest stable Rust and gcc/libc6-dev for bundled SQLite.
 # =============================================================================
 FROM rust:1-bookworm AS builder

@@ -42,7 +42,7 @@ async fn table_columns(
         DatabaseBackend::Sqlite,
         format!("PRAGMA table_info({table})"),
     );
-    let rows = db.query_all(stmt).await?;
+    let rows = db.query_all_raw(stmt).await?;
     let mut cols = HashMap::with_capacity(rows.len());
     for row in rows {
         let name: String = row.try_get("", "name")?;
@@ -413,7 +413,7 @@ async fn upgrade_address_books_table(db: &DatabaseConnection) -> Result<(), DbEr
 
         let tx = db.begin().await?;
         let legacy_rows = tx
-            .query_all(Statement::from_string(
+            .query_all_raw(Statement::from_string(
                 DatabaseBackend::Sqlite,
                 format!(
                     "SELECT guid, name, owner_id, COALESCE(is_personal, 0) AS is_personal, \
@@ -455,7 +455,7 @@ async fn upgrade_address_books_table(db: &DatabaseConnection) -> Result<(), DbEr
             let updated_at: i64 = row.try_get("", "updated_at")?;
 
             let merged_info = merge_ab_info_and_password(&raw_info, &default_password);
-            tx.execute(Statement::from_sql_and_values(
+            tx.execute_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Sqlite,
                 "INSERT INTO address_books_new \
                  (guid, name, owner_user_id, is_personal, note, info, created_at, updated_at) \
