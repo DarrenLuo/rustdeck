@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { listAddressBooks } from "./api/addressbook";
 import { getSetupStatus, logout } from "./api/auth";
@@ -41,6 +41,18 @@ import { SetupPage } from "./pages/SetupPage";
 import { StrategiesPage } from "./pages/StrategiesPage";
 import { SystemPage } from "./pages/SystemPage";
 import { UsersPage } from "./pages/UsersPage";
+
+const RemoteSessionPage = lazy(() => import("./pages/RemoteSessionPage"));
+
+function resolveRemoteDeviceId(pathname: string): string | null {
+  const m = pathname.match(/^\/remote\/([^/]+)\/?$/);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
 
 const PATH_TO_PAGE: Record<string, NavPageId> = {
   "/": "dashboard",
@@ -315,6 +327,7 @@ function ConsoleShell() {
             groups={groups}
             strategies={strategies}
             addressBooks={addressBooks}
+            webRemoteEnabled={overview?.server_info?.web_remote_enabled !== false}
             initialSearch={deviceJump}
             onRefresh={() => fetchAllData(true)}
           />
@@ -324,6 +337,7 @@ function ConsoleShell() {
             currentUser={user}
             addressBooks={addressBooks}
             users={users}
+            webRemoteEnabled={overview?.server_info?.web_remote_enabled !== false}
             onRefreshList={() => fetchAllData(true)}
           />
         )}
@@ -393,13 +407,51 @@ function ConsoleShell() {
   );
 }
 
+function RootRouter() {
+  const [remoteDeviceId, setRemoteDeviceId] = useState<string | null>(() =>
+    resolveRemoteDeviceId(window.location.pathname),
+  );
+
+  useEffect(() => {
+    const onPopState = () => {
+      setRemoteDeviceId(resolveRemoteDeviceId(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const exitRemoteToConsole = useCallback(() => {
+    window.history.pushState(null, "", "/devices");
+    setRemoteDeviceId(null);
+  }, []);
+
+  if (remoteDeviceId !== null) {
+    return (
+      <Suspense
+        fallback={
+          <div className="fixed inset-0 flex items-center justify-center bg-slate-950 text-slate-300">
+            <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
+          </div>
+        }
+      >
+        <RemoteSessionPage
+          deviceId={remoteDeviceId}
+          onExitToConsole={exitRemoteToConsole}
+        />
+      </Suspense>
+    );
+  }
+
+  return <ConsoleShell />;
+}
+
 export function App() {
   return (
     <I18nProvider>
       <ThemeProvider>
         <ToastProvider>
           <ConfirmProvider>
-            <ConsoleShell />
+            <RootRouter />
           </ConfirmProvider>
         </ToastProvider>
       </ThemeProvider>

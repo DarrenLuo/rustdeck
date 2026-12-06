@@ -45,8 +45,8 @@ const KX_PARAMS_DOMAIN: &[u8] = b"rdkx-params";
 
 /// Context prefix for v1 BLAKE2b-256 split-key derivation.
 const KX_SPLIT_CONTEXT: &[u8] = b"rdkx-spl";
-const KX_SPLIT_INITIATOR: u8 = 1;
-const KX_SPLIT_RESPONDER: u8 = 2;
+pub(crate) const KX_SPLIT_INITIATOR: u8 = 1;
+pub(crate) const KX_SPLIT_RESPONDER: u8 = 2;
 
 /// Protobuf field number for `RendezvousMessage.key_exchange`.
 const FIELD_RENDEZVOUS_KEY_EXCHANGE: u32 = 25;
@@ -504,13 +504,13 @@ async fn pump_encrypted(
 // Cryptographic primitives (pure Rust, NaCl / RustDesk wire-compatible)
 // =============================================================================
 
-struct DirectionCipher {
+pub(crate) struct DirectionCipher {
     cipher: XSalsa20Poly1305,
     seq: u64,
 }
 
 impl DirectionCipher {
-    fn new(key: &[u8; 32]) -> Self {
+    pub(crate) fn new(key: &[u8; 32]) -> Self {
         Self {
             cipher: XSalsa20Poly1305::new(key.into()),
             seq: 0,
@@ -527,14 +527,14 @@ impl DirectionCipher {
         Ok(nonce)
     }
 
-    fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
         let nonce = self.next_nonce()?;
         self.cipher
             .encrypt(&nonce.into(), plaintext)
             .map_err(|_| "stream encryption error".to_string())
     }
 
-    fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
+    pub(crate) fn decrypt(&mut self, ciphertext: &[u8]) -> Result<Vec<u8>, String> {
         // Wire parity with hbb_common: 0- or 1-byte frames bypass decryption and sequence bump.
         if ciphertext.len() <= 1 {
             return Ok(ciphertext.to_vec());
@@ -556,7 +556,7 @@ fn ed25519_sign_attached(signing_key: &SigningKey, msg: &[u8]) -> Vec<u8> {
 }
 
 /// Keyed BLAKE2b-256 directional subkey derivation for key-exchange version 1.
-fn derive_v1_subkey(
+pub(crate) fn derive_v1_subkey(
     master_key: &[u8; 32],
     direction: u8,
     advertised: u32,
@@ -649,7 +649,9 @@ fn negotiate_ciphers(
 // RustDesk variable-length frame codec (1..4 byte LE header, low 2 bits = len-1)
 // =============================================================================
 
-async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<Vec<u8>>> {
+pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
+    reader: &mut R,
+) -> io::Result<Option<Vec<u8>>> {
     let mut first = [0u8; 1];
     match reader.read_exact(&mut first).await {
         Ok(_) => {}
@@ -685,7 +687,10 @@ async fn read_frame<R: AsyncRead + Unpin>(reader: &mut R) -> io::Result<Option<V
     Ok(Some(payload))
 }
 
-async fn write_frame<W: AsyncWrite + Unpin>(writer: &mut W, payload: &[u8]) -> io::Result<()> {
+pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> io::Result<()> {
     let len = payload.len();
     let mut hdr = [0u8; 4];
     let hdr_len = if len <= 0x3F {

@@ -1,4 +1,5 @@
-import { Copy, ExternalLink, Pencil, Trash2 } from "lucide-react";
+import { Copy, ExternalLink, MonitorPlay, Pencil, Trash2 } from "lucide-react";
+import { openWebRemoteTab } from "../../api/remote";
 import type { AbPeer } from "../../api/types";
 import { useI18n } from "../../i18n";
 import { connectUrl, formatRustDeskId } from "../../utils/format";
@@ -8,6 +9,7 @@ interface AbPeersTableProps {
   peers: AbPeer[];
   loading: boolean;
   canWrite: boolean;
+  webRemoteEnabled?: boolean;
   tagColorMap: Map<string, string>;
   onCopyId: (id: string) => void;
   onEditPeer: (peer: AbPeer) => void;
@@ -18,6 +20,7 @@ export function AbPeersTable({
   peers,
   loading,
   canWrite,
+  webRemoteEnabled = true,
   tagColorMap,
   onCopyId,
   onEditPeer,
@@ -110,6 +113,17 @@ export function AbPeersTable({
                   </td>
                   <td className="px-4 py-3 align-top">
                     <div className="flex items-center justify-end gap-1.5">
+                      {webRemoteEnabled && (
+                        <button
+                          type="button"
+                          onClick={() => openWebRemoteTab(peer.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                          title={t("remote.action.webControlTitle")}
+                        >
+                          <MonitorPlay className="h-3.5 w-3.5" />
+                          <span>{t("remote.action.webControl")}</span>
+                        </button>
+                      )}
                       <a
                         href={connectUrl(peer.id)}
                         className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500"

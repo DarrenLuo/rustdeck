@@ -47,6 +47,7 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 
 | Module | Highlights |
 | --- | --- |
+| **🖥️ Built-In Browser Web Remote Control** | **100% clean-room Apache-2.0 implementation** reusing port `21114`, interoperating directly with unmodified official RustDesk desktop clients (Windows / macOS / Linux) with zero extra software on remote PCs; lightweight pure-Rust backend bridge (**zero video transcoding**, ~1–2 MB RAM / <1% CPU per session, LAN direct first with automatic `hbbr` relay fallback); lazy-loaded frontend chunk (only 13 kB gzipped) with **dual-track hardware decoding** (ultra-low-latency **WebCodecs GPU** over HTTPS / localhost, automatic **Live WebM MSE GPU** over plain HTTP LAN); supports multi-monitor switching, quality presets, Fit / 1:1 scaling, shortcut macros (`Ctrl+Alt+Del`, etc.) & CJK IME input, bidirectional text clipboard, saved Address Book auto-auth / click-to-accept / 2FA, strict RBAC, audit logging, and live admin kick. |
 | **🔐 Native Client Login & Cross-Device Sync** | Full compatibility with official Windows / macOS / Linux / Android / iOS RustDesk client login and telemetry protocols (including native quirks such as omitted `Content-Type: application/json` headers); continuously records hostname, OS, CPU, memory, and online heartbeats so signing in on a new device syncs your fleet automatically; includes an optional pure-Rust **`hbbs` TCP `KeyExchange` transparent handshake proxy** (supporting v0/v1 encrypted handshakes and anonymous plaintext passthrough) to permanently resolve `Failed to secure tcp: deadline has elapsed` on signed-in 1.4.x/1.5.x+ clients against open-source `hbbs`. |
 | **📒 Address Book v2/v1 & Shared Permissions** | Complete modern Address Book v2 implementation plus backward-compatible legacy `/api/ab` snapshot endpoints; supports automatic enrollment into personal address books on login (`RUSTDESK_AUTO_ADD_AB`), aliases, ARGB colored tags, notes, multi-user shared address books (**Read-Only / Read-Write / Full Control**), and cross-user device group authorization. |
 | **🛡️ TOTP 2FA, Session Control & Brute-Force Defense** | Standard RFC 6238 TOTP two-factor authentication (works with native client 2-step verification, issues **8 single-use recovery codes**, directly accessible via the sidebar, top bar, and dashboard banner); inspect and revoke active sessions in one click; built-in sliding-window login rate limiting (5 attempts / 5 min per IP, 15 attempts / 5 min per account), unauthenticated telemetry rate limiting (120 req/min/IP), device **UUID anti-tampering validation**, security response headers, and trusted proxy support. |
@@ -81,6 +82,7 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **Users** | `/users` | *(Admin)* Create/edit/disable accounts, reset passwords, manage roles, view 2FA status, and perform emergency 2FA resets |
 | **Notifications & Backup** | `/system` | *(Admin)* Configure and test 6 Webhook channels, export full JSON snapshots & perform idempotent restore imports, one-click copy CLI ops cheat sheet |
 | **Audit Logs** | `/audits` | Server-side paginated search (filter by login/connection/file/alarm type and keyword), JSON detail viewer, one-click UTF-8 BOM CSV export |
+| **Web Remote Control** | `/remote/:id` | Standalone full-screen viewport (lazy-loaded): dual-track GPU decoding (WebCodecs / Live WebM MSE), auto-hiding floating HUD, multi-monitor switch, quality & scaling controls, shortcut macros & IME input, bidirectional text clipboard, password / click-to-accept / 2FA auth |
 | **Client Setup** | `/setup` | Interactive configuration generator for Windows / macOS / Linux config strings, `rustdesk--<config>.exe` filenames, `--config` commands, and mobile `config=` SVG QR codes |
 
 ---
@@ -535,7 +537,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ Complete Environment Variables Reference
 
-All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **17 core options** in `src/config.rs` (no default admin credentials exist in configuration):
+All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **24 core options** in `src/config.rs` (no default admin credentials exist in configuration):
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -560,6 +562,9 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | Upstream open-source `hbbs` TCP address when the proxy is enabled (e.g. `hbbs:21116` or `192.168.1.10:21116`) |
 | `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | Path to `hbbs` Ed25519 private key (`id_ed25519`) or its directory (e.g. `/hbbs`); auto-derives public key if `RUSTDESK_KEY` is blank |
 | `RUSTDESK_HBBS_PROXY_UDP` | `--hbbs-proxy-udp` | `false` | Also transparently proxy UDP registration/heartbeat datagrams on the same port (lets RustDeck take over `21116/tcp+udp` with zero router changes; cross-WAN connections smoothly fall back to your `hbbr` relay or WebRTC) |
+| `RUSTDESK_WEB_REMOTE_ENABLED` | `--web-remote-enabled` | `true` | Enable built-in browser Web Remote Control (`true` / `false`; reuses port `21114` with no extra port exposure) |
+| `RUSTDESK_WEB_REMOTE_MAX_SESSIONS` | `--web-remote-max-sessions` | `32` | Maximum concurrent Web Remote Control sessions (minimum `1`, protecting low-power NAS/VPS hosts) |
+| `RUSTDESK_HBBS_RELAY_UPSTREAM` | `--hbbs-relay-upstream` | `""` | Optional internal `hbbr` relay address override for Web Remote (e.g. `hbbr:21117` or `192.168.1.10:21117`) when containers lack NAT hairpinning to public relay hostnames |
 
 ### Logging & Docker Compose Auxiliary Variables
 
@@ -601,6 +606,7 @@ rustdeck/
 │   ├── config.rs               # clap CLI flags & 20 core environment variables
 │   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / migrate-data)
 │   ├── hbbs_proxy.rs           # Pure-Rust hbbs TCP KeyExchange (v0/v1) proxy & plaintext passthrough
+│   ├── remote/                 # Clean-room Apache-2.0 Web Remote backend (Protobuf wire codec, NaCl E2EE, hbbs/hbbr bridge & session limits)
 │   ├── wol.rs                  # Pure-Rust Wake-on-LAN MAC validation & Magic Packet sender
 │   ├── notify.rs               # Async 6-channel Webhook dispatcher
 │   ├── background.rs           # Periodic jobs (expiry cleanup + watched device offline/online polling)
@@ -635,9 +641,10 @@ rustdeck/
 │       ├── api/                # Strongly typed REST API client
 │       ├── components/         # RustDeckLogo, ThemeProvider, CommandPalette, Modal, etc.
 │       ├── i18n/               # Strongly typed multilingual dictionaries (zh-CN / en-US) & language provider
-│       ├── pages/              # 10 console feature pages + LoginPage
+│       ├── pages/              # 10 console feature pages + LoginPage + lazy-loaded full-screen RemoteSessionPage
+│       ├── remote/             # Dual-track GPU decoder (WebCodecs / Live WebM MSE) & keyboard/mouse/IME mapper
 │       └── utils/              # Formatting, safe SVG rendering & 22-option policy metadata
-├── tests/                      # 6 domain-split integration test suites (50 unit & integration tests total)
+├── tests/                      # 7 domain-split integration test suites (including E2E encrypted Web Remote & RBAC tests)
 ├── Dockerfile                  # 3-stage production image build (Node 22 -> Rust -> slim Debian runtime)
 ├── docker-compose.yml          # Standalone / full / postgres / mysql Compose templates
 └── .env.example                # Environment variable configuration template

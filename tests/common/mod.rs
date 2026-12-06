@@ -34,6 +34,9 @@ pub fn test_config() -> Config {
         hbbs_upstream: String::new(),
         hbbs_key_file: String::new(),
         hbbs_proxy_udp: false,
+        hbbs_relay_upstream: String::new(),
+        web_remote_enabled: true,
+        web_remote_max_sessions: 32,
     }
 }
 

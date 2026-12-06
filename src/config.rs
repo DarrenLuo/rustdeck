@@ -137,6 +137,32 @@ pub struct Config {
         action = clap::ArgAction::Set
     )]
     pub hbbs_proxy_udp: bool,
+
+    /// Optional internal upstream hbbr relay address for Web Remote Control
+    /// (e.g. "hbbr:21117" or "192.168.1.10:21117"; falls back to hbbs RelayResponse / RUSTDESK_RELAY_SERVER)
+    #[arg(
+        long = "hbbs-relay-upstream",
+        env = "RUSTDESK_HBBS_RELAY_UPSTREAM",
+        default_value = ""
+    )]
+    pub hbbs_relay_upstream: String,
+
+    /// Enable built-in clean-room Web Remote Control inside the Web Console
+    #[arg(
+        long = "web-remote-enabled",
+        env = "RUSTDESK_WEB_REMOTE_ENABLED",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub web_remote_enabled: bool,
+
+    /// Maximum concurrent Web Remote Control sessions served by RustDeck
+    #[arg(
+        long = "web-remote-max-sessions",
+        env = "RUSTDESK_WEB_REMOTE_MAX_SESSIONS",
+        default_value_t = 32
+    )]
+    pub web_remote_max_sessions: usize,
 }
 
 impl Config {
@@ -146,6 +172,17 @@ impl Config {
 
     pub fn token_ttl_days(&self) -> i64 {
         self.token_ttl_days.max(1)
+    }
+
+    /// Resolves the preferred hbbs TCP address for Web Remote Control signaling:
+    /// prefers internal `RUSTDESK_HBBS_UPSTREAM` when configured to avoid WAN hairpin,
+    /// falling back to `RUSTDESK_ID_SERVER`.
+    pub fn effective_web_remote_hbbs(&self) -> String {
+        let up = self.hbbs_upstream.trim();
+        if !up.is_empty() {
+            return up.to_string();
+        }
+        self.id_server.trim().to_string()
     }
 
     /// Resolves the effective SeaORM database connection URL from `--database-url` /

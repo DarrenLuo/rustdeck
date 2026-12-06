@@ -6,6 +6,7 @@ pub mod env_loader;
 pub mod error;
 pub mod hbbs_proxy;
 pub mod notify;
+pub mod remote;
 pub mod store;
 pub mod totp;
 pub mod wol;
@@ -22,12 +23,14 @@ pub fn build_app_with_setup_token(
     config: config::Config,
     setup_token: Option<String>,
 ) -> Router {
+    let max_sessions = config.web_remote_max_sessions;
     let state = api::AppState {
         store,
         config,
         login_limiter: Arc::new(api::LoginRateLimiter::new()),
         unauth_limiter: Arc::new(api::UnauthRateLimiter::new()),
         setup_token: Arc::new(api::console::setup::SetupTokenGuard::new(setup_token)),
+        remote_manager: Arc::new(remote::RemoteSessionManager::new(max_sessions)),
     };
     api::router(state)
 }

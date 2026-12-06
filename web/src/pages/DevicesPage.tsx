@@ -31,6 +31,7 @@ interface DevicesPageProps {
   groups: DeviceGroup[];
   strategies: Strategy[];
   addressBooks: AddressBook[];
+  webRemoteEnabled?: boolean;
   initialSearch?: { query: string; seq: number } | null;
   onRefresh: () => Promise<void>;
 }
@@ -43,6 +44,7 @@ export function DevicesPage({
   groups,
   strategies,
   addressBooks,
+  webRemoteEnabled = true,
   initialSearch = null,
   onRefresh,
 }: DevicesPageProps) {
@@ -238,6 +240,7 @@ export function DevicesPage({
         activeConns={activeConns}
         groupMap={groupMap}
         wakingId={wakingId}
+        webRemoteEnabled={webRemoteEnabled}
         onCopyId={handleCopyId}
         onClaim={handleClaim}
         onWake={handleWake}

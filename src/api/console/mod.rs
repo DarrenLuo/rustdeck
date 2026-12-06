@@ -4,6 +4,7 @@ pub mod backup;
 pub mod devices;
 pub mod groups;
 pub mod overview;
+pub mod remote;
 pub mod security;
 pub mod setup;
 pub mod strategies;
@@ -63,6 +64,9 @@ pub fn router() -> Router<AppState> {
             "/api/console/change-password",
             post(overview::change_password),
         )
+        // Clean-room Web Remote Control
+        .route("/api/console/remote/ticket", post(remote::create_ticket))
+        .route("/api/console/remote/ws", get(remote::remote_ws))
         // Console 2FA
         .route("/api/console/2fa/status", get(security::two_fa_status))
         .route("/api/console/2fa/setup", post(security::two_fa_setup))

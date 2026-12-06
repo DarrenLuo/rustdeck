@@ -39,6 +39,7 @@ export interface ServerInfo {
   trust_proxy?: boolean;
   allow_unbound_register?: boolean;
   audit_retention_days?: number;
+  web_remote_enabled?: boolean;
 }
 
 export interface OverviewStats {

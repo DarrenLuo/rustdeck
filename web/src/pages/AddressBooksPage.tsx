@@ -26,6 +26,7 @@ interface AddressBooksPageProps {
   currentUser: User;
   addressBooks: AddressBook[];
   users: User[];
+  webRemoteEnabled?: boolean;
   onRefreshList: () => Promise<void>;
 }
 
@@ -33,6 +34,7 @@ export function AddressBooksPage({
   currentUser,
   addressBooks,
   users,
+  webRemoteEnabled = true,
   onRefreshList,
 }: AddressBooksPageProps) {
   const { t } = useI18n();
@@ -380,6 +382,7 @@ export function AddressBooksPage({
               peers={filteredPeers}
               loading={loadingDetail && !detail}
               canWrite={canWrite}
+              webRemoteEnabled={webRemoteEnabled}
               tagColorMap={tagColorMap}
               onCopyId={handleCopyId}
               onEditPeer={(peer) => {

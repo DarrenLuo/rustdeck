@@ -47,6 +47,7 @@
 
 | 能力模块 | 核心特性 |
 | --- | --- |
+| **🖥️ 浏览器内置 Web 远程控制** | **100% Apache-2.0 独立净室实现**，复用 `21114` 端口，无需在被控电脑安装任何额外软件，直接互操作官方未修改桌面客户端（Windows / macOS / Linux）；后端纯 Rust 轻量加密桥接（**零视频转码**，每路约 1–2 MB 内存 / <1% CPU，局域网直连优先、自动回退 `hbbr` 中继）；前端按需懒加载（仅 13 kB gzip），**双轨硬件解码**（HTTPS / localhost 启用超低延迟 **WebCodecs GPU 硬解**，普通内网 HTTP 自动切换纯前端 **Live WebM MSE 硬解**）；支持多显示器切换、画质调节、自适应 / 1:1 缩放、组合快捷键（`Ctrl+Alt+Del` 等）与中文 IME 输入、双向文本剪贴板、地址簿已存密码自动验证 / 点击同意 / 2FA、严格 RBAC 鉴权、审计日志与管理员实时强断。 |
 | **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备；内置可选的纯 Rust **`hbbs` TCP `KeyExchange` 透明握手代理**（同时兼容 v0/v1 加密握手与匿名明文直通），彻底解决新版 1.4.x/1.5.x+ 客户端登录后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed` 的问题。 |
 | **📒 地址簿 v2/v1 与共享权限** | 完整实现现代地址簿 v2 协议并向后兼容老版 `/api/ab` 整包接口；支持登录自动收录个人地址簿（`RUSTDESK_AUTO_ADD_AB`）、别名、ARGB 配色标签、备注，以及多用户共享地址簿（**只读 / 读写 / 完全控制**）与设备群组跨用户授权。 |
 | **🛡️ TOTP 2FA、会话管理与防爆破** | 标准 RFC 6238 TOTP 双因素认证（支持原生客户端两步验证，签发 **8 组一次性恢复码**，控制台侧栏/顶栏/概览横幅多入口直达）；支持查看与一键踢出已登录终端会话；内置滑动窗口登录防爆破限流（单 IP 5 次/5 分钟、单账号 15 次/5 分钟）、未认证遥测防刷限流（120 次/分钟/IP）、设备 **UUID 防篡改校验**、安全响应头与可信反代开关。 |
@@ -81,6 +82,7 @@
 | **用户管理** | `/users` | *(管理员)* 创建/编辑/停用账号、重置密码、角色管理、查看 2FA 状态与应急重置指定用户 2FA |
 | **通知与备份** | `/system` | *(管理员)* 6 渠道 Webhook 配置与测试发送、全量 JSON 配置导出与幂等恢复导入、CLI 运维命令一键复制速查 |
 | **审计日志** | `/audits` | 服务端分页检索（支持登录/连接/文件/告警分类与关键词筛选）、JSON 详情查看、一键导出 UTF-8 BOM CSV |
+| **Web 远程控制** | `/remote/:id` | 独立沉浸式全屏远控视口（按需懒加载）：双轨浏览器硬件解码（WebCodecs / Live WebM MSE）、自动隐藏悬浮 HUD、多显示器切换、画质与缩放调节、组合快捷键与 IME 输入、双向文本剪贴板、密码 / 点击同意 / 2FA 鉴权 |
 | **客户端接入** | `/setup` | 交互式配置生成器，一键生成 Windows / macOS / Linux 配置串、`rustdesk--<config>.exe`、`--config` 命令与手机端 `config=` SVG 二维码 |
 
 ---
@@ -535,7 +537,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ 完整环境变量参考表
 
-所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **17 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **24 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -560,6 +562,9 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | 开启代理时上游开源 `hbbs` 的 TCP 地址（如 `hbbs:21116` 或 `192.168.1.10:21116`） |
 | `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | 开启代理时 `hbbs` 的 Ed25519 私钥路径或目录（如 `/hbbs/id_ed25519` 或 `/hbbs`）；若 `RUSTDESK_KEY` 留空将自动派生公钥 |
 | `RUSTDESK_HBBS_PROXY_UDP` | `--hbbs-proxy-udp` | `false` | 开启代理时是否同步在同端口透明代理 UDP 注册/心跳（用于不改路由器端口映射直接接管 `21116/tcp+udp`；跨公网连接将平滑回退到自建 `hbbr` 中继或 WebRTC） |
+| `RUSTDESK_WEB_REMOTE_ENABLED` | `--web-remote-enabled` | `true` | 是否启用浏览器内置 Web 远程控制（`true` / `false`；复用 `21114` 端口，无需额外暴露端口） |
+| `RUSTDESK_WEB_REMOTE_MAX_SESSIONS` | `--web-remote-max-sessions` | `32` | 允许的最大并发 Web 远控会话数（最小 `1`，防止低配 NAS/VPS 资源过载） |
+| `RUSTDESK_HBBS_RELAY_UPSTREAM` | `--hbbs-relay-upstream` | `""` | 可选，Web 远控连入 `hbbr` 中继服务器的内网覆盖地址（如 `hbbr:21117` 或 `192.168.1.10:21117`）；解决容器内无 NAT 回环时无法直连公网中继域名的问题 |
 
 ### 日志与 Docker Compose 辅助环境变量
 
@@ -601,6 +606,7 @@ rustdeck/
 │   ├── config.rs               # clap CLI 参数与 20 项核心环境变量定义
 │   ├── cli.rs                  # CLI 运维子命令（init-admin / reset-password / reset-2fa / migrate-data）
 │   ├── hbbs_proxy.rs           # 纯 Rust hbbs TCP KeyExchange（v0/v1）透明握手代理与明文双模直通
+│   ├── remote/                 # 净室 Apache-2.0 Web 远控后端引擎（Protobuf 编解码、NaCl E2EE、hbbs/hbbr 桥接与会话限流）
 │   ├── wol.rs                  # 纯 Rust Wake-on-LAN MAC 校验与 Magic Packet 发送
 │   ├── notify.rs               # 异步 6 渠道 Webhook 通知派发器
 │   ├── background.rs           # 后台定时任务（过期记录清理 + 重点设备离线/恢复巡检）
@@ -635,9 +641,10 @@ rustdeck/
 │       ├── api/                # 强类型 REST API 封装
 │       ├── components/         # RustDeckLogo、ThemeProvider、CommandPalette、Modal 等组件
 │       ├── i18n/               # 强类型多语言词典（简体中文 / English）与语言切换上下文
-│       ├── pages/              # 10 个控制台业务页面 + LoginPage
+│       ├── pages/              # 10 个控制台业务页面 + LoginPage + 懒加载独立全屏 RemoteSessionPage
+│       ├── remote/             # 双轨浏览器硬件解码器（WebCodecs / Live WebM MSE）与键鼠/IME 输入映射器
 │       └── utils/              # 格式化、安全 SVG 渲染与 22 项策略元数据
-├── tests/                      # 按领域拆分的 6 套完整集成测试（全仓库共 50 项单元与集成测试）
+├── tests/                      # 按领域拆分的 7 套完整集成测试（含端到端 Web 远控加密桥接与 RBAC 验证）
 ├── Dockerfile                  # 三阶段生产镜像构建（Node 22 -> Rust -> Debian 精简运行）
 ├── docker-compose.yml          # Standalone / full / postgres / mysql 编排模板
 └── .env.example                # 环境变量配置示例

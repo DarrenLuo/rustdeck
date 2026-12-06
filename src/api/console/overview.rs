@@ -76,11 +76,18 @@ pub async fn overview(
             .await?
     };
 
+    let accessible_id_set: std::collections::HashSet<String> =
+        devices.iter().map(|d| d.id.clone()).collect();
+    let web_active_connections = state
+        .remote_manager
+        .list_active_connections(session.user.id, session.user.is_admin, &accessible_id_set)
+        .len();
     let active_connections = state
         .store
         .list_active_connections(&session.user, timeout)
         .await?
-        .len();
+        .len()
+        + web_active_connections;
     let total_strategies = state.store.list_strategies().await?.len();
 
     let (allowed_device_ids, allowed_username) = if session.user.is_admin {
@@ -124,6 +131,8 @@ pub async fn overview(
             "trust_proxy": state.config.trust_proxy,
             "allow_unbound_register": state.config.allow_unbound_register,
             "audit_retention_days": state.config.audit_retention_days,
+            "web_remote_enabled": state.config.web_remote_enabled
+                && !state.config.effective_web_remote_hbbs().is_empty(),
         },
     })))
 }

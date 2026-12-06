@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FolderKanban,
   Monitor,
+  MonitorPlay,
   PowerOff,
   Radio,
   ShieldAlert,
@@ -15,6 +16,7 @@ import {
   X,
 } from "lucide-react";
 import { disconnectConn } from "../api/devices";
+import { openWebRemoteTab } from "../api/remote";
 import type { ActiveConnection, Device, OverviewResponse } from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
 import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
@@ -374,6 +376,17 @@ export function DashboardPage({
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
+                    {serverInfo?.web_remote_enabled !== false && (
+                      <button
+                        type="button"
+                        onClick={() => openWebRemoteTab(dev.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                        title={t("remote.action.webControlTitle")}
+                      >
+                        <MonitorPlay className="h-3.5 w-3.5" />
+                        <span>{t("remote.action.webControl")}</span>
+                      </button>
+                    )}
                     <a
                       href={connectUrl(dev.id)}
                       className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500"

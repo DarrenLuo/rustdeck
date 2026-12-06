@@ -354,10 +354,28 @@ pub async fn list_active_connections(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
 ) -> AppResult<Json<Value>> {
-    let conns = state
+    let timeout = state.config.online_timeout();
+    let mut conns = state
         .store
-        .list_active_connections(&session.user, state.config.online_timeout())
+        .list_active_connections(&session.user, timeout)
         .await?;
+    let accessible_ids: std::collections::HashSet<String> = if session.user.is_admin {
+        std::collections::HashSet::new()
+    } else {
+        state
+            .store
+            .list_accessible_devices(&session.user, None, timeout)
+            .await?
+            .into_iter()
+            .map(|d| d.id)
+            .collect()
+    };
+    conns.extend(state.remote_manager.list_active_connections(
+        session.user.id,
+        session.user.is_admin,
+        &accessible_ids,
+    ));
+    conns.sort_by_key(|a| std::cmp::Reverse(a.started_at));
     Ok(Json(json!({ "data": conns })))
 }
 
@@ -368,6 +386,26 @@ pub async fn disconnect_device_conn(
     body: Bytes,
 ) -> AppResult<Json<Value>> {
     let device_id = clean_device_id(&id);
+    let req: DisconnectDeviceRequest = parse_json_body(&body)?;
+
+    if req.conn_id < 0 {
+        if !session.user.is_admin {
+            let existing = state
+                .store
+                .get_device_by_device_id(&device_id, state.config.online_timeout())
+                .await
+                .ok();
+            let owns = existing.is_some_and(|d| d.user_id == Some(session.user.id));
+            if !owns {
+                return Err(AppError::forbidden(
+                    "You do not have permission to disconnect sessions on this device",
+                ));
+            }
+        }
+        state.remote_manager.kick_session(&device_id, req.conn_id);
+        return Ok(Json(json!({ "ok": true })));
+    }
+
     let existing = state
         .store
         .get_device_by_device_id(&device_id, state.config.online_timeout())
@@ -379,7 +417,6 @@ pub async fn disconnect_device_conn(
         ));
     }
 
-    let req: DisconnectDeviceRequest = parse_json_body(&body)?;
     state.store.queue_disconnect(&device_id, req.conn_id);
     Ok(Json(json!({ "ok": true })))
 }

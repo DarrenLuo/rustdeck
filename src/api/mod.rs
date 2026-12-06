@@ -272,6 +272,7 @@ pub struct AppState {
     pub login_limiter: Arc<LoginRateLimiter>,
     pub unauth_limiter: Arc<UnauthRateLimiter>,
     pub setup_token: Arc<console::setup::SetupTokenGuard>,
+    pub remote_manager: Arc<crate::remote::RemoteSessionManager>,
 }
 
 #[derive(Debug, Clone, Serialize)]

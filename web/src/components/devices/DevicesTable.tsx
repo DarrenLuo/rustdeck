@@ -5,6 +5,7 @@ import {
   ExternalLink,
   FolderKanban,
   Loader2,
+  MonitorPlay,
   Pencil,
   Power,
   SlidersHorizontal,
@@ -12,6 +13,7 @@ import {
   UserCheck,
   User as UserIcon,
 } from "lucide-react";
+import { openWebRemoteTab } from "../../api/remote";
 import type {
   ActiveConnection,
   Device,
@@ -33,6 +35,7 @@ interface DevicesTableProps {
   activeConns: ActiveConnection[];
   groupMap: Map<number, DeviceGroup>;
   wakingId: string | null;
+  webRemoteEnabled?: boolean;
   onCopyId: (id: string) => void;
   onClaim: (dev: Device) => void;
   onWake: (dev: Device) => void;
@@ -48,6 +51,7 @@ export function DevicesTable({
   activeConns,
   groupMap,
   wakingId,
+  webRemoteEnabled = true,
   onCopyId,
   onClaim,
   onWake,
@@ -230,6 +234,17 @@ export function DevicesTable({
 
                     <td className="px-4 py-3.5 align-top">
                       <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        {webRemoteEnabled && (
+                          <button
+                            type="button"
+                            onClick={() => openWebRemoteTab(dev.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                            title={t("remote.action.webControlTitle")}
+                          >
+                            <MonitorPlay className="h-3.5 w-3.5" />
+                            <span>{t("remote.action.webControl")}</span>
+                          </button>
+                        )}
                         <a
                           href={connectUrl(dev.id)}
                           className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500"

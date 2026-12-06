@@ -1,7 +1,10 @@
 mod sync;
 
 use crate::error::{AppError, AppResult};
-use crate::store::entities::{device, device_group, device_group_access, strategy, user};
+use crate::store::entities::{
+    ab_peer, address_book, address_book_share, device, device_group, device_group_access, strategy,
+    user,
+};
 use crate::store::users::User;
 use crate::store::{Store, clean_device_id, format_peer_os, normalize_platform, now_ts};
 use sea_orm::{
@@ -11,6 +14,14 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
+
+#[derive(Debug, Clone)]
+pub struct WebRemoteAccess {
+    pub device_id: String,
+    pub hostname: String,
+    pub platform: String,
+    pub saved_password: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Device {
@@ -298,6 +309,146 @@ impl Store {
         let mut devices = hydrate_devices(self.db(), models, now, online_timeout).await?;
         self.populate_active_conn_counts(&mut devices, now, online_timeout);
         Ok(devices)
+    }
+
+    /// Resolves whether `viewer` is permitted to start a Web Remote Control session to
+    /// `device_id` under RustDeck's RBAC rules (admin = any device; regular user = owned
+    /// device, authorized device group, or peer inside a personal/shared address book)
+    /// and returns any best-match saved password/hash from accessible address books.
+    pub async fn resolve_web_remote_access(
+        &self,
+        viewer: &User,
+        device_id: &str,
+    ) -> AppResult<Option<WebRemoteAccess>> {
+        let clean_id = clean_device_id(device_id);
+        if clean_id.is_empty() {
+            return Ok(None);
+        }
+
+        let dev_opt = device::Entity::find()
+            .filter(device::Column::DeviceId.eq(&clean_id))
+            .one(self.db())
+            .await?;
+
+        let mut allowed = viewer.is_admin;
+        if !allowed && let Some(ref dev) = dev_opt {
+            if dev.user_id == Some(viewer.id) {
+                allowed = true;
+            } else if let Some(gid) = dev.device_group_id {
+                let has_group = device_group_access::Entity::find()
+                    .filter(device_group_access::Column::UserId.eq(viewer.id))
+                    .filter(device_group_access::Column::GroupId.eq(gid))
+                    .one(self.db())
+                    .await?
+                    .is_some();
+                if has_group {
+                    allowed = true;
+                }
+            }
+        }
+
+        // Gather address books owned by or shared with the viewer
+        let owned_abs = address_book::Entity::find()
+            .filter(address_book::Column::OwnerUserId.eq(viewer.id))
+            .all(self.db())
+            .await?;
+        let shared_guids: Vec<String> = address_book_share::Entity::find()
+            .filter(address_book_share::Column::UserId.eq(viewer.id))
+            .all(self.db())
+            .await?
+            .into_iter()
+            .map(|s| s.ab_guid)
+            .collect();
+        let shared_abs = if shared_guids.is_empty() {
+            Vec::new()
+        } else {
+            address_book::Entity::find()
+                .filter(address_book::Column::Guid.is_in(shared_guids))
+                .all(self.db())
+                .await?
+        };
+
+        let mut ab_map: HashMap<String, address_book::Model> = HashMap::new();
+        for ab in owned_abs.into_iter().chain(shared_abs) {
+            ab_map.insert(ab.guid.clone(), ab);
+        }
+
+        let mut personal_pw: Option<String> = None;
+        let mut shared_pw: Option<String> = None;
+        let mut ab_hostname = String::new();
+        let mut ab_platform = String::new();
+
+        if !ab_map.is_empty() {
+            let guids: Vec<String> = ab_map.keys().cloned().collect();
+            let peers = ab_peer::Entity::find()
+                .filter(ab_peer::Column::AbGuid.is_in(guids))
+                .filter(ab_peer::Column::PeerId.eq(&clean_id))
+                .all(self.db())
+                .await?;
+
+            for peer in peers {
+                allowed = true;
+                if ab_hostname.is_empty() {
+                    if !peer.alias.trim().is_empty() {
+                        ab_hostname = peer.alias.trim().to_string();
+                    } else if !peer.hostname.trim().is_empty() {
+                        ab_hostname = peer.hostname.trim().to_string();
+                    }
+                }
+                if ab_platform.is_empty() && !peer.platform.trim().is_empty() {
+                    ab_platform = peer.platform.trim().to_string();
+                }
+
+                let ab = ab_map.get(&peer.ab_guid);
+                let is_personal = ab.is_some_and(|a| a.is_personal != 0);
+                let ab_default_pw = ab
+                    .and_then(|a| serde_json::from_str::<serde_json::Value>(&a.info).ok())
+                    .and_then(|v| {
+                        v.get("password")
+                            .and_then(|p| p.as_str())
+                            .map(|s| s.trim().to_string())
+                    })
+                    .filter(|s| !s.is_empty());
+
+                let candidate = if !peer.password.trim().is_empty() {
+                    Some(peer.password.trim().to_string())
+                } else if !peer.hash.trim().is_empty() {
+                    Some(peer.hash.trim().to_string())
+                } else {
+                    ab_default_pw
+                };
+
+                if let Some(pw) = candidate {
+                    if is_personal && personal_pw.is_none() {
+                        personal_pw = Some(pw);
+                    } else if !is_personal && shared_pw.is_none() {
+                        shared_pw = Some(pw);
+                    }
+                }
+            }
+        }
+
+        if !allowed {
+            return Ok(None);
+        }
+
+        let hostname = dev_opt
+            .as_ref()
+            .map(|d| d.hostname.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ab_hostname);
+        let platform = dev_opt
+            .as_ref()
+            .map(|d| d.platform.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(ab_platform);
+
+        Ok(Some(WebRemoteAccess {
+            device_id: clean_id,
+            hostname,
+            platform,
+            saved_password: personal_pw.or(shared_pw),
+        }))
     }
 
     #[allow(clippy::too_many_arguments)]
