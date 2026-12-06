@@ -5,7 +5,7 @@
 # Stage 1: Frontend Builder (React 19 + TypeScript + Vite + Tailwind CSS)
 # Builds the static SPA bundle into /web/dist for embedding via rust-embed.
 # =============================================================================
-FROM node:22-slim AS frontend
+FROM node:26-slim AS frontend
 
 WORKDIR /web
 
