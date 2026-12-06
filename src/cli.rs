@@ -178,17 +178,13 @@ where
 }
 
 async fn target_has_existing_data<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
-    if user::Entity::find().count(db).await? > 0
+    Ok(user::Entity::find().count(db).await? > 0
         || strategy::Entity::find().count(db).await? > 0
         || device_group::Entity::find().count(db).await? > 0
         || device::Entity::find().count(db).await? > 0
         || address_book::Entity::find().count(db).await? > 0
         || audit_log::Entity::find().count(db).await? > 0
-        || webhook_config::Entity::find().count(db).await? > 0
-    {
-        return Ok(true);
-    }
-    Ok(false)
+        || webhook_config::Entity::find().count(db).await? > 0)
 }
 
 async fn reset_postgres_sequences<C: ConnectionTrait>(db: &C) -> Result<(), sea_orm::DbErr> {

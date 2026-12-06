@@ -5,7 +5,6 @@ edition = "2024"
 authors = ["DarrenLuo"]
 license = "Apache-2.0"
 repository = "https://github.com/DarrenLuo/rustdeck"
-homepage = "https://github.com/DarrenLuo/rustdeck"
 readme = "README.md"
 description = "RustDeck — Open-source self-hosted Web Console & API Server for RustDesk (SQLite / PostgreSQL / MySQL)."
 keywords = ["rustdesk", "remote-desktop", "self-hosted", "console", "api"]

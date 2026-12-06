@@ -1,0 +1,11 @@
+.git
+.github
+.env
+assets
+data
+target
+web/node_modules
+web/dist
+*.db
+*.db-shm
+*.db-wal

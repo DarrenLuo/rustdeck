@@ -9,18 +9,12 @@ FROM node:22-slim AS frontend
 
 WORKDIR /web
 
-# Cache npm dependencies first (stashed outside /web so a host web/node_modules
-# directory cannot overwrite Linux native binaries during COPY web/)
 COPY web/package.json web/package-lock.json ./
-RUN npm ci \
-    && mkdir -p /opt/web-deps \
-    && mv node_modules /opt/web-deps/node_modules
+RUN --mount=type=cache,target=/root/.npm \
+    npm ci
 
-# Copy frontend sources and build production bundle to /web/dist
 COPY web/ ./
-RUN rm -rf node_modules dist \
-    && mv /opt/web-deps/node_modules ./node_modules \
-    && npm run build
+RUN npm run build
 
 # =============================================================================
 # Stage 2: Rust Builder (Rust edition = "2024" requires Rust >= 1.88)
@@ -30,23 +24,17 @@ FROM rust:1-bookworm AS builder
 
 WORKDIR /build
 
-# Cache Cargo dependencies first using stub lib/bin targets
 COPY Cargo.toml Cargo.lock ./
-RUN mkdir -p src \
-    && echo 'pub fn _dummy() {}' > src/lib.rs \
-    && echo 'fn main() {}' > src/main.rs \
-    && cargo build --release \
-    && rm -rf src \
-        target/release/rustdeck* \
-        target/release/deps/*rustdeck* \
-        target/release/.fingerprint/rustdeck*
-
-# Copy real Rust sources & built Web Console bundle (embedded via rust-embed)
 COPY src ./src
 COPY --from=frontend /web/dist ./web/dist
 
-RUN cargo build --release \
-    && strip /build/target/release/rustdeck
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/usr/local/cargo/git \
+    --mount=type=cache,target=/build/target \
+    cargo build --release --locked \
+    && strip /build/target/release/rustdeck \
+    && cp /build/target/release/rustdeck /usr/local/bin/rustdeck \
+    && /usr/local/bin/rustdeck --help | grep -q "reset-password"
 
 # =============================================================================
 # Stage 3: Minimal Runtime
@@ -60,7 +48,7 @@ RUN apt-get update \
 
 WORKDIR /app
 
-COPY --from=builder /build/target/release/rustdeck /usr/local/bin/rustdeck
+COPY --from=builder /usr/local/bin/rustdeck /usr/local/bin/rustdeck
 
 ENV RUSTDESK_API_ADDR=0.0.0.0:21114 \
     RUSTDESK_API_DB=/data/rustdesk.db
