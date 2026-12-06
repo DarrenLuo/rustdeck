@@ -184,17 +184,33 @@ cat ./data/hbbs/id_ed25519.pub
 
 > [!TIP]
 > **解决新版客户端（1.4.x / 1.5.x+）登录账号后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed`**：
-> 新版客户端登录 API 账号后会在 `21116/tcp` 主动等待服务端发送 `KeyExchange` 加密握手包，而官方开源版 `hbbs` 不会主动发起该握手，导致双方空等约 18 秒超时。
+> 新版客户端登录 API 账号后会在 ID 服务器 TCP 端口主动等待服务端发送 `KeyExchange` 加密握手包，而官方开源版 `hbbs` 不会主动发起该握手，导致双方空等约 18 秒超时。
 >
-> **RustDeck 内置了纯 Rust `hbbs` TCP `KeyExchange` 透明握手代理**（兼容 v0 经典流加密、v1 双向派生子密钥以及未登录客户端明文直通），无需替换官方 `hbbs` 即可彻底根治：
-> - **与现有 `hbbs` 并存（如 TrueNAS / 已有独立 `hbbs` 容器）**：为 `rustdeck` 只读挂载 `hbbs` 的密钥目录到 `/hbbs:ro`，开放 `21126/tcp` 并配置：
->   ```env
->   RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126
->   RUSTDESK_HBBS_UPSTREAM=<hbbs宿主机IP>:21116
->   RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
->   ```
->   然后在路由器端口映射中将公网 `21116/tcp` 指向 `rustdeck` 的 `21126/tcp`（`21116/udp` 保持指向 `hbbs` 的 `21116/udp` 以保留 UDP P2P 打洞）。
-> - **Docker Compose 同宿主机直出 `21116`**：将 `hbbs` 服务的宿主机端口 `21116:21116`（TCP）移除（保留 `21116:21116/udp` 与 `21115:21115`），改由 `rustdeck` 映射 `21116:21116`、挂载 `./data/hbbs:/hbbs:ro`，设置 `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116`、`RUSTDESK_HBBS_UPSTREAM=hbbs:21116`、`RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519` 即可内外网统一走 `21116`。
+> **RustDeck 内置了纯 Rust `hbbs` `KeyExchange` 透明握手代理**（同时支持 v0 经典流加密、v1 双向派生子密钥、未登录客户端明文直通，以及可选的同端口 UDP 双向透明代理），无需替换官方 `hbbs` 即可根治。按你的网络环境任选其一：
+>
+> 1. **Docker Compose 同宿主机直出标准 `21116`（推荐，保留完整 UDP P2P 打洞）**：
+>    将 `hbbs` 的宿主机 TCP 映射 `21116:21116` 移除（保留 `21116:21116/udp` 与 `21115:21115`），改由 `rustdeck` 映射 `21116:21116/tcp` 并只读挂载 `./data/hbbs:/hbbs:ro`，设置：
+>    ```env
+>    RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116
+>    RUSTDESK_HBBS_UPSTREAM=hbbs:21116
+>    RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
+>    ```
+>    内外网客户端统一填标准 `21116`，路由器规则无需变动。
+> 2. **TrueNAS / 已有独立 `hbbs` — 零改路由器（`rustdeck` 接管标准 `21116/tcp+udp`）**：
+>    先将原 `hbbs` 的 ID 端口改为内部 `21126`（`21115/tcp` 保持不变），再让 `rustdeck` 映射 **`21116/tcp` + `21116/udp`** 并挂载 `hbbs` 密钥目录（只读挂载到 `/hbbs`，或共享目录挂载到 `/data`）：
+>    ```env
+>    RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116
+>    RUSTDESK_HBBS_UPSTREAM=<hbbs宿主机IP>:21126
+>    RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
+>    RUSTDESK_HBBS_PROXY_UDP=true
+>    ```
+>    路由器保持最标准的 `21114 / 21115 / 21116(TCP+UDP) / 21117` 一行不改，客户端继续填标准 `21116`（在线绿点 `21115/tcp` 天然直达 `hbbs`）。*注：开启 UDP 代理后，同局域网仍直连，跨公网经典 UDP 打洞会在 1 秒后平滑回退到自建 `hbbr` 中继或 WebRTC P2P。*
+> 3. **TrueNAS / 已有独立 `hbbs` — 保留原 `hbbs` 在 `21116` 不动（在路由器拆 TCP/UDP，保留 UDP P2P）**：
+>    为 `rustdeck` 开放 `21126/tcp` 并配置 `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126`、`RUSTDESK_HBBS_UPSTREAM=<hbbs宿主机IP>:21116`、`RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519`（`RUSTDESK_HBBS_PROXY_UDP=false`），然后在路由器上把公网 `21116/tcp` 转发到 `rustdeck:21126/tcp`，公网 `21116/udp` 保持转发到 `hbbs:21116/udp`，客户端依然填标准 `21116`。
+> 4. **客户端直接填写自定义端口（如 `your.domain:21126`）时的端口注意事项**：
+>    - RustDesk 客户端会对所填 ID 端口 `N` 同时使用 **`N/tcp`（握手/打洞）**、**`N/udp`（注册/心跳）** 以及 **`(N-1)/tcp`（在线绿点查询与 NAT 类型探测）**；
+>    - 若客户端直连 `21126`，必须同时映射 `21126/tcp` + `21126/udp` 并开启 `RUSTDESK_HBBS_PROXY_UDP=true`（此时登录、地址簿、远控均可正常工作）；
+>    - 若希望客户端设备卡片上的**在线小绿点**也正常点亮，需额外在路由器上将公网 **`21125/tcp`**（即 `21126 - 1`）直接转发至 `hbbs` 的 `21115/tcp`（`21115` 为明文协议，无需经过 `KeyExchange` 代理；RustDeck Web 控制台的在线状态走 `21114` 心跳，不受此影响）。
 
 #### 3. RustDeck + 内置 PostgreSQL 16
 

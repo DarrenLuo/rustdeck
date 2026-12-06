@@ -184,17 +184,33 @@ cat ./data/hbbs/id_ed25519.pub
 
 > [!TIP]
 > **Fixing `Failed to secure tcp: deadline has elapsed` on signed-in 1.4.x / 1.5.x+ clients with open-source `hbbs`**:
-> Newer signed-in RustDesk clients wait on TCP `21116` for a server-initiated `KeyExchange` handshake, which open-source `hbbs` does not send—causing an ~18s deadlock.
+> Newer signed-in RustDesk clients wait on the ID server TCP port for a server-initiated `KeyExchange` handshake, which open-source `hbbs` does not send—causing an ~18s deadlock.
 >
-> **RustDeck includes a built-in pure-Rust `hbbs` TCP `KeyExchange` proxy** (wire-compatible with both legacy v0 and transcript-bound v1 split-key clients, plus seamless plaintext passthrough for anonymous clients):
-> - **Alongside an existing `hbbs` (e.g. TrueNAS or standalone container)**: mount the `hbbs` key directory read-only to `/hbbs:ro`, publish `21126/tcp` on `rustdeck`, and set:
->   ```env
->   RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126
->   RUSTDESK_HBBS_UPSTREAM=<hbbs-host-ip>:21116
->   RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
->   ```
->   Then forward WAN `21116/tcp` → `rustdeck:21126/tcp` on your router while keeping `21116/udp` → `hbbs:21116/udp` so UDP P2P hole-punching stays intact.
-> - **Unified port `21116` in Docker Compose**: remove host TCP mapping `21116:21116` from `hbbs` (keep `21116:21116/udp` and `21115:21115`), publish `21116:21116` on `rustdeck` with `./data/hbbs:/hbbs:ro`, and set `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116`, `RUSTDESK_HBBS_UPSTREAM=hbbs:21116`, `RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519`.
+> **RustDeck includes a built-in pure-Rust `hbbs` `KeyExchange` transparent proxy** (supporting legacy v0 and transcript-bound v1 split-key encryption, anonymous plaintext passthrough, and optional same-port bidirectional UDP forwarding). Choose the topology that best fits your setup:
+>
+> 1. **Docker Compose unified port `21116` (Recommended — keeps full UDP P2P hole-punching)**:
+>    Remove host TCP mapping `21116:21116` from `hbbs` (keep `21116:21116/udp` and `21115:21115`), publish `21116:21116/tcp` on `rustdeck` with `./data/hbbs:/hbbs:ro`, and set:
+>    ```env
+>    RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116
+>    RUSTDESK_HBBS_UPSTREAM=hbbs:21116
+>    RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
+>    ```
+>    Clients keep using standard port `21116` on both LAN and WAN with zero router changes.
+> 2. **TrueNAS / existing standalone `hbbs` — Zero router changes (`rustdeck` takes over `21116/tcp+udp`)**:
+>    Move your existing `hbbs` ID port internally to `21126` (keep `21115/tcp` unchanged), publish **`21116/tcp` + `21116/udp`** on `rustdeck`, mount the `hbbs` key folder (read-only at `/hbbs`, or shared at `/data`), and set:
+>    ```env
+>    RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116
+>    RUSTDESK_HBBS_UPSTREAM=<hbbs-host-ip>:21126
+>    RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
+>    RUSTDESK_HBBS_PROXY_UDP=true
+>    ```
+>    Your router keeps standard `21114 / 21115 / 21116(TCP+UDP) / 21117` untouched, and desktop online dots (`21115/tcp`) continue hitting `hbbs` directly. *Note: when UDP proxying is enabled, same-LAN peers connect directly while cross-WAN peers smoothly fall back to your self-hosted `hbbr` relay or WebRTC P2P after ~1s.*
+> 3. **TrueNAS / existing standalone `hbbs` — Keep `hbbs` untouched on `21116` (split TCP/UDP on router to keep UDP P2P)**:
+>    Publish `21126/tcp` on `rustdeck` with `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126`, `RUSTDESK_HBBS_UPSTREAM=<hbbs-host-ip>:21116`, `RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519` (`RUSTDESK_HBBS_PROXY_UDP=false`), then forward WAN `21116/tcp` → `rustdeck:21126/tcp` while keeping `21116/udp` → `hbbs:21116/udp`. Clients stay on standard `21116`.
+> 4. **Important port note when pointing clients directly to a custom port (e.g. `your.domain:21126`)**:
+>    - For any configured ID port `N`, RustDesk clients use **`N/tcp` (handshake/signaling)**, **`N/udp` (registration/heartbeat)**, and **`(N-1)/tcp` (client online green-dot queries & NAT type test)**.
+>    - If clients connect directly to `21126`, you must publish both `21126/tcp` and `21126/udp` with `RUSTDESK_HBBS_PROXY_UDP=true` (login, address book, and remote sessions will all work).
+>    - If you also want the desktop client's **online green dots** to light up, forward WAN **`21125/tcp`** (`21126 - 1`) directly to `hbbs:21115/tcp` on your router (`21115` is plaintext and needs no `KeyExchange` proxy; RustDeck Web Console online status uses `21114` heartbeats and is unaffected).
 
 #### 3. RustDeck + Built-in PostgreSQL 16
 
