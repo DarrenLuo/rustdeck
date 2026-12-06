@@ -393,7 +393,7 @@ SPACED_KEY =   spaced value
     #[test]
     fn test_extract_env_file_arg() {
         let args = vec![
-            "rustdesk-selfhost-api".to_string(),
+            "rustdeck".to_string(),
             "--addr".to_string(),
             "127.0.0.1:21114".to_string(),
             "--env-file".to_string(),
@@ -405,7 +405,7 @@ SPACED_KEY =   spaced value
         );
 
         let eq_args = vec![
-            "rustdesk-selfhost-api".to_string(),
+            "rustdeck".to_string(),
             "--env-file=./prod.env".to_string(),
         ];
         assert_eq!(
@@ -413,14 +413,14 @@ SPACED_KEY =   spaced value
             Some(PathBuf::from("./prod.env"))
         );
 
-        let no_flag_args = vec!["rustdesk-selfhost-api".to_string()];
+        let no_flag_args = vec!["rustdeck".to_string()];
         assert_eq!(
             extract_env_file_arg_with_env(&no_flag_args, Some(OsString::from("/fallback/.env"))),
             Some(PathBuf::from("/fallback/.env"))
         );
 
         let after_ddash = vec![
-            "rustdesk-selfhost-api".to_string(),
+            "rustdeck".to_string(),
             "--".to_string(),
             "--env-file=/ignored.env".to_string(),
         ];
