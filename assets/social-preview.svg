@@ -1,0 +1,361 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 640" width="1280" height="640" role="img" aria-label="RustDeck — Open-Source Self-Hosted Web Console and API Server for RustDesk">
+  <defs>
+    <!-- Full-bleed obsidian slate canvas gradient -->
+    <linearGradient id="canvas-bg" x1="0" y1="0" x2="1280" y2="640" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#060B16"/>
+      <stop offset="50%" stop-color="#0A1324"/>
+      <stop offset="100%" stop-color="#0F1C34"/>
+    </linearGradient>
+
+    <!-- Ambient studio lighting glows -->
+    <radialGradient id="glow-emblem-cyan" cx="170" cy="180" r="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#06B6D4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-emblem-amber" cx="240" cy="95" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.20"/>
+      <stop offset="60%" stop-color="#F97316" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-window-cyan" cx="980" cy="270" r="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.18"/>
+      <stop offset="55%" stop-color="#06B6D4" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-bottom-amber" cx="1160" cy="590" r="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.15"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Subtle tech grid -->
+    <pattern id="tech-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#94A3B8" stroke-opacity="0.065" stroke-width="1"/>
+      <circle cx="0" cy="0" r="1" fill="#38BDF8" fill-opacity="0.14"/>
+    </pattern>
+    <radialGradient id="grid-fade" cx="640" cy="320" r="680" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="70%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.15"/>
+    </radialGradient>
+    <mask id="grid-mask">
+      <rect x="0" y="0" width="1280" height="640" fill="url(#grid-fade)"/>
+    </mask>
+
+    <!-- Top subtle light hairline -->
+    <linearGradient id="top-sheen" x1="80" y1="0" x2="1200" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="72%" stop-color="#F97316" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Footer horizontal divider -->
+    <linearGradient id="footer-divider" x1="72" y1="0" x2="660" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#334155" stop-opacity="0.85"/>
+      <stop offset="75%" stop-color="#334155" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#334155" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Brand wordmark cyan accent gradient -->
+    <linearGradient id="deck-text-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+
+    <!-- Emblem gradients (exact match with assets/logo.svg) -->
+    <linearGradient id="emblem-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="55%" stop-color="#0E172A"/>
+      <stop offset="100%" stop-color="#13203A"/>
+    </linearGradient>
+    <linearGradient id="emblem-rim" x1="8" y1="4" x2="120" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.6"/>
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.55"/>
+    </linearGradient>
+    <linearGradient id="plate-bottom-top" x1="26" y1="74" x2="102" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="plate-bottom-edge" x1="24" y1="88" x2="104" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0369A1"/>
+      <stop offset="100%" stop-color="#0C4A6E"/>
+    </linearGradient>
+    <linearGradient id="plate-mid-top" x1="26" y1="54" x2="102" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="plate-mid-edge" x1="24" y1="68" x2="104" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#155E75"/>
+    </linearGradient>
+    <linearGradient id="plate-top-face" x1="26" y1="30" x2="102" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="plate-top-edge" x1="24" y1="48" x2="104" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C2410C"/>
+      <stop offset="100%" stop-color="#9A3412"/>
+    </linearGradient>
+    <radialGradient id="node-halo" cx="64" cy="44" r="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#38BDF8" stop-opacity="0.7"/>
+      <stop offset="70%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Console preview window gradients & shadow -->
+    <linearGradient id="window-bg" x1="724" y1="72" x2="1208" y2="568" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0D172B" stop-opacity="0.96"/>
+      <stop offset="100%" stop-color="#091120" stop-opacity="0.98"/>
+    </linearGradient>
+    <linearGradient id="window-border" x1="724" y1="72" x2="1208" y2="568" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.65"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.38"/>
+    </linearGradient>
+    <filter id="window-shadow" x="-15%" y="-15%" width="130%" height="135%">
+      <feDropShadow dx="0" dy="20" stdDeviation="24" flood-color="#020617" flood-opacity="0.75"/>
+    </filter>
+    <filter id="emblem-shadow" x="-25%" y="-25%" width="150%" height="150%">
+      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#020617" flood-opacity="0.65"/>
+    </filter>
+  </defs>
+
+  <!-- Full-bleed dark obsidian backdrop -->
+  <rect x="0" y="0" width="1280" height="640" fill="url(#canvas-bg)"/>
+
+  <!-- Tech grid & studio lighting -->
+  <rect x="0" y="0" width="1280" height="640" fill="url(#tech-grid)" mask="url(#grid-mask)"/>
+  <circle cx="170" cy="180" r="320" fill="url(#glow-emblem-cyan)"/>
+  <circle cx="240" cy="95" r="240" fill="url(#glow-emblem-amber)"/>
+  <circle cx="980" cy="270" r="400" fill="url(#glow-window-cyan)"/>
+  <circle cx="1160" cy="590" r="260" fill="url(#glow-bottom-amber)"/>
+
+  <!-- Subtle top & bottom sheen accents -->
+  <rect x="80" y="0" width="1120" height="2" fill="url(#top-sheen)"/>
+
+  <!-- Subtle decorative control-plane telemetry arcs behind right panel -->
+  <g opacity="0.22" fill="none">
+    <circle cx="1225" cy="95" r="110" stroke="#38BDF8" stroke-width="1" stroke-dasharray="4 6"/>
+    <circle cx="1225" cy="95" r="175" stroke="#06B6D4" stroke-width="1" stroke-opacity="0.55"/>
+    <circle cx="1225" cy="95" r="240" stroke="#F97316" stroke-width="1" stroke-opacity="0.38" stroke-dasharray="2 8"/>
+  </g>
+
+  <!-- ==================== LEFT COLUMN: BRAND IDENTITY ==================== -->
+  <!-- RustDeck Emblem (96x96 visual at x=72, y=76) -->
+  <g transform="translate(69, 73) scale(0.80)" filter="url(#emblem-shadow)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#emblem-bg)"/>
+    <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="url(#emblem-rim)" stroke-width="1.6"/>
+
+    <!-- Bottom plate -->
+    <path d="M 58.6 73.2 Q 64 70.8 69.4 73.2 L 98.8 86.2 Q 104 88.5 98.8 90.8 L 69.4 103.8 Q 64 106.2 58.6 103.8 L 29.2 90.8 Q 24 88.5 29.2 86.2 Z" fill="url(#plate-bottom-edge)"/>
+    <path d="M 58.6 69.2 Q 64 66.8 69.4 69.2 L 98.8 82.2 Q 104 84.5 98.8 86.8 L 69.4 99.8 Q 64 102.2 58.6 99.8 L 29.2 86.8 Q 24 84.5 29.2 82.2 Z" fill="url(#plate-bottom-top)" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1"/>
+
+    <!-- Middle plate -->
+    <path d="M 58.6 53.2 Q 64 50.8 69.4 53.2 L 98.8 66.2 Q 104 68.5 98.8 70.8 L 69.4 83.8 Q 64 86.2 58.6 83.8 L 29.2 70.8 Q 24 68.5 29.2 66.2 Z" fill="url(#plate-mid-edge)"/>
+    <path d="M 58.6 49.2 Q 64 46.8 69.4 49.2 L 98.8 62.2 Q 104 64.5 98.8 66.8 L 69.4 79.8 Q 64 82.2 58.6 79.8 L 29.2 66.8 Q 24 64.5 29.2 62.2 Z" fill="url(#plate-mid-top)" stroke="#A5F3FC" stroke-opacity="0.55" stroke-width="1"/>
+
+    <!-- Top plate -->
+    <path d="M 58.6 33.2 Q 64 30.8 69.4 33.2 L 98.8 46.2 Q 104 48.5 98.8 50.8 L 69.4 63.8 Q 64 66.2 58.6 63.8 L 29.2 50.8 Q 24 48.5 29.2 46.2 Z" fill="url(#plate-top-edge)"/>
+    <path d="M 58.6 29.2 Q 64 26.8 69.4 29.2 L 98.8 42.2 Q 104 44.5 98.8 46.8 L 69.4 59.8 Q 64 62.2 58.6 59.8 L 29.2 46.8 Q 24 44.5 29.2 42.2 Z" fill="url(#plate-top-face)" stroke="#FED7AA" stroke-opacity="0.65" stroke-width="1"/>
+
+    <!-- Central glowing connection node -->
+    <line x1="42" y1="44.5" x2="51" y2="44.5" stroke="#0B1220" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+    <line x1="77" y1="44.5" x2="86" y2="44.5" stroke="#0B1220" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+    <ellipse cx="64" cy="44.5" rx="13.5" ry="6.8" fill="#0B1220" fill-opacity="0.92" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.2"/>
+    <circle cx="64" cy="44" r="16" fill="url(#node-halo)"/>
+    <ellipse cx="64" cy="44.2" rx="6.8" ry="3.8" fill="#06B6D4"/>
+    <circle cx="64" cy="43.8" r="3.4" fill="#F8FAFC"/>
+  </g>
+
+  <!-- Left Typography Block -->
+  <g font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', Helvetica, Arial, sans-serif">
+    <!-- Eyebrow label -->
+    <g transform="translate(192, 98)">
+      <rect x="0" y="-9" width="8" height="8" rx="2" fill="#F97316"/>
+      <text x="16" y="-1" fill="#38BDF8" font-size="13.5" font-weight="700" letter-spacing="2.4">SELF-HOSTED CONTROL PLANE</text>
+    </g>
+
+    <!-- Primary Brand Wordmark -->
+    <text x="189" y="166" font-size="72" font-weight="800" letter-spacing="-1.3">
+      <tspan fill="#F8FAFC">Rust</tspan><tspan fill="url(#deck-text-grad)">Deck</tspan>
+    </text>
+
+    <!-- Tagline (2 crisp high-contrast lines) -->
+    <text x="74" y="244" fill="#F1F5F9" font-size="30" font-weight="700" letter-spacing="-0.4">Open-Source Self-Hosted Web Console</text>
+    <text x="74" y="284" fill="#94A3B8" font-size="30" font-weight="500" letter-spacing="-0.3">&amp; API Server for <tspan fill="#E2E8F0" font-weight="600">RustDesk</tspan></text>
+
+    <!-- Supporting sub-copy -->
+    <text x="74" y="330" fill="#94A3B8" font-size="16.5" font-weight="400">Single-binary fleet management with TOTP 2FA, policies, WOL &amp; live monitoring.</text>
+
+    <!-- Feature Pill Badges (2 spacious rows) -->
+    <g transform="translate(74, 366)" font-size="14.5" font-weight="600">
+      <!-- Row 1, Pill 1 -->
+      <rect x="0" y="0" width="198" height="40" rx="20" fill="#111C33" stroke="#334155" stroke-width="1.25"/>
+      <circle cx="20" cy="20" r="4.5" fill="#F97316"/>
+      <text x="34" y="25" fill="#E2E8F0">Rust · Axum · SeaORM</text>
+
+      <!-- Row 1, Pill 2 -->
+      <rect x="212" y="0" width="206" height="40" rx="20" fill="#111C33" stroke="#334155" stroke-width="1.25"/>
+      <circle cx="232" cy="20" r="4.5" fill="#22D3EE"/>
+      <text x="246" y="25" fill="#E2E8F0">React 19 · Light / Dark</text>
+
+      <!-- Row 2, Pill 3 -->
+      <rect x="0" y="54" width="248" height="40" rx="20" fill="#111C33" stroke="#334155" stroke-width="1.25"/>
+      <circle cx="20" cy="74" r="4.5" fill="#38BDF8"/>
+      <text x="34" y="79" fill="#E2E8F0">SQLite · PostgreSQL · MySQL</text>
+
+      <!-- Row 2, Pill 4 -->
+      <rect x="262" y="54" width="234" height="40" rx="20" fill="#111C33" stroke="#334155" stroke-width="1.25"/>
+      <circle cx="282" cy="74" r="4.5" fill="#A78BFA"/>
+      <text x="296" y="79" fill="#E2E8F0">Webhooks · Backup · Audits</text>
+    </g>
+
+    <!-- Footer Divider -->
+    <line x1="74" y1="504" x2="660" y2="504" stroke="url(#footer-divider)" stroke-width="1.2"/>
+
+    <!-- Footer Row: GitHub Slug + Apache-2.0 Badge -->
+    <g transform="translate(74, 530)">
+      <!-- GitHub mark -->
+      <g transform="translate(0, 7.5) scale(0.95)">
+        <path fill="#CBD5E1" fill-rule="evenodd" clip-rule="evenodd" d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
+      </g>
+      <text x="34" y="24" fill="#E2E8F0" font-size="18" font-weight="600" letter-spacing="0.1">github.com/DarrenLuo/rustdeck</text>
+
+      <!-- Apache-2.0 license badge -->
+      <g transform="translate(328, 0)">
+        <rect x="0" y="0" width="124" height="36" rx="18" fill="#0C2620" stroke="#10B981" stroke-opacity="0.5" stroke-width="1.25"/>
+        <circle cx="19" cy="18" r="4.5" fill="#10B981"/>
+        <text x="32" y="23" fill="#A7F3D0" font-size="14" font-weight="600">Apache-2.0</text>
+      </g>
+    </g>
+  </g>
+
+  <!-- ==================== RIGHT COLUMN: CONSOLE UI PREVIEW ==================== -->
+  <g filter="url(#window-shadow)" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, 'Inter', Helvetica, Arial, sans-serif">
+    <!-- Main glass window container -->
+    <rect x="724" y="72" width="484" height="496" rx="18" fill="url(#window-bg)" stroke="url(#window-border)" stroke-width="1.5"/>
+
+    <!-- Window titlebar -->
+    <line x1="725" y1="114" x2="1207" y2="114" stroke="#1E293B" stroke-width="1"/>
+    <circle cx="748" cy="93" r="4.8" fill="#F87171" fill-opacity="0.78"/>
+    <circle cx="765" cy="93" r="4.8" fill="#FBBF24" fill-opacity="0.78"/>
+    <circle cx="782" cy="93" r="4.8" fill="#34D399" fill-opacity="0.78"/>
+
+    <!-- Center URL / breadcrumb pill -->
+    <rect x="862" y="81" width="176" height="24" rx="12" fill="#070D19" stroke="#1E293B" stroke-width="1"/>
+    <circle cx="878" cy="93" r="3" fill="#38BDF8"/>
+    <text x="889" y="97" fill="#94A3B8" font-size="11.5" font-weight="500">console.rustdeck.local</text>
+
+    <!-- 2FA Status Badge in topbar -->
+    <rect x="1106" y="81" width="78" height="24" rx="12" fill="#0D2721" stroke="#10B981" stroke-opacity="0.45" stroke-width="1"/>
+    <circle cx="1121" cy="93" r="3" fill="#10B981"/>
+    <text x="1131" y="97" fill="#6EE7B7" font-size="11" font-weight="700">2FA ON</text>
+
+    <!-- Dashboard Subheader -->
+    <text x="748" y="148" fill="#F8FAFC" font-size="16" font-weight="700">Fleet Overview</text>
+    <rect x="1056" y="130" width="128" height="24" rx="12" fill="#112039" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="1"/>
+    <circle cx="1070" cy="142" r="3.2" fill="#38BDF8"/>
+    <text x="1080" y="146" fill="#7DD3FC" font-size="11" font-weight="600">SeaORM · Active</text>
+
+    <!-- KPI Row: 3 Cards -->
+    <!-- KPI 1: Devices Online -->
+    <g transform="translate(748, 168)">
+      <rect x="0" y="0" width="137" height="76" rx="12" fill="#0B1324" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="14" y="22" fill="#94A3B8" font-size="10" font-weight="700" letter-spacing="0.8">ONLINE FLEET</text>
+      <text x="14" y="52" fill="#F8FAFC" font-size="27" font-weight="800">24</text>
+      <text x="54" y="51" fill="#64748B" font-size="12.5" font-weight="600">/ 26</text>
+      <rect x="14" y="62" width="109" height="4" rx="2" fill="#1E293B"/>
+      <rect x="14" y="62" width="96" height="4" rx="2" fill="#22D3EE"/>
+    </g>
+
+    <!-- KPI 2: Live Sessions -->
+    <g transform="translate(897, 168)">
+      <rect x="0" y="0" width="137" height="76" rx="12" fill="#0B1324" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="14" y="22" fill="#94A3B8" font-size="10" font-weight="700" letter-spacing="0.8">LIVE SESSIONS</text>
+      <text x="14" y="52" fill="#34D399" font-size="27" font-weight="800">6</text>
+      <circle cx="42" cy="45" r="3.5" fill="#10B981"/>
+      <text x="51" y="49" fill="#6EE7B7" font-size="11.5" font-weight="600">Active</text>
+      <rect x="14" y="62" width="109" height="4" rx="2" fill="#1E293B"/>
+      <rect x="14" y="62" width="62" height="4" rx="2" fill="#10B981"/>
+    </g>
+
+    <!-- KPI 3: Strategies -->
+    <g transform="translate(1046, 168)">
+      <rect x="0" y="0" width="138" height="76" rx="12" fill="#0B1324" stroke="#1E293B" stroke-width="1.2"/>
+      <text x="14" y="22" fill="#94A3B8" font-size="10" font-weight="700" letter-spacing="0.8">POLICIES</text>
+      <text x="14" y="52" fill="#FB923C" font-size="27" font-weight="800">12</text>
+      <text x="54" y="50" fill="#94A3B8" font-size="11.5" font-weight="600">22 opts</text>
+      <rect x="14" y="62" width="110" height="4" rx="2" fill="#1E293B"/>
+      <rect x="14" y="62" width="84" height="4" rx="2" fill="#F97316"/>
+    </g>
+
+    <!-- Managed Devices Table Panel -->
+    <g transform="translate(748, 258)">
+      <rect x="0" y="0" width="436" height="206" rx="12" fill="#0B1324" stroke="#1E293B" stroke-width="1.2"/>
+      <!-- Header -->
+      <text x="16" y="23" fill="#94A3B8" font-size="10.5" font-weight="700" letter-spacing="1.1">MANAGED DEVICES</text>
+      <rect x="332" y="8" width="88" height="20" rx="10" fill="#13223A"/>
+      <circle cx="345" cy="18" r="3" fill="#38BDF8"/>
+      <text x="354" y="21.5" fill="#BAE6FD" font-size="10.5" font-weight="600">Auto-Sync</text>
+      <line x1="1" y1="36" x2="435" y2="36" stroke="#1E293B" stroke-width="1"/>
+
+      <!-- Row 1 -->
+      <g transform="translate(0, 36)">
+        <circle cx="20" cy="21" r="4" fill="#10B981"/>
+        <text x="34" y="20" fill="#F1F5F9" font-size="13" font-weight="600">prod-api-01</text>
+        <text x="34" y="34" fill="#64748B" font-size="10.5" font-weight="500">Ubuntu 24.04 · ID 108 492 301</text>
+        <rect x="352" y="10" width="68" height="22" rx="11" fill="#0C2620" stroke="#10B981" stroke-opacity="0.35" stroke-width="1"/>
+        <text x="386" y="24.5" text-anchor="middle" fill="#6EE7B7" font-size="10.5" font-weight="600">Online</text>
+        <line x1="14" y1="42" x2="422" y2="42" stroke="#1E293B" stroke-opacity="0.7" stroke-width="1"/>
+      </g>
+
+      <!-- Row 2 -->
+      <g transform="translate(0, 78)">
+        <circle cx="20" cy="21" r="4" fill="#22D3EE"/>
+        <text x="34" y="20" fill="#F1F5F9" font-size="13" font-weight="600">dev-workstation</text>
+        <text x="34" y="34" fill="#64748B" font-size="10.5" font-weight="500">Windows 11 · ID 492 817 650</text>
+        <rect x="336" y="10" width="84" height="22" rx="11" fill="#0C2639" stroke="#38BDF8" stroke-opacity="0.4" stroke-width="1"/>
+        <text x="378" y="24.5" text-anchor="middle" fill="#7DD3FC" font-size="10.5" font-weight="600">In Session</text>
+        <line x1="14" y1="42" x2="422" y2="42" stroke="#1E293B" stroke-opacity="0.7" stroke-width="1"/>
+      </g>
+
+      <!-- Row 3 -->
+      <g transform="translate(0, 120)">
+        <circle cx="20" cy="21" r="4" fill="#10B981"/>
+        <text x="34" y="20" fill="#F1F5F9" font-size="13" font-weight="600">mac-studio-lab</text>
+        <text x="34" y="34" fill="#64748B" font-size="10.5" font-weight="500">macOS 15 · ID 731 045 928</text>
+        <rect x="352" y="10" width="68" height="22" rx="11" fill="#0C2620" stroke="#10B981" stroke-opacity="0.35" stroke-width="1"/>
+        <text x="386" y="24.5" text-anchor="middle" fill="#6EE7B7" font-size="10.5" font-weight="600">Online</text>
+        <line x1="14" y1="42" x2="422" y2="42" stroke="#1E293B" stroke-opacity="0.7" stroke-width="1"/>
+      </g>
+
+      <!-- Row 4 -->
+      <g transform="translate(0, 162)">
+        <circle cx="20" cy="21" r="4" fill="#F97316"/>
+        <text x="34" y="20" fill="#CBD5E1" font-size="13" font-weight="600">nas-backup-02</text>
+        <text x="34" y="34" fill="#64748B" font-size="10.5" font-weight="500">Debian 12 · ID 890 124 553</text>
+        <rect x="336" y="10" width="84" height="22" rx="11" fill="#2A190E" stroke="#F97316" stroke-opacity="0.42" stroke-width="1"/>
+        <text x="378" y="24.5" text-anchor="middle" fill="#FDBA74" font-size="10.5" font-weight="600">WOL Ready</text>
+      </g>
+    </g>
+
+    <!-- Bottom 2 Module Mini-Cards -->
+    <g transform="translate(748, 478)">
+      <!-- Left Mini-Card -->
+      <rect x="0" y="0" width="212" height="66" rx="12" fill="#0B1324" stroke="#1E293B" stroke-width="1.2"/>
+      <rect x="14" y="14" width="4" height="38" rx="2" fill="#22D3EE"/>
+      <text x="28" y="29" fill="#F1F5F9" font-size="12.5" font-weight="700">Address Book &amp; Groups</text>
+      <text x="28" y="48" fill="#94A3B8" font-size="11" font-weight="500">Shared Peers · Tags · RBAC</text>
+
+      <!-- Right Mini-Card -->
+      <rect x="224" y="0" width="212" height="66" rx="12" fill="#0B1324" stroke="#1E293B" stroke-width="1.2"/>
+      <rect x="238" y="14" width="4" height="38" rx="2" fill="#F97316"/>
+      <text x="252" y="29" fill="#F1F5F9" font-size="12.5" font-weight="700">Webhooks &amp; Audits</text>
+      <text x="252" y="48" fill="#94A3B8" font-size="11" font-weight="500">6 Channels · CSV · Backup</text>
+    </g>
+  </g>
+</svg>

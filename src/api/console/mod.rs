@@ -87,7 +87,10 @@ pub fn router() -> Router<AppState> {
             "/api/console/devices/{id}",
             put(devices::update_device).delete(devices::delete_device),
         )
-        .route("/api/console/devices/{id}/claim", post(devices::claim_device))
+        .route(
+            "/api/console/devices/{id}/claim",
+            post(devices::claim_device),
+        )
         .route(
             "/api/console/devices/{id}/add-to-ab",
             post(devices::add_device_to_ab),

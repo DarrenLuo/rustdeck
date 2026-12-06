@@ -115,8 +115,7 @@ impl Store {
         }
         let note = note.trim().to_string();
         let sanitized = sanitize_strategy_options(config_options);
-        let options_json =
-            serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
+        let options_json = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
         let now = now_ts();
 
         let tx = self.db().begin().await?;
@@ -155,8 +154,7 @@ impl Store {
         }
         let note = note.trim().to_string();
         let sanitized = sanitize_strategy_options(config_options);
-        let options_json =
-            serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
+        let options_json = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
 
         let tx = self.db().begin().await?;
         let existing = strategy::Entity::find_by_id(id)

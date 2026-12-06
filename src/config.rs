@@ -143,9 +143,7 @@ impl Config {
         };
         let after_scheme_idx = scheme_idx + 3;
         let after_scheme = &url[after_scheme_idx..];
-        let authority_end = after_scheme
-            .find(['/', '?'])
-            .unwrap_or(after_scheme.len());
+        let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
         let authority = &after_scheme[..authority_end];
         let Some(at_rel) = authority.rfind('@') else {
             return url.to_string();
@@ -234,9 +232,11 @@ fn normalize_sqlite_rest(rest: &str, had_double_slash: bool) -> String {
 }
 
 fn has_mode_param(query: &str) -> bool {
-    query
-        .split('&')
-        .any(|kv| kv.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case("mode")))
+    query.split('&').any(|kv| {
+        kv.split('=')
+            .next()
+            .is_some_and(|k| k.eq_ignore_ascii_case("mode"))
+    })
 }
 
 #[cfg(test)]

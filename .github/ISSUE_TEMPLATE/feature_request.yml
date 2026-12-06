@@ -1,0 +1,26 @@
+name: Feature Request / 功能建议
+description: Propose a new feature or enhancement for RustDeck / 提交新功能建议或体验优化
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 使用场景 / Motivation
+      description: 描述你希望解决的实际运维或自托管场景
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 期望方案 / Proposed Solution
+      description: 描述你期望的交互方式、API 能力或配置项
+    validations:
+      required: true
+
+  - type: textarea
+    id: context
+    attributes:
+      label: 补充说明 / Additional Context
+      description: 协议兼容性考量、截图或参考资料（请勿包含任何闭源或官方 AGPL 源码）

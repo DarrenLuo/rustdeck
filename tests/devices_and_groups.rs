@@ -1,9 +1,7 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{
-    login_like_flutter, post_heartbeat, post_sysinfo, send_empty, send_json, setup_app,
-};
+use common::{login_like_flutter, post_heartbeat, post_sysinfo, send_empty, send_json, setup_app};
 use serde_json::json;
 
 #[tokio::test]
@@ -187,7 +185,11 @@ async fn test_sysinfo_heartbeat_and_multi_machine_visibility() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "get accessible device groups failed: {raw}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "get accessible device groups failed: {raw}"
+    );
     assert_eq!(dg_resp["total"], 0);
     assert!(dg_resp["data"].is_array());
 }

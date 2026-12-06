@@ -45,11 +45,7 @@ pub async fn create_strategy(
     let config_options = req.config_options.unwrap_or_default();
     let strategy = state
         .store
-        .create_strategy(
-            name,
-            req.note.as_deref().unwrap_or(""),
-            &config_options,
-        )
+        .create_strategy(name, req.note.as_deref().unwrap_or(""), &config_options)
         .await?;
     Ok(Json(strategy))
 }
@@ -69,12 +65,7 @@ pub async fn update_strategy(
     let config_options = req.config_options.unwrap_or_default();
     let strategy = state
         .store
-        .update_strategy(
-            id,
-            name,
-            req.note.as_deref().unwrap_or(""),
-            &config_options,
-        )
+        .update_strategy(id, name, req.note.as_deref().unwrap_or(""), &config_options)
         .await?;
     Ok(Json(strategy))
 }

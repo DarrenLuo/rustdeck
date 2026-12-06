@@ -1,7 +1,9 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::{login_as, login_like_flutter, post_heartbeat, post_sysinfo, send_json, send_raw, setup_app};
+use common::{
+    login_as, login_like_flutter, post_heartbeat, post_sysinfo, send_json, send_raw, setup_app,
+};
 use serde_json::json;
 
 #[tokio::test]
@@ -33,17 +35,25 @@ async fn test_strategy_push_and_blocked_option_filtering() {
     assert_eq!(status, StatusCode::OK, "create strategy failed: {raw}");
     let strat_id = strat["id"].as_i64().expect("strategy id");
     let strat_updated_v1 = strat["updated_at"].as_i64().expect("strategy updated_at");
-    let opts = strat["config_options"].as_object().expect("config_options obj");
+    let opts = strat["config_options"]
+        .as_object()
+        .expect("config_options obj");
     assert_eq!(opts.get("enable-clipboard"), Some(&json!("N")));
     assert_eq!(opts.get("allow-auto-disconnect"), Some(&json!("Y")));
     assert_eq!(opts.get("auto-disconnect-timeout"), Some(&json!("15")));
-    assert!(opts.get("api-server").is_none(), "api-server must be stripped");
+    assert!(
+        opts.get("api-server").is_none(),
+        "api-server must be stripped"
+    );
     assert!(opts.get("key").is_none(), "key must be stripped");
     assert!(
         opts.get("custom-rendezvous-server").is_none(),
         "custom-rendezvous-server must be stripped"
     );
-    assert!(opts.get("stop-service").is_none(), "stop-service must be stripped");
+    assert!(
+        opts.get("stop-service").is_none(),
+        "stop-service must be stripped"
+    );
 
     // 2. Register device + bind strategy via device group
     let (status, _) = post_sysinfo(
@@ -74,7 +84,11 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "create group with strategy failed: {raw}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create group with strategy failed: {raw}"
+    );
     let group_id = group["id"].as_i64().unwrap();
     assert_eq!(group["strategy_id"], strat_id);
     assert_eq!(group["strategy_name"], "Strict Security Policy");
@@ -87,7 +101,11 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         Some(json!({ "device_group_id": group_id })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "assign device to group failed: {raw}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "assign device to group failed: {raw}"
+    );
 
     // 3. Heartbeat with modified_at: 0 -> receives strategy.config_options + modified_at == updated_at
     let (status, hb1, text) = post_heartbeat(
@@ -108,7 +126,10 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         .expect("heartbeat strategy.config_options");
     assert_eq!(pushed_opts.get("enable-clipboard"), Some(&json!("N")));
     assert_eq!(pushed_opts.get("allow-auto-disconnect"), Some(&json!("Y")));
-    assert_eq!(pushed_opts.get("auto-disconnect-timeout"), Some(&json!("15")));
+    assert_eq!(
+        pushed_opts.get("auto-disconnect-timeout"),
+        Some(&json!("15"))
+    );
     assert!(pushed_opts.get("api-server").is_none());
     assert!(pushed_opts.get("key").is_none());
     assert!(pushed_opts.get("custom-rendezvous-server").is_none());
@@ -177,8 +198,15 @@ async fn test_strategy_push_and_blocked_option_filtering() {
     assert_eq!(status, StatusCode::OK, "heartbeat 3 failed: {text}");
     assert_eq!(hb3["modified_at"], strat_updated_v2);
     assert_eq!(hb3["strategy"]["config_options"]["enable-clipboard"], "Y");
-    assert_eq!(hb3["strategy"]["config_options"]["enable-file-transfer"], "N");
-    assert!(hb3["strategy"]["config_options"].get("relay-server").is_none());
+    assert_eq!(
+        hb3["strategy"]["config_options"]["enable-file-transfer"],
+        "N"
+    );
+    assert!(
+        hb3["strategy"]["config_options"]
+            .get("relay-server")
+            .is_none()
+    );
 
     // 6. Direct device strategy override takes precedence over group strategy
     let (status, direct_strat, raw) = send_json(
@@ -192,7 +220,11 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         })),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "create direct strategy failed: {raw}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "create direct strategy failed: {raw}"
+    );
     let direct_id = direct_strat["id"].as_i64().unwrap();
     let direct_updated = direct_strat["updated_at"].as_i64().unwrap();
 
@@ -287,7 +319,11 @@ async fn test_live_connections_and_remote_disconnect_kick() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "heartbeat with conns failed: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "heartbeat with conns failed: {text}"
+    );
 
     // 4. GET /api/console/devices/active-conns returns enriched live connection
     let (status, active_resp, raw) = send_json(
@@ -299,7 +335,9 @@ async fn test_live_connections_and_remote_disconnect_kick() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "active-conns failed: {raw}");
-    let conns = active_resp["data"].as_array().expect("active-conns data array");
+    let conns = active_resp["data"]
+        .as_array()
+        .expect("active-conns data array");
     assert_eq!(conns.len(), 1);
     assert_eq!(conns[0]["device_id"], "111");
     assert_eq!(conns[0]["device_hostname"], "Target-Host");
@@ -308,8 +346,14 @@ async fn test_live_connections_and_remote_disconnect_kick() {
     assert_eq!(conns[0]["peer_ip"], "10.0.0.9");
 
     // Device list and overview reflect active_conn_count / active_connections
-    let (status, devs, _) =
-        send_json(&app, Method::GET, "/api/console/devices", Some(&admin_token), None).await;
+    let (status, devs, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/console/devices",
+        Some(&admin_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     let dev_111 = devs["data"]
         .as_array()
@@ -319,8 +363,14 @@ async fn test_live_connections_and_remote_disconnect_kick() {
         .expect("device 111 in list");
     assert_eq!(dev_111["active_conn_count"], 1);
 
-    let (status, overview, _) =
-        send_json(&app, Method::GET, "/api/console/overview", Some(&admin_token), None).await;
+    let (status, overview, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&admin_token),
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(overview["stats"]["active_connections"], 1);
 
@@ -381,7 +431,11 @@ async fn test_live_connections_and_remote_disconnect_kick() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "heartbeat kick delivery failed: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "heartbeat kick delivery failed: {text}"
+    );
     assert_eq!(hb_kick["disconnect"], json!([77]));
 
     // 7. Subsequent heartbeat has NO "disconnect" (queue drained) and empty conns clears active-conns
@@ -396,7 +450,11 @@ async fn test_live_connections_and_remote_disconnect_kick() {
         }),
     )
     .await;
-    assert_eq!(status, StatusCode::OK, "heartbeat after kick failed: {text}");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "heartbeat after kick failed: {text}"
+    );
     assert!(
         hb_after.get("disconnect").is_none(),
         "disconnect queue must be drained: {hb_after}"

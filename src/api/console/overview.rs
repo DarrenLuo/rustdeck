@@ -168,9 +168,8 @@ pub async fn client_config(
         .map_err(|e| AppError::bad_request(format!("Failed to generate QR code: {e}")))?;
 
     let windows_exe_name = format!("rustdesk--{config_string}.exe");
-    let windows_cmd = format!(
-        r#"& "C:\Program Files\RustDesk\rustdesk.exe" --config "{config_string}""#
-    );
+    let windows_cmd =
+        format!(r#"& "C:\Program Files\RustDesk\rustdesk.exe" --config "{config_string}""#);
     let macos_cmd = format!(
         r#"sudo /Applications/RustDesk.app/Contents/MacOS/RustDesk --config "{config_string}""#
     );

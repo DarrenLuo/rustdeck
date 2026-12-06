@@ -160,13 +160,13 @@ pub async fn create_device(
             .await?;
     }
 
-    if req.add_to_ab.unwrap_or(true) {
-        if let Some(owner_id) = dev.user_id {
-            state
-                .store
-                .ensure_device_in_personal_ab(owner_id, &dev)
-                .await?;
-        }
+    if req.add_to_ab.unwrap_or(true)
+        && let Some(owner_id) = dev.user_id
+    {
+        state
+            .store
+            .ensure_device_in_personal_ab(owner_id, &dev)
+            .await?;
     }
 
     Ok(Json(dev))
@@ -221,7 +221,10 @@ pub async fn update_device(
         }
     };
 
-    let updated = state.store.update_device(&device_id, input, timeout).await?;
+    let updated = state
+        .store
+        .update_device(&device_id, input, timeout)
+        .await?;
     Ok(Json(updated))
 }
 
@@ -287,10 +290,7 @@ pub async fn add_device_to_ab(
         .filter(|s| !s.is_empty())
     {
         Some(guid) => {
-            let (_ab, rule) = state
-                .store
-                .check_ab_permission(guid, &session.user)
-                .await?;
+            let (_ab, rule) = state.store.check_ab_permission(guid, &session.user).await?;
             if rule < SHARE_RULE_READ_WRITE {
                 return Err(AppError::forbidden(
                     "No write permission for target address book",

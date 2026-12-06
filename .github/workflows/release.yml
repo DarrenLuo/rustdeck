@@ -1,0 +1,183 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  frontend:
+    name: Build Embedded Web Console
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install and build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Upload web/dist artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+          if-no-files-found: error
+          retention-days: 1
+
+  build:
+    name: Build (${{ matrix.asset_suffix }})
+    needs: frontend
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - asset_suffix: linux-amd64
+            os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            bin: rustdeck
+            cross_linux_arm64: false
+          - asset_suffix: linux-arm64
+            os: ubuntu-22.04
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            bin: rustdeck
+            cross_linux_arm64: true
+          - asset_suffix: windows-amd64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            archive: zip
+            bin: rustdeck.exe
+            cross_linux_arm64: false
+          - asset_suffix: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+            archive: tar.gz
+            bin: rustdeck
+            cross_linux_arm64: false
+          - asset_suffix: macos-amd64
+            os: macos-14
+            target: x86_64-apple-darwin
+            archive: tar.gz
+            bin: rustdeck
+            cross_linux_arm64: false
+
+    runs-on: ${{ matrix.os }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_RELEASE_STRIP: symbols
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built web/dist for rust-embed
+        uses: actions/download-artifact@v4
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Install Linux ARM64 cross-compiler
+        if: ${{ matrix.cross_linux_arm64 }}
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "CC_aarch64_unknown_linux_gnu=aarch64-linux-gnu-gcc" >> "$GITHUB_ENV"
+          echo "AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar" >> "$GITHUB_ENV"
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package release archive (Unix)
+        if: ${{ matrix.archive == 'tar.gz' }}
+        shell: bash
+        run: |
+          VERSION="${GITHUB_REF_NAME}"
+          STAGE="rustdeck-${VERSION}-${{ matrix.asset_suffix }}"
+          mkdir -p "dist" "${STAGE}"
+          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
+          cp LICENSE README.md .env.example "${STAGE}/"
+          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+
+      - name: Package release archive (Windows)
+        if: ${{ matrix.archive == 'zip' }}
+        shell: pwsh
+        run: |
+          $version = $env:GITHUB_REF_NAME
+          $stage = "rustdeck-$version-${{ matrix.asset_suffix }}"
+          New-Item -ItemType Directory -Force -Path "dist", $stage | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
+          Copy-Item "LICENSE", "README.md", ".env.example" "$stage/"
+          Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.asset_suffix }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    runs-on: ubuntu-latest
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Download all release archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: release-*
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: release-assets
+        run: |
+          sha256sum rustdeck-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          files: release-assets/*
+          body: |
+            ## Docker Image (Multi-Arch `linux/amd64` & `linux/arm64`)
+
+            ```bash
+            docker pull ghcr.io/darrenluo/rustdeck:${{ github.ref_name }}
+            ```
+
+            ## Prebuilt Single Binaries
+
+            Each archive bundles the self-contained `rustdeck` binary (embedded React 19 Web Console + SQLite/PostgreSQL/MySQL drivers), `.env.example`, `README.md`, and `LICENSE`. Verify integrity using `SHA256SUMS.txt`.

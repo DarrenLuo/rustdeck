@@ -211,10 +211,7 @@ impl Store {
     }
 
     pub async fn revoke_session_by_id(&self, session_id: i64, requester: &User) -> AppResult<()> {
-        let Some(tok) = token::Entity::find_by_id(session_id)
-            .one(self.db())
-            .await?
-        else {
+        let Some(tok) = token::Entity::find_by_id(session_id).one(self.db()).await? else {
             return Err(AppError::not_found("Session not found"));
         };
 
@@ -230,7 +227,11 @@ impl Store {
         Ok(())
     }
 
-    pub async fn revoke_other_sessions(&self, user_id: i64, current_token: &str) -> AppResult<usize> {
+    pub async fn revoke_other_sessions(
+        &self,
+        user_id: i64,
+        current_token: &str,
+    ) -> AppResult<usize> {
         let current_token = current_token.trim();
         let res = token::Entity::delete_many()
             .filter(token::Column::UserId.eq(user_id))

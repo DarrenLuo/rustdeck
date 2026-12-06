@@ -1,9 +1,7 @@
 use crate::{
     api::{AppState, AuthSession, parse_json_body},
     error::{AppError, AppResult},
-    store::{
-        AddressBook, AddressBookShare, SHARE_RULE_FULL_CONTROL, SHARE_RULE_READ,
-    },
+    store::{AddressBook, AddressBookShare, SHARE_RULE_FULL_CONTROL, SHARE_RULE_READ},
 };
 use axum::{
     Json,

@@ -4,12 +4,14 @@
 
 <br />
 
+[![CI](https://github.com/DarrenLuo/rustdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/DarrenLuo/rustdeck/actions/workflows/ci.yml)
+[![Docker](https://github.com/DarrenLuo/rustdeck/actions/workflows/docker.yml/badge.svg)](https://github.com/DarrenLuo/rustdeck/actions/workflows/docker.yml)
+[![GitHub Release](https://img.shields.io/github/v/release/DarrenLuo/rustdeck?style=flat-square&color=0EA5E9)](https://github.com/DarrenLuo/rustdeck/releases)
 [![GitHub Stars](https://img.shields.io/github/stars/DarrenLuo/rustdeck?style=flat-square&color=F59E0B)](https://github.com/DarrenLuo/rustdeck/stargazers)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-10B981?style=flat-square)](./LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B%20%7C%20Axum%20%2B%20SeaORM-F97316?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.88%2B%20%7C%20Axum%20%2B%20SeaORM-F97316?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![React](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-06B6D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
 [![Database](https://img.shields.io/badge/Database-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL-38BDF8?style=flat-square)](#multi-db)
-[![Single Binary](https://img.shields.io/badge/Deploy-Single%20Binary%20%7C%20Docker-6366F1?style=flat-square)](#quick-start)
 
 **开源、轻量、单二进制的 RustDesk 自托管控制平面与 API 服务器**
 
@@ -204,6 +206,8 @@ docker compose --profile mysql --profile full up -d
 
 > 若连接**已有外部 PostgreSQL / MySQL / MariaDB**，只需在 `.env` 中填入外部 `RUSTDESK_DATABASE_URL`，直接运行 `docker compose up -d`（或 `--profile full`）即可。
 
+> **预构建镜像**：GitHub Actions 会自动构建 `linux/amd64` 与 `linux/arm64` 多架构镜像并发布至 GHCR（正式发布版为 `ghcr.io/darrenluo/rustdeck:latest`，`main` 分支最新构建为 `ghcr.io/darrenluo/rustdeck:edge`），也可直接在 [GitHub Releases](https://github.com/DarrenLuo/rustdeck/releases) 下载各平台预编译单二进制包。
+
 启动后验证健康检查：
 
 ```bash
@@ -246,7 +250,7 @@ Copy-Item .env.example .env
 
 环境要求：
 - **Node.js >= 20**（推荐 Node 22 LTS）
-- **Rust >= 1.85**（项目使用 Rust `edition = "2024"`）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
+- **Rust >= 1.88**（项目使用 Rust `edition = "2024"`）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
 
 #### 编译生产版单二进制（先构建前端，再编译 Rust）
 
@@ -520,11 +524,21 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 
 ```text
 rustdeck/
+├── .github/
+│   ├── workflows/
+│   │   ├── ci.yml              # PR/Push 自动前端构建、Rust fmt/clippy/test 与 Docker 冒烟测试
+│   │   ├── release.yml         # 打 v* 标签自动构建 5 平台单二进制 + SHA256SUMS 并发布 Release
+│   │   └── docker.yml          # 多架构 (amd64/arm64) 原生构建并发布至 GHCR
+│   ├── ISSUE_TEMPLATE/         # Bug 反馈与功能建议表单模板
+│   ├── PULL_REQUEST_TEMPLATE.md
+│   └── dependabot.yml          # Cargo / npm / Docker / Actions 每周自动依赖更新
 ├── LICENSE                     # Apache License 2.0 完整开源协议文本
 ├── README.md                   # 项目说明与部署运维文档
 ├── assets/
 │   ├── logo.svg                # RustDeck 原创几何矢量标志
-│   └── banner.svg              # RustDeck 仓库头图横幅
+│   ├── banner.svg              # RustDeck 仓库头图横幅
+│   ├── social-preview.svg      # Social Preview 矢量源文件 (1280×640)
+│   └── social-preview.png      # GitHub Social Preview 预览图 (1280×640)
 ├── Cargo.toml                  # Rust Crate 清单（包名与二进制名：rustdeck，协议：Apache-2.0）
 ├── src/
 │   ├── main.rs                 # 启动入口（加载 .env、分派 CLI 子命令或启动服务与后台巡检）

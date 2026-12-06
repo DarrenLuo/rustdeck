@@ -107,10 +107,14 @@ pub fn send_wol(mac_str: &str, broadcast_addr: &str) -> AppResult<(String, Strin
 
     let target_addr = target
         .to_socket_addrs()
-        .map_err(|e| AppError::bad_request(format!("Invalid WOL broadcast address '{target}': {e}")))?
+        .map_err(|e| {
+            AppError::bad_request(format!("Invalid WOL broadcast address '{target}': {e}"))
+        })?
         .next()
         .ok_or_else(|| {
-            AppError::bad_request(format!("Unable to resolve WOL broadcast address '{target}'"))
+            AppError::bad_request(format!(
+                "Unable to resolve WOL broadcast address '{target}'"
+            ))
         })?;
 
     let bind_addr = if target_addr.is_ipv6() {

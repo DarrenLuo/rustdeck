@@ -177,17 +177,25 @@ mod tests {
     fn payload_formats_for_all_six_providers() {
         let data = json!({ "device_id": "123456789" });
 
-        let bark = build_webhook_payload("bark", EVENT_CONN_INCOMING, "Title", "Body", "sec", &data);
+        let bark =
+            build_webhook_payload("bark", EVENT_CONN_INCOMING, "Title", "Body", "sec", &data);
         assert_eq!(bark["title"], "Title");
         assert_eq!(bark["body"], "Body");
         assert_eq!(bark["group"], "RustDeck");
 
-        let feishu = build_webhook_payload("feishu", EVENT_CONN_INCOMING, "Title", "Body", "sec", &data);
+        let feishu =
+            build_webhook_payload("feishu", EVENT_CONN_INCOMING, "Title", "Body", "sec", &data);
         assert_eq!(feishu["msg_type"], "text");
         assert_eq!(feishu["content"]["text"], "[RustDeck] Title\nBody");
 
-        let dingtalk =
-            build_webhook_payload("dingtalk", EVENT_LOGIN_SUCCESS, "Title", "Body", "sec", &data);
+        let dingtalk = build_webhook_payload(
+            "dingtalk",
+            EVENT_LOGIN_SUCCESS,
+            "Title",
+            "Body",
+            "sec",
+            &data,
+        );
         assert_eq!(dingtalk["msgtype"], "text");
         assert_eq!(dingtalk["text"]["content"], "[RustDeck] Title\nBody");
 
@@ -196,13 +204,18 @@ mod tests {
         assert_eq!(wecom["msgtype"], "text");
         assert_eq!(wecom["text"]["content"], "[RustDeck] Title\nBody");
 
-        let telegram =
-            build_webhook_payload("telegram", EVENT_DEVICE_ONLINE, "Title", "Body", "987654321", &data);
+        let telegram = build_webhook_payload(
+            "telegram",
+            EVENT_DEVICE_ONLINE,
+            "Title",
+            "Body",
+            "987654321",
+            &data,
+        );
         assert_eq!(telegram["chat_id"], "987654321");
         assert_eq!(telegram["text"], "[RustDeck] Title\nBody");
 
-        let generic =
-            build_webhook_payload("generic", EVENT_TEST, "Title", "Body", "sec", &data);
+        let generic = build_webhook_payload("generic", EVENT_TEST, "Title", "Body", "sec", &data);
         assert_eq!(generic["event"], EVENT_TEST);
         assert_eq!(generic["title"], "Title");
         assert_eq!(generic["message"], "Body");

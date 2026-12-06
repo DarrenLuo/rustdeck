@@ -54,16 +54,15 @@ impl Store {
         let is_sqlite = normalized_url.starts_with("sqlite:");
         let is_memory = is_sqlite_memory_url(&normalized_url);
 
-        if is_sqlite && !is_memory {
-            if let Some(file_path) = extract_sqlite_file_path(&normalized_url) {
-                if let Some(parent) = Path::new(&file_path).parent() {
-                    if !parent.as_os_str().is_empty() {
-                        std::fs::create_dir_all(parent).map_err(|e| {
-                            AppError::internal(format!("Failed to create database directory: {e}"))
-                        })?;
-                    }
-                }
-            }
+        if is_sqlite
+            && !is_memory
+            && let Some(file_path) = extract_sqlite_file_path(&normalized_url)
+            && let Some(parent) = Path::new(&file_path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                AppError::internal(format!("Failed to create database directory: {e}"))
+            })?;
         }
 
         let mut opts = ConnectOptions::new(normalized_url);
@@ -235,12 +234,7 @@ pub fn format_peer_os(raw_os: &str, platform: &str) -> String {
         return prefix.to_string();
     }
 
-    let first_segment = raw
-        .split(" / ")
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+    let first_segment = raw.split(" / ").next().unwrap_or("").trim().to_lowercase();
     if first_segment == prefix {
         raw.to_string()
     } else {

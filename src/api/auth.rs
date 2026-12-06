@@ -364,13 +364,13 @@ async fn finish_login(
             })
             .await?;
 
-        if state.config.auto_add_ab {
-            if let Some(dev) = upserted {
-                state
-                    .store
-                    .ensure_device_in_personal_ab(user.id, &dev)
-                    .await?;
-            }
+        if state.config.auto_add_ab
+            && let Some(dev) = upserted
+        {
+            state
+                .store
+                .ensure_device_in_personal_ab(user.id, &dev)
+                .await?;
         }
     }
 

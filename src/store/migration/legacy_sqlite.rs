@@ -38,7 +38,10 @@ async fn table_columns(
     db: &DatabaseConnection,
     table: &str,
 ) -> Result<HashMap<String, String>, DbErr> {
-    let stmt = Statement::from_string(DatabaseBackend::Sqlite, format!("PRAGMA table_info({table})"));
+    let stmt = Statement::from_string(
+        DatabaseBackend::Sqlite,
+        format!("PRAGMA table_info({table})"),
+    );
     let rows = db.query_all(stmt).await?;
     let mut cols = HashMap::with_capacity(rows.len());
     for row in rows {
@@ -68,7 +71,14 @@ async fn upgrade_users_table(db: &DatabaseConnection) -> Result<(), DbErr> {
     if cols.is_empty() {
         return Ok(());
     }
-    ensure_column(db, &cols, "users", "totp_secret", "VARCHAR(128) NOT NULL DEFAULT ''").await?;
+    ensure_column(
+        db,
+        &cols,
+        "users",
+        "totp_secret",
+        "VARCHAR(128) NOT NULL DEFAULT ''",
+    )
+    .await?;
     ensure_column(
         db,
         &cols,
@@ -77,7 +87,14 @@ async fn upgrade_users_table(db: &DatabaseConnection) -> Result<(), DbErr> {
         "VARCHAR(128) NOT NULL DEFAULT ''",
     )
     .await?;
-    ensure_column(db, &cols, "users", "totp_enabled", "INTEGER NOT NULL DEFAULT 0").await?;
+    ensure_column(
+        db,
+        &cols,
+        "users",
+        "totp_enabled",
+        "INTEGER NOT NULL DEFAULT 0",
+    )
+    .await?;
     ensure_column(
         db,
         &cols,
@@ -159,10 +176,8 @@ async fn upgrade_tokens_table(db: &DatabaseConnection) -> Result<(), DbErr> {
         tx.execute_unprepared("DROP TABLE tokens;").await?;
         tx.execute_unprepared("ALTER TABLE tokens_new RENAME TO tokens;")
             .await?;
-        tx.execute_unprepared(
-            "CREATE INDEX IF NOT EXISTS idx_tokens_user_id ON tokens(user_id);",
-        )
-        .await?;
+        tx.execute_unprepared("CREATE INDEX IF NOT EXISTS idx_tokens_user_id ON tokens(user_id);")
+            .await?;
         tx.execute_unprepared(
             "CREATE INDEX IF NOT EXISTS idx_tokens_expires_at ON tokens(expires_at);",
         )
@@ -212,7 +227,9 @@ async fn upgrade_device_group_access_table(db: &DatabaseConnection) -> Result<()
         return Ok(());
     }
     if cols.contains_key("device_group_id") && !cols.contains_key("group_id") {
-        info!("Upgrading legacy SQLite `device_group_access` table (`device_group_id` -> `group_id`)");
+        info!(
+            "Upgrading legacy SQLite `device_group_access` table (`device_group_id` -> `group_id`)"
+        );
         let tx = db.begin().await?;
         tx.execute_unprepared("DROP TABLE IF EXISTS device_group_access_new;")
             .await?;
@@ -234,10 +251,8 @@ async fn upgrade_device_group_access_table(db: &DatabaseConnection) -> Result<()
         .await?;
         tx.execute_unprepared("DROP TABLE device_group_access;")
             .await?;
-        tx.execute_unprepared(
-            "ALTER TABLE device_group_access_new RENAME TO device_group_access;",
-        )
-        .await?;
+        tx.execute_unprepared("ALTER TABLE device_group_access_new RENAME TO device_group_access;")
+            .await?;
         tx.execute_unprepared(
             "CREATE INDEX IF NOT EXISTS idx_dga_user_id ON device_group_access(user_id);",
         )
@@ -478,18 +493,18 @@ fn merge_ab_info_and_password(raw_info: &str, default_password: &str) -> String 
         .unwrap_or_else(|| serde_json::json!({}));
 
     let dp = default_password.trim();
-    if !dp.is_empty() {
-        if let Some(obj) = val.as_object_mut() {
-            let has_pw = obj
-                .get("password")
-                .and_then(|v| v.as_str())
-                .is_some_and(|s| !s.is_empty());
-            if !has_pw {
-                obj.insert(
-                    "password".to_string(),
-                    serde_json::Value::String(dp.to_string()),
-                );
-            }
+    if !dp.is_empty()
+        && let Some(obj) = val.as_object_mut()
+    {
+        let has_pw = obj
+            .get("password")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        if !has_pw {
+            obj.insert(
+                "password".to_string(),
+                serde_json::Value::String(dp.to_string()),
+            );
         }
     }
 

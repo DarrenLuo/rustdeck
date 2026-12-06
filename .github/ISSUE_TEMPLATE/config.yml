@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: README & Deployment Guide / 文档与部署指南
+    url: https://github.com/DarrenLuo/rustdeck#readme
+    about: 常见问题、环境变量、客户端接入与反代配置请先查阅 README

@@ -7,9 +7,8 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
-pub const VALID_WEBHOOK_PROVIDERS: &[&str] = &[
-    "generic", "bark", "telegram", "feishu", "dingtalk", "wecom",
-];
+pub const VALID_WEBHOOK_PROVIDERS: &[&str] =
+    &["generic", "bark", "telegram", "feishu", "dingtalk", "wecom"];
 
 fn default_true() -> bool {
     true

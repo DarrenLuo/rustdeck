@@ -11,11 +11,7 @@ use tracing::{info, warn};
 /// Spawns periodic background maintenance tasks bound to the server's graceful shutdown signal:
 /// 1. Hourly database cleanup of expired tokens, expired 2FA challenges, and old audit logs.
 /// 2. 30-second watcher monitoring `watch_offline` devices and dispatching offline/online Webhooks.
-pub fn spawn_background_tasks(
-    store: Store,
-    config: Config,
-    mut shutdown: watch::Receiver<bool>,
-) {
+pub fn spawn_background_tasks(store: Store, config: Config, mut shutdown: watch::Receiver<bool>) {
     // Task 1: Periodic cleanup every 1 hour (first tick 30s after startup).
     let cleanup_store = store.clone();
     let retention_days = config.audit_retention_days;

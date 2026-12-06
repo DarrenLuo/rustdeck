@@ -30,7 +30,11 @@ mod tests {
         let mut tables = table_statements();
         assert_eq!(tables.len(), 12, "expected 12 initial schema tables");
         let v2_tables = v2_table_statements();
-        assert_eq!(v2_tables.len(), 1, "expected 1 v2 migration table (webhook_configs)");
+        assert_eq!(
+            v2_tables.len(),
+            1,
+            "expected 1 v2 migration table (webhook_configs)"
+        );
         tables.extend(v2_tables);
         assert_eq!(tables.len(), 13, "expected 13 total schema tables");
 
@@ -50,7 +54,9 @@ mod tests {
             assert!(!pg_sql.is_empty());
             assert!(!mysql_sql.is_empty());
             assert!(
-                mysql_sql.to_uppercase().starts_with("CREATE TABLE IF NOT EXISTS"),
+                mysql_sql
+                    .to_uppercase()
+                    .starts_with("CREATE TABLE IF NOT EXISTS"),
                 "Unexpected MySQL CREATE TABLE: {mysql_sql}"
             );
 
@@ -129,9 +135,18 @@ mod tests {
                 mysql_sql.to_uppercase().starts_with("ALTER TABLE"),
                 "Unexpected MySQL ALTER TABLE for {col_name}: {mysql_sql}"
             );
-            assert!(sqlite_sql.contains(col_name), "SQLite alter missing {col_name}");
-            assert!(pg_sql.contains(col_name), "Postgres alter missing {col_name}");
-            assert!(mysql_sql.contains(col_name), "MySQL alter missing {col_name}");
+            assert!(
+                sqlite_sql.contains(col_name),
+                "SQLite alter missing {col_name}"
+            );
+            assert!(
+                pg_sql.contains(col_name),
+                "Postgres alter missing {col_name}"
+            );
+            assert!(
+                mysql_sql.contains(col_name),
+                "MySQL alter missing {col_name}"
+            );
             let mysql_upper = mysql_sql.to_uppercase();
             assert!(
                 !(mysql_upper.contains(" TEXT") && mysql_upper.contains("DEFAULT")),
@@ -167,7 +182,8 @@ mod tests {
                     for part in cols_part.split(',') {
                         if let Some(col_name) = part.split('`').nth(1) {
                             assert!(
-                                !mysql_text_cols.contains(&(table_name.clone(), col_name.to_lowercase())),
+                                !mysql_text_cols
+                                    .contains(&(table_name.clone(), col_name.to_lowercase())),
                                 "MySQL rejects index on unbounded TEXT column `{table_name}`.`{col_name}`: {mysql_sql}"
                             );
                         }

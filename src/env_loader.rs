@@ -18,15 +18,15 @@ fn extract_env_file_arg_with_env(
             break;
         }
         if arg == "--env-file" {
-            if let Some(val) = iter.next() {
-                if !val.is_empty() {
-                    found = Some(PathBuf::from(val));
-                }
-            }
-        } else if let Some(val) = arg.strip_prefix("--env-file=") {
-            if !val.is_empty() {
+            if let Some(val) = iter.next()
+                && !val.is_empty()
+            {
                 found = Some(PathBuf::from(val));
             }
+        } else if let Some(val) = arg.strip_prefix("--env-file=")
+            && !val.is_empty()
+        {
+            found = Some(PathBuf::from(val));
         }
     }
 
@@ -34,9 +34,7 @@ fn extract_env_file_arg_with_env(
         return found;
     }
 
-    env_fallback
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
+    env_fallback.filter(|v| !v.is_empty()).map(PathBuf::from)
 }
 
 /// Loads environment variables from a `.env` file using the lookup priority:
@@ -58,8 +56,7 @@ pub fn load_dotenv(explicit_path: Option<&Path>) -> Result<Option<PathBuf>, Stri
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf));
 
-    let Some(path) = resolve_dotenv_path(explicit_path, cwd.as_deref(), exe_dir.as_deref())?
-    else {
+    let Some(path) = resolve_dotenv_path(explicit_path, cwd.as_deref(), exe_dir.as_deref())? else {
         return Ok(None);
     };
 
@@ -161,7 +158,7 @@ pub fn parse_dotenv_content(content: &str) -> Vec<(String, String)> {
         }
 
         let line = if let Some(rest) = trimmed.strip_prefix("export") {
-            if rest.starts_with(|c: char| c == ' ' || c == '\t') {
+            if rest.starts_with([' ', '\t']) {
                 rest.trim_start()
             } else {
                 trimmed
@@ -404,10 +401,7 @@ SPACED_KEY =   spaced value
             Some(PathBuf::from("/etc/rustdesk/.env"))
         );
 
-        let eq_args = vec![
-            "rustdeck".to_string(),
-            "--env-file=./prod.env".to_string(),
-        ];
+        let eq_args = vec!["rustdeck".to_string(), "--env-file=./prod.env".to_string()];
         assert_eq!(
             extract_env_file_arg_with_env(&eq_args, None),
             Some(PathBuf::from("./prod.env"))

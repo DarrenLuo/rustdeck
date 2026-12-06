@@ -306,7 +306,11 @@ pub(crate) fn table_statements() -> Vec<TableCreateStatement> {
                     .unique_key(),
             )
             .col(ColumnDef::new(DeviceGroups::Note).text().not_null())
-            .col(ColumnDef::new(DeviceGroups::StrategyId).big_integer().null())
+            .col(
+                ColumnDef::new(DeviceGroups::StrategyId)
+                    .big_integer()
+                    .null(),
+            )
             .col(
                 ColumnDef::new(DeviceGroups::CreatedAt)
                     .big_integer()

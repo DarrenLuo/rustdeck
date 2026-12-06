@@ -554,9 +554,7 @@ impl Store {
         match existing {
             None => return Err(AppError::not_found("Address book not found")),
             Some(m) if m.is_personal != 0 => {
-                return Err(AppError::bad_request(
-                    "Cannot delete personal address book",
-                ));
+                return Err(AppError::bad_request("Cannot delete personal address book"));
             }
             Some(_) => {}
         }

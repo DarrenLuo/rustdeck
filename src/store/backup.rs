@@ -343,9 +343,7 @@ impl Store {
                 ip: d.ip,
                 note: d.note,
                 status: d.status,
-                owner_username: d
-                    .user_id
-                    .and_then(|uid| user_id_to_name.get(&uid).cloned()),
+                owner_username: d.user_id.and_then(|uid| user_id_to_name.get(&uid).cloned()),
                 device_group_name: d
                     .device_group_id
                     .and_then(|gid| group_id_to_name.get(&gid).cloned()),
@@ -398,20 +396,23 @@ impl Store {
         let mut peers_by_ab: HashMap<String, Vec<BackupAbPeer>> = HashMap::new();
         for p in peer_rows {
             let tags: Vec<String> = serde_json::from_str(&p.tags_json).unwrap_or_default();
-            peers_by_ab.entry(p.ab_guid).or_default().push(BackupAbPeer {
-                id: p.peer_id,
-                hash: p.hash,
-                password: p.password,
-                username: p.username,
-                hostname: p.hostname,
-                platform: p.platform,
-                alias: p.alias,
-                tags,
-                note: p.note,
-                force_always_relay: p.force_always_relay != 0,
-                rdp_port: p.rdp_port,
-                rdp_username: p.rdp_username,
-            });
+            peers_by_ab
+                .entry(p.ab_guid)
+                .or_default()
+                .push(BackupAbPeer {
+                    id: p.peer_id,
+                    hash: p.hash,
+                    password: p.password,
+                    username: p.username,
+                    hostname: p.hostname,
+                    platform: p.platform,
+                    alias: p.alias,
+                    tags,
+                    note: p.note,
+                    force_always_relay: p.force_always_relay != 0,
+                    rdp_port: p.rdp_port,
+                    rdp_username: p.rdp_username,
+                });
         }
 
         let mut address_books = Vec::with_capacity(ab_rows.len());
@@ -482,8 +483,10 @@ impl Store {
         let mut report = ImportReport::default();
 
         let all_users = user::Entity::find().all(&tx).await?;
-        let user_name_to_id: HashMap<String, i64> =
-            all_users.iter().map(|u| (u.username.clone(), u.id)).collect();
+        let user_name_to_id: HashMap<String, i64> = all_users
+            .iter()
+            .map(|u| (u.username.clone(), u.id))
+            .collect();
         if !all_users.iter().any(|u| u.id == actor_user_id) {
             return Err(AppError::bad_request("Actor user does not exist"));
         }

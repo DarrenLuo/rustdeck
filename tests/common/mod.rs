@@ -50,7 +50,9 @@ pub async fn setup_app_with_config(cfg: Config) -> (Router, Store) {
 
 pub async fn setup_app() -> Router {
     let cfg = test_config();
-    let store = Store::open(":memory:").await.expect("open in-memory sqlite");
+    let store = Store::open(":memory:")
+        .await
+        .expect("open in-memory sqlite");
     let seeded = store
         .ensure_seed_admin(&cfg.admin_user, &cfg.admin_pass, &cfg.admin_display)
         .await
@@ -87,8 +89,17 @@ pub async fn send_raw_with_headers(
     let resp = app.clone().oneshot(req).await.expect("oneshot request");
     let status = resp.status();
     let headers = resp.headers().clone();
-    let bytes = resp.into_body().collect().await.expect("collect response body").to_bytes();
-    (status, headers, String::from_utf8_lossy(&bytes).into_owned())
+    let bytes = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect response body")
+        .to_bytes();
+    (
+        status,
+        headers,
+        String::from_utf8_lossy(&bytes).into_owned(),
+    )
 }
 
 pub async fn send_raw(
@@ -119,8 +130,7 @@ pub async fn send_json(
     payload: Option<Value>,
 ) -> (StatusCode, Value, String) {
     let body = payload.map(|v| v.to_string()).unwrap_or_default();
-    let (status, _, text) =
-        send_raw(app, method, uri, token, Some("application/json"), body).await;
+    let (status, _, text) = send_raw(app, method, uri, token, Some("application/json"), body).await;
     (status, parse_json_or_string(&text), text)
 }
 
@@ -219,8 +229,9 @@ pub async fn login_like_flutter_with_ip(
             "type": "client",
         });
     }
-    let extra: Vec<(&str, &str)> =
-        forwarded_ip.map(|ip| vec![("x-forwarded-for", ip)]).unwrap_or_default();
+    let extra: Vec<(&str, &str)> = forwarded_ip
+        .map(|ip| vec![("x-forwarded-for", ip)])
+        .unwrap_or_default();
 
     let (status, headers, text) = send_raw_with_headers(
         app,
@@ -264,7 +275,10 @@ pub async fn login_as(app: &Router, username: &str, password: &str) -> String {
     let (status, body, raw) =
         login_like_flutter(app, username, password, None, None, None, None).await;
     assert_eq!(status, StatusCode::OK, "login_as({username}) failed: {raw}");
-    body["access_token"].as_str().expect("access_token string").to_string()
+    body["access_token"]
+        .as_str()
+        .expect("access_token string")
+        .to_string()
 }
 
 /// Unauthenticated POST `/api/sysinfo` (simulating background RustDesk daemon).
@@ -273,8 +287,15 @@ pub async fn post_sysinfo(
     content_type: Option<&str>,
     payload: Value,
 ) -> (StatusCode, String) {
-    let (status, _, text) =
-        send_raw(app, Method::POST, "/api/sysinfo", None, content_type, payload.to_string()).await;
+    let (status, _, text) = send_raw(
+        app,
+        Method::POST,
+        "/api/sysinfo",
+        None,
+        content_type,
+        payload.to_string(),
+    )
+    .await;
     (status, text)
 }
 
@@ -284,16 +305,25 @@ pub async fn post_heartbeat(
     content_type: Option<&str>,
     payload: Value,
 ) -> (StatusCode, Value, String) {
-    let (status, _, text) =
-        send_raw(app, Method::POST, "/api/heartbeat", None, content_type, payload.to_string())
-            .await;
+    let (status, _, text) = send_raw(
+        app,
+        Method::POST,
+        "/api/heartbeat",
+        None,
+        content_type,
+        payload.to_string(),
+    )
+    .await;
     let parsed: Value = serde_json::from_str(&text)
         .unwrap_or_else(|e| panic!("heartbeat response is not valid JSON ({e}): {text}"));
     (status, parsed, text)
 }
 
 pub fn header_str<'a>(headers: &'a HeaderMap, name: &header::HeaderName) -> &'a str {
-    headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or("")
+    headers
+        .get(name)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
 }
 
 pub fn now_unix_secs() -> u64 {
@@ -304,5 +334,9 @@ pub fn now_unix_secs() -> u64 {
 }
 
 pub fn different_six_digit_code(valid: &str) -> String {
-    if valid == "000000" { "111111".to_string() } else { "000000".to_string() }
+    if valid == "000000" {
+        "111111".to_string()
+    } else {
+        "000000".to_string()
+    }
 }

@@ -337,21 +337,20 @@ impl Store {
             return Err(AppError::conflict("Device ID already exists"));
         }
 
-        if let Some(uid) = user_id {
-            if user::Entity::find_by_id(uid).one(&tx).await?.is_none() {
-                return Err(AppError::bad_request("Assigned user does not exist"));
-            }
+        if let Some(uid) = user_id
+            && user::Entity::find_by_id(uid).one(&tx).await?.is_none()
+        {
+            return Err(AppError::bad_request("Assigned user does not exist"));
         }
-        if let Some(gid) = group_id {
-            if device_group::Entity::find_by_id(gid)
+        if let Some(gid) = group_id
+            && device_group::Entity::find_by_id(gid)
                 .one(&tx)
                 .await?
                 .is_none()
-            {
-                return Err(AppError::bad_request(
-                    "Assigned device group does not exist",
-                ));
-            }
+        {
+            return Err(AppError::bad_request(
+                "Assigned device group does not exist",
+            ));
         }
 
         let active = device::ActiveModel {
@@ -407,26 +406,25 @@ impl Store {
         let new_group_id = input.device_group_id.unwrap_or(existing.device_group_id);
         let new_strategy_id = input.strategy_id.unwrap_or(existing.strategy_id);
 
-        if let Some(uid) = new_user_id {
-            if user::Entity::find_by_id(uid).one(&tx).await?.is_none() {
-                return Err(AppError::bad_request("Assigned user does not exist"));
-            }
+        if let Some(uid) = new_user_id
+            && user::Entity::find_by_id(uid).one(&tx).await?.is_none()
+        {
+            return Err(AppError::bad_request("Assigned user does not exist"));
         }
-        if let Some(gid) = new_group_id {
-            if device_group::Entity::find_by_id(gid)
+        if let Some(gid) = new_group_id
+            && device_group::Entity::find_by_id(gid)
                 .one(&tx)
                 .await?
                 .is_none()
-            {
-                return Err(AppError::bad_request(
-                    "Assigned device group does not exist",
-                ));
-            }
+        {
+            return Err(AppError::bad_request(
+                "Assigned device group does not exist",
+            ));
         }
-        if let Some(sid) = new_strategy_id {
-            if strategy::Entity::find_by_id(sid).one(&tx).await?.is_none() {
-                return Err(AppError::bad_request("Assigned strategy does not exist"));
-            }
+        if let Some(sid) = new_strategy_id
+            && strategy::Entity::find_by_id(sid).one(&tx).await?.is_none()
+        {
+            return Err(AppError::bad_request("Assigned strategy does not exist"));
         }
 
         let new_hostname = input

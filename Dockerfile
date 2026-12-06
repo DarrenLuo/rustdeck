@@ -23,7 +23,7 @@ RUN rm -rf node_modules dist \
     && npm run build
 
 # =============================================================================
-# Stage 2: Rust Builder (Rust edition = "2024" requires Rust >= 1.85)
+# Stage 2: Rust Builder (Rust edition = "2024" requires Rust >= 1.88)
 # rust:1-bookworm ships with latest stable Rust and gcc/libc6-dev for bundled SQLite.
 # =============================================================================
 FROM rust:1-bookworm AS builder

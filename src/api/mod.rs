@@ -144,27 +144,27 @@ impl LoginRateLimiter {
             ) {
                 max_wait = Some(max_wait.map_or(wait, |cur| cur.max(wait)));
             }
-            if !norm_user.is_empty() {
-                if let Some(wait) = Self::check_bucket(
+            if !norm_user.is_empty()
+                && let Some(wait) = Self::check_bucket(
                     &mut guard.global_user_failures,
                     &norm_user,
                     LOGIN_MAX_GLOBAL_USER_FAILURES,
                     now,
                     window,
-                ) {
-                    max_wait = Some(max_wait.map_or(wait, |cur| cur.max(wait)));
-                }
+                )
+            {
+                max_wait = Some(max_wait.map_or(wait, |cur| cur.max(wait)));
             }
-        } else if !norm_user.is_empty() {
-            if let Some(wait) = Self::check_bucket(
+        } else if !norm_user.is_empty()
+            && let Some(wait) = Self::check_bucket(
                 &mut guard.user_no_ip_failures,
                 &norm_user,
                 LOGIN_MAX_FAILURES,
                 now,
                 window,
-            ) {
-                max_wait = Some(max_wait.map_or(wait, |cur| cur.max(wait)));
-            }
+            )
+        {
+            max_wait = Some(max_wait.map_or(wait, |cur| cur.max(wait)));
         }
 
         match max_wait {
@@ -353,10 +353,10 @@ impl FromRequestParts<AppState> for ClientIp {
         parts: &mut Parts,
         state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        if state.config.trust_proxy {
-            if let Some(ip) = extract_header_ip(&parts.headers) {
-                return Ok(ClientIp(ip));
-            }
+        if state.config.trust_proxy
+            && let Some(ip) = extract_header_ip(&parts.headers)
+        {
+            return Ok(ClientIp(ip));
         }
         if let Some(connect_info) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
             return Ok(ClientIp(connect_info.0.ip().to_string()));
@@ -367,7 +367,10 @@ impl FromRequestParts<AppState> for ClientIp {
 
 pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
     let raw = headers.get(header::AUTHORIZATION)?.to_str().ok()?.trim();
-    if let Some(rest) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
+    if let Some(rest) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+    {
         let token = rest.trim();
         if !token.is_empty() {
             return Some(token);
@@ -377,12 +380,12 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn extract_header_ip(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
-        if let Some(first) = val.split(',').next() {
-            let trimmed = first.trim();
-            if !trimmed.is_empty() {
-                return Some(trimmed.to_string());
-            }
+    if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+        && let Some(first) = val.split(',').next()
+    {
+        let trimmed = first.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
         }
     }
     if let Some(val) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
@@ -484,7 +487,10 @@ fn build_asset_response(path: &str, data: Cow<'static, [u8]>) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, content_type_val)
-        .header(header::CACHE_CONTROL, HeaderValue::from_static(cache_control))
+        .header(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static(cache_control),
+        )
         .body(body)
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }

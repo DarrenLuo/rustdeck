@@ -110,8 +110,14 @@ async fn test_security_headers_and_trust_proxy_enforcement() {
     let token = body["access_token"].as_str().expect("access_token");
 
     // Session IP must be empty (no ConnectInfo in oneshot), NOT the spoofed header IP
-    let sessions =
-        expect_ok_json(&app, Method::GET, "/api/console/sessions", Some(token), None).await;
+    let sessions = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/sessions",
+        Some(token),
+        None,
+    )
+    .await;
     let sess_list = sessions["data"].as_array().expect("sessions array");
     assert_eq!(sess_list.len(), 1);
     assert_eq!(
@@ -139,8 +145,14 @@ async fn test_security_headers_and_trust_proxy_enforcement() {
     );
 
     // Overview server_info reflects security flags
-    let overview =
-        expect_ok_json(&app, Method::GET, "/api/console/overview", Some(token), None).await;
+    let overview = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(token),
+        None,
+    )
+    .await;
     assert_eq!(overview["server_info"]["trust_proxy"], false);
     assert_eq!(overview["server_info"]["allow_unbound_register"], true);
     assert_eq!(overview["server_info"]["audit_retention_days"], 90);
@@ -383,7 +395,11 @@ async fn test_device_wol_and_watch_offline_fields() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 without MAC: {raw}");
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "expected 400 without MAC: {raw}"
+    );
     assert!(!err_body["error"].as_str().unwrap_or("").is_empty());
 
     // Store watched devices query returns only 700100200
@@ -546,7 +562,10 @@ async fn test_webhooks_crud_and_permissions() {
     assert_eq!(updated["name"], "Feishu Alerts");
     assert_eq!(updated["provider"], "feishu");
     assert_eq!(updated["enabled"], false);
-    assert_eq!(updated["events"], json!(["device_offline", "device_online"]));
+    assert_eq!(
+        updated["events"],
+        json!(["device_offline", "device_online"])
+    );
 
     // Non-admin gets 403 on update & delete
     let (status, _, _) = put_json(
@@ -685,8 +704,14 @@ async fn test_backup_export_and_import_round_trip() {
     .await;
 
     // 4. Personal AB (tag + peer)
-    let personal_ab =
-        expect_ok_json(&app_a, Method::POST, "/api/ab/personal", Some(&token_a), None).await;
+    let personal_ab = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/ab/personal",
+        Some(&token_a),
+        None,
+    )
+    .await;
     let personal_guid = personal_ab["guid"].as_str().expect("personal guid");
 
     expect_ok_empty_json(
@@ -1145,8 +1170,7 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
     )
     .await;
     let secret = setup["secret"].as_str().expect("totp secret");
-    let code = rustdeck::totp::generate_totp_at(secret, now_unix_secs())
-        .expect("generate totp");
+    let code = rustdeck::totp::generate_totp_at(secret, now_unix_secs()).expect("generate totp");
     expect_ok_json(
         &app_a,
         Method::POST,
@@ -1181,8 +1205,7 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
         .await
         .expect("cli run_reset_password");
 
-    let (status, _, _) =
-        post_json(&app_a, "/api/currentUser", Some(&pre_reset_token), None).await;
+    let (status, _, _) = post_json(&app_a, "/api/currentUser", Some(&pre_reset_token), None).await;
     assert_eq!(
         status,
         StatusCode::UNAUTHORIZED,
@@ -1259,8 +1282,14 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
     )
     .await;
 
-    let personal_ab =
-        expect_ok_json(&app_a, Method::POST, "/api/ab/personal", Some(&token_a), None).await;
+    let personal_ab = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/ab/personal",
+        Some(&token_a),
+        None,
+    )
+    .await;
     let personal_guid = personal_ab["guid"].as_str().unwrap();
 
     expect_ok_empty_json(
@@ -1346,14 +1375,9 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
         None,
     )
     .await;
-    assert!(
-        strats_b["data"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|s| s["name"] == "Migrate-Strat"
-                && s["config_options"]["enable-file-transfer"] == "N")
-    );
+    assert!(strats_b["data"].as_array().unwrap().iter().any(
+        |s| s["name"] == "Migrate-Strat" && s["config_options"]["enable-file-transfer"] == "N"
+    ));
 
     let devs_b = expect_ok_json(
         &app_b,
@@ -1374,8 +1398,14 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
     assert_eq!(dev_b["watch_offline"], true);
     assert_eq!(dev_b["device_group_name"], "Migrate-Group");
 
-    let personal_b =
-        expect_ok_json(&app_b, Method::POST, "/api/ab/personal", Some(&token_b), None).await;
+    let personal_b = expect_ok_json(
+        &app_b,
+        Method::POST,
+        "/api/ab/personal",
+        Some(&token_b),
+        None,
+    )
+    .await;
     let personal_b_guid = personal_b["guid"].as_str().unwrap();
     let ab_detail_b = expect_ok_json(
         &app_b,

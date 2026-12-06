@@ -85,7 +85,11 @@ impl Store {
         tx.commit().await?;
 
         let mut dev = list.remove(0);
-        self.populate_active_conn_counts(std::slice::from_mut(&mut dev), now, DEFAULT_ONLINE_TIMEOUT);
+        self.populate_active_conn_counts(
+            std::slice::from_mut(&mut dev),
+            now,
+            DEFAULT_ONLINE_TIMEOUT,
+        );
         Ok(Some(dev))
     }
 

@@ -160,10 +160,7 @@ pub async fn revoke_session(
     AuthSession(session): AuthSession,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    state
-        .store
-        .revoke_session_by_id(id, &session.user)
-        .await?;
+    state.store.revoke_session_by_id(id, &session.user).await?;
     Ok(Json(json!({ "ok": true })))
 }
 

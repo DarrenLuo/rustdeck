@@ -107,9 +107,7 @@ impl Store {
             return Vec::new();
         }
         if let Ok(mut rt) = self.lock_runtime() {
-            rt.pending_disconnects
-                .remove(&clean_id)
-                .unwrap_or_default()
+            rt.pending_disconnects.remove(&clean_id).unwrap_or_default()
         } else {
             Vec::new()
         }
@@ -132,9 +130,7 @@ impl Store {
                 .retain(|_, entry| now.saturating_sub(entry.updated_at) <= timeout_secs);
             rt.active_conns
                 .iter()
-                .map(|(dev_id, entry)| {
-                    (dev_id.clone(), entry.conn_ids.clone(), entry.updated_at)
-                })
+                .map(|(dev_id, entry)| (dev_id.clone(), entry.conn_ids.clone(), entry.updated_at))
                 .collect()
         };
 
@@ -161,8 +157,8 @@ impl Store {
                 .map(|r| r.group_id)
                 .collect();
 
-            let mut query = device::Entity::find()
-                .filter(device::Column::DeviceId.is_in(snapshot_device_ids));
+            let mut query =
+                device::Entity::find().filter(device::Column::DeviceId.is_in(snapshot_device_ids));
 
             if group_ids.is_empty() {
                 query = query.filter(device::Column::UserId.eq(viewer.id));
@@ -196,7 +192,8 @@ impl Store {
                 .collect()
         };
 
-        let mut device_meta: HashMap<String, (String, String)> = HashMap::with_capacity(devices.len());
+        let mut device_meta: HashMap<String, (String, String)> =
+            HashMap::with_capacity(devices.len());
         for d in devices {
             let username = d
                 .user_id

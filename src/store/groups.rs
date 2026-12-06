@@ -56,7 +56,10 @@ async fn hydrate_groups<C: ConnectionTrait>(
         .await?;
     let mut access_map: HashMap<i64, Vec<i64>> = HashMap::new();
     for row in access_rows {
-        access_map.entry(row.group_id).or_default().push(row.user_id);
+        access_map
+            .entry(row.group_id)
+            .or_default()
+            .push(row.user_id);
     }
 
     let group_devices = device::Entity::find()
@@ -175,10 +178,10 @@ impl Store {
             return Err(AppError::conflict("Device group name already exists"));
         }
 
-        if let Some(sid) = strategy_id {
-            if strategy::Entity::find_by_id(sid).one(&tx).await?.is_none() {
-                return Err(AppError::bad_request("Assigned strategy does not exist"));
-            }
+        if let Some(sid) = strategy_id
+            && strategy::Entity::find_by_id(sid).one(&tx).await?.is_none()
+        {
+            return Err(AppError::bad_request("Assigned strategy does not exist"));
         }
 
         let created = device_group::ActiveModel {
@@ -213,10 +216,10 @@ impl Store {
 
         let tx = self.db().begin().await?;
 
-        if let Some(sid) = strategy_id {
-            if strategy::Entity::find_by_id(sid).one(&tx).await?.is_none() {
-                return Err(AppError::bad_request("Assigned strategy does not exist"));
-            }
+        if let Some(sid) = strategy_id
+            && strategy::Entity::find_by_id(sid).one(&tx).await?.is_none()
+        {
+            return Err(AppError::bad_request("Assigned strategy does not exist"));
         }
 
         let existing = device_group::Entity::find_by_id(group_id)
@@ -274,7 +277,10 @@ impl Store {
         hydrate_groups(self.db(), models).await
     }
 
-    pub async fn list_accessible_device_groups(&self, viewer: &User) -> AppResult<Vec<DeviceGroup>> {
+    pub async fn list_accessible_device_groups(
+        &self,
+        viewer: &User,
+    ) -> AppResult<Vec<DeviceGroup>> {
         if viewer.is_admin {
             return self.list_device_groups().await;
         }

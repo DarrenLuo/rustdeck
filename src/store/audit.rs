@@ -81,22 +81,20 @@ impl Store {
     /// Inserts an audit log entry (deduplicating by non-empty `nonce`) and returns its `guid`.
     pub async fn record_audit(&self, input: CreateAuditInput) -> AppResult<String> {
         let nonce = input.nonce.trim().to_string();
-        if !nonce.is_empty() {
-            if let Some(existing) = audit_log::Entity::find()
+        if !nonce.is_empty()
+            && let Some(existing) = audit_log::Entity::find()
                 .filter(audit_log::Column::Nonce.eq(&nonce))
                 .one(self.db())
                 .await?
-            {
-                return Ok(existing.guid);
-            }
+        {
+            return Ok(existing.guid);
         }
 
         let guid = Uuid::new_v4().to_string();
         let now = now_ts();
         let device_id = clean_device_id(&input.device_id);
         let peer_id = clean_device_id(&input.peer_id);
-        let info_json =
-            serde_json::to_string(&input.info).unwrap_or_else(|_| "{}".to_string());
+        let info_json = serde_json::to_string(&input.info).unwrap_or_else(|_| "{}".to_string());
 
         let active = audit_log::ActiveModel {
             id: NotSet,
@@ -124,7 +122,10 @@ impl Store {
             return Err(AppError::bad_request("Audit guid is required"));
         }
         audit_log::Entity::update_many()
-            .col_expr(audit_log::Column::Note, Expr::value(note.trim().to_string()))
+            .col_expr(
+                audit_log::Column::Note,
+                Expr::value(note.trim().to_string()),
+            )
             .filter(audit_log::Column::Guid.eq(guid))
             .exec(self.db())
             .await?;
@@ -203,16 +204,12 @@ impl Store {
                         Condition::any()
                             .add(audit_log::Column::PeerId.eq(uname))
                             .add(SimpleExpr::Binary(
-                                Box::new(SimpleExpr::from(Expr::col(
-                                    audit_log::Column::InfoJson,
-                                ))),
+                                Box::new(SimpleExpr::from(Expr::col(audit_log::Column::InfoJson))),
                                 BinOper::Like,
                                 Box::new(Expr::value(json_needle_compact)),
                             ))
                             .add(SimpleExpr::Binary(
-                                Box::new(SimpleExpr::from(Expr::col(
-                                    audit_log::Column::InfoJson,
-                                ))),
+                                Box::new(SimpleExpr::from(Expr::col(audit_log::Column::InfoJson))),
                                 BinOper::Like,
                                 Box::new(Expr::value(json_needle_spaced)),
                             )),

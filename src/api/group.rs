@@ -1,7 +1,5 @@
 use crate::{
-    api::{
-        AppState, AuthSession, UserPayload, paginate, parse_page_params,
-    },
+    api::{AppState, AuthSession, UserPayload, paginate, parse_page_params},
     error::AppResult,
     store::format_peer_os,
 };
@@ -41,8 +39,7 @@ pub async fn accessible_device_groups(
         .store
         .list_accessible_device_groups(&session.user)
         .await?;
-    let (page, page_size) =
-        parse_page_params(query.current.as_deref(), query.page_size.as_deref());
+    let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
     let (total, paged) = paginate(groups, page, page_size);
     let data: Vec<Value> = paged
         .into_iter()
@@ -64,8 +61,7 @@ pub async fn list_users(
         .store
         .list_accessible_users(&session.user, query.status_filter())
         .await?;
-    let (page, page_size) =
-        parse_page_params(query.current.as_deref(), query.page_size.as_deref());
+    let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
     let (total, paged) = paginate(users, page, page_size);
     let data: Vec<UserPayload> = paged.into_iter().map(UserPayload::from).collect();
 
@@ -88,8 +84,7 @@ pub async fn list_peers(
             state.config.online_timeout(),
         )
         .await?;
-    let (page, page_size) =
-        parse_page_params(query.current.as_deref(), query.page_size.as_deref());
+    let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
     let (total, paged) = paginate(devices, page, page_size);
 
     let data: Vec<Value> = paged

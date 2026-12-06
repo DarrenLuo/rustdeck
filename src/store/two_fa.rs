@@ -2,9 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::store::entities::{tfa_challenge, user};
 use crate::store::{Store, clean_device_id, now_ts};
 use rand::RngCore;
-use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
-};
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Serialize;
 
 const RECOVERY_BCRYPT_COST: u32 = 8;
@@ -103,9 +101,8 @@ impl Store {
         .await
         .map_err(|e| AppError::internal(format!("Hash task failed: {e}")))??;
 
-        let hashes_json = serde_json::to_string(&hashes).map_err(|e| {
-            AppError::internal(format!("Failed to serialize recovery codes: {e}"))
-        })?;
+        let hashes_json = serde_json::to_string(&hashes)
+            .map_err(|e| AppError::internal(format!("Failed to serialize recovery codes: {e}")))?;
 
         let now = now_ts();
         let tx = self.db().begin().await?;
@@ -126,11 +123,7 @@ impl Store {
         Ok(recovery_codes)
     }
 
-    pub async fn verify_user_totp_or_recovery(
-        &self,
-        user_id: i64,
-        code: &str,
-    ) -> AppResult<bool> {
+    pub async fn verify_user_totp_or_recovery(&self, user_id: i64, code: &str) -> AppResult<bool> {
         let model = user::Entity::find_by_id(user_id)
             .one(self.db())
             .await?
@@ -188,9 +181,8 @@ impl Store {
         };
         latest_hashes.remove(pos);
 
-        let updated_json = serde_json::to_string(&latest_hashes).map_err(|e| {
-            AppError::internal(format!("Failed to serialize recovery codes: {e}"))
-        })?;
+        let updated_json = serde_json::to_string(&latest_hashes)
+            .map_err(|e| AppError::internal(format!("Failed to serialize recovery codes: {e}")))?;
         let mut active: user::ActiveModel = latest.into();
         active.recovery_codes_json = Set(updated_json);
         active.updated_at = Set(now);

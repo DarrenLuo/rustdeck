@@ -161,14 +161,13 @@ pub async fn heartbeat(
         .store
         .get_effective_strategy_for_device(&device_id)
         .await?
+        && strategy.updated_at != client_modified_at
     {
-        if strategy.updated_at != client_modified_at {
-            resp.insert(
-                "strategy".to_string(),
-                json!({ "config_options": strategy.config_options }),
-            );
-            resp.insert("modified_at".to_string(), json!(strategy.updated_at));
-        }
+        resp.insert(
+            "strategy".to_string(),
+            json!({ "config_options": strategy.config_options }),
+        );
+        resp.insert("modified_at".to_string(), json!(strategy.updated_at));
     }
 
     Ok(Json(Value::Object(resp)).into_response())
@@ -264,16 +263,14 @@ async fn record_audit_event(
 
     // Preserve full payload in `info`, expanding stringified nested `info` JSON if valid.
     let mut info = raw;
-    if let Some(obj) = info.as_object_mut() {
-        if let Some(Value::String(inner_str)) = obj.get("info") {
-            if let Ok(parsed) = serde_json::from_str::<Value>(inner_str) {
-                obj.insert("info".to_string(), parsed);
-            }
-        }
+    if let Some(obj) = info.as_object_mut()
+        && let Some(Value::String(inner_str)) = obj.get("info")
+        && let Ok(parsed) = serde_json::from_str::<Value>(inner_str)
+    {
+        obj.insert("info".to_string(), parsed);
     }
 
-    let should_notify_conn =
-        audit_type == "conn" && !action.eq_ignore_ascii_case("close");
+    let should_notify_conn = audit_type == "conn" && !action.eq_ignore_ascii_case("close");
     let notify_device_id = if should_notify_conn {
         device_id.clone()
     } else {
@@ -331,9 +328,7 @@ async fn record_audit_event(
             state.store.clone(),
             crate::notify::EVENT_CONN_INCOMING,
             format!("远控连入提醒: {display_dev}"),
-            format!(
-                "主控端 {display_peer} 正在连接设备 {display_dev} (IP: {display_ip})"
-            ),
+            format!("主控端 {display_peer} 正在连接设备 {display_dev} (IP: {display_ip})"),
             json!({
                 "device_id": notify_device_id,
                 "peer_id": notify_peer_id,

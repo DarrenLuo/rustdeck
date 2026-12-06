@@ -134,12 +134,8 @@ pub async fn shared_profiles(
     AuthSession(session): AuthSession,
     Query(query): Query<AbPageQuery>,
 ) -> AppResult<Json<Value>> {
-    let abs = state
-        .store
-        .list_shared_address_books(&session.user)
-        .await?;
-    let (page, page_size) =
-        parse_page_params(query.current.as_deref(), query.page_size.as_deref());
+    let abs = state.store.list_shared_address_books(&session.user).await?;
+    let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
     let (total, paged) = paginate(abs, page, page_size);
 
     let data: Vec<Value> = paged
@@ -172,17 +168,13 @@ pub async fn list_peers(
         return Err(AppError::bad_request("Missing ab parameter"));
     }
 
-    let (_ab, rule) = state
-        .store
-        .check_ab_permission(guid, &session.user)
-        .await?;
+    let (_ab, rule) = state.store.check_ab_permission(guid, &session.user).await?;
     if rule < SHARE_RULE_READ {
         return Err(AppError::forbidden("No read permission for address book"));
     }
 
     let peers = state.store.list_ab_peers(guid).await?;
-    let (page, page_size) =
-        parse_page_params(query.current.as_deref(), query.page_size.as_deref());
+    let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
     let (total, data) = paginate(peers, page, page_size);
 
     Ok(Json(json!({
@@ -509,7 +501,10 @@ impl AddPeerPayload {
             alias: self.alias.unwrap_or_default(),
             tags: self.tags.map(extract_string_tags).unwrap_or_default(),
             note: self.note.unwrap_or_default(),
-            force_always_relay: self.force_always_relay.map(parse_bool_flag).unwrap_or(false),
+            force_always_relay: self
+                .force_always_relay
+                .map(parse_bool_flag)
+                .unwrap_or(false),
             rdp_port: self.rdp_port.unwrap_or_default(),
             rdp_username: self.rdp_username.unwrap_or_default(),
         })

@@ -1,0 +1,70 @@
+name: Bug Report / 问题反馈
+description: Report a bug or compatibility issue with RustDeck / 反馈 RustDeck 功能缺陷或客户端兼容问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请先确认是否已脱敏密码、Token、TOTP 密钥与公网私密域名。
+
+  - type: textarea
+    id: description
+    attributes:
+      label: 问题描述 / Description
+      description: 简述遇到的问题和预期行为
+      placeholder: 例如：开启 2FA 后在 Android 端登录提示……
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 启动 RustDeck ...
+        2. 在客户端/控制台执行 ...
+        3. 观察到报错 ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: deploy_mode
+    attributes:
+      label: 部署方式 / Deployment Mode
+      options:
+        - Docker Compose (Standalone)
+        - Docker Compose (--profile full)
+        - Single Binary (Linux)
+        - Single Binary (Windows)
+        - Single Binary (macOS)
+        - Source Build (cargo run / build)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: database
+    attributes:
+      label: 数据库引擎 / Database Engine
+      options:
+        - SQLite (默认)
+        - PostgreSQL
+        - MySQL / MariaDB
+    validations:
+      required: true
+
+  - type: input
+    id: versions
+    attributes:
+      label: 版本信息 / Versions
+      description: RustDeck 版本（或 commit）、RustDesk 客户端平台与版本号
+      placeholder: "例如：RustDeck v0.1.0 / RustDesk Windows 1.3.x"
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: 相关日志（已脱敏）/ Logs (Redacted)
+      description: 可将 RUST_LOG=debug 下的关键日志贴在此处
+      render: shell
