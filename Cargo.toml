@@ -14,7 +14,7 @@ categories = ["network-programming", "web-programming"]
 [dependencies]
 axum = "0.8"
 base64 = "0.22"
-bcrypt = "0.17"
+bcrypt = "0.19"
 clap = { version = "4", features = ["derive", "env"] }
 hex = "0.4"
 mime_guess = "2"
