@@ -188,7 +188,7 @@ cat ./data/hbbs/id_ed25519.pub
 >
 > **RustDeck 内置了纯 Rust `hbbs` `KeyExchange` 透明握手代理**（同时支持 v0 经典流加密、v1 双向派生子密钥、未登录客户端明文直通，以及可选的同端口 UDP 双向透明代理），无需替换官方 `hbbs` 即可根治。按你的网络环境任选其一：
 >
-> 1. **Docker Compose 同宿主机直出标准 `21116`（推荐，保留完整 UDP P2P 打洞）**：
+> 1. **Docker Compose 同宿主机直出标准 `21116`（无需改路由器）**：
 >    将 `hbbs` 的宿主机 TCP 映射 `21116:21116` 移除（保留 `21116:21116/udp` 与 `21115:21115`），改由 `rustdeck` 映射 `21116:21116/tcp` 并只读挂载 `./data/hbbs:/hbbs:ro`，设置：
 >    ```env
 >    RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116
@@ -204,13 +204,18 @@ cat ./data/hbbs/id_ed25519.pub
 >    RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
 >    RUSTDESK_HBBS_PROXY_UDP=true
 >    ```
->    路由器保持最标准的 `21114 / 21115 / 21116(TCP+UDP) / 21117` 一行不改，客户端继续填标准 `21116`（在线绿点 `21115/tcp` 天然直达 `hbbs`）。*注：开启 UDP 代理后，同局域网仍直连，跨公网经典 UDP 打洞会在 1 秒后平滑回退到自建 `hbbr` 中继或 WebRTC P2P。*
-> 3. **TrueNAS / 已有独立 `hbbs` — 保留原 `hbbs` 在 `21116` 不动（在路由器拆 TCP/UDP，保留 UDP P2P）**：
+>    路由器保持最标准的 `21114 / 21115 / 21116(TCP+UDP) / 21117` 一行不改，客户端继续填标准 `21116`（在线绿点 `21115/tcp` 天然直达 `hbbs`）。
+> 3. **TrueNAS / 已有独立 `hbbs` — 保留原 `hbbs` 在 `21116` 不动（在路由器拆 TCP/UDP）**：
 >    为 `rustdeck` 开放 `21126/tcp` 并配置 `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126`、`RUSTDESK_HBBS_UPSTREAM=<hbbs宿主机IP>:21116`、`RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519`（`RUSTDESK_HBBS_PROXY_UDP=false`），然后在路由器上把公网 `21116/tcp` 转发到 `rustdeck:21126/tcp`，公网 `21116/udp` 保持转发到 `hbbs:21116/udp`，客户端依然填标准 `21116`。
 > 4. **客户端直接填写自定义端口（如 `your.domain:21126`）时的端口注意事项**：
 >    - RustDesk 客户端会对所填 ID 端口 `N` 同时使用 **`N/tcp`（握手/打洞）**、**`N/udp`（注册/心跳）** 以及 **`(N-1)/tcp`（在线绿点查询与 NAT 类型探测）**；
 >    - 若客户端直连 `21126`，必须同时映射 `21126/tcp` + `21126/udp` 并开启 `RUSTDESK_HBBS_PROXY_UDP=true`（此时登录、地址簿、远控均可正常工作）；
 >    - 若希望客户端设备卡片上的**在线小绿点**也正常点亮，需额外在路由器上将公网 **`21125/tcp`**（即 `21126 - 1`）直接转发至 `hbbs` 的 `21115/tcp`（`21115` 为明文协议，无需经过 `KeyExchange` 代理；RustDeck Web 控制台的在线状态走 `21114` 心跳，不受此影响）。
+>
+> **关于代理模式对 P2P 打洞的真实影响**：开源版 `hbbs` 依赖 TCP `21116` 的连接源 IP 协调跨公网 IPv4 打洞，因此**凡经由用户态 TCP 代理转发至原版 `hbbs`（无论是否开启 UDP 代理）**：
+> - **同局域网互连**：完全直连，不走中继；
+> - **跨公网 IPv4 经典 P2P 打洞**：因 `hbbs` 看到的是代理内网 IP 而无法建立直连，客户端会在约 1 秒后自动平滑回退到你自建的 `hbbr` 中继（`21117/tcp` 满速直连，不经代理）；
+> - **IPv6 直连 / 新版 WebRTC P2P**：不依赖 `hbbs` 的 TCP 源 IP，在两端网络支持时仍可直连。
 
 #### 3. RustDeck + 内置 PostgreSQL 16
 
