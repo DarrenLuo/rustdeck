@@ -1450,3 +1450,167 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
     drop(app_b);
     drop(store_b);
 }
+
+#[tokio::test]
+async fn test_first_run_setup_wizard_token_rate_limit_and_lockout() {
+    use rustdeck::{
+        api::console::setup::SetupTokenGuard, build_app_with_setup_token, store::Store,
+    };
+
+    let store = Store::open(":memory:").await.expect("open empty sqlite");
+    let setup_token = SetupTokenGuard::generate_token();
+    let app = build_app_with_setup_token(store.clone(), test_config(), Some(setup_token.clone()));
+
+    // 1. Fresh empty DB reports initialized = false
+    let (status, body, _) = get_json(&app, "/api/console/setup/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["initialized"], false);
+
+    // 2. Wrong setup token is rejected with 403 and rate-limited after 5 failed attempts from same IP
+    for _ in 0..5 {
+        let (st, _, raw) = send_raw_with_headers(
+            &app,
+            Method::POST,
+            "/api/console/setup/init",
+            None,
+            Some("application/json"),
+            &[("x-forwarded-for", "203.0.113.77")],
+            json!({
+                "setup_token": "AAAA-BBBB-CCCC-DDDD-EEEE-FFFF",
+                "username": "attacker",
+                "password": "StrongPassword123!"
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "expected 403: {raw}");
+    }
+
+    let (st_limited, hdrs, raw_limited) = send_raw_with_headers(
+        &app,
+        Method::POST,
+        "/api/console/setup/init",
+        None,
+        Some("application/json"),
+        &[("x-forwarded-for", "203.0.113.77")],
+        json!({
+            "setup_token": setup_token,
+            "username": "attacker",
+            "password": "StrongPassword123!"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        st_limited,
+        StatusCode::TOO_MANY_REQUESTS,
+        "6th attempt should be rate-limited: {raw_limited}"
+    );
+    assert!(!header_str(&hdrs, &header::RETRY_AFTER).is_empty());
+
+    // 3. Valid setup token from legitimate IP with weak (< 8 chars) password is rejected with 400
+    let (st_weak, _, raw_weak) = send_raw_with_headers(
+        &app,
+        Method::POST,
+        "/api/console/setup/init",
+        None,
+        Some("application/json"),
+        &[("x-forwarded-for", "198.51.100.10")],
+        json!({
+            "setup_token": setup_token.to_lowercase().replace('-', ""),
+            "username": "owner",
+            "password": "short"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(
+        st_weak,
+        StatusCode::BAD_REQUEST,
+        "weak password must be rejected: {raw_weak}"
+    );
+
+    // 4. Valid setup token + strong password initializes admin and returns working session token
+    let (st_ok, _, raw_ok) = send_raw_with_headers(
+        &app,
+        Method::POST,
+        "/api/console/setup/init",
+        None,
+        Some("application/json"),
+        &[("x-forwarded-for", "198.51.100.10")],
+        json!({
+            "setup_token": setup_token,
+            "username": "owner",
+            "password": "SuperStrongPassword!2026",
+            "display_name": "Fleet Owner"
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(st_ok, StatusCode::OK, "setup init failed: {raw_ok}");
+    let init_json = common::parse_json_or_string(&raw_ok);
+    let access_token = init_json["access_token"]
+        .as_str()
+        .expect("access_token returned")
+        .to_string();
+    assert_eq!(init_json["user"]["name"], "owner");
+    assert_eq!(init_json["user"]["display_name"], "Fleet Owner");
+    assert_eq!(init_json["user"]["is_admin"], true);
+
+    // Returned token can immediately access /api/console/overview
+    let overview = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&access_token),
+        None,
+    )
+    .await;
+    assert_eq!(overview["user"]["name"], "owner");
+
+    // 5. Status is now initialized = true, and setup endpoint is permanently locked out
+    let (status, body, _) = get_json(&app, "/api/console/setup/status", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["initialized"], true);
+
+    let (st_reinit, _, raw_reinit) = post_json(
+        &app,
+        "/api/console/setup/init",
+        None,
+        Some(json!({
+            "setup_token": setup_token,
+            "username": "secondadmin",
+            "password": "AnotherStrongPassword!2026"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_reinit,
+        StatusCode::FORBIDDEN,
+        "re-init must be permanently forbidden: {raw_reinit}"
+    );
+}
+
+#[tokio::test]
+async fn test_cli_init_admin_creates_initial_admin_and_rejects_reinit() {
+    use rustdeck::{cli::run_init_admin, store::Store};
+
+    let store = Store::open(":memory:").await.expect("open empty sqlite");
+    assert!(!store.has_any_user().await.unwrap());
+
+    // Weak password rejected
+    assert!(run_init_admin(&store, "root", "1234567", "").await.is_err());
+
+    // Valid initial admin created
+    let created = run_init_admin(&store, "root", "VeryStrongPass!2026", "Root Ops")
+        .await
+        .expect("init-admin should succeed on empty db");
+    assert_eq!(created.username, "root");
+    assert_eq!(created.display_name, "Root Ops");
+    assert!(created.is_admin);
+    assert!(store.has_any_user().await.unwrap());
+
+    // Second invocation must be rejected
+    let second = run_init_admin(&store, "other", "AnotherStrongPass!2026", "").await;
+    assert!(second.is_err(), "init-admin must fail when users exist");
+}

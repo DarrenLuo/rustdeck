@@ -19,9 +19,6 @@ pub fn test_config() -> Config {
         database_url: None,
         db_max_connections: 16,
         db_min_connections: 1,
-        admin_user: "admin".to_string(),
-        admin_pass: "admin123456".to_string(),
-        admin_display: "Administrator".to_string(),
         auto_add_ab: true,
         token_ttl_days: 90,
         online_timeout_secs: 90,
@@ -33,6 +30,9 @@ pub fn test_config() -> Config {
         audit_retention_days: 90,
         cors_origin: "*".to_string(),
         max_body_bytes: 2_097_152,
+        hbbs_proxy_addr: String::new(),
+        hbbs_upstream: String::new(),
+        hbbs_key_file: String::new(),
     }
 }
 
@@ -41,7 +41,7 @@ pub async fn setup_app_with_config(cfg: Config) -> (Router, Store) {
         .await
         .expect("open test sqlite store");
     let _ = store
-        .ensure_seed_admin(&cfg.admin_user, &cfg.admin_pass, &cfg.admin_display)
+        .ensure_seed_admin("admin", "admin123456", "Administrator")
         .await
         .expect("seed admin");
     let app = build_app(store.clone(), cfg);
@@ -54,12 +54,12 @@ pub async fn setup_app() -> Router {
         .await
         .expect("open in-memory sqlite");
     let seeded = store
-        .ensure_seed_admin(&cfg.admin_user, &cfg.admin_pass, &cfg.admin_display)
+        .ensure_seed_admin("admin", "admin123456", "Administrator")
         .await
         .expect("seed admin");
     assert!(seeded, "initial admin should be seeded on empty db");
     let seeded_again = store
-        .ensure_seed_admin(&cfg.admin_user, &cfg.admin_pass, &cfg.admin_display)
+        .ensure_seed_admin("admin", "admin123456", "Administrator")
         .await
         .expect("re-check seed admin");
     assert!(!seeded_again, "seed admin should be idempotent");

@@ -274,13 +274,16 @@ mod tests {
 
     #[test]
     fn test_parse_bom_comments_blank_and_export() {
-        let input = "\u{feff}\r\n# Full-line comment\r\n   # Indented comment\r\n\r\nRUSTDESK_API_ADDR=0.0.0.0:21114\r\nexport RUSTDESK_ADMIN_USER=admin\r\nexport   RUSTDESK_KEY=abc123==\r\nexport_flag=true\r\n=missing_key\r\nNO_EQUALS_LINE\r\n";
+        let input = "\u{feff}\r\n# Full-line comment\r\n   # Indented comment\r\n\r\nRUSTDESK_API_ADDR=0.0.0.0:21114\r\nexport RUSTDESK_ID_SERVER=rd.example.com\r\nexport   RUSTDESK_KEY=abc123==\r\nexport_flag=true\r\n=missing_key\r\nNO_EQUALS_LINE\r\n";
         let pairs = parse_dotenv_content(input);
         assert_eq!(
             pairs,
             vec![
                 ("RUSTDESK_API_ADDR".to_string(), "0.0.0.0:21114".to_string()),
-                ("RUSTDESK_ADMIN_USER".to_string(), "admin".to_string()),
+                (
+                    "RUSTDESK_ID_SERVER".to_string(),
+                    "rd.example.com".to_string()
+                ),
                 ("RUSTDESK_KEY".to_string(), "abc123==".to_string()),
                 ("export_flag".to_string(), "true".to_string()),
             ]

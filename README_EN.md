@@ -47,7 +47,7 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 
 | Module | Highlights |
 | --- | --- |
-| **🔐 Native Client Login & Cross-Device Sync** | Full compatibility with official Windows / macOS / Linux / Android / iOS RustDesk client login and telemetry protocols (including native quirks such as omitted `Content-Type: application/json` headers); continuously records hostname, OS, CPU, memory, and online heartbeats so signing in on a new device syncs your fleet automatically. |
+| **🔐 Native Client Login & Cross-Device Sync** | Full compatibility with official Windows / macOS / Linux / Android / iOS RustDesk client login and telemetry protocols (including native quirks such as omitted `Content-Type: application/json` headers); continuously records hostname, OS, CPU, memory, and online heartbeats so signing in on a new device syncs your fleet automatically; includes an optional pure-Rust **`hbbs` TCP `KeyExchange` transparent handshake proxy** (supporting v0/v1 encrypted handshakes and anonymous plaintext passthrough) to permanently resolve `Failed to secure tcp: deadline has elapsed` on signed-in 1.4.x/1.5.x+ clients against open-source `hbbs`. |
 | **📒 Address Book v2/v1 & Shared Permissions** | Complete modern Address Book v2 implementation plus backward-compatible legacy `/api/ab` snapshot endpoints; supports automatic enrollment into personal address books on login (`RUSTDESK_AUTO_ADD_AB`), aliases, ARGB colored tags, notes, multi-user shared address books (**Read-Only / Read-Write / Full Control**), and cross-user device group authorization. |
 | **🛡️ TOTP 2FA, Session Control & Brute-Force Defense** | Standard RFC 6238 TOTP two-factor authentication (works with native client 2-step verification, issues **8 single-use recovery codes**, directly accessible via the sidebar, top bar, and dashboard banner); inspect and revoke active sessions in one click; built-in sliding-window login rate limiting (5 attempts / 5 min per IP, 15 attempts / 5 min per account), unauthenticated telemetry rate limiting (120 req/min/IP), device **UUID anti-tampering validation**, security response headers, and trusted proxy support. |
 | **🎛️ Policy Delivery (22 Options) & Live Session Kick** | Built-in **22-option** client policy templates delivered incrementally over heartbeats via `modified_at`, bindable per device or per device group (device-level overrides group-level) with automatic filtering of client-protected keys; heartbeats report live remote connections (`conns`) in real time so admins/owners can inspect sessions and issue one-click `disconnect` commands. |
@@ -153,13 +153,12 @@ All native client endpoints handle protocol nuances faithfully, including omitte
 
 The built-in 3-stage `Dockerfile` builds the frontend with Node 22 and compiles a slim Rust runtime image automatically—no local Node.js or Rust toolchain required.
 
-Clone the repository, copy the environment template, and **change the default admin password**:
+Clone the repository and copy the environment template (**zero hardcoded default admin credentials**—first-run setup uses a one-time Setup Token):
 
 ```bash
 git clone https://github.com/DarrenLuo/rustdeck.git
 cd rustdeck
 cp .env.example .env
-# Edit .env and set RUSTDESK_ADMIN_PASS to a strong password
 ```
 
 Choose from **4 built-in Compose profiles** (or point directly to an existing external database):
@@ -182,6 +181,20 @@ docker compose --profile full up -d
 # View the auto-generated hbbs public key (enter into clients and RUSTDESK_KEY in .env)
 cat ./data/hbbs/id_ed25519.pub
 ```
+
+> [!TIP]
+> **Fixing `Failed to secure tcp: deadline has elapsed` on signed-in 1.4.x / 1.5.x+ clients with open-source `hbbs`**:
+> Newer signed-in RustDesk clients wait on TCP `21116` for a server-initiated `KeyExchange` handshake, which open-source `hbbs` does not send—causing an ~18s deadlock.
+>
+> **RustDeck includes a built-in pure-Rust `hbbs` TCP `KeyExchange` proxy** (wire-compatible with both legacy v0 and transcript-bound v1 split-key clients, plus seamless plaintext passthrough for anonymous clients):
+> - **Alongside an existing `hbbs` (e.g. TrueNAS or standalone container)**: mount the `hbbs` key directory read-only to `/hbbs:ro`, publish `21126/tcp` on `rustdeck`, and set:
+>   ```env
+>   RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126
+>   RUSTDESK_HBBS_UPSTREAM=<hbbs-host-ip>:21116
+>   RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
+>   ```
+>   Then forward WAN `21116/tcp` → `rustdeck:21126/tcp` on your router while keeping `21116/udp` → `hbbs:21116/udp` so UDP P2P hole-punching stays intact.
+> - **Unified port `21116` in Docker Compose**: remove host TCP mapping `21116:21116` from `hbbs` (keep `21116:21116/udp` and `21115:21115`), publish `21116:21116` on `rustdeck` with `./data/hbbs:/hbbs:ro`, and set `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116`, `RUSTDESK_HBBS_UPSTREAM=hbbs:21116`, `RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519`.
 
 #### 3. RustDeck + Built-in PostgreSQL 16
 
@@ -218,7 +231,18 @@ curl http://127.0.0.1:21114/healthz
 # Expected output: {"status":"ok"}
 ```
 
-Open `http://<your-server-ip>:21114/` in your browser and sign in with the initial admin account (default `admin` / `admin123456`).
+**First-Run Security Setup (No Default Credentials)**: On an empty database, RustDeck generates a high-entropy one-time **Setup Token** (preventing public-internet first-boot takeover) and prints it in startup logs:
+
+```bash
+# View the one-time Setup Token printed on first startup
+docker logs rustdeck
+```
+
+Open `http://<your-server-ip>:21114/` in your browser to launch the **First-Run Setup Wizard**, enter the Setup Token from logs, and create your initial administrator account (minimum 8-character password). Once completed, the setup endpoint is permanently locked. Alternatively, initialize directly via CLI:
+
+```bash
+docker exec -it rustdeck rustdeck init-admin --user admin --password "YourStrongPassword123"
+```
 
 ---
 
@@ -454,6 +478,9 @@ Upgrading from SQLite to PostgreSQL/MySQL—or moving between database engines�
 All CLI subcommands follow `.env` auto-discovery and also accept explicit `--db` or `--database-url` overrides:
 
 ```bash
+# 0. Initialize the first administrator account on an empty database
+./rustdeck init-admin --user admin --password "YourStrongPassword123" --display-name "Administrator"
+
 # 1. Emergency password reset (immediately revokes all active tokens for that user)
 ./rustdeck reset-password --user admin --password "NewStrongPassword123"
 
@@ -470,13 +497,14 @@ All CLI subcommands follow `.env` auto-discovery and also accept explicit `--db`
 In Docker Compose deployments, invoke directly inside the container:
 
 ```bash
+docker exec -it rustdeck rustdeck init-admin --user admin --password "YourStrongPassword123"
 docker exec -it rustdeck rustdeck reset-password --user admin --password "NewStrongPassword123"
 docker exec -it rustdeck rustdeck reset-2fa --user admin
 ```
 
 ### Public Deployment Security Checklist
 
-1. **Change the Default Admin Password Immediately**: Set a strong `RUSTDESK_ADMIN_PASS` in `.env` before first launch, or update it right after signing in.
+1. **Zero-Default First-Run Setup**: RustDeck ships with no default admin credentials. Create your initial administrator using the one-time `Setup Token` printed in startup logs (or via `rustdeck init-admin`) with a strong password.
 2. **Enable TOTP 2FA & Store Recovery Codes Offline**: Bind an authenticator app via **Security & 2FA** or the top-bar status pill, and keep the 8 single-use recovery codes in a safe offline location.
 3. **Terminate TLS on Port 443 & Harden Exposure**: Always place Caddy/Nginx in front on port `443`, set `RUSTDESK_TRUST_PROXY=true` (keep `false` if exposed directly), consider `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` to block internet scanners from inserting unknown devices, and restrict `RUSTDESK_CORS_ORIGIN` to your console domain.
 4. **Back Up Configurations, Databases & Relay Keys Regularly**: Export logical JSON snapshots from **Notifications & Backup**, and back up your database file (or `pg_dump`/`mysqldump`) along with self-hosted `hbbs` keys (`./data/hbbs/id_ed25519*`).
@@ -486,7 +514,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ Complete Environment Variables Reference
 
-All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **20 core options** in `src/config.rs`:
+All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **17 core options** in `src/config.rs` (no default admin credentials exist in configuration):
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -496,9 +524,6 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_DATABASE_URL` | `--database-url` | *(unset)* | Optional multi-database connection URL (`sqlite://`, `postgres://`/`postgresql://`, `mysql://`/`mariadb://`; falls back to `RUSTDESK_API_DB` when empty) |
 | `RUSTDESK_DB_MAX_CONNECTIONS` | `--db-max-connections` | `16` | Maximum database pool connections (PostgreSQL / MySQL; SQLite caps concurrency safely automatically) |
 | `RUSTDESK_DB_MIN_CONNECTIONS` | `--db-min-connections` | `1` | Minimum idle connections in the database pool |
-| `RUSTDESK_ADMIN_USER` | `--admin-user` | `admin` | Initial admin username (bootstrapped only when the database has zero users) |
-| `RUSTDESK_ADMIN_PASS` | `--admin-pass` | `admin123456` | Initial admin password (bootstrapped only on an empty DB—**change before deploying**) |
-| `RUSTDESK_ADMIN_DISPLAY` | `--admin-display` | `Administrator` | Initial admin display name |
 | `RUSTDESK_AUTO_ADD_AB` | `--auto-add-ab` | `true` | Automatically add devices to the user's personal address book upon login (`true` / `false`) |
 | `RUSTDESK_TOKEN_TTL_DAYS` | `--token-ttl-days` | `90` | Access token lifetime in days (minimum `1`) |
 | `RUSTDESK_ONLINE_TIMEOUT_SECS` | `--online-timeout-secs` | `90` | Heartbeat timeout in seconds before the Web Console marks a device offline (minimum `10`) |
@@ -510,6 +535,9 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | Days to retain audit logs (hourly cleanup purges expired tokens, 2FA challenges, and old audits; `0` keeps audits forever) |
 | `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `*` | Allowed CORS origins (restrict to your console origin in production; comma-separated for multiple origins) |
 | `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | Maximum HTTP request body size in bytes (default `2 MiB`, minimum `65536`) |
+| `RUSTDESK_HBBS_PROXY_ADDR` | `--hbbs-proxy-addr` | `""` | Optional TCP listen address for the built-in `hbbs` `KeyExchange` proxy (e.g. `0.0.0.0:21116` or `0.0.0.0:21126`; empty disables) |
+| `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | Upstream open-source `hbbs` TCP address when the proxy is enabled (e.g. `hbbs:21116` or `192.168.1.10:21116`) |
+| `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | Path to `hbbs` Ed25519 private key (`id_ed25519`) or its directory (e.g. `/hbbs`); auto-derives public key if `RUSTDESK_KEY` is blank |
 
 ### Logging & Docker Compose Auxiliary Variables
 
@@ -549,7 +577,8 @@ rustdeck/
 │   ├── lib.rs                  # App assembly entry build_app()
 │   ├── env_loader.rs           # Zero-dependency .env auto-discovery & parser
 │   ├── config.rs               # clap CLI flags & 20 core environment variables
-│   ├── cli.rs                  # CLI ops subcommands (reset-password / reset-2fa / migrate-data)
+│   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / migrate-data)
+│   ├── hbbs_proxy.rs           # Pure-Rust hbbs TCP KeyExchange (v0/v1) proxy & plaintext passthrough
 │   ├── wol.rs                  # Pure-Rust Wake-on-LAN MAC validation & Magic Packet sender
 │   ├── notify.rs               # Async 6-channel Webhook dispatcher
 │   ├── background.rs           # Periodic jobs (expiry cleanup + watched device offline/online polling)
@@ -586,7 +615,7 @@ rustdeck/
 │       ├── i18n/               # Strongly typed multilingual dictionaries (zh-CN / en-US) & language provider
 │       ├── pages/              # 10 console feature pages + LoginPage
 │       └── utils/              # Formatting, safe SVG rendering & 22-option policy metadata
-├── tests/                      # 6 domain-split integration test suites (42 tests total)
+├── tests/                      # 6 domain-split integration test suites (49 unit & integration tests total)
 ├── Dockerfile                  # 3-stage production image build (Node 22 -> Rust -> slim Debian runtime)
 ├── docker-compose.yml          # Standalone / full / postgres / mysql Compose templates
 └── .env.example                # Environment variable configuration template

@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod env_loader;
 pub mod error;
+pub mod hbbs_proxy;
 pub mod notify;
 pub mod store;
 pub mod totp;
@@ -13,11 +14,20 @@ use axum::Router;
 use std::sync::Arc;
 
 pub fn build_app(store: store::Store, config: config::Config) -> Router {
+    build_app_with_setup_token(store, config, None)
+}
+
+pub fn build_app_with_setup_token(
+    store: store::Store,
+    config: config::Config,
+    setup_token: Option<String>,
+) -> Router {
     let state = api::AppState {
         store,
         config,
         login_limiter: Arc::new(api::LoginRateLimiter::new()),
         unauth_limiter: Arc::new(api::UnauthRateLimiter::new()),
+        setup_token: Arc::new(api::console::setup::SetupTokenGuard::new(setup_token)),
     };
     api::router(state)
 }

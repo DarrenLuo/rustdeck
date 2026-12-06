@@ -77,8 +77,85 @@ pub(super) fn model_to_user(m: user::Model) -> User {
 }
 
 impl Store {
+    /// Returns `true` if at least one user account already exists in the database.
+    pub async fn has_any_user(&self) -> AppResult<bool> {
+        Ok(user::Entity::find().count(self.db()).await? > 0)
+    }
+
+    /// Atomically creates the initial administrator account (and its personal
+    /// address book) when and only when the `users` table is completely empty.
+    ///
+    /// Enforces a minimum 8-character password and rejects requests once any
+    /// user already exists.
+    pub async fn init_initial_admin(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: &str,
+    ) -> AppResult<User> {
+        let username = username.trim().to_string();
+        if username.is_empty() {
+            return Err(AppError::bad_request("Admin username cannot be empty"));
+        }
+        if username.len() > 64
+            || username
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(AppError::bad_request(
+                "Admin username must be 1-64 characters without spaces or control characters",
+            ));
+        }
+        if password.len() < 8 {
+            return Err(AppError::bad_request(
+                "Initial administrator password must be at least 8 characters",
+            ));
+        }
+
+        let display_name = {
+            let trimmed = display_name.trim();
+            if trimmed.is_empty() {
+                username.clone()
+            } else {
+                trimmed.to_string()
+            }
+        };
+
+        let password_hash = hash_password(password).await?;
+        let now = now_ts();
+
+        let tx = self.db().begin().await?;
+        if user::Entity::find().count(&tx).await? > 0 {
+            tx.commit().await?;
+            return Err(AppError::forbidden("Instance is already initialized"));
+        }
+
+        let active = user::ActiveModel {
+            id: NotSet,
+            username: Set(username),
+            password_hash: Set(password_hash),
+            display_name: Set(display_name),
+            email: Set(String::new()),
+            note: Set(String::new()),
+            avatar: Set(String::new()),
+            status: Set(1),
+            is_admin: Set(1),
+            totp_secret: Set(String::new()),
+            totp_pending_secret: Set(String::new()),
+            totp_enabled: Set(0),
+            recovery_codes_json: Set("[]".to_string()),
+            created_at: Set(now),
+            updated_at: Set(now),
+        };
+        let created = active.insert(&tx).await?;
+        tx.commit().await?;
+
+        self.ensure_personal_ab(created.id).await?;
+        Ok(model_to_user(created))
+    }
+
     /// Seeds the initial administrator account (and its personal address book)
-    /// only when the `users` table is completely empty.
+    /// only when the `users` table is completely empty (primarily for tests).
     pub async fn ensure_seed_admin(
         &self,
         username: &str,

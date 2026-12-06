@@ -271,6 +271,7 @@ pub struct AppState {
     pub config: Config,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub unauth_limiter: Arc<UnauthRateLimiter>,
+    pub setup_token: Arc<console::setup::SetupTokenGuard>,
 }
 
 #[derive(Debug, Clone, Serialize)]

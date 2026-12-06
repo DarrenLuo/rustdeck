@@ -4,7 +4,7 @@ use crate::store::entities::{
     ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
     device_group_access, strategy, tfa_challenge, token, user, webhook_config,
 };
-use crate::store::{Store, UpdateUserInput};
+use crate::store::{Store, UpdateUserInput, User};
 use clap::{Parser, Subcommand};
 use sea_orm::{
     ActiveModelBehavior, ConnectionTrait, DatabaseBackend, EntityTrait, IntoActiveModel,
@@ -29,6 +29,19 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum CliCommand {
+    /// Create the initial administrator account (only allowed when the database has no users)
+    #[command(name = "init-admin")]
+    InitAdmin {
+        /// Administrator username
+        #[arg(long)]
+        user: String,
+        /// Administrator password (minimum 8 characters)
+        #[arg(long)]
+        password: String,
+        /// Optional display name (defaults to username)
+        #[arg(long = "display-name", default_value = "")]
+        display_name: String,
+    },
     /// Reset a user's password and revoke all active sessions
     ResetPassword {
         /// Target username
@@ -117,6 +130,18 @@ impl fmt::Display for MigrationCounts {
             self.total()
         )
     }
+}
+
+/// Creates the initial administrator account when the database has no users yet.
+pub async fn run_init_admin(
+    store: &Store,
+    username: &str,
+    password: &str,
+    display_name: &str,
+) -> AppResult<User> {
+    store
+        .init_initial_admin(username, password, display_name)
+        .await
 }
 
 /// Resets a user's password and revokes all of their active login tokens.
@@ -596,6 +621,33 @@ mod tests {
         assert_eq!(configured.config.audit_retention_days, 30);
         assert_eq!(configured.config.cors_origin, "https://console.example.com");
         assert_eq!(configured.config.max_body_bytes, 1_048_576);
+
+        let init_admin = Cli::try_parse_from([
+            "rustdeck",
+            "--db",
+            "init.db",
+            "init-admin",
+            "--user",
+            "rootadmin",
+            "--password",
+            "StrongPass#2026",
+            "--display-name",
+            "Root Admin",
+        ])
+        .unwrap();
+        assert_eq!(init_admin.config.db, "init.db");
+        match init_admin.command {
+            Some(CliCommand::InitAdmin {
+                user,
+                password,
+                display_name,
+            }) => {
+                assert_eq!(user, "rootadmin");
+                assert_eq!(password, "StrongPass#2026");
+                assert_eq!(display_name, "Root Admin");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
 
         let reset_pw = Cli::try_parse_from([
             "rustdeck",

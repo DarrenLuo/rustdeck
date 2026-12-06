@@ -1,12 +1,14 @@
 use clap::Parser;
 use rustdeck::{
-    background, build_app,
-    cli::{Cli, CliCommand, run_migrate_data, run_reset_2fa, run_reset_password},
+    api::console::setup::SetupTokenGuard,
+    background, build_app_with_setup_token,
+    cli::{Cli, CliCommand, run_init_admin, run_migrate_data, run_reset_2fa, run_reset_password},
     config::Config,
-    env_loader,
+    env_loader, hbbs_proxy,
     store::Store,
 };
 use std::net::SocketAddr;
+use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tracing::{info, warn};
@@ -39,7 +41,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
-    let cfg = cli.config;
+    let mut cfg = cli.config;
 
     if let Some(cmd) = cli.command {
         return run_cli_command(cfg, cmd).await;
@@ -63,23 +65,89 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         "Starting RustDeck"
     );
 
-    let seeded = store
-        .ensure_seed_admin(&cfg.admin_user, &cfg.admin_pass, &cfg.admin_display)
-        .await?;
-    if seeded {
-        warn!(
-            username = %cfg.admin_user,
-            "Initialized default administrator account. Please log in to the Web Console and change the password immediately."
-        );
-    }
+    let needs_setup = !store.has_any_user().await?;
+    let setup_token = if needs_setup {
+        Some(SetupTokenGuard::generate_token())
+    } else {
+        None
+    };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+
+    // Optional built-in hbbs TCP KeyExchange proxy (fixes `Failed to secure tcp: deadline has elapsed`
+    // for logged-in 1.4.x/1.5.x+ RustDesk clients connecting to open-source hbbs).
+    let proxy_handle = if !cfg.hbbs_proxy_addr.trim().is_empty() {
+        let proxy_addr = cfg.hbbs_proxy_addr.trim().to_string();
+        let upstream = cfg.hbbs_upstream.trim().to_string();
+        let key_file = cfg.hbbs_key_file.trim().to_string();
+        if upstream.is_empty() {
+            return Err(
+                "RUSTDESK_HBBS_UPSTREAM (--hbbs-upstream) must be set when RUSTDESK_HBBS_PROXY_ADDR is enabled"
+                    .into(),
+            );
+        }
+        if key_file.is_empty() {
+            return Err(
+                "RUSTDESK_HBBS_KEY_FILE (--hbbs-key-file) must be set when RUSTDESK_HBBS_PROXY_ADDR is enabled"
+                    .into(),
+            );
+        }
+        let mut wait_rx = shutdown_tx.subscribe();
+        let signing_key = hbbs_proxy::load_signing_key_with_wait(
+            &key_file,
+            Duration::from_secs(30),
+            &mut wait_rx,
+        )
+        .await?;
+        let derived_pub = hbbs_proxy::public_key_base64(&signing_key);
+        if cfg.key.trim().is_empty() {
+            cfg.key = derived_pub.clone();
+        } else if cfg.key.trim() != derived_pub {
+            warn!(
+                configured_key = %cfg.key.trim(),
+                derived_key = %derived_pub,
+                "RUSTDESK_KEY does not match the public key derived from RUSTDESK_HBBS_KEY_FILE; clients will reject KeyExchange signatures unless the keys match"
+            );
+        }
+        let proxy_listener = TcpListener::bind(&proxy_addr).await?;
+        let proxy_local = proxy_listener.local_addr()?;
+        info!(
+            listen = %proxy_local,
+            upstream = %upstream,
+            public_key = %derived_pub,
+            "hbbs TCP KeyExchange proxy listening"
+        );
+        Some(tokio::spawn(hbbs_proxy::run_proxy(
+            proxy_listener,
+            upstream,
+            signing_key,
+            shutdown_tx.subscribe(),
+        )))
+    } else {
+        None
+    };
+
     background::spawn_background_tasks(store.clone(), cfg.clone(), shutdown_rx);
 
-    let app = build_app(store, cfg.clone());
+    let app = build_app_with_setup_token(store, cfg.clone(), setup_token.clone());
     let listener = TcpListener::bind(&cfg.addr).await?;
     let local_addr = listener.local_addr()?;
     info!("Listening on http://{local_addr}");
+
+    if let Some(ref token) = setup_token {
+        warn!("No administrator account exists yet — first-run setup is required.");
+        println!();
+        println!("========================================================================");
+        println!("  FIRST-RUN SETUP REQUIRED — NO ADMINISTRATOR ACCOUNT EXISTS YET");
+        println!("  Open the Web Console at http://{local_addr} and enter this one-time token:");
+        println!();
+        println!("    Setup Token:  {token}");
+        println!();
+        println!("  Or create the initial administrator via CLI:");
+        println!("    rustdeck init-admin --user <username> --password <strong-password>");
+        println!("========================================================================");
+        println!();
+    }
 
     let serve_result = axum::serve(
         listener,
@@ -89,6 +157,9 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await;
 
     let _ = shutdown_tx.send(true);
+    if let Some(handle) = proxy_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    }
     serve_result?;
 
     info!("Server shut down cleanly");
@@ -97,6 +168,21 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
 async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std::error::Error>> {
     match cmd {
+        CliCommand::InitAdmin {
+            user,
+            password,
+            display_name,
+        } => {
+            let db_url = cfg.effective_database_url();
+            let store =
+                Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
+                    .await?;
+            let created = run_init_admin(&store, &user, &password, &display_name).await?;
+            println!(
+                "Initial administrator account '{}' created successfully.",
+                created.username
+            );
+        }
         CliCommand::ResetPassword { user, password } => {
             let db_url = cfg.effective_database_url();
             let store =

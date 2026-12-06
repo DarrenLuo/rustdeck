@@ -5,6 +5,7 @@ pub mod devices;
 pub mod groups;
 pub mod overview;
 pub mod security;
+pub mod setup;
 pub mod strategies;
 pub mod users;
 pub mod webhooks;
@@ -52,6 +53,9 @@ pub(crate) fn render_qr_svg(payload: &str, min_size: u32) -> Result<String, Stri
 
 pub fn router() -> Router<AppState> {
     Router::new()
+        // First-Run Initial Setup (public only while database has no users)
+        .route("/api/console/setup/status", get(setup::setup_status))
+        .route("/api/console/setup/init", post(setup::setup_init))
         // Overview, Client Setup & Password
         .route("/api/console/overview", get(overview::overview))
         .route("/api/console/client-config", post(overview::client_config))

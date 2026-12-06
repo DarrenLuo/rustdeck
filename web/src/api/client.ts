@@ -53,7 +53,11 @@ export interface ApiFetchOptions {
   signal?: AbortSignal;
 }
 
-const SKIP_UNAUTH_PATHS = ["/api/login", "/api/console/change-password"];
+const SKIP_UNAUTH_PATHS = [
+  "/api/login",
+  "/api/console/change-password",
+  "/api/console/setup/",
+];
 
 function shouldTriggerUnauthorized(path: string, opts: ApiFetchOptions): boolean {
   if (opts.skipUnauthorizedEvent) return false;

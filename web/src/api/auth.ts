@@ -63,6 +63,36 @@ export async function logout(): Promise<void> {
   });
 }
 
+export async function getSetupStatus(): Promise<{ initialized: boolean }> {
+  return apiFetch<{ initialized: boolean }>("/api/console/setup/status", {
+    method: "GET",
+    skipAuth: true,
+    skipUnauthorizedEvent: true,
+  });
+}
+
+export async function completeInitialSetup(input: {
+  setup_token: string;
+  username: string;
+  password: string;
+  display_name?: string;
+}): Promise<LoginAccessResponse> {
+  const dev = webDeviceInfo();
+  return apiFetch<LoginAccessResponse>("/api/console/setup/init", {
+    method: "POST",
+    skipAuth: true,
+    skipUnauthorizedEvent: true,
+    body: {
+      setup_token: input.setup_token.trim(),
+      username: input.username.trim(),
+      password: input.password,
+      display_name: input.display_name?.trim() || "",
+      device_name: dev.name,
+      device_os: dev.os,
+    },
+  });
+}
+
 export async function changePassword(
   oldPassword: string,
   newPassword: string,

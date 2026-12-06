@@ -47,7 +47,7 @@
 
 | 能力模块 | 核心特性 |
 | --- | --- |
-| **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备。 |
+| **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备；内置可选的纯 Rust **`hbbs` TCP `KeyExchange` 透明握手代理**（同时兼容 v0/v1 加密握手与匿名明文直通），彻底解决新版 1.4.x/1.5.x+ 客户端登录后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed` 的问题。 |
 | **📒 地址簿 v2/v1 与共享权限** | 完整实现现代地址簿 v2 协议并向后兼容老版 `/api/ab` 整包接口；支持登录自动收录个人地址簿（`RUSTDESK_AUTO_ADD_AB`）、别名、ARGB 配色标签、备注，以及多用户共享地址簿（**只读 / 读写 / 完全控制**）与设备群组跨用户授权。 |
 | **🛡️ TOTP 2FA、会话管理与防爆破** | 标准 RFC 6238 TOTP 双因素认证（支持原生客户端两步验证，签发 **8 组一次性恢复码**，控制台侧栏/顶栏/概览横幅多入口直达）；支持查看与一键踢出已登录终端会话；内置滑动窗口登录防爆破限流（单 IP 5 次/5 分钟、单账号 15 次/5 分钟）、未认证遥测防刷限流（120 次/分钟/IP）、设备 **UUID 防篡改校验**、安全响应头与可信反代开关。 |
 | **🎛️ Strategy 策略下发与活跃连接踢断** | 内置 **22 项**客户端配置策略模板，通过心跳按 `modified_at` 增量下发，支持按单设备或设备群组绑定（单设备策略优先于群组策略）并自动过滤客户端受保护项；心跳实时上报活跃远控连接 `conns`，可在控制台随时查看并一键发送 `disconnect` 强制断开指令。 |
@@ -153,13 +153,12 @@ flowchart LR
 
 内置三阶段 `Dockerfile` 自动使用 Node 22 编译前端并构建精简 Rust 运行镜像，宿主机无需安装 Node.js 或 Rust。
 
-先克隆仓库、复制环境变量模板并**务必修改默认管理员密码**：
+先克隆仓库并按需复制环境变量模板（**无硬编码默认管理员密码**，首次启动通过一次性 Setup Token 安全初始化）：
 
 ```bash
 git clone https://github.com/DarrenLuo/rustdeck.git
 cd rustdeck
 cp .env.example .env
-# 编辑 .env，将 RUSTDESK_ADMIN_PASS 修改为强密码
 ```
 
 根据你的需求任选以下 **4 种内置部署组合**（也可直接连接已有外部数据库）：
@@ -182,6 +181,20 @@ docker compose --profile full up -d
 # 查看 hbbs 自动生成的公钥（填入客户端 Key 与 .env 中的 RUSTDESK_KEY）
 cat ./data/hbbs/id_ed25519.pub
 ```
+
+> [!TIP]
+> **解决新版客户端（1.4.x / 1.5.x+）登录账号后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed`**：
+> 新版客户端登录 API 账号后会在 `21116/tcp` 主动等待服务端发送 `KeyExchange` 加密握手包，而官方开源版 `hbbs` 不会主动发起该握手，导致双方空等约 18 秒超时。
+>
+> **RustDeck 内置了纯 Rust `hbbs` TCP `KeyExchange` 透明握手代理**（兼容 v0 经典流加密、v1 双向派生子密钥以及未登录客户端明文直通），无需替换官方 `hbbs` 即可彻底根治：
+> - **与现有 `hbbs` 并存（如 TrueNAS / 已有独立 `hbbs` 容器）**：为 `rustdeck` 只读挂载 `hbbs` 的密钥目录到 `/hbbs:ro`，开放 `21126/tcp` 并配置：
+>   ```env
+>   RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21126
+>   RUSTDESK_HBBS_UPSTREAM=<hbbs宿主机IP>:21116
+>   RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519
+>   ```
+>   然后在路由器端口映射中将公网 `21116/tcp` 指向 `rustdeck` 的 `21126/tcp`（`21116/udp` 保持指向 `hbbs` 的 `21116/udp` 以保留 UDP P2P 打洞）。
+> - **Docker Compose 同宿主机直出 `21116`**：将 `hbbs` 服务的宿主机端口 `21116:21116`（TCP）移除（保留 `21116:21116/udp` 与 `21115:21115`），改由 `rustdeck` 映射 `21116:21116`、挂载 `./data/hbbs:/hbbs:ro`，设置 `RUSTDESK_HBBS_PROXY_ADDR=0.0.0.0:21116`、`RUSTDESK_HBBS_UPSTREAM=hbbs:21116`、`RUSTDESK_HBBS_KEY_FILE=/hbbs/id_ed25519` 即可内外网统一走 `21116`。
 
 #### 3. RustDeck + 内置 PostgreSQL 16
 
@@ -218,7 +231,18 @@ curl http://127.0.0.1:21114/healthz
 # 预期返回: {"status":"ok"}
 ```
 
-浏览器打开 `http://<你的服务器IP>:21114/`，使用初始管理员账号登录（默认 `admin` / `admin123456`）。
+**首次安全初始化（无默认账密）**：空库首次启动会在日志中打印一次性高熵 **Setup Token**（防公网抢注）：
+
+```bash
+# 查看首次启动生成的 Setup Token
+docker logs rustdeck
+```
+
+浏览器打开 `http://<你的服务器IP>:21114/` 自动进入**首次初始化向导**，输入日志中的 Setup Token 即可创建首位管理员账号（密码至少 8 位）并自动登录；创建完成后初始化接口永久关闭。也可直接在服务端通过 CLI 完成：
+
+```bash
+docker exec -it rustdeck rustdeck init-admin --user admin --password "YourStrongPassword123"
+```
 
 ---
 
@@ -454,6 +478,9 @@ RustDeck 基于 **SeaORM** 异步存储层，开箱默认零配置嵌入式 **SQ
 所有 CLI 子命令均遵循 `.env` 自动探测规则，也可显式通过 `--db` 或 `--database-url` 指定目标数据库：
 
 ```bash
+# 0. 空库首次创建管理员账号（仅在数据库无任何用户时允许执行）
+./rustdeck init-admin --user admin --password "YourStrongPassword123" --display-name "Administrator"
+
 # 1. 紧急重置指定用户密码，并立即吊销该用户所有已登录终端的 Token
 ./rustdeck reset-password --user admin --password "NewStrongPassword123"
 
@@ -470,13 +497,14 @@ RustDeck 基于 **SeaORM** 异步存储层，开箱默认零配置嵌入式 **SQ
 Docker Compose 部署环境下可直接通过容器执行：
 
 ```bash
+docker exec -it rustdeck rustdeck init-admin --user admin --password "YourStrongPassword123"
 docker exec -it rustdeck rustdeck reset-password --user admin --password "NewStrongPassword123"
 docker exec -it rustdeck rustdeck reset-2fa --user admin
 ```
 
 ### 公网部署安全建议
 
-1. **立即修改默认管理员密码**：部署前在 `.env` 修改 `RUSTDESK_ADMIN_PASS`，或首次登录后立即在控制台修改密码。
+1. **零默认凭据安全初始化**：RustDeck 不再内置默认管理员账号密码。首次部署后请通过启动日志中的一次性 `Setup Token`（或在容器内执行 `rustdeck init-admin`）创建强密码管理员账号。
 2. **开启 TOTP 2FA 并离线保管恢复码**：通过控制台左侧 **「安全与 2FA」** 或顶栏状态胶囊绑定身份验证器，妥善保存 8 组一次性恢复码。
 3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备，并收紧 `RUSTDESK_CORS_ORIGIN`。
 4. **定期备份配置与密钥**：在控制台「通知与备份」定期导出逻辑快照 JSON，同时备份数据库文件（或 `pg_dump`/`mysqldump`）与自建 `hbbs` 密钥（`./data/hbbs/id_ed25519*`）。
@@ -486,7 +514,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ 完整环境变量参考表
 
-所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **20 个核心配置项**一一对应：
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **17 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -496,9 +524,6 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_DATABASE_URL` | `--database-url` | *(未设置)* | 可选，多数据库连接串（支持 `sqlite://`、`postgres://`/`postgresql://`、`mysql://`/`mariadb://`；留空回退 `RUSTDESK_API_DB`） |
 | `RUSTDESK_DB_MAX_CONNECTIONS` | `--db-max-connections` | `16` | 数据库连接池最大连接数（适用于 PostgreSQL / MySQL；SQLite 自动限制安全并发） |
 | `RUSTDESK_DB_MIN_CONNECTIONS` | `--db-min-connections` | `1` | 数据库连接池最小空闲连接数 |
-| `RUSTDESK_ADMIN_USER` | `--admin-user` | `admin` | 初始管理员用户名（仅数据库尚无任何用户时自动创建） |
-| `RUSTDESK_ADMIN_PASS` | `--admin-pass` | `admin123456` | 初始管理员密码（仅数据库为空时生效，**部署前务必修改为强密码**） |
-| `RUSTDESK_ADMIN_DISPLAY` | `--admin-display` | `Administrator` | 初始管理员显示名称 |
 | `RUSTDESK_AUTO_ADD_AB` | `--auto-add-ab` | `true` | 设备登录时是否自动加入用户个人地址簿（`true` / `false`） |
 | `RUSTDESK_TOKEN_TTL_DAYS` | `--token-ttl-days` | `90` | 登录 Access Token 有效天数（最小 `1`） |
 | `RUSTDESK_ONLINE_TIMEOUT_SECS` | `--online-timeout-secs` | `90` | Web 控制台判定设备在线的心跳超时时间（秒，最小 `10`） |
@@ -510,6 +535,9 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | 审计日志自动保留天数（每小时后台清理过期 Token、2FA 挑战与超期审计；设 `0` 永久保留审计） |
 | `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `*` | 允许的 CORS Origin（公网可限制为控制台域名，多个域名用英文逗号分隔） |
 | `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | 单个 HTTP 请求体最大字节数（默认 `2 MiB`，最小 `65536`） |
+| `RUSTDESK_HBBS_PROXY_ADDR` | `--hbbs-proxy-addr` | `""` | 可选，开启内置 `hbbs` TCP `KeyExchange` 透明握手代理的监听地址（如 `0.0.0.0:21116` 或 `0.0.0.0:21126`；留空关闭） |
+| `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | 开启代理时上游开源 `hbbs` 的 TCP 地址（如 `hbbs:21116` 或 `192.168.1.10:21116`） |
+| `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | 开启代理时 `hbbs` 的 Ed25519 私钥路径或目录（如 `/hbbs/id_ed25519` 或 `/hbbs`）；若 `RUSTDESK_KEY` 留空将自动派生公钥 |
 
 ### 日志与 Docker Compose 辅助环境变量
 
@@ -549,7 +577,8 @@ rustdeck/
 │   ├── lib.rs                  # 应用装配入口 build_app()
 │   ├── env_loader.rs           # 零依赖 .env 自动探测与解析器
 │   ├── config.rs               # clap CLI 参数与 20 项核心环境变量定义
-│   ├── cli.rs                  # CLI 运维子命令（reset-password / reset-2fa / migrate-data）
+│   ├── cli.rs                  # CLI 运维子命令（init-admin / reset-password / reset-2fa / migrate-data）
+│   ├── hbbs_proxy.rs           # 纯 Rust hbbs TCP KeyExchange（v0/v1）透明握手代理与明文双模直通
 │   ├── wol.rs                  # 纯 Rust Wake-on-LAN MAC 校验与 Magic Packet 发送
 │   ├── notify.rs               # 异步 6 渠道 Webhook 通知派发器
 │   ├── background.rs           # 后台定时任务（过期记录清理 + 重点设备离线/恢复巡检）
@@ -586,7 +615,7 @@ rustdeck/
 │       ├── i18n/               # 强类型多语言词典（简体中文 / English）与语言切换上下文
 │       ├── pages/              # 10 个控制台业务页面 + LoginPage
 │       └── utils/              # 格式化、安全 SVG 渲染与 22 项策略元数据
-├── tests/                      # 按领域拆分的 6 套完整集成测试（共 42 项测试）
+├── tests/                      # 按领域拆分的 6 套完整集成测试（全仓库共 49 项单元与集成测试）
 ├── Dockerfile                  # 三阶段生产镜像构建（Node 22 -> Rust -> Debian 精简运行）
 ├── docker-compose.yml          # Standalone / full / postgres / mysql 编排模板
 └── .env.example                # 环境变量配置示例

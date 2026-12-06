@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
 import { listAddressBooks } from "./api/addressbook";
-import { logout } from "./api/auth";
+import { getSetupStatus, logout } from "./api/auth";
 import {
   clearStoredToken,
   getStoredToken,
@@ -33,6 +33,7 @@ import { AddressBooksPage } from "./pages/AddressBooksPage";
 import { AuditsPage } from "./pages/AuditsPage";
 import { DashboardPage } from "./pages/DashboardPage";
 import { DevicesPage } from "./pages/DevicesPage";
+import { FirstRunSetupPage } from "./pages/FirstRunSetupPage";
 import { GroupsPage } from "./pages/GroupsPage";
 import { LoginPage } from "./pages/LoginPage";
 import { SecurityPage } from "./pages/SecurityPage";
@@ -78,6 +79,7 @@ function ConsoleShell() {
   const { t } = useI18n();
 
   const [bootstrapping, setBootstrapping] = useState(true);
+  const [needsSetup, setNeedsSetup] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [activePage, setActivePage] = useState<NavPageId>(() =>
     resolvePageFromPath(window.location.pathname),
@@ -167,17 +169,23 @@ function ConsoleShell() {
     }
   }, [showToast, t]);
 
-  // Initial session bootstrap
+  // Initial session bootstrap & first-run setup detection
   useEffect(() => {
     let active = true;
     const init = async () => {
-      const token = getStoredToken();
-      if (!token) {
-        if (active) setBootstrapping(false);
-        return;
-      }
       try {
-        await fetchAllData(true);
+        const token = getStoredToken();
+        if (token) {
+          await fetchAllData(true);
+        }
+        if (!getStoredToken()) {
+          try {
+            const status = await getSetupStatus();
+            if (active) setNeedsSetup(!status.initialized);
+          } catch {
+            // Fall back to LoginPage if status endpoint is unreachable
+          }
+        }
       } finally {
         if (active) setBootstrapping(false);
       }
@@ -213,10 +221,24 @@ function ConsoleShell() {
   }, [user, autoRefresh, fetchAllData]);
 
   const handleAuthenticated = async (token: string, authedUser: User) => {
+    setNeedsSetup(false);
     setStoredToken(token);
     setUser(authedUser);
     showToast(
       t("auth.welcomeBack", { name: authedUser.display_name || authedUser.name }),
+      "success",
+    );
+    await fetchAllData(true);
+  };
+
+  const handleInitialSetupComplete = async (token: string, authedUser: User) => {
+    setNeedsSetup(false);
+    setStoredToken(token);
+    setUser(authedUser);
+    showToast(
+      t("firstRun.successToast", {
+        name: authedUser.display_name || authedUser.name,
+      }),
       "success",
     );
     await fetchAllData(true);
@@ -244,6 +266,14 @@ function ConsoleShell() {
   }
 
   if (!user) {
+    if (needsSetup) {
+      return (
+        <FirstRunSetupPage
+          onInitialized={handleInitialSetupComplete}
+          onAlreadyInitialized={() => setNeedsSetup(false)}
+        />
+      );
+    }
     return <LoginPage onAuthenticated={handleAuthenticated} />;
   }
 

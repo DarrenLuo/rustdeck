@@ -47,18 +47,6 @@ pub struct Config {
     )]
     pub db_min_connections: u32,
 
-    /// Initial administrator username (created automatically when the database has no users)
-    #[arg(long, env = "RUSTDESK_ADMIN_USER", default_value = "admin")]
-    pub admin_user: String,
-
-    /// Initial administrator password (created automatically when the database has no users)
-    #[arg(long, env = "RUSTDESK_ADMIN_PASS", default_value = "admin123456")]
-    pub admin_pass: String,
-
-    /// Initial administrator display name
-    #[arg(long, env = "RUSTDESK_ADMIN_DISPLAY", default_value = "Administrator")]
-    pub admin_display: String,
-
     /// Automatically add logged-in devices to the user's personal address book
     #[arg(long, env = "RUSTDESK_AUTO_ADD_AB", default_value_t = true, action = clap::ArgAction::Set)]
     pub auto_add_ab: bool,
@@ -112,6 +100,32 @@ pub struct Config {
     /// Maximum HTTP request body size in bytes
     #[arg(long, env = "RUSTDESK_MAX_BODY_BYTES", default_value_t = 2_097_152)]
     pub max_body_bytes: usize,
+
+    /// Optional TCP listen address for the built-in hbbs KeyExchange handshake proxy
+    /// (e.g. "0.0.0.0:21116" or "0.0.0.0:21126"; leave empty to disable)
+    #[arg(
+        long = "hbbs-proxy-addr",
+        env = "RUSTDESK_HBBS_PROXY_ADDR",
+        default_value = ""
+    )]
+    pub hbbs_proxy_addr: String,
+
+    /// Upstream open-source hbbs TCP address when hbbs KeyExchange proxy is enabled
+    /// (e.g. "hbbs:21116" or "192.168.1.10:21116")
+    #[arg(
+        long = "hbbs-upstream",
+        env = "RUSTDESK_HBBS_UPSTREAM",
+        default_value = ""
+    )]
+    pub hbbs_upstream: String,
+
+    /// Path to hbbs Ed25519 private key file (`id_ed25519`) or its parent directory
+    #[arg(
+        long = "hbbs-key-file",
+        env = "RUSTDESK_HBBS_KEY_FILE",
+        default_value = ""
+    )]
+    pub hbbs_key_file: String,
 }
 
 impl Config {
