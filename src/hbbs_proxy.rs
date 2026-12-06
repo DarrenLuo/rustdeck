@@ -24,12 +24,15 @@ use crypto_box::aead::Aead;
 use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
+use std::collections::HashMap;
 use std::io;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, info, warn};
 use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
@@ -61,6 +64,14 @@ const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent proxied TCP connections.
 const MAX_CONCURRENT_CONNS: usize = 2048;
+/// Maximum concurrent UDP client sessions tracked by the optional UDP proxy.
+const MAX_UDP_SESSIONS: usize = 4096;
+/// Idle timeout for per-client UDP forwarding sockets (seconds).
+const UDP_SESSION_IDLE_SECS: u64 = 180;
+/// Sweep interval for pruning expired UDP forwarding sessions.
+const UDP_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
+/// Maximum UDP datagram buffer size.
+const UDP_MAX_DATAGRAM: usize = 65_535;
 
 /// Resolves a user-supplied key path: if it points to a directory (e.g. a mounted
 /// `/hbbs` volume), automatically appends `id_ed25519`.
@@ -222,6 +233,149 @@ pub async fn run_proxy(
                 debug!(peer = %peer_addr, error = %err, "hbbs proxy connection ended");
             }
         });
+    }
+}
+
+/// Runs the optional bidirectional UDP transparent proxy on the same port as the TCP
+/// `KeyExchange` proxy, forwarding RustDesk UDP registration/heartbeat datagrams
+/// (`RegisterPeer` / `RegisterPk` / `PunchHole` / `RequestRelay`) to upstream `hbbs`.
+///
+/// Each client `SocketAddr` receives a dedicated ephemeral upstream `UdpSocket` so
+/// unsolicited server-pushed packets from `hbbs` are routed back to the exact client.
+pub async fn run_udp_proxy(
+    client_socket: UdpSocket,
+    upstream_addr: String,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
+    struct UdpSession {
+        upstream: Arc<UdpSocket>,
+        last_active_secs: Arc<AtomicU64>,
+        reader_task: tokio::task::JoinHandle<()>,
+    }
+
+    let client_socket = Arc::new(client_socket);
+    let started = tokio::time::Instant::now();
+    let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
+    let mut cleanup_tick = tokio::time::interval(UDP_CLEANUP_INTERVAL);
+    cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut recv_buf = vec![0u8; UDP_MAX_DATAGRAM];
+
+    let prune_sessions = |sessions: &mut HashMap<SocketAddr, UdpSession>, now_secs: u64| {
+        sessions.retain(|_, session| {
+            let idle = now_secs.saturating_sub(session.last_active_secs.load(Ordering::Relaxed));
+            let keep = idle <= UDP_SESSION_IDLE_SECS && !session.reader_task.is_finished();
+            if !keep {
+                session.reader_task.abort();
+            }
+            keep
+        });
+    };
+
+    loop {
+        tokio::select! {
+            res = client_socket.recv_from(&mut recv_buf) => {
+                let (len, peer_addr) = match res {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        debug!(error = %err, "hbbs UDP proxy recv_from error");
+                        continue;
+                    }
+                };
+
+                let now_secs = started.elapsed().as_secs();
+                let upstream_sock = if let Some(session) = sessions.get(&peer_addr)
+                    && !session.reader_task.is_finished()
+                {
+                    session.last_active_secs.store(now_secs, Ordering::Relaxed);
+                    session.upstream.clone()
+                } else {
+                    if let Some(old) = sessions.remove(&peer_addr) {
+                        old.reader_task.abort();
+                    }
+                    if sessions.len() >= MAX_UDP_SESSIONS {
+                        prune_sessions(&mut sessions, now_secs);
+                    }
+                    if sessions.len() >= MAX_UDP_SESSIONS {
+                        warn!(
+                            peer = %peer_addr,
+                            max = MAX_UDP_SESSIONS,
+                            "hbbs UDP proxy session limit reached; dropping datagram"
+                        );
+                        continue;
+                    }
+
+                    let resolved = match tokio::net::lookup_host(&upstream_addr).await {
+                        Ok(mut addrs) => match addrs.next() {
+                            Some(addr) => addr,
+                            None => {
+                                warn!(upstream = %upstream_addr, "hbbs UDP proxy could not resolve upstream address");
+                                continue;
+                            }
+                        },
+                        Err(err) => {
+                            warn!(upstream = %upstream_addr, error = %err, "hbbs UDP proxy DNS lookup failed");
+                            continue;
+                        }
+                    };
+
+                    let bind_addr = if resolved.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                    let upstream = match UdpSocket::bind(bind_addr).await {
+                        Ok(s) => s,
+                        Err(err) => {
+                            warn!(error = %err, "hbbs UDP proxy failed to bind ephemeral socket");
+                            continue;
+                        }
+                    };
+                    if let Err(err) = upstream.connect(resolved).await {
+                        warn!(upstream = %resolved, error = %err, "hbbs UDP proxy failed to connect upstream socket");
+                        continue;
+                    }
+
+                    let upstream = Arc::new(upstream);
+                    let last_active_secs = Arc::new(AtomicU64::new(now_secs));
+                    let reader_upstream = upstream.clone();
+                    let reader_client = client_socket.clone();
+                    let reader_active = last_active_secs.clone();
+                    let reader_task = tokio::spawn(async move {
+                        let mut rbuf = vec![0u8; UDP_MAX_DATAGRAM];
+                        while let Ok(n) = reader_upstream.recv(&mut rbuf).await {
+                            reader_active.store(started.elapsed().as_secs(), Ordering::Relaxed);
+                            if let Err(err) = reader_client.send_to(&rbuf[..n], peer_addr).await {
+                                debug!(peer = %peer_addr, error = %err, "hbbs UDP proxy client send error");
+                                break;
+                            }
+                        }
+                    });
+
+                    sessions.insert(
+                        peer_addr,
+                        UdpSession {
+                            upstream: upstream.clone(),
+                            last_active_secs,
+                            reader_task,
+                        },
+                    );
+                    upstream
+                };
+
+                if let Err(err) = upstream_sock.send(&recv_buf[..len]).await {
+                    debug!(peer = %peer_addr, error = %err, "hbbs UDP proxy upstream send error");
+                }
+            }
+            _ = cleanup_tick.tick() => {
+                prune_sessions(&mut sessions, started.elapsed().as_secs());
+            }
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    info!("hbbs UDP proxy shutting down");
+                    break;
+                }
+            }
+        }
+    }
+
+    for (_, session) in sessions {
+        session.reader_task.abort();
     }
 }
 
@@ -911,8 +1065,6 @@ mod tests {
         addr
     }
 
-    use std::net::SocketAddr;
-
     #[tokio::test]
     async fn end_to_end_v0_and_v1_key_exchange_and_plaintext_passthrough() {
         let hbbs_addr = spawn_mock_plaintext_hbbs().await;
@@ -1047,6 +1199,60 @@ mod tests {
             assert_eq!(second_in, expected);
         }
 
+        let _ = shutdown_tx.send(true);
+        proxy_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn end_to_end_udp_proxy_forwards_bidirectional_datagrams() {
+        // Mock upstream hbbs UDP listener that echoes each client's datagram and
+        // sends an extra server-pushed notification packet back on the same socket.
+        let mock_hbbs = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let mock_hbbs_addr = mock_hbbs.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            for _ in 0..2 {
+                let (n, src) = mock_hbbs.recv_from(&mut buf).await.unwrap();
+                let mut reply = b"ACK:".to_vec();
+                reply.extend_from_slice(&buf[..n]);
+                mock_hbbs.send_to(&reply, src).await.unwrap();
+                let mut push = b"PUSH:".to_vec();
+                push.extend_from_slice(&buf[..n]);
+                mock_hbbs.send_to(&push, src).await.unwrap();
+            }
+        });
+
+        let proxy_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let proxy_addr = proxy_udp.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let proxy_task = tokio::spawn(run_udp_proxy(
+            proxy_udp,
+            mock_hbbs_addr.to_string(),
+            shutdown_rx,
+        ));
+
+        // Two distinct simulated RustDesk clients
+        let client_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        client_a.send_to(b"peer-A", proxy_addr).await.unwrap();
+        client_b.send_to(b"peer-B", proxy_addr).await.unwrap();
+
+        let mut buf = [0u8; 256];
+        for (client, expected_suffix) in [(&client_a, "peer-A"), (&client_b, "peer-B")] {
+            let n1 = tokio::time::timeout(Duration::from_secs(3), client.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n1], format!("ACK:{expected_suffix}").as_bytes());
+            let n2 = tokio::time::timeout(Duration::from_secs(3), client.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n2], format!("PUSH:{expected_suffix}").as_bytes());
+        }
+
+        mock_task.await.unwrap();
         let _ = shutdown_tx.send(true);
         proxy_task.await.unwrap();
     }

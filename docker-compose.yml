@@ -70,6 +70,7 @@ services:
       RUSTDESK_HBBS_PROXY_ADDR: ${RUSTDESK_HBBS_PROXY_ADDR:-}
       RUSTDESK_HBBS_UPSTREAM: ${RUSTDESK_HBBS_UPSTREAM:-}
       RUSTDESK_HBBS_KEY_FILE: ${RUSTDESK_HBBS_KEY_FILE:-}
+      RUSTDESK_HBBS_PROXY_UDP: ${RUSTDESK_HBBS_PROXY_UDP:-false}
       # 日志级别（error / warn / info / debug / trace）
       RUST_LOG: ${RUST_LOG:-info}
     healthcheck:

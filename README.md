@@ -538,6 +538,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_HBBS_PROXY_ADDR` | `--hbbs-proxy-addr` | `""` | 可选，开启内置 `hbbs` TCP `KeyExchange` 透明握手代理的监听地址（如 `0.0.0.0:21116` 或 `0.0.0.0:21126`；留空关闭） |
 | `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | 开启代理时上游开源 `hbbs` 的 TCP 地址（如 `hbbs:21116` 或 `192.168.1.10:21116`） |
 | `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | 开启代理时 `hbbs` 的 Ed25519 私钥路径或目录（如 `/hbbs/id_ed25519` 或 `/hbbs`）；若 `RUSTDESK_KEY` 留空将自动派生公钥 |
+| `RUSTDESK_HBBS_PROXY_UDP` | `--hbbs-proxy-udp` | `false` | 开启代理时是否同步在同端口透明代理 UDP 注册/心跳（用于不改路由器端口映射直接接管 `21116/tcp+udp`；跨公网连接将平滑回退到自建 `hbbr` 中继或 WebRTC） |
 
 ### 日志与 Docker Compose 辅助环境变量
 
@@ -615,7 +616,7 @@ rustdeck/
 │       ├── i18n/               # 强类型多语言词典（简体中文 / English）与语言切换上下文
 │       ├── pages/              # 10 个控制台业务页面 + LoginPage
 │       └── utils/              # 格式化、安全 SVG 渲染与 22 项策略元数据
-├── tests/                      # 按领域拆分的 6 套完整集成测试（全仓库共 49 项单元与集成测试）
+├── tests/                      # 按领域拆分的 6 套完整集成测试（全仓库共 50 项单元与集成测试）
 ├── Dockerfile                  # 三阶段生产镜像构建（Node 22 -> Rust -> Debian 精简运行）
 ├── docker-compose.yml          # Standalone / full / postgres / mysql 编排模板
 └── .env.example                # 环境变量配置示例

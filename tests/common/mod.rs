@@ -33,6 +33,7 @@ pub fn test_config() -> Config {
         hbbs_proxy_addr: String::new(),
         hbbs_upstream: String::new(),
         hbbs_key_file: String::new(),
+        hbbs_proxy_udp: false,
     }
 }
 

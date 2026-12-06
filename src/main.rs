@@ -9,7 +9,7 @@ use rustdeck::{
 };
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
 use tracing::{info, warn};
 
@@ -111,18 +111,36 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         }
         let proxy_listener = TcpListener::bind(&proxy_addr).await?;
         let proxy_local = proxy_listener.local_addr()?;
+        let udp_handle = if cfg.hbbs_proxy_udp {
+            let udp_socket = UdpSocket::bind(&proxy_addr).await?;
+            let udp_local = udp_socket.local_addr()?;
+            info!(
+                listen = %udp_local,
+                upstream = %upstream,
+                "hbbs UDP transparent proxy listening"
+            );
+            Some(tokio::spawn(hbbs_proxy::run_udp_proxy(
+                udp_socket,
+                upstream.clone(),
+                shutdown_tx.subscribe(),
+            )))
+        } else {
+            None
+        };
         info!(
             listen = %proxy_local,
             upstream = %upstream,
+            udp_enabled = cfg.hbbs_proxy_udp,
             public_key = %derived_pub,
             "hbbs TCP KeyExchange proxy listening"
         );
-        Some(tokio::spawn(hbbs_proxy::run_proxy(
+        let tcp_handle = tokio::spawn(hbbs_proxy::run_proxy(
             proxy_listener,
             upstream,
             signing_key,
             shutdown_tx.subscribe(),
-        )))
+        ));
+        Some((tcp_handle, udp_handle))
     } else {
         None
     };
@@ -157,8 +175,11 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     .await;
 
     let _ = shutdown_tx.send(true);
-    if let Some(handle) = proxy_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    if let Some((tcp_handle, udp_handle)) = proxy_handle {
+        let _ = tokio::time::timeout(Duration::from_secs(3), tcp_handle).await;
+        if let Some(udp_handle) = udp_handle {
+            let _ = tokio::time::timeout(Duration::from_secs(3), udp_handle).await;
+        }
     }
     serve_result?;
 

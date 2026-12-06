@@ -126,6 +126,17 @@ pub struct Config {
         default_value = ""
     )]
     pub hbbs_key_file: String,
+
+    /// Also proxy UDP registration/heartbeat datagrams on RUSTDESK_HBBS_PROXY_ADDR to
+    /// RUSTDESK_HBBS_UPSTREAM (lets RustDeck take over port 21116/tcp+udp with zero router
+    /// changes; cross-WAN connections smoothly fall back to hbbr relay or WebRTC)
+    #[arg(
+        long = "hbbs-proxy-udp",
+        env = "RUSTDESK_HBBS_PROXY_UDP",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub hbbs_proxy_udp: bool,
 }
 
 impl Config {

@@ -538,6 +538,7 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_HBBS_PROXY_ADDR` | `--hbbs-proxy-addr` | `""` | Optional TCP listen address for the built-in `hbbs` `KeyExchange` proxy (e.g. `0.0.0.0:21116` or `0.0.0.0:21126`; empty disables) |
 | `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | Upstream open-source `hbbs` TCP address when the proxy is enabled (e.g. `hbbs:21116` or `192.168.1.10:21116`) |
 | `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | Path to `hbbs` Ed25519 private key (`id_ed25519`) or its directory (e.g. `/hbbs`); auto-derives public key if `RUSTDESK_KEY` is blank |
+| `RUSTDESK_HBBS_PROXY_UDP` | `--hbbs-proxy-udp` | `false` | Also transparently proxy UDP registration/heartbeat datagrams on the same port (lets RustDeck take over `21116/tcp+udp` with zero router changes; cross-WAN connections smoothly fall back to your `hbbr` relay or WebRTC) |
 
 ### Logging & Docker Compose Auxiliary Variables
 
@@ -615,7 +616,7 @@ rustdeck/
 │       ├── i18n/               # Strongly typed multilingual dictionaries (zh-CN / en-US) & language provider
 │       ├── pages/              # 10 console feature pages + LoginPage
 │       └── utils/              # Formatting, safe SVG rendering & 22-option policy metadata
-├── tests/                      # 6 domain-split integration test suites (49 unit & integration tests total)
+├── tests/                      # 6 domain-split integration test suites (50 unit & integration tests total)
 ├── Dockerfile                  # 3-stage production image build (Node 22 -> Rust -> slim Debian runtime)
 ├── docker-compose.yml          # Standalone / full / postgres / mysql Compose templates
 └── .env.example                # Environment variable configuration template
