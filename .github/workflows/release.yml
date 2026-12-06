@@ -64,13 +64,13 @@ jobs:
             bin: rustdeck.exe
             cross_linux_arm64: false
           - asset_suffix: macos-arm64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             archive: tar.gz
             bin: rustdeck
             cross_linux_arm64: false
           - asset_suffix: macos-amd64
-            os: macos-14
+            os: macos-latest
             target: x86_64-apple-darwin
             archive: tar.gz
             bin: rustdeck
