@@ -21,6 +21,7 @@ import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
 import type { NavPageId } from "../components/SidebarLayout";
 import { OnlineDot, PlatformBadge, ToneBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import {
   connectUrl,
   copyToClipboard,
@@ -44,6 +45,7 @@ export function DashboardPage({
   onNavigate,
   onRefresh,
 }: DashboardPageProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const confirm = useConfirm();
   const [bannerDismissed, setBannerDismissed] = useState(false);
@@ -58,6 +60,7 @@ export function DashboardPage({
     .slice(0, 6);
 
   const statCards: Array<{
+    key: string;
     label: string;
     value: number;
     icon: typeof Monitor;
@@ -66,50 +69,57 @@ export function DashboardPage({
     sub?: string;
   }> = [
     {
-      label: "在线设备",
+      key: "online",
+      label: t("dashboard.stat.onlineDevices"),
       value: stats?.online_devices ?? 0,
       icon: Radio,
       accent: "text-emerald-400 bg-emerald-500/12 border-emerald-500/25",
       page: "devices",
-      sub: `共 ${stats?.total_devices ?? 0} 台`,
+      sub: t("dashboard.stat.totalCount", { count: stats?.total_devices ?? 0 }),
     },
     {
-      label: "总设备数",
+      key: "total",
+      label: t("dashboard.stat.totalDevices"),
       value: stats?.total_devices ?? 0,
       icon: Monitor,
       accent: "text-blue-400 bg-blue-500/12 border-blue-500/25",
       page: "devices",
     },
     {
-      label: "活跃远控连接",
+      key: "activeConns",
+      label: t("dashboard.stat.activeConns"),
       value: activeConns.length,
       icon: Activity,
       accent: "text-cyan-400 bg-cyan-500/12 border-cyan-500/25",
       page: "devices",
     },
     {
-      label: "地址簿",
+      key: "addressBooks",
+      label: t("dashboard.stat.addressBooks"),
       value: stats?.total_address_books ?? 0,
       icon: BookUser,
       accent: "text-indigo-400 bg-indigo-500/12 border-indigo-500/25",
       page: "address-books",
     },
     {
-      label: "设备群组",
+      key: "groups",
+      label: t("dashboard.stat.groups"),
       value: stats?.total_groups ?? 0,
       icon: FolderKanban,
       accent: "text-amber-400 bg-amber-500/12 border-amber-500/25",
       page: "groups",
     },
     {
-      label: "策略模板",
+      key: "strategies",
+      label: t("dashboard.stat.strategies"),
       value: stats?.total_strategies ?? 0,
       icon: SlidersHorizontal,
       accent: "text-violet-400 bg-violet-500/12 border-violet-500/25",
       page: "strategies",
     },
     {
-      label: "用户数",
+      key: "users",
+      label: t("dashboard.stat.users"),
       value: stats?.total_users ?? 0,
       icon: Users,
       accent: "text-slate-300 bg-slate-700/40 border-slate-700",
@@ -119,24 +129,34 @@ export function DashboardPage({
 
   const handleDisconnect = async (conn: ActiveConnection) => {
     const ok = await confirm({
-      title: "强制断开远控连接",
-      message: `确认向受控设备 ${conn.device_hostname || conn.device_id} (${formatRustDeskId(conn.device_id)}) 下发断开指令，终止会话 #${conn.conn_id}？`,
-      confirmText: "强制断开",
+      title: t("dashboard.disconnect.title"),
+      message: t("dashboard.disconnect.confirmMessage", {
+        device: conn.device_hostname || conn.device_id,
+        id: formatRustDeskId(conn.device_id),
+        connId: conn.conn_id,
+      }),
+      confirmText: t("devices.action.forceDisconnect"),
       danger: true,
     });
     if (!ok) return;
     try {
       await disconnectConn(conn.device_id, conn.conn_id);
-      showToast("已下发断开指令，将在下次心跳（3-15 秒）生效", "success");
+      showToast(t("dashboard.disconnect.sent"), "success");
       await onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "断开失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("dashboard.disconnect.failed"),
+        "error",
+      );
     }
   };
 
   const handleCopy = async (text: string, label: string) => {
     const ok = await copyToClipboard(text);
-    showToast(ok ? `已复制${label}` : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("dashboard.copiedLabel", { label }) : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   return (
@@ -146,7 +166,7 @@ export function DashboardPage({
           <div className="flex min-w-0 items-center gap-2.5">
             <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
             <span className="leading-relaxed">
-              当前账号尚未启用 TOTP 双因素认证 (2FA)，公网访问建议开启
+              {t("dashboard.twoFaBanner.text")}
             </span>
           </div>
           <div className="flex items-center gap-2">
@@ -155,14 +175,14 @@ export function DashboardPage({
               onClick={() => onNavigate("security")}
               className="inline-flex items-center gap-1 rounded-lg bg-amber-500/25 px-3 py-1.5 text-xs font-semibold text-amber-100 ring-1 ring-inset ring-amber-400/40 transition hover:bg-amber-500/35"
             >
-              <span>立即前往配置 2FA</span>
+              <span>{t("dashboard.twoFaBanner.action")}</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
             <button
               type="button"
               onClick={() => setBannerDismissed(true)}
               className="rounded-lg p-1 text-amber-300/70 transition hover:bg-amber-500/20 hover:text-amber-100"
-              aria-label="暂时关闭提示"
+              aria-label={t("dashboard.twoFaBanner.dismiss")}
             >
               <X className="h-4 w-4" />
             </button>
@@ -176,7 +196,7 @@ export function DashboardPage({
           const Icon = card.icon;
           return (
             <button
-              key={card.label}
+              key={card.key}
               type="button"
               onClick={() => onNavigate(card.page)}
               className="group flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4 text-left transition hover:border-slate-700 hover:bg-slate-900"
@@ -216,20 +236,22 @@ export function DashboardPage({
               }`}
             />
             <h2 className="text-sm font-semibold text-slate-100">
-              当前活跃远控连接
+              {t("dashboard.activeConns.title")}
             </h2>
             <ToneBadge tone={activeConns.length > 0 ? "cyan" : "slate"}>
-              {activeConns.length} 个会话
+              {activeConns.length === 1
+                ? t("dashboard.activeConns.countOne")
+                : t("dashboard.activeConns.count", { count: activeConns.length })}
             </ToneBadge>
           </div>
           <span className="text-xs text-slate-500">
-            心跳实时上报，支持远程强制踢断异常连接
+            {t("dashboard.activeConns.subtitle")}
           </span>
         </div>
 
         {activeConns.length === 0 ? (
           <div className="px-5 py-8 text-center text-sm text-slate-500">
-            当前暂无进行中的远控连接
+            {t("dashboard.activeConns.empty")}
           </div>
         ) : (
           <div className="divide-y divide-slate-800/70">
@@ -241,7 +263,7 @@ export function DashboardPage({
                 <div className="min-w-0 space-y-0.5">
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="font-medium text-slate-100">
-                      {conn.device_hostname || "未命名设备"}
+                      {conn.device_hostname || t("common.unnamedDevice")}
                     </span>
                     <span className="font-mono text-xs text-blue-300">
                       {formatRustDeskId(conn.device_id)}
@@ -250,20 +272,28 @@ export function DashboardPage({
                       conn #{conn.conn_id}
                     </ToneBadge>
                     {conn.user_name && (
-                      <ToneBadge tone="slate">归属: {conn.user_name}</ToneBadge>
+                      <ToneBadge tone="slate">
+                        {t("dashboard.activeConns.owner", { name: conn.user_name })}
+                      </ToneBadge>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
                     <span>
-                      来源控制端：
+                      {t("dashboard.activeConns.controller")}
                       <code className="font-mono text-slate-200">
-                        {conn.peer_id ? formatRustDeskId(conn.peer_id) : "未知"}
+                        {conn.peer_id
+                          ? formatRustDeskId(conn.peer_id)
+                          : t("common.unknown")}
                       </code>
                     </span>
                     {conn.peer_ip && (
                       <span className="font-mono text-slate-400">{conn.peer_ip}</span>
                     )}
-                    <span>已持续 {formatDurationSince(conn.started_at)}</span>
+                    <span>
+                      {t("dashboard.activeConns.duration", {
+                        duration: formatDurationSince(conn.started_at),
+                      })}
+                    </span>
                   </div>
                 </div>
                 <button
@@ -272,7 +302,7 @@ export function DashboardPage({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
                 >
                   <PowerOff className="h-3.5 w-3.5" />
-                  <span>强制断开</span>
+                  <span>{t("devices.action.forceDisconnect")}</span>
                 </button>
               </div>
             ))}
@@ -284,20 +314,22 @@ export function DashboardPage({
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 lg:col-span-2">
           <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-3.5">
-            <h2 className="text-sm font-semibold text-slate-100">最近在线设备</h2>
+            <h2 className="text-sm font-semibold text-slate-100">
+              {t("dashboard.recentOnline.title")}
+            </h2>
             <button
               type="button"
               onClick={() => onNavigate("devices")}
               className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 transition hover:text-blue-300"
             >
-              <span>查看全部设备</span>
+              <span>{t("dashboard.recentOnline.viewAll")}</span>
               <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
 
           {recentOnline.length === 0 ? (
             <div className="px-5 py-10 text-center text-sm text-slate-500">
-              暂无在线设备，请在客户端配置 API 服务器并登录账号
+              {t("dashboard.recentOnline.empty")}
             </div>
           ) : (
             <div className="divide-y divide-slate-800/70">
@@ -310,12 +342,14 @@ export function DashboardPage({
                     <div className="flex flex-wrap items-center gap-2">
                       <OnlineDot online={dev.online} />
                       <span className="truncate font-medium text-slate-100">
-                        {dev.hostname || "未命名设备"}
+                        {dev.hostname || t("common.unnamedDevice")}
                       </span>
                       <PlatformBadge platform={dev.platform} os={dev.os} />
                       {dev.active_conn_count > 0 && (
                         <ToneBadge tone="cyan">
-                          {dev.active_conn_count} 远控中
+                          {t("dashboard.recentOnline.inSession", {
+                            count: dev.active_conn_count,
+                          })}
                         </ToneBadge>
                       )}
                     </div>
@@ -324,15 +358,19 @@ export function DashboardPage({
                         {formatRustDeskId(dev.id)}
                       </span>
                       {dev.ip && <span className="font-mono">{dev.ip}</span>}
-                      <span>心跳 {formatRelativeTime(dev.last_seen_at)}</span>
+                      <span>
+                        {t("dashboard.recentOnline.heartbeat", {
+                          time: formatRelativeTime(dev.last_seen_at),
+                        })}
+                      </span>
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
                     <button
                       type="button"
-                      onClick={() => handleCopy(dev.id, "设备 ID")}
+                      onClick={() => handleCopy(dev.id, t("devices.field.deviceId"))}
                       className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
-                      title="复制设备 ID"
+                      title={t("cmd.copyDeviceIdTitle")}
                     >
                       <Copy className="h-3.5 w-3.5" />
                     </button>
@@ -341,7 +379,7 @@ export function DashboardPage({
                       className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
-                      <span>连接</span>
+                      <span>{t("devices.action.connect")}</span>
                     </a>
                   </div>
                 </div>

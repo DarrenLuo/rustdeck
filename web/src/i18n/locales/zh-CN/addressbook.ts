@@ -1,0 +1,101 @@
+export const addressbook = {
+  // Address Books page
+  "ab.loadDetailFailed": "加载地址簿详情失败",
+  "ab.myAddressBook": "我的地址簿",
+  "ab.selectPrompt": "请从左侧选择一个地址簿",
+  "ab.sharedWith": "已共享给:",
+  "ab.editSharedBtn": "编辑共享设置",
+  "ab.deleteAbBtn": "删除地址簿",
+  "ab.searchPlaceholder": "搜索主机 ID / 别名 / 备注 / 标签...",
+  "ab.addPeerBtn": "添加主机",
+
+  // Sidebar
+  "ab.sidebar.title": "地址簿列表",
+  "ab.sidebar.newShared": "新建共享",
+  "ab.sidebar.personalDefault": "个人默认",
+  "ab.sidebar.sharedHeading": "共享地址簿 ({count})",
+  "ab.sidebar.owner": "创建者: {owner}",
+
+  // Badges
+  "ab.badge.personal": "个人地址簿",
+  "ab.badge.shared": "共享地址簿",
+
+  // Delete dialogs & notifications
+  "ab.deleteAb.title": "删除共享地址簿",
+  "ab.deleteAb.message": "确定永久删除共享地址簿「{name}」及其中的所有主机与标签？",
+  "ab.deleteAb.success": "共享地址簿已删除",
+  "ab.deleteAb.failed": "删除失败",
+  "ab.deletePeer.title": "移除地址簿主机",
+  "ab.deletePeer.message": "确定从当前地址簿移除 {name} ({id})？",
+  "ab.deletePeer.confirm": "移除",
+  "ab.deletePeer.success": "主机已移除",
+  "ab.deletePeer.failed": "移除失败",
+
+  // Peer fields
+  "ab.field.deviceId": "设备 ID",
+  "ab.field.deviceIdPlaceholder": "例如 123456789",
+  "ab.field.alias": "别名",
+  "ab.field.aliasPlaceholder": "显示在客户端的别名",
+  "ab.field.hostname": "主机名",
+  "ab.field.username": "系统用户",
+  "ab.field.platform": "平台",
+  "ab.field.platformOther": "其他",
+  "ab.field.note": "备注",
+  "ab.field.tags": "标签",
+  "ab.field.forceRelay": "强制始终通过中继服务器连接 (forceAlwaysRelay)",
+
+  // Peer modal
+  "ab.peerModal.addTitle": "添加主机到地址簿",
+  "ab.peerModal.editTitle": "编辑主机 · {id}",
+  "ab.peerModal.errIdRequired": "请输入设备 ID",
+  "ab.peerModal.addSuccess": "主机已添加到地址簿",
+  "ab.peerModal.updateSuccess": "主机记录已更新",
+  "ab.peerModal.saveFailed": "保存失败",
+
+  // Peers table
+  "ab.table.colAliasHost": "别名 / 主机信息",
+  "ab.table.colActions": "操作",
+  "ab.table.empty": "当前筛选条件下暂无主机",
+  "ab.table.forceRelayBadge": "强制中继",
+  "ab.table.unnamed": "未命名",
+  "ab.table.connect": "连接",
+  "ab.table.editPeerTitle": "编辑主机",
+  "ab.table.removePeerTitle": "移除主机",
+
+  // Tag bar & tag modal
+  "ab.tags.filterLabel": "标签筛选:",
+  "ab.tags.editTip": "重命名或修改颜色",
+  "ab.tags.clear": "清除",
+  "ab.tags.createBtn": "新建标签",
+  "ab.tags.modalCreateTitle": "新建地址簿标签",
+  "ab.tags.modalEditTitle": "编辑标签 · {name}",
+  "ab.tags.fieldName": "标签名称",
+  "ab.tags.fieldNamePlaceholder": "例如 生产服务器 / 办公电脑",
+  "ab.tags.fieldColor": "标签颜色 (自动同步为 Flutter ARGB 整数)",
+  "ab.tags.errNameRequired": "请输入标签名称",
+  "ab.tags.createSuccess": "标签「{name}」已创建",
+  "ab.tags.updateSuccess": "标签已更新",
+  "ab.tags.saveFailed": "标签保存失败",
+  "ab.tags.deleteTitle": "删除标签",
+  "ab.tags.deleteMessage": "确定删除标签「{name}」？该标签将从当前地址簿所有主机移除。",
+  "ab.tags.deleteSuccess": "标签已删除",
+  "ab.tags.deleteFailed": "删除失败",
+
+  // Shared address book modal
+  "ab.sharedModal.createTitle": "新建共享地址簿",
+  "ab.sharedModal.editTitle": "编辑共享地址簿 · {name}",
+  "ab.sharedModal.subtitle": "配置共享成员的只读 (R)、读写 (RW) 或完全控制 (F) 权限",
+  "ab.sharedModal.fieldName": "地址簿名称",
+  "ab.sharedModal.fieldNamePlaceholder": "例如 运维共享机房",
+  "ab.sharedModal.fieldNote": "备注说明",
+  "ab.sharedModal.fieldNotePlaceholder": "可选描述",
+  "ab.sharedModal.fieldPassword": "默认访问密码（可选）",
+  "ab.sharedModal.fieldPasswordPlaceholder": "留空不设默认密码",
+  "ab.sharedModal.membersLabel": "共享授权成员",
+  "ab.sharedModal.noCandidates": "暂无其他可共享用户",
+  "ab.sharedModal.ruleNone": "不共享",
+  "ab.sharedModal.errNameRequired": "请输入共享地址簿名称",
+  "ab.sharedModal.createSuccess": "共享地址簿已创建",
+  "ab.sharedModal.updateSuccess": "共享地址簿已更新",
+  "ab.sharedModal.failed": "操作失败",
+} as const;

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Save } from "lucide-react";
 import { createSharedAB, updateSharedAB } from "../../api/addressbook";
 import type { AddressBook, User } from "../../api/types";
+import { useI18n } from "../../i18n";
 import { Modal } from "../Modal";
 import { useToast } from "../ToastProvider";
 
@@ -22,6 +23,7 @@ export function SharedAbModal({
   onClose,
   onSuccess,
 }: SharedAbModalProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
@@ -56,7 +58,7 @@ export function SharedAbModal({
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) {
-      showToast("请输入共享地址簿名称", "warning");
+      showToast(t("ab.sharedModal.errNameRequired"), "warning");
       return;
     }
     const shares = Object.entries(shareRules)
@@ -72,7 +74,7 @@ export function SharedAbModal({
           password,
           shares,
         });
-        showToast("共享地址簿已更新", "success");
+        showToast(t("ab.sharedModal.updateSuccess"), "success");
         onClose();
         await onSuccess(editing.guid);
       } else {
@@ -82,12 +84,15 @@ export function SharedAbModal({
           password,
           shares,
         });
-        showToast("共享地址簿已创建", "success");
+        showToast(t("ab.sharedModal.createSuccess"), "success");
         onClose();
         await onSuccess(created.guid);
       }
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "操作失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("ab.sharedModal.failed"),
+        "error",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -97,8 +102,12 @@ export function SharedAbModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={editing ? `编辑共享地址簿 · ${editing.name}` : "新建共享地址簿"}
-      subtitle="配置共享成员的只读 (R)、读写 (RW) 或完全控制 (F) 权限"
+      title={
+        editing
+          ? t("ab.sharedModal.editTitle", { name: editing.name })
+          : t("ab.sharedModal.createTitle")
+      }
+      subtitle={t("ab.sharedModal.subtitle")}
       size="md"
       footer={
         <>
@@ -107,7 +116,7 @@ export function SharedAbModal({
             onClick={onClose}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
@@ -116,7 +125,7 @@ export function SharedAbModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            <span>{submitting ? "保存中..." : "保存"}</span>
+            <span>{submitting ? t("common.saving") : t("common.save")}</span>
           </button>
         </>
       }
@@ -124,37 +133,39 @@ export function SharedAbModal({
       <form id="shared-ab-form" onSubmit={handleSubmit} className="space-y-4">
         <label className="block">
           <span className="mb-1 block text-xs font-medium text-slate-300">
-            地址簿名称 <span className="text-rose-400">*</span>
+            {t("ab.sharedModal.fieldName")} <span className="text-rose-400">*</span>
           </span>
           <input
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            placeholder="例如 运维共享机房"
+            placeholder={t("ab.sharedModal.fieldNamePlaceholder")}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
           />
         </label>
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">备注说明</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("ab.sharedModal.fieldNote")}
+            </span>
             <input
               type="text"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              placeholder="可选描述"
+              placeholder={t("ab.sharedModal.fieldNotePlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              默认访问密码（可选）
+              {t("ab.sharedModal.fieldPassword")}
             </span>
             <input
               type="text"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="留空不设默认密码"
+              placeholder={t("ab.sharedModal.fieldPasswordPlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
@@ -162,11 +173,11 @@ export function SharedAbModal({
 
         <div>
           <span className="mb-2 block text-xs font-medium text-slate-300">
-            共享授权成员
+            {t("ab.sharedModal.membersLabel")}
           </span>
           {candidateUsers.length === 0 ? (
             <p className="rounded-xl border border-slate-800 bg-slate-950/60 p-3 text-xs text-slate-500">
-              暂无其他可共享用户
+              {t("ab.sharedModal.noCandidates")}
             </p>
           ) : (
             <div className="max-h-56 space-y-1.5 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
@@ -195,10 +206,10 @@ export function SharedAbModal({
                       }
                       className="rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
                     >
-                      <option value={0}>不共享</option>
-                      <option value={1}>只读 (R)</option>
-                      <option value={2}>读写 (RW)</option>
-                      <option value={3}>完全控制 (F)</option>
+                      <option value={0}>{t("ab.sharedModal.ruleNone")}</option>
+                      <option value={1}>{t("badge.shareReadOnly")}</option>
+                      <option value={2}>{t("badge.shareReadWrite")}</option>
+                      <option value={3}>{t("badge.shareFull")}</option>
                     </select>
                   </div>
                 );

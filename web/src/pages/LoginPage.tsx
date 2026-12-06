@@ -11,9 +11,11 @@ import {
 import { login, loginWith2fa } from "../api/auth";
 import { ApiError } from "../api/client";
 import type { User } from "../api/types";
+import { LanguageToggle } from "../components/LanguageToggle";
 import { RustDeckLogo } from "../components/RustDeckLogo";
 import { ThemeToggle } from "../components/ThemeProvider";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import { copyToClipboard } from "../utils/format";
 
 interface LoginPageProps {
@@ -28,6 +30,7 @@ interface PendingTwoFa {
 
 export function LoginPage({ onAuthenticated }: LoginPageProps) {
   const { showToast } = useToast();
+  const { t } = useI18n();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [tfaCode, setTfaCode] = useState("");
@@ -39,14 +42,17 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
 
   const handleCopyOrigin = async () => {
     const ok = await copyToClipboard(origin);
-    showToast(ok ? `已复制 API 地址：${origin}` : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("sidebar.copiedOrigin", { origin }) : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   const handlePasswordSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError("");
     if (!username.trim() || !password) {
-      setError("请输入用户名与密码");
+      setError(t("login.missingCredentials"));
       return;
     }
 
@@ -66,12 +72,17 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
         onAuthenticated(res.access_token, res.user);
         return;
       }
-      setError("登录响应格式异常");
+      setError(t("login.invalidResponse"));
     } catch (err) {
       if (err instanceof ApiError && err.retryAfter) {
-        setError(`${err.message}（请 ${err.retryAfter} 秒后重试）`);
+        setError(
+          t("login.rateLimitSuffix", {
+            message: err.message,
+            seconds: err.retryAfter,
+          }),
+        );
       } else {
-        setError(err instanceof Error ? err.message : "登录失败");
+        setError(err instanceof Error ? err.message : t("login.failed"));
       }
     } finally {
       setSubmitting(false);
@@ -83,7 +94,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
     if (!pending2fa) return;
     setError("");
     if (!tfaCode.trim()) {
-      setError("请输入 6 位动态验证码或恢复码");
+      setError(t("login.twoFaMissingCode"));
       return;
     }
 
@@ -96,7 +107,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
       );
       onAuthenticated(res.access_token, res.user);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "二次验证失败");
+      setError(err instanceof Error ? err.message : t("login.twoFaFailed"));
     } finally {
       setSubmitting(false);
     }
@@ -104,7 +115,8 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
 
   return (
     <div className="console-bg relative flex min-h-screen flex-col items-center justify-center p-4">
-      <div className="fixed top-4 right-4 z-20">
+      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
+        <LanguageToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
         <ThemeToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
       </div>
       <div className="w-full max-w-md space-y-5">
@@ -114,7 +126,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
             RustDeck
           </h1>
           <p className="mt-1 text-xs text-slate-400">
-            开源自托管 RustDesk 控制平面
+            {t("brand.tagline")}
           </p>
         </div>
 
@@ -122,9 +134,11 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
           {!pending2fa ? (
             <form onSubmit={handlePasswordSubmit} className="space-y-4">
               <div>
-                <h2 className="text-base font-semibold text-slate-100">账号登录</h2>
+                <h2 className="text-base font-semibold text-slate-100">
+                  {t("login.title")}
+                </h2>
                 <p className="mt-0.5 text-xs text-slate-400">
-                  使用自建控制台账号密码登录，支持原生 RustDesk 客户端同步
+                  {t("login.subtitle")}
                 </p>
               </div>
 
@@ -139,7 +153,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
 
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  用户名
+                  {t("login.username")}
                 </span>
                 <div className="relative">
                   <UserIcon className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
@@ -157,7 +171,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
 
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  密码
+                  {t("login.password")}
                 </span>
                 <div className="relative">
                   <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
@@ -166,7 +180,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     autoComplete="current-password"
-                    placeholder="输入登录密码"
+                    placeholder={t("login.passwordPlaceholder")}
                     className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-3 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                   />
                 </div>
@@ -178,7 +192,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                 className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-500 disabled:opacity-50"
               >
                 <KeyRound className="h-4 w-4" />
-                <span>{submitting ? "正在验证..." : "登录控制台"}</span>
+                <span>{submitting ? t("login.submitting") : t("login.submit")}</span>
               </button>
             </form>
           ) : (
@@ -187,13 +201,13 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                 <div>
                   <div className="flex items-center gap-1.5 text-emerald-400">
                     <ShieldCheck className="h-4 w-4" />
-                    <span className="text-xs font-medium">双因素认证 (2FA)</span>
+                    <span className="text-xs font-medium">{t("login.twoFaTag")}</span>
                   </div>
                   <h2 className="mt-1 text-base font-semibold text-slate-100">
-                    验证身份 · {pending2fa.displayName}
+                    {t("login.twoFaTitle", { name: pending2fa.displayName })}
                   </h2>
                   <p className="mt-0.5 text-xs text-slate-400">
-                    请输入验证器 App 中的 6 位动态码，或输入 8 位备用恢复码
+                    {t("login.twoFaSubtitle")}
                   </p>
                 </div>
               </div>
@@ -209,7 +223,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
 
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  动态验证码 / 恢复码
+                  {t("login.twoFaCodeLabel")}
                 </span>
                 <input
                   type="text"
@@ -218,7 +232,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                   onChange={(e) => setTfaCode(e.target.value)}
                   autoComplete="one-time-code"
                   autoFocus
-                  placeholder="例如 123456 或 XXXX-XXXX"
+                  placeholder={t("login.twoFaCodePlaceholder")}
                   className="w-full rounded-xl border border-slate-700/90 bg-slate-950 px-3.5 py-2.5 text-center font-mono text-base tracking-widest text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                 />
               </label>
@@ -234,7 +248,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                   className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2.5 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
                 >
                   <ArrowLeft className="h-4 w-4" />
-                  <span>返回</span>
+                  <span>{t("common.back")}</span>
                 </button>
                 <button
                   type="submit"
@@ -242,7 +256,9 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                   className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-500 disabled:opacity-50"
                 >
                   <ShieldCheck className="h-4 w-4" />
-                  <span>{submitting ? "验证中..." : "验证并登录"}</span>
+                  <span>
+                    {submitting ? t("login.twoFaVerifying") : t("login.twoFaVerifySubmit")}
+                  </span>
                 </button>
               </div>
             </form>
@@ -254,7 +270,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
             type="button"
             onClick={handleCopyOrigin}
             className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-800 bg-slate-900/90 px-3.5 py-1.5 font-mono text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
-            title="点击复制 RustDesk 客户端 API 服务器地址"
+            title={t("login.copyApiTitle")}
           >
             <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
             <span className="truncate">API Server: {origin}</span>

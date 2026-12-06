@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Save } from "lucide-react";
 import { updateDevice } from "../../api/devices";
 import type { Device, DeviceGroup, Strategy, User } from "../../api/types";
+import { useI18n } from "../../i18n";
 import { formatRustDeskId } from "../../utils/format";
 import { Modal } from "../Modal";
 import { useToast } from "../ToastProvider";
@@ -25,6 +26,7 @@ export function EditDeviceModal({
   onClose,
   onSuccess,
 }: EditDeviceModalProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const [hostname, setHostname] = useState("");
   const [note, setNote] = useState("");
@@ -71,11 +73,14 @@ export function EditDeviceModal({
             }
           : {}),
       });
-      showToast("设备信息已更新", "success");
+      showToast(t("devices.edit.success"), "success");
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "更新失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("devices.edit.failed"),
+        "error",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -85,7 +90,9 @@ export function EditDeviceModal({
     <Modal
       open={Boolean(device)}
       onClose={onClose}
-      title={`编辑设备 · ${device ? formatRustDeskId(device.id) : ""}`}
+      title={t("devices.edit.title", {
+        id: device ? formatRustDeskId(device.id) : "",
+      })}
       size="md"
       footer={
         <>
@@ -94,7 +101,7 @@ export function EditDeviceModal({
             onClick={onClose}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
@@ -103,7 +110,7 @@ export function EditDeviceModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            <span>{submitting ? "保存中..." : "保存修改"}</span>
+            <span>{submitting ? t("common.saving") : t("devices.edit.saveBtn")}</span>
           </button>
         </>
       }
@@ -111,7 +118,9 @@ export function EditDeviceModal({
       <form id="edit-device-form" onSubmit={handleSubmit} className="space-y-4">
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">主机名</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("devices.field.hostname")}
+            </span>
             <input
               type="text"
               value={hostname}
@@ -121,21 +130,25 @@ export function EditDeviceModal({
           </label>
           {isAdmin && (
             <label className="block">
-              <span className="mb-1 block text-xs font-medium text-slate-300">状态</span>
+              <span className="mb-1 block text-xs font-medium text-slate-300">
+                {t("devices.field.status")}
+              </span>
               <select
                 value={status}
                 onChange={(e) => setStatus(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               >
-                <option value={1}>正常启用</option>
-                <option value={0}>已停用</option>
+                <option value={1}>{t("devices.status.active")}</option>
+                <option value={0}>{t("devices.status.disabled")}</option>
               </select>
             </label>
           )}
         </div>
 
         <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-300">备注</span>
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            {t("devices.field.note")}
+          </span>
           <input
             type="text"
             value={note}
@@ -147,7 +160,7 @@ export function EditDeviceModal({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              MAC 地址 (用于局域网 WOL 唤醒)
+              {t("devices.field.mac")}
             </span>
             <input
               type="text"
@@ -159,7 +172,7 @@ export function EditDeviceModal({
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              WOL 广播地址 (可选)
+              {t("devices.field.wolBroadcast")}
             </span>
             <input
               type="text"
@@ -179,9 +192,11 @@ export function EditDeviceModal({
             className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
           />
           <div>
-            <div className="text-xs font-medium text-slate-200">离线告警关注</div>
+            <div className="text-xs font-medium text-slate-200">
+              {t("devices.field.watchOfflineTitle")}
+            </div>
             <div className="text-[11px] text-slate-400">
-              设备离线超过超时时间时发送 Webhook 通知
+              {t("devices.field.watchOfflineDesc")}
             </div>
           </div>
         </label>
@@ -189,13 +204,15 @@ export function EditDeviceModal({
         {isAdmin && (
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <label className="block">
-              <span className="mb-1 block text-xs font-medium text-slate-300">归属用户</span>
+              <span className="mb-1 block text-xs font-medium text-slate-300">
+                {t("devices.field.owner")}
+              </span>
               <select
                 value={userId}
                 onChange={(e) => setUserId(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               >
-                <option value="">未绑定</option>
+                <option value="">{t("devices.edit.unboundOption")}</option>
                 {users.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.name}
@@ -204,13 +221,15 @@ export function EditDeviceModal({
               </select>
             </label>
             <label className="block">
-              <span className="mb-1 block text-xs font-medium text-slate-300">设备群组</span>
+              <span className="mb-1 block text-xs font-medium text-slate-300">
+                {t("devices.edit.groupLabel")}
+              </span>
               <select
                 value={groupId}
                 onChange={(e) => setGroupId(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               >
-                <option value="">无群组</option>
+                <option value="">{t("devices.edit.noGroupOption")}</option>
                 {groups.map((g) => (
                   <option key={g.id} value={g.id}>
                     {g.name}
@@ -220,14 +239,14 @@ export function EditDeviceModal({
             </label>
             <label className="block">
               <span className="mb-1 block text-xs font-medium text-slate-300">
-                绑定策略 (优先于群组)
+                {t("devices.edit.strategyLabel")}
               </span>
               <select
                 value={strategyId}
                 onChange={(e) => setStrategyId(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               >
-                <option value="">沿用群组/默认</option>
+                <option value="">{t("devices.edit.strategyInherit")}</option>
                 {strategies.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}

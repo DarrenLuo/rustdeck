@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Save } from "lucide-react";
 import { addAbPeer, updateAbPeer } from "../../api/addressbook";
 import type { AbPeer, AbTag } from "../../api/types";
+import { useI18n } from "../../i18n";
 import { argbToHex, cleanDeviceId } from "../../utils/format";
 import { Modal } from "../Modal";
 import { useToast } from "../ToastProvider";
@@ -23,6 +24,7 @@ export function AbPeerModal({
   onClose,
   onSuccess,
 }: AbPeerModalProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const [peerId, setPeerId] = useState("");
   const [alias, setAlias] = useState("");
@@ -60,7 +62,7 @@ export function AbPeerModal({
   const toggleTag = (tagName: string) => {
     setSelectedTags((prev) =>
       prev.includes(tagName)
-        ? prev.filter((t) => t !== tagName)
+        ? prev.filter((item) => item !== tagName)
         : [...prev, tagName],
     );
   };
@@ -69,7 +71,7 @@ export function AbPeerModal({
     e.preventDefault();
     const cleaned = cleanDeviceId(peerId);
     if (!cleaned) {
-      showToast("请输入设备 ID", "warning");
+      showToast(t("ab.peerModal.errIdRequired"), "warning");
       return;
     }
     setSubmitting(true);
@@ -86,15 +88,18 @@ export function AbPeerModal({
       };
       if (editingPeer) {
         await updateAbPeer(guid, payload);
-        showToast("主机记录已更新", "success");
+        showToast(t("ab.peerModal.updateSuccess"), "success");
       } else {
         await addAbPeer(guid, payload);
-        showToast("主机已添加到地址簿", "success");
+        showToast(t("ab.peerModal.addSuccess"), "success");
       }
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "保存失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("ab.peerModal.saveFailed"),
+        "error",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -104,7 +109,11 @@ export function AbPeerModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={editingPeer ? `编辑主机 · ${editingPeer.id}` : "添加主机到地址簿"}
+      title={
+        editingPeer
+          ? t("ab.peerModal.editTitle", { id: editingPeer.id })
+          : t("ab.peerModal.addTitle")
+      }
       size="md"
       footer={
         <>
@@ -113,7 +122,7 @@ export function AbPeerModal({
             onClick={onClose}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
@@ -122,7 +131,7 @@ export function AbPeerModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            <span>{submitting ? "保存中..." : "保存"}</span>
+            <span>{submitting ? t("common.saving") : t("common.save")}</span>
           </button>
         </>
       }
@@ -131,24 +140,26 @@ export function AbPeerModal({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              设备 ID <span className="text-rose-400">*</span>
+              {t("ab.field.deviceId")} <span className="text-rose-400">*</span>
             </span>
             <input
               type="text"
               value={peerId}
               disabled={Boolean(editingPeer)}
               onChange={(e) => setPeerId(e.target.value)}
-              placeholder="例如 123456789"
+              placeholder={t("ab.field.deviceIdPlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500 disabled:opacity-60"
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">别名</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("ab.field.alias")}
+            </span>
             <input
               type="text"
               value={alias}
               onChange={(e) => setAlias(e.target.value)}
-              placeholder="显示在客户端的别名"
+              placeholder={t("ab.field.aliasPlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
@@ -156,7 +167,9 @@ export function AbPeerModal({
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">主机名</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("ab.field.hostname")}
+            </span>
             <input
               type="text"
               value={hostname}
@@ -165,7 +178,9 @@ export function AbPeerModal({
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">系统用户</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("ab.field.username")}
+            </span>
             <input
               type="text"
               value={username}
@@ -174,7 +189,9 @@ export function AbPeerModal({
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">平台</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("ab.field.platform")}
+            </span>
             <select
               value={platform}
               onChange={(e) => setPlatform(e.target.value)}
@@ -184,13 +201,15 @@ export function AbPeerModal({
               <option value="Mac OS">Mac OS</option>
               <option value="Linux">Linux</option>
               <option value="Android">Android</option>
-              <option value="">其他</option>
+              <option value="">{t("ab.field.platformOther")}</option>
             </select>
           </label>
         </div>
 
         <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-300">备注</span>
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            {t("ab.field.note")}
+          </span>
           <input
             type="text"
             value={note}
@@ -201,7 +220,9 @@ export function AbPeerModal({
 
         {tags.length > 0 && (
           <div>
-            <span className="mb-1.5 block text-xs font-medium text-slate-300">标签</span>
+            <span className="mb-1.5 block text-xs font-medium text-slate-300">
+              {t("ab.field.tags")}
+            </span>
             <div className="flex flex-wrap gap-1.5">
               {tags.map((tag) => {
                 const active = selectedTags.includes(tag.name);
@@ -235,7 +256,7 @@ export function AbPeerModal({
             onChange={(e) => setForceRelay(e.target.checked)}
             className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
           />
-          <span>强制始终通过中继服务器连接 (forceAlwaysRelay)</span>
+          <span>{t("ab.field.forceRelay")}</span>
         </label>
       </form>
     </Modal>

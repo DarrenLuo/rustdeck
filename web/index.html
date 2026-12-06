@@ -28,6 +28,14 @@
           root.dataset.theme = resolved;
           root.classList.toggle("dark", resolved === "dark");
           root.style.colorScheme = resolved;
+          var savedLang = localStorage.getItem("rustdeck_locale");
+          var resolvedLang =
+            savedLang === "zh-CN" || savedLang === "en"
+              ? savedLang
+              : (navigator.language || "").toLowerCase().indexOf("zh") === 0
+                ? "zh-CN"
+                : "en";
+          root.lang = resolvedLang;
           var meta = document.querySelector('meta[name="theme-color"]');
           if (meta) {
             meta.setAttribute(

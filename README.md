@@ -13,6 +13,8 @@
 [![React](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-06B6D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
 [![Database](https://img.shields.io/badge/Database-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL-38BDF8?style=flat-square)](#multi-db)
 
+**简体中文** · [English](./README_EN.md)
+
 **开源、轻量、单二进制的 RustDesk 自托管控制平面与 API 服务器**
 
 原生兼容 RustDesk 桌面端与移动端登录协议 · 内嵌零依赖现代 Web 控制台 · 开箱支持 SQLite / PostgreSQL / MySQL
@@ -53,7 +55,7 @@
 | **⚡ WOL 局域网唤醒与离线关注** | 纯 Rust 实现 102 字节标准 UDP Magic Packet，支持多种 MAC 地址格式自动规范化与自定义定向广播地址，在设备列表一键唤醒休眠/关机主机；支持为重点设备开启「离线告警关注」，后台每 30 秒巡检状态变化并推送告警。 |
 | **📦 JSON 备份恢复 & CSV 审计导出** | 管理员可一键导出/导入全量配置 JSON 快照（含策略、群组、设备与 WOL 配置、地址簿/标签、Webhook，**绝不含密码哈希或 Token**，导入自动幂等 Upsert）；审计日志记录登录、远控连接、文件传输与安全告警，支持数据库级分页筛选与 **UTF-8 BOM CSV** 导出（Excel 打开不乱码）。 |
 | **📲 多端接入向导 & 手机扫码导入** | Web 控制台内置交互式「客户端接入」向导，即时生成 Windows / macOS / Linux 一键导入配置串、`rustdesk--<config>.exe` 免配置安装包名与 `--config` 命令，并由服务端离线渲染高对比度 **`config=` SVG 二维码**供 Android / iOS 扫码导入。 |
-| **🎨 现代离线 Web 控制台体验** | 编译期通过 `rust-embed` 内嵌 React 19 SPA（零 CDN 依赖，支持离线内网秒开）；提供无闪烁 **浅色 / 深色 / 跟随系统** 三态主题切换与 **`Ctrl+K` / `⌘K` 全局命令面板**（快速跳转页面、搜索设备或复制 ID）。 |
+| **🎨 现代离线 Web 控制台体验** | 编译期通过 `rust-embed` 内嵌 React 19 SPA（零 CDN 依赖，支持离线内网秒开）；提供 **中/英文多语言切换（支持浏览器语言自动探测与可扩展词典）**、无闪烁 **浅色 / 深色 / 跟随系统** 三态主题切换与 **`Ctrl+K` / `⌘K` 全局命令面板**（快速跳转页面、搜索设备或复制 ID）。 |
 | **🗄️ 多数据库支持 & 单二进制部署** | 基于 SeaORM 异步存储层，默认零配置嵌入式 **SQLite (WAL)**，无缝支持 **PostgreSQL** 与 **MySQL / MariaDB**；首次启动自动建表与跨方言迁移，旧版 SQLite 自动无损升级，并内置 `migrate-data` 一键跨库迁移工具。 |
 
 ---
@@ -63,6 +65,7 @@
 
 `RustDeck` 编译期直接内嵌 React 19 + TypeScript + Tailwind CSS v4 控制台，打开 `http://<服务器>:21114/` 即可离线秒开：
 
+- **中/英文多语言切换（支持浏览器语言自动探测与可扩展词典）**：支持 **简体中文 / English** 一键无刷新切换（登录页与顶栏均有语言切换器），首次访问自动探测浏览器语言并持久化偏好，采用强类型可扩展词典结构。
 - **三态无闪烁自适应主题**：支持 **浅色 / 深色 / 跟随系统** 一键切换（登录页右上角与顶栏均有切换器），通过渲染前脚本避免白屏闪烁，二维码区域双主题下锁定纯白底确保手机秒扫。
 - **`Ctrl+K` / `⌘K` 全局命令面板**：随时呼出快速跳转全部页面、按主机名或 RustDesk ID 模糊搜索设备并一键复制 ID、切换主题、修改密码或复制 API 地址。
 - **2FA 多入口直达**：左侧菜单「安全与 2FA」、顶栏右侧常驻「未开启 2FA / 2FA 已保护」状态胶囊、总览仪表盘未开启提醒横幅，3 处直达 TOTP 绑定与 8 组恢复码管理。
@@ -533,7 +536,8 @@ rustdeck/
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── dependabot.yml          # Cargo / npm / Docker / Actions 每周自动依赖更新
 ├── LICENSE                     # Apache License 2.0 完整开源协议文本
-├── README.md                   # 项目说明与部署运维文档
+├── README.md                   # 中文项目说明与部署运维文档
+├── README_EN.md                # 英文项目说明与部署运维文档
 ├── assets/
 │   ├── logo.svg                # RustDeck 原创几何矢量标志
 │   ├── banner.svg              # RustDeck 仓库头图横幅
@@ -579,6 +583,7 @@ rustdeck/
 │   └── src/
 │       ├── api/                # 强类型 REST API 封装
 │       ├── components/         # RustDeckLogo、ThemeProvider、CommandPalette、Modal 等组件
+│       ├── i18n/               # 强类型多语言词典（简体中文 / English）与语言切换上下文
 │       ├── pages/              # 10 个控制台业务页面 + LoginPage
 │       └── utils/              # 格式化、安全 SVG 渲染与 22 项策略元数据
 ├── tests/                      # 按领域拆分的 6 套完整集成测试（共 42 项测试）

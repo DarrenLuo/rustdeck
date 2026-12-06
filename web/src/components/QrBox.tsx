@@ -1,5 +1,6 @@
 import { useEffect, useRef } from "react";
 import { Download, Loader2, QrCode } from "lucide-react";
+import { useI18n } from "../i18n";
 import {
   downloadTextFile,
   sanitizeQrSvg,
@@ -22,11 +23,12 @@ export function QrBox({
   ariaLabel = "QR Code",
   loading = false,
   caption,
-  emptyText = "暂无二维码",
+  emptyText,
   downloadFilename,
   onDownloaded,
   sizeClass = "w-56 h-56",
 }: QrBoxProps) {
+  const { t } = useI18n();
   const mountRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
@@ -40,9 +42,9 @@ export function QrBox({
       safeEl.setAttribute("height", "100%");
       container.appendChild(safeEl);
     } else {
-      container.textContent = "二维码 SVG 校验失败";
+      container.textContent = t("qr.invalidSvg");
     }
-  }, [svg, ariaLabel]);
+  }, [svg, ariaLabel, t]);
 
   const handleDownload = () => {
     if (!svg || !downloadFilename) return;
@@ -80,7 +82,7 @@ export function QrBox({
             <QrCode className="h-9 w-9 text-slate-600" />
           )}
           <p className="text-xs leading-5 text-slate-400">
-            {loading ? "正在生成二维码..." : emptyText}
+            {loading ? t("qr.generating") : (emptyText ?? t("qr.empty"))}
           </p>
         </div>
       )}
@@ -96,7 +98,7 @@ export function QrBox({
           className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800/80 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
         >
           <Download className="h-3.5 w-3.5" />
-          <span>下载二维码 SVG</span>
+          <span>{t("qr.downloadSvg")}</span>
         </button>
       )}
     </div>

@@ -15,6 +15,7 @@ import { useConfirm } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { ToneBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import { formatTime } from "../utils/format";
 
 interface GroupsPageProps {
@@ -32,6 +33,7 @@ export function GroupsPage({
   strategies,
   onRefresh,
 }: GroupsPageProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const confirm = useConfirm();
 
@@ -68,7 +70,7 @@ export function GroupsPage({
     e.preventDefault();
     const trimmed = name.trim();
     if (!trimmed) {
-      showToast("请输入群组名称", "warning");
+      showToast(t("groups.errNameRequired"), "warning");
       return;
     }
     setSubmitting(true);
@@ -81,15 +83,18 @@ export function GroupsPage({
       };
       if (editing) {
         await updateGroup(editing.id, payload);
-        showToast("设备群组已更新", "success");
+        showToast(t("groups.updateSuccess"), "success");
       } else {
         await createGroup(payload);
-        showToast("设备群组已创建", "success");
+        showToast(t("groups.createSuccess"), "success");
       }
       setModalOpen(false);
       await onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "保存失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("groups.saveFailed"),
+        "error",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -97,18 +102,21 @@ export function GroupsPage({
 
   const handleDelete = async (group: DeviceGroup) => {
     const ok = await confirm({
-      title: "删除设备群组",
-      message: `确定删除群组「${group.name}」？群组内设备不会被删除，但会解除与该群组的关联。`,
-      confirmText: "删除",
+      title: t("groups.delete.title"),
+      message: t("groups.delete.message", { name: group.name }),
+      confirmText: t("common.delete"),
       danger: true,
     });
     if (!ok) return;
     try {
       await deleteGroup(group.id);
-      showToast("设备群组已删除", "success");
+      showToast(t("groups.delete.success"), "success");
       await onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "删除失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("groups.delete.failed"),
+        "error",
+      );
     }
   };
 
@@ -122,10 +130,10 @@ export function GroupsPage({
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4">
         <div>
           <h2 className="text-sm font-semibold text-slate-100">
-            设备群组 ({groups.length})
+            {t("groups.headerTitle", { count: groups.length })}
           </h2>
           <p className="mt-0.5 text-xs text-slate-400">
-            将设备划分到群组后，可批量授权给多个用户访问并统一继承群组策略
+            {t("groups.headerDesc")}
           </p>
         </div>
         {currentUser.is_admin && (
@@ -138,14 +146,14 @@ export function GroupsPage({
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-500"
           >
             <Plus className="h-4 w-4" />
-            <span>新建设备群组</span>
+            <span>{t("groups.createBtn")}</span>
           </button>
         )}
       </div>
 
       {groups.length === 0 ? (
         <div className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-12 text-center text-sm text-slate-500">
-          暂无设备群组
+          {t("groups.empty")}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -163,7 +171,7 @@ export function GroupsPage({
                     <div>
                       <h3 className="font-semibold text-slate-100">{g.name}</h3>
                       <p className="text-[11px] text-slate-500">
-                        创建于 {formatTime(g.created_at)}
+                        {t("groups.createdAt", { time: formatTime(g.created_at) })}
                       </p>
                     </div>
                   </div>
@@ -176,16 +184,26 @@ export function GroupsPage({
                 <div className="flex flex-wrap gap-1.5">
                   <ToneBadge tone="blue" className="font-mono">
                     <Monitor className="h-3 w-3" />
-                    <span>{g.device_count} 台设备</span>
+                    <span>
+                      {g.device_count === 1
+                        ? t("groups.deviceCountOne")
+                        : t("groups.deviceCount", { count: g.device_count })}
+                    </span>
                   </ToneBadge>
                   <ToneBadge tone="slate" className="font-mono">
                     <UsersIcon className="h-3 w-3" />
-                    <span>{g.user_ids.length} 名授权成员</span>
+                    <span>
+                      {g.user_ids.length === 1
+                        ? t("groups.memberCountOne")
+                        : t("groups.memberCount", { count: g.user_ids.length })}
+                    </span>
                   </ToneBadge>
                   {g.strategy_name && (
                     <ToneBadge tone="violet">
                       <SlidersHorizontal className="h-3 w-3" />
-                      <span>策略: {g.strategy_name}</span>
+                      <span>
+                        {t("groups.policyBadge", { name: g.strategy_name })}
+                      </span>
                     </ToneBadge>
                   )}
                 </div>
@@ -220,7 +238,7 @@ export function GroupsPage({
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
                   >
                     <Pencil className="h-3.5 w-3.5" />
-                    <span>编辑</span>
+                    <span>{t("common.edit")}</span>
                   </button>
                   <button
                     type="button"
@@ -228,7 +246,7 @@ export function GroupsPage({
                     className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
                   >
                     <Trash2 className="h-3.5 w-3.5" />
-                    <span>删除</span>
+                    <span>{t("common.delete")}</span>
                   </button>
                 </div>
               )}
@@ -240,7 +258,11 @@ export function GroupsPage({
       <Modal
         open={modalOpen}
         onClose={() => setModalOpen(false)}
-        title={editing ? `编辑设备群组 · ${editing.name}` : "新建设备群组"}
+        title={
+          editing
+            ? t("groups.modal.editTitle", { name: editing.name })
+            : t("groups.modal.createTitle")
+        }
         size="md"
         footer={
           <>
@@ -249,7 +271,7 @@ export function GroupsPage({
               onClick={() => setModalOpen(false)}
               className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
             >
-              取消
+              {t("common.cancel")}
             </button>
             <button
               type="submit"
@@ -258,7 +280,7 @@ export function GroupsPage({
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
             >
               <Save className="h-4 w-4" />
-              <span>{submitting ? "保存中..." : "保存群组"}</span>
+              <span>{submitting ? t("common.saving") : t("groups.modal.saveBtn")}</span>
             </button>
           </>
         }
@@ -266,20 +288,22 @@ export function GroupsPage({
         <form id="group-upsert-form" onSubmit={handleSubmit} className="space-y-4">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              群组名称 <span className="text-rose-400">*</span>
+              {t("groups.field.name")} <span className="text-rose-400">*</span>
             </span>
             <input
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
-              placeholder="例如 生产机房 / 研发测试组"
+              placeholder={t("groups.field.namePlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className="block">
-              <span className="mb-1 block text-xs font-medium text-slate-300">备注</span>
+              <span className="mb-1 block text-xs font-medium text-slate-300">
+                {t("devices.field.note")}
+              </span>
               <input
                 type="text"
                 value={note}
@@ -289,14 +313,14 @@ export function GroupsPage({
             </label>
             <label className="block">
               <span className="mb-1 block text-xs font-medium text-slate-300">
-                绑定默认策略 (Strategy)
+                {t("groups.field.strategy")}
               </span>
               <select
                 value={strategyId}
                 onChange={(e) => setStrategyId(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               >
-                <option value="">不绑定策略</option>
+                <option value="">{t("groups.field.strategyNone")}</option>
                 {strategies.map((s) => (
                   <option key={s.id} value={s.id}>
                     {s.name}
@@ -308,7 +332,7 @@ export function GroupsPage({
 
           <div>
             <span className="mb-2 block text-xs font-medium text-slate-300">
-              可访问该群组设备的授权用户
+              {t("groups.field.members")}
             </span>
             <div className="max-h-52 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
               {users.map((u) => {

@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from "react";
 import { Save } from "lucide-react";
 import type { User } from "../../api/types";
 import { createUser, updateUser } from "../../api/users";
+import { useI18n } from "../../i18n";
 import { Modal } from "../Modal";
 import { useToast } from "../ToastProvider";
 
@@ -20,6 +21,7 @@ export function UserFormModal({
   onClose,
   onSuccess,
 }: UserFormModalProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -54,11 +56,11 @@ export function UserFormModal({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!editing && (!username.trim() || password.length < 4)) {
-      showToast("请输入用户名以及至少 4 位初始密码", "warning");
+      showToast(t("users.errCreateValidation"), "warning");
       return;
     }
     if (editing && password && password.length < 4) {
-      showToast("重置密码长度至少为 4 位", "warning");
+      showToast(t("users.errPasswordMinLength"), "warning");
       return;
     }
     setSubmitting(true);
@@ -72,7 +74,7 @@ export function UserFormModal({
           is_admin: isAdmin,
           password: password || undefined,
         });
-        showToast("用户信息已更新", "success");
+        showToast(t("users.updatedToast"), "success");
       } else {
         await createUser({
           username: username.trim(),
@@ -82,12 +84,15 @@ export function UserFormModal({
           note: note.trim(),
           is_admin: isAdmin,
         });
-        showToast("用户已创建", "success");
+        showToast(t("users.createdToast"), "success");
       }
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "保存失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("users.saveFailed"),
+        "error",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -97,7 +102,11 @@ export function UserFormModal({
     <Modal
       open={open}
       onClose={onClose}
-      title={editing ? `编辑用户 · @${editing.name}` : "新建用户账号"}
+      title={
+        editing
+          ? t("users.editModalTitle", { name: editing.name })
+          : t("users.createModalTitle")
+      }
       size="md"
       footer={
         <>
@@ -106,7 +115,7 @@ export function UserFormModal({
             onClick={onClose}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
@@ -115,7 +124,7 @@ export function UserFormModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
             <Save className="h-4 w-4" />
-            <span>{submitting ? "保存中..." : "保存"}</span>
+            <span>{submitting ? t("common.saving") : t("common.save")}</span>
           </button>
         </>
       }
@@ -124,26 +133,32 @@ export function UserFormModal({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              用户名 <span className="text-rose-400">*</span>
+              {t("users.fieldUsername")} <span className="text-rose-400">*</span>
             </span>
             <input
               type="text"
               value={username}
               disabled={Boolean(editing)}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="例如 alice"
+              placeholder={t("users.fieldUsernamePlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500 disabled:opacity-60"
             />
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              {editing ? "重置密码（留空不修改）" : "初始密码（至少 4 位）*"}
+              {editing
+                ? t("users.fieldResetPassword")
+                : t("users.fieldInitPassword")}
             </span>
             <input
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder={editing ? "留空保持原密码" : "输入初始密码"}
+              placeholder={
+                editing
+                  ? t("users.fieldResetPasswordPlaceholder")
+                  : t("users.fieldInitPasswordPlaceholder")
+              }
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
@@ -151,7 +166,9 @@ export function UserFormModal({
 
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">显示名称</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("users.fieldDisplayName")}
+            </span>
             <input
               type="text"
               value={displayName}
@@ -160,7 +177,9 @@ export function UserFormModal({
             />
           </label>
           <label className="block">
-            <span className="mb-1 block text-xs font-medium text-slate-300">邮箱</span>
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              {t("users.fieldEmail")}
+            </span>
             <input
               type="email"
               value={email}
@@ -171,7 +190,9 @@ export function UserFormModal({
         </div>
 
         <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-300">备注</span>
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            {t("users.fieldNote")}
+          </span>
           <input
             type="text"
             value={note}
@@ -189,19 +210,19 @@ export function UserFormModal({
               onChange={(e) => setIsAdmin(e.target.checked)}
               className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
             />
-            <span>管理员权限</span>
+            <span>{t("users.fieldIsAdmin")}</span>
           </label>
 
           {editing && editing.id !== currentUserId && (
             <label className="flex items-center gap-2 text-sm text-slate-300">
-              <span>状态:</span>
+              <span>{t("users.fieldStatus")}</span>
               <select
                 value={status}
                 onChange={(e) => setStatus(Number(e.target.value))}
                 className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100"
               >
-                <option value={1}>正常</option>
-                <option value={0}>已禁用</option>
+                <option value={1}>{t("users.statusActive")}</option>
+                <option value={0}>{t("users.statusDisabled")}</option>
               </select>
             </label>
           )}

@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
+import { useI18n, type TranslationKey } from "../i18n";
 
 export type ThemeMode = "system" | "light" | "dark";
 export type ResolvedTheme = "light" | "dark";
@@ -127,25 +128,27 @@ export function useTheme(): ThemeContextValue {
 
 const THEME_OPTIONS: Array<{
   id: ThemeMode;
-  label: string;
+  labelKey: TranslationKey;
   Icon: typeof Sun;
 }> = [
-  { id: "light", label: "浅色模式", Icon: Sun },
-  { id: "dark", label: "深色模式", Icon: Moon },
-  { id: "system", label: "跟随系统", Icon: Monitor },
+  { id: "light", labelKey: "theme.light", Icon: Sun },
+  { id: "dark", labelKey: "theme.dark", Icon: Moon },
+  { id: "system", labelKey: "theme.system", Icon: Monitor },
 ];
 
 export function ThemeToggle({ className = "" }: { className?: string }) {
   const { mode, setMode } = useTheme();
+  const { t } = useI18n();
 
   return (
     <div
       role="radiogroup"
-      aria-label="外观主题切换"
+      aria-label={t("theme.ariaLabel")}
       className={`inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 ${className}`}
     >
-      {THEME_OPTIONS.map(({ id, label, Icon }) => {
+      {THEME_OPTIONS.map(({ id, labelKey, Icon }) => {
         const active = mode === id;
+        const label = t(labelKey);
         return (
           <button
             key={id}

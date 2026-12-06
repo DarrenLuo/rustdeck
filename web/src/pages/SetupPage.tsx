@@ -13,6 +13,7 @@ import { SetupMobileQrCard } from "../components/setup/SetupMobileQrCard";
 import { SetupPlatformTabs } from "../components/setup/SetupPlatformTabs";
 import { ToneBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import {
   copyToClipboard,
   detectClientOs,
@@ -50,6 +51,7 @@ function loadDraft(defaults: SetupDraft): SetupDraft {
 }
 
 export function SetupPage({ serverInfo }: SetupPageProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const origin = window.location.origin;
   const hostname = getCurrentHostname();
@@ -110,10 +112,11 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
         });
         if (seq !== reqSeqRef.current) return;
         setConfig(res);
-        if (notify) showToast("已生成最新配置串与二维码", "success");
+        if (notify) showToast(t("setup.generatedToast"), "success");
       } catch (err) {
         if (seq !== reqSeqRef.current) return;
-        const msg = err instanceof Error ? err.message : "生成配置失败";
+        const msg =
+          err instanceof Error ? err.message : t("setup.generateFailed");
         setConfig(null);
         setError(msg);
         if (notify) showToast(msg, "error");
@@ -121,7 +124,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
         if (seq === reqSeqRef.current) setLoading(false);
       }
     },
-    [showToast],
+    [showToast, t],
   );
 
   useEffect(() => {
@@ -141,7 +144,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
   const handleCopy = async (value: string, label: string) => {
     if (!value) return;
     const ok = await copyToClipboard(value);
-    showToast(ok ? `已复制${label}` : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("setup.copiedItem", { label }) : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   const handleFillHostname = () => persistForm({ ...form, host: hostname });
@@ -153,13 +159,13 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
       // Ignore storage errors
     }
     setForm(serverDefaults());
-    showToast("已重置为服务端默认配置", "info");
+    showToast(t("setup.resetToast"), "info");
   };
 
   const handleManualSubmit = (e: FormEvent) => {
     e.preventDefault();
     if (!form.host.trim()) {
-      showToast("请先填写 ID 服务器 (hbbs)", "warning");
+      showToast(t("setup.errHostRequired"), "warning");
       return;
     }
     void fetchConfig(form, true);
@@ -172,15 +178,19 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
           <div className="flex items-center gap-2">
             <SlidersHorizontal className="h-4 w-4 text-blue-400" />
             <h2 className="text-sm font-semibold text-slate-100">
-              一键生成导入配置与二维码
+              {t("setup.generatorTitle")}
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <ToneBadge tone={serverInfo?.auto_add_ab ? "emerald" : "slate"}>
-              自动加入地址簿：{serverInfo?.auto_add_ab ? "开启" : "关闭"}
+              {serverInfo?.auto_add_ab
+                ? t("setup.autoAddAbOn")
+                : t("setup.autoAddAbOff")}
             </ToneBadge>
             <ToneBadge tone="slate" className="font-mono">
-              在线超时：{serverInfo?.online_timeout_secs ?? 90}s
+              {t("setup.onlineTimeout", {
+                seconds: serverInfo?.online_timeout_secs ?? 90,
+              })}
             </ToneBadge>
           </div>
         </div>
@@ -190,7 +200,8 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <label className="text-xs font-medium text-slate-300">
-                  ID 服务器 (hbbs) <span className="text-rose-400">*</span>
+                  {t("setup.idServerLabel")}{" "}
+                  <span className="text-rose-400">*</span>
                 </label>
                 <button
                   type="button"
@@ -198,27 +209,27 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                   className="inline-flex items-center gap-1 rounded-md border border-blue-500/35 bg-blue-500/12 px-2 py-0.5 text-[11px] font-medium text-blue-300 hover:bg-blue-500/20"
                 >
                   <Globe className="h-3 w-3" />
-                  <span>填入当前主机名 ({hostname})</span>
+                  <span>{t("setup.fillHostnameBtn", { hostname })}</span>
                 </button>
               </div>
               <input
                 type="text"
                 value={form.host}
                 onChange={(e) => persistForm({ ...form, host: e.target.value })}
-                placeholder={`例如 ${hostname} 或自定义域名 / IP`}
+                placeholder={t("setup.idServerPlaceholder", { hostname })}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
               />
             </div>
 
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                中继服务器 (hbbr · 可选)
+                {t("setup.relayServerLabel")}
               </label>
               <input
                 type="text"
                 value={form.relay}
                 onChange={(e) => persistForm({ ...form, relay: e.target.value })}
-                placeholder="留空即可，由 hbbs -r 自动下发"
+                placeholder={t("setup.relayServerPlaceholder")}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
               />
             </div>
@@ -226,15 +237,17 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <label className="text-xs font-medium text-slate-300">
-                  API 服务器（账号与地址簿）
+                  {t("setup.apiServerLabel")}
                 </label>
                 <button
                   type="button"
-                  onClick={() => handleCopy(form.api || origin, "API 服务器地址")}
+                  onClick={() =>
+                    handleCopy(form.api || origin, t("setup.labelApiUrl"))
+                  }
                   className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
                 >
                   <Copy className="h-3 w-3" />
-                  <span>复制地址</span>
+                  <span>{t("setup.copyApiUrlBtn")}</span>
                 </button>
               </div>
               <input
@@ -248,13 +261,13 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
 
             <div>
               <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                Key (id_ed25519.pub 公钥 · 强烈建议)
+                {t("setup.keyLabel")}
               </label>
               <input
                 type="text"
                 value={form.key}
                 onChange={(e) => persistForm({ ...form, key: e.target.value })}
-                placeholder="填写服务端 id_ed25519.pub 内容"
+                placeholder={t("setup.keyPlaceholder")}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
               />
             </div>
@@ -267,7 +280,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500"
               >
                 <QrCode className="h-3.5 w-3.5" />
-                <span>立即生成</span>
+                <span>{t("setup.generateBtn")}</span>
               </button>
               <button
                 type="button"
@@ -275,17 +288,17 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
-                <span>重置为服务端默认</span>
+                <span>{t("setup.resetBtn")}</span>
               </button>
             </div>
             <span className="text-xs text-slate-400">
               {loading
-                ? "正在实时生成配置与二维码..."
+                ? t("setup.statusGenerating")
                 : error
-                  ? "生成失败，请检查参数"
+                  ? t("setup.statusFailed")
                   : config
-                    ? "配置与二维码已就绪（修改参数自动防抖刷新）"
-                    : "等待填写 ID 服务器 (hbbs)"}
+                    ? t("setup.statusReady")
+                    : t("setup.statusWaiting")}
             </span>
           </div>
         </form>
@@ -296,10 +309,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
               <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
               <div>
                 <p className="font-semibold text-amber-100">
-                  填写 ID 服务器 (hbbs) 后即可一键生成导入配置串与手机二维码
+                  {t("setup.emptyHostTitle")}
                 </p>
                 <p className="mt-0.5 text-amber-200/80">
-                  若仅使用官方公共中继（未自建 hbbs/hbbr），只需在客户端填写 API 服务器并登录即可同步设备与地址簿。
+                  {t("setup.emptyHostDesc")}
                 </p>
               </div>
             </div>
@@ -309,14 +322,16 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 onClick={handleFillHostname}
                 className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
               >
-                填入 {hostname}
+                {t("setup.useHostnameShort", { hostname })}
               </button>
               <button
                 type="button"
-                onClick={() => handleCopy(form.api || origin, "API 服务器地址")}
+                onClick={() =>
+                  handleCopy(form.api || origin, t("setup.labelApiUrl"))
+                }
                 className="rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
               >
-                仅复制 API 地址
+                {t("setup.copyApiOnlyBtn")}
               </button>
             </div>
           </div>
@@ -328,16 +343,18 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
           <div className="mt-4 rounded-xl border border-blue-500/30 bg-slate-950/80 p-3.5">
             <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
-                <span>官方通用配置串</span>
-                <ToneBadge tone="blue">Windows / macOS / Linux / 手机通用</ToneBadge>
+                <span>{t("setup.configStringLabel")}</span>
+                <ToneBadge tone="blue">{t("setup.configStringBadge")}</ToneBadge>
               </div>
               <button
                 type="button"
-                onClick={() => handleCopy(config.config_string, "官方通用配置串")}
+                onClick={() =>
+                  handleCopy(config.config_string, t("setup.configStringLabel"))
+                }
                 className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
               >
                 <Copy className="h-3.5 w-3.5" />
-                <span>一键复制配置串</span>
+                <span>{t("setup.copyConfigFullBtn")}</span>
               </button>
             </div>
             <input
@@ -365,9 +382,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             config={config}
             loading={loading}
             onCopyConfig={() =>
-              config && handleCopy(config.config_string, "官方通用配置串")
+              config &&
+              handleCopy(config.config_string, t("setup.configStringLabel"))
             }
-            onDownloaded={() => showToast("已下载二维码 SVG", "success")}
+            onDownloaded={() => showToast(t("setup.qrDownloadedToast"), "success")}
           />
         </div>
       </div>
@@ -375,26 +393,39 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
       <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-5">
         <div className="grid grid-cols-1 gap-4 text-xs leading-5 text-slate-400 md:grid-cols-3">
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">防火墙与端口说明</h4>
+            <h4 className="mb-1 font-semibold text-slate-200">
+              {t("setup.infoPortsTitle")}
+            </h4>
             <p>
-              <code className="text-slate-200">hbbs</code>: TCP 21115/21116/21118 + UDP 21116；
-              <code className="text-slate-200">hbbr</code>: TCP 21117/21119；
-              <code className="text-slate-200">API 控制台</code>: TCP 21114（或反向代理 443）。
+              <code className="text-slate-200">hbbs</code>
+              {t("setup.infoPortsHbbsTail")}
+              <code className="text-slate-200">hbbr</code>
+              {t("setup.infoPortsHbbrTail")}
+              <code className="text-slate-200">
+                {t("setup.infoPortsApiLabel")}
+              </code>
+              {t("setup.infoPortsApiTail")}
             </p>
           </div>
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">HTTPS 反向代理建议</h4>
+            <h4 className="mb-1 font-semibold text-slate-200">
+              {t("setup.infoHttpsTitle")}
+            </h4>
             <p>
-              公网部署建议通过 Nginx / Caddy 为 API 配置 HTTPS，并将{" "}
-              <code className="text-slate-200">API 服务器</code> 设为{" "}
-              <code className="text-cyan-300">{form.api || origin}</code>。
+              {t("setup.infoHttpsPrefix")}{" "}
+              <code className="text-slate-200">
+                {t("setup.infoHttpsApiCode")}
+              </code>{" "}
+              {t("setup.infoHttpsMiddle")}{" "}
+              <code className="text-cyan-300">{form.api || origin}</code>
+              {t("setup.infoHttpsSuffix")}
             </p>
           </div>
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">使用官方公共中继</h4>
-            <p>
-              若未自建 hbbs/hbbr，留空 ID/中继服务器，仅在客户端「网络设置 → API 服务器」填入本控制台地址并登录即可同步设备与地址簿。
-            </p>
+            <h4 className="mb-1 font-semibold text-slate-200">
+              {t("setup.infoPublicRelayTitle")}
+            </h4>
+            <p>{t("setup.infoPublicRelayDesc")}</p>
           </div>
         </div>
       </section>

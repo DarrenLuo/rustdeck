@@ -1,3 +1,5 @@
+import { translate } from "../i18n";
+
 const SVG_NS = "http://www.w3.org/2000/svg";
 
 const ALLOWED_SVG_TAGS = new Set([
@@ -102,30 +104,47 @@ export function formatTime(ts: number | string | null | undefined): string {
 
 export function formatRelativeTime(
   ts: number | string | null | undefined,
-  emptyLabel = "从未上报",
+  emptyLabel?: string,
 ): string {
   const ms = toTimestampMs(ts);
-  if (!ms) return emptyLabel;
+  if (!ms) return emptyLabel ?? translate("time.neverReported");
   const diffSec = Math.floor((Date.now() - ms) / 1000);
-  if (diffSec < 45) return "刚刚";
-  if (diffSec < 3600) return `${Math.floor(diffSec / 60)} 分钟前`;
-  if (diffSec < 86400) return `${Math.floor(diffSec / 3600)} 小时前`;
-  if (diffSec < 86400 * 30) return `${Math.floor(diffSec / 86400)} 天前`;
+  if (diffSec < 45) return translate("time.justNow");
+  if (diffSec < 3600) {
+    return translate("time.minutesAgo", { n: Math.floor(diffSec / 60) });
+  }
+  if (diffSec < 86400) {
+    return translate("time.hoursAgo", { n: Math.floor(diffSec / 3600) });
+  }
+  if (diffSec < 86400 * 30) {
+    return translate("time.daysAgo", { n: Math.floor(diffSec / 86400) });
+  }
   return formatTime(ms);
 }
 
 export function formatDurationSince(ts: number | null | undefined): string {
   const ms = toTimestampMs(ts);
-  if (!ms) return "进行中";
+  if (!ms) return translate("time.inProgress");
   const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
-  if (diffSec < 60) return `${diffSec} 秒`;
+  if (diffSec < 60) return translate("time.seconds", { n: diffSec });
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
-  if (mins < 60) return secs > 0 ? `${mins} 分 ${secs} 秒` : `${mins} 分钟`;
+  if (mins < 60) {
+    return secs > 0
+      ? translate("time.minutesSeconds", { m: mins, s: secs })
+      : translate("time.minutes", { m: mins });
+  }
   const hours = Math.floor(mins / 60);
   const remMins = mins % 60;
-  if (hours < 24) return remMins > 0 ? `${hours} 小时 ${remMins} 分` : `${hours} 小时`;
-  return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时`;
+  if (hours < 24) {
+    return remMins > 0
+      ? translate("time.hoursMinutes", { h: hours, m: remMins })
+      : translate("time.hours", { h: hours });
+  }
+  return translate("time.daysHours", {
+    d: Math.floor(hours / 24),
+    h: hours % 24,
+  });
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

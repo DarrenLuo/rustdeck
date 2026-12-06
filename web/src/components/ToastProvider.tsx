@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from "react";
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
+import { useI18n } from "../i18n";
 
 export type ToastType = "success" | "error" | "warning" | "info";
 
@@ -51,6 +52,7 @@ const TOAST_STYLES: Record<
 };
 
 export function ToastProvider({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const removeToast = useCallback((id: number) => {
@@ -91,7 +93,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
                 type="button"
                 onClick={() => removeToast(toast.id)}
                 className="rounded-md p-0.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-                aria-label="关闭通知"
+                aria-label={t("common.closeNotification")}
               >
                 <X className="h-3.5 w-3.5" />
               </button>

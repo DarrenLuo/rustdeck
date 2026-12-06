@@ -5,6 +5,7 @@ import {
   Copy,
   Globe,
   KeyRound,
+  Languages,
   Monitor,
   Moon,
   Search,
@@ -12,12 +13,13 @@ import {
   X,
 } from "lucide-react";
 import type { Device, User } from "../api/types";
+import { useI18n, type TranslationKey } from "../i18n";
 import {
   cleanDeviceId,
   copyToClipboard,
   formatRustDeskId,
 } from "../utils/format";
-import { NAV_ITEMS, PAGE_TITLES, type NavPageId } from "./navConfig";
+import { NAV_ITEMS, PAGE_TITLE_KEYS, type NavPageId } from "./navConfig";
 import { useTheme, type ThemeMode } from "./ThemeProvider";
 import { useToast } from "./ToastProvider";
 
@@ -31,41 +33,65 @@ interface CommandPaletteProps {
   onOpenChangePassword: () => void;
 }
 
-type PaletteGroup = "页面导航" | "设备快捷跳转" | "外观主题" | "快捷操作";
+type PaletteGroupId = "nav" | "devices" | "theme" | "language" | "actions";
+type PaletteBadgeTone = "online" | "current" | "offline";
 
 interface PaletteItem {
   id: string;
-  group: PaletteGroup;
+  group: PaletteGroupId;
   title: string;
   subtitle?: string;
-  badge?: string;
+  badge?: { text: string; tone: PaletteBadgeTone };
   icon: ReactNode;
   device?: Device;
   onSelect: () => void;
 }
 
-const GROUP_ORDER: PaletteGroup[] = [
-  "页面导航",
-  "设备快捷跳转",
-  "外观主题",
-  "快捷操作",
+const GROUP_ORDER: Array<{ id: PaletteGroupId; labelKey: TranslationKey }> = [
+  { id: "nav", labelKey: "cmd.groupNav" },
+  { id: "devices", labelKey: "cmd.groupDevices" },
+  { id: "theme", labelKey: "cmd.groupTheme" },
+  { id: "language", labelKey: "cmd.groupLanguage" },
+  { id: "actions", labelKey: "cmd.groupActions" },
 ];
 
 const THEME_ITEMS: Array<{
   mode: ThemeMode;
-  title: string;
-  subtitle: string;
+  titleKey: TranslationKey;
+  subtitleKey: TranslationKey;
+  shortLabelKey: TranslationKey;
   keywords: string;
   Icon: typeof Sun;
 }> = [
-  { mode: "light", title: "切换为浅色主题", subtitle: "清爽高对比亮色控制台界面", keywords: "theme light sun bright 浅色 亮色 主题 白天", Icon: Sun },
-  { mode: "dark", title: "切换为深色主题", subtitle: "沉稳黑曜石暗色控制台界面", keywords: "theme dark moon night 深色 暗色 主题 夜间", Icon: Moon },
-  { mode: "system", title: "主题跟随系统自动切换", subtitle: "实时响应操作系统浅色 / 深色偏好", keywords: "theme system auto os 跟随系统 自动 主题", Icon: Monitor },
+  {
+    mode: "light",
+    titleKey: "theme.cmdLightTitle",
+    subtitleKey: "theme.cmdLightSub",
+    shortLabelKey: "theme.light",
+    keywords: "theme light sun bright 浅色 亮色 主题 白天",
+    Icon: Sun,
+  },
+  {
+    mode: "dark",
+    titleKey: "theme.cmdDarkTitle",
+    subtitleKey: "theme.cmdDarkSub",
+    shortLabelKey: "theme.dark",
+    keywords: "theme dark moon night 深色 暗色 主题 夜间",
+    Icon: Moon,
+  },
+  {
+    mode: "system",
+    titleKey: "theme.cmdSystemTitle",
+    subtitleKey: "theme.cmdSystemSub",
+    shortLabelKey: "theme.system",
+    keywords: "theme system auto os 跟随系统 自动 主题",
+    Icon: Monitor,
+  },
 ];
 
-function badgeClass(badge: string): string {
-  if (badge === "在线") return "bg-emerald-500/15 text-emerald-300";
-  if (badge === "当前") return "bg-blue-500/15 text-blue-300";
+function badgeClass(tone: PaletteBadgeTone): string {
+  if (tone === "online") return "bg-emerald-500/15 text-emerald-300";
+  if (tone === "current") return "bg-blue-500/15 text-blue-300";
   return "bg-slate-800 text-slate-400";
 }
 
@@ -79,6 +105,7 @@ export function CommandPalette({
   onOpenChangePassword,
 }: CommandPaletteProps) {
   const { mode, setMode } = useTheme();
+  const { locale, setLocale, supportedLocales, t } = useI18n();
   const { showToast } = useToast();
   const [query, setQuery] = useState("");
   const [activeIndex, setActiveIndex] = useState(0);
@@ -105,15 +132,18 @@ export function CommandPalette({
 
     for (const nav of NAV_ITEMS) {
       if (nav.adminOnly && !user.is_admin) continue;
-      const meta = PAGE_TITLES[nav.id];
-      const hay = `${nav.label} ${meta.title} ${meta.desc} ${nav.keywords}`.toLowerCase();
+      const meta = PAGE_TITLE_KEYS[nav.id];
+      const navLabel = t(nav.labelKey);
+      const title = t(meta.titleKey);
+      const desc = t(meta.descKey);
+      const hay = `${navLabel} ${title} ${desc} ${nav.keywords}`.toLowerCase();
       if (kw && !hay.includes(kw)) continue;
       const Icon = nav.icon;
       list.push({
         id: `nav:${nav.id}`,
-        group: "页面导航",
-        title: meta.title,
-        subtitle: meta.desc,
+        group: "nav",
+        title,
+        subtitle: desc,
         icon: <Icon className="h-4 w-4 text-blue-400" />,
         onSelect: () => {
           onNavigate(nav.id);
@@ -137,12 +167,20 @@ export function CommandPalette({
     for (const dev of matchedDevices) {
       list.push({
         id: `dev:${dev.id}`,
-        group: "设备快捷跳转",
-        title: dev.hostname || "未命名设备",
-        subtitle: [formatRustDeskId(dev.id), dev.ip, dev.user_name].filter(Boolean).join(" · "),
-        badge: dev.online ? "在线" : "离线",
+        group: "devices",
+        title: dev.hostname || t("common.unnamedDevice"),
+        subtitle: [formatRustDeskId(dev.id), dev.ip, dev.user_name]
+          .filter(Boolean)
+          .join(" · "),
+        badge: dev.online
+          ? { text: t("common.online"), tone: "online" }
+          : { text: t("common.offline"), tone: "offline" },
         device: dev,
-        icon: <span className={`h-2.5 w-2.5 rounded-full ${dev.online ? "bg-emerald-400" : "bg-slate-600"}`} />,
+        icon: (
+          <span
+            className={`h-2.5 w-2.5 rounded-full ${dev.online ? "bg-emerald-400" : "bg-slate-600"}`}
+          />
+        ),
         onSelect: () => {
           onJumpToDevice(dev);
           onClose();
@@ -150,20 +188,48 @@ export function CommandPalette({
       });
     }
 
-    for (const t of THEME_ITEMS) {
-      const hay = `${t.title} ${t.subtitle} ${t.keywords}`.toLowerCase();
+    for (const item of THEME_ITEMS) {
+      const title = t(item.titleKey);
+      const subtitle = t(item.subtitleKey);
+      const hay = `${title} ${subtitle} ${item.keywords}`.toLowerCase();
       if (kw && !hay.includes(kw)) continue;
-      const Icon = t.Icon;
+      const Icon = item.Icon;
       list.push({
-        id: `theme:${t.mode}`,
-        group: "外观主题",
-        title: t.title,
-        subtitle: t.subtitle,
-        badge: mode === t.mode ? "当前" : undefined,
+        id: `theme:${item.mode}`,
+        group: "theme",
+        title,
+        subtitle,
+        badge:
+          mode === item.mode
+            ? { text: t("common.current"), tone: "current" }
+            : undefined,
         icon: <Icon className="h-4 w-4 text-cyan-400" />,
         onSelect: () => {
-          setMode(t.mode);
-          showToast(`外观已切换：${t.title.replace("切换为", "")}`, "info");
+          setMode(item.mode);
+          showToast(t("theme.switchedToast", { label: t(item.shortLabelKey) }), "info");
+          onClose();
+        },
+      });
+    }
+
+    for (const opt of supportedLocales) {
+      const title = t("lang.cmdSwitchTo", { label: opt.label });
+      const subtitle = t("lang.cmdSwitchSub");
+      const hay = `${title} ${subtitle} ${opt.code} ${opt.label} ${opt.shortLabel} language locale i18n 语言 中文 english`.toLowerCase();
+      if (kw && !hay.includes(kw)) continue;
+      list.push({
+        id: `lang:${opt.code}`,
+        group: "language",
+        title,
+        subtitle,
+        badge:
+          locale === opt.code
+            ? { text: t("common.current"), tone: "current" }
+            : undefined,
+        icon: <Languages className="h-4 w-4 text-violet-400" />,
+        onSelect: () => {
+          setLocale(opt.code);
+          showToast(t("lang.switchedToast", { label: opt.label }), "info");
           onClose();
         },
       });
@@ -172,9 +238,9 @@ export function CommandPalette({
     if (!kw || "change password pwd 修改密码 改密码 账号安全".includes(kw)) {
       list.push({
         id: "action:change-password",
-        group: "快捷操作",
-        title: "修改登录密码",
-        subtitle: "更新当前控制台账号密码",
+        group: "actions",
+        title: t("cmd.actionChangePasswordTitle"),
+        subtitle: t("cmd.actionChangePasswordSub"),
         icon: <KeyRound className="h-4 w-4 text-amber-400" />,
         onSelect: () => {
           onClose();
@@ -187,13 +253,16 @@ export function CommandPalette({
       const origin = window.location.origin;
       list.push({
         id: "action:copy-origin",
-        group: "快捷操作",
-        title: "复制当前 API 服务器地址",
+        group: "actions",
+        title: t("cmd.actionCopyOriginTitle"),
         subtitle: origin,
         icon: <Globe className="h-4 w-4 text-emerald-400" />,
         onSelect: () => {
           void copyToClipboard(origin).then((ok) =>
-            showToast(ok ? `已复制 API 地址：${origin}` : "复制失败", ok ? "success" : "error"),
+            showToast(
+              ok ? t("sidebar.copiedOrigin", { origin }) : t("common.copyFailed"),
+              ok ? "success" : "error",
+            ),
           );
           onClose();
         },
@@ -201,7 +270,22 @@ export function CommandPalette({
     }
 
     return list;
-  }, [query, user.is_admin, devices, mode, setMode, onNavigate, onJumpToDevice, onOpenChangePassword, onClose, showToast]);
+  }, [
+    query,
+    user.is_admin,
+    devices,
+    mode,
+    setMode,
+    locale,
+    setLocale,
+    supportedLocales,
+    t,
+    onNavigate,
+    onJumpToDevice,
+    onOpenChangePassword,
+    onClose,
+    showToast,
+  ]);
 
   useEffect(() => {
     setActiveIndex(0);
@@ -236,16 +320,20 @@ export function CommandPalette({
 
   if (!open) return null;
 
-  const grouped = GROUP_ORDER.map((group) => ({
-    group,
+  const grouped = GROUP_ORDER.map(({ id, labelKey }) => ({
+    id,
+    label: t(labelKey),
     entries: items
       .map((item, idx) => ({ item, idx }))
-      .filter((entry) => entry.item.group === group),
+      .filter((entry) => entry.item.group === id),
   })).filter((section) => section.entries.length > 0);
 
   const handleCopyDeviceId = async (dev: Device) => {
     const ok = await copyToClipboard(dev.id);
-    showToast(ok ? `已复制设备 ID：${dev.id}` : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("cmd.copiedDeviceId", { id: dev.id }) : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
     if (ok) onClose();
   };
 
@@ -254,7 +342,7 @@ export function CommandPalette({
       className="modal-scrim fixed inset-0 z-[70] flex items-start justify-center p-4 pt-[11vh] backdrop-blur-sm"
       role="dialog"
       aria-modal="true"
-      aria-label="命令面板"
+      aria-label={t("cmd.ariaLabel")}
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
@@ -267,7 +355,7 @@ export function CommandPalette({
             type="text"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索页面、设备主机名/ID、主题或快捷操作..."
+            placeholder={t("cmd.placeholder")}
             className="min-w-0 flex-1 bg-transparent text-sm text-slate-100 placeholder:text-slate-500 outline-none"
           />
           {query && (
@@ -275,7 +363,7 @@ export function CommandPalette({
               type="button"
               onClick={() => setQuery("")}
               className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
-              aria-label="清空搜索"
+              aria-label={t("common.clearSearch")}
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -288,14 +376,14 @@ export function CommandPalette({
         <div className="flex-1 overflow-y-auto p-2" role="listbox">
           {grouped.length === 0 ? (
             <div className="px-4 py-10 text-center text-sm text-slate-500">
-              未找到匹配「{query}」的页面、设备或操作
+              {t("cmd.empty", { query })}
             </div>
           ) : (
             <div className="space-y-3">
-              {grouped.map(({ group, entries }) => (
-                <div key={group}>
+              {grouped.map(({ id, label, entries }) => (
+                <div key={id}>
                   <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
-                    {group}
+                    {label}
                   </div>
                   <div className="space-y-0.5">
                     {entries.map(({ item, idx }) => {
@@ -327,10 +415,12 @@ export function CommandPalette({
                                 </span>
                                 {item.badge && (
                                   <span
-                                    className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${badgeClass(item.badge)}`}
+                                    className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${badgeClass(item.badge.tone)}`}
                                   >
-                                    {item.badge === "当前" && <Check className="h-2.5 w-2.5" />}
-                                    {item.badge}
+                                    {item.badge.tone === "current" && (
+                                      <Check className="h-2.5 w-2.5" />
+                                    )}
+                                    {item.badge.text}
                                   </span>
                                 )}
                               </div>
@@ -351,10 +441,10 @@ export function CommandPalette({
                                   void handleCopyDeviceId(item.device!);
                                 }}
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
-                                title="复制设备 ID"
+                                title={t("cmd.copyDeviceIdTitle")}
                               >
                                 <Copy className="h-3 w-3" />
-                                <span>复制 ID</span>
+                                <span>{t("cmd.copyDeviceIdShort")}</span>
                               </button>
                             )}
                             {active && <ArrowRight className="h-3.5 w-3.5 text-blue-400" />}
@@ -371,9 +461,9 @@ export function CommandPalette({
 
         <div className="flex items-center justify-between border-t border-slate-800 bg-slate-950/60 px-4 py-2 text-[11px] text-slate-500">
           <div className="flex items-center gap-3">
-            <span>↑↓ 选择</span>
-            <span>↵ 执行</span>
-            <span>ESC 关闭</span>
+            <span>{t("cmd.hintSelect")}</span>
+            <span>{t("cmd.hintRun")}</span>
+            <span>{t("cmd.hintClose")}</span>
           </div>
           <span className="font-mono text-slate-400">RustDeck Command</span>
         </div>

@@ -14,8 +14,10 @@ import {
   X,
 } from "lucide-react";
 import type { User } from "../api/types";
+import { useI18n } from "../i18n";
 import { copyToClipboard } from "../utils/format";
-import { NAV_ITEMS, PAGE_TITLES, type NavPageId } from "./navConfig";
+import { LanguageToggle } from "./LanguageToggle";
+import { NAV_ITEMS, PAGE_TITLE_KEYS, type NavPageId } from "./navConfig";
 import { RustDeckLogo } from "./RustDeckLogo";
 import { ThemeToggle } from "./ThemeProvider";
 import { useToast } from "./ToastProvider";
@@ -52,16 +54,20 @@ export function SidebarLayout({
   children,
 }: SidebarLayoutProps) {
   const { showToast } = useToast();
+  const { t } = useI18n();
   const [collapsed, setCollapsed] = useState(false);
   const [mobileOpen, setMobileOpen] = useState(false);
 
   const origin = window.location.origin;
   const visibleItems = NAV_ITEMS.filter((item) => !item.adminOnly || user.is_admin);
-  const currentMeta = PAGE_TITLES[activePage];
+  const currentMetaKeys = PAGE_TITLE_KEYS[activePage];
 
   const handleCopyOrigin = async () => {
     const ok = await copyToClipboard(origin);
-    showToast(ok ? `已复制 API 地址：${origin}` : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("sidebar.copiedOrigin", { origin }) : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   const renderSidebarBody = (isMobile: boolean) => (
@@ -75,7 +81,7 @@ export function SidebarLayout({
                 RustDeck
               </div>
               <div className="truncate text-[11px] text-slate-400">
-                Open Console for RustDesk
+                {t("brand.sidebarSubtitle")}
               </div>
             </div>
           )}
@@ -85,7 +91,7 @@ export function SidebarLayout({
             type="button"
             onClick={() => setMobileOpen(false)}
             className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-            aria-label="关闭侧边栏"
+            aria-label={t("sidebar.close")}
           >
             <X className="h-4 w-4" />
           </button>
@@ -94,7 +100,7 @@ export function SidebarLayout({
             type="button"
             onClick={() => setCollapsed((v) => !v)}
             className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-            title={collapsed ? "展开侧边栏" : "折叠侧边栏"}
+            title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
           >
             {collapsed ? (
               <PanelLeftOpen className="h-4 w-4" />
@@ -108,6 +114,7 @@ export function SidebarLayout({
       <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3">
         {visibleItems.map((item) => {
           const Icon = item.icon;
+          const label = t(item.labelKey);
           const isActive = activePage === item.id;
           const showTwoFaAlert = item.id === "security" && !user.totp_enabled;
           return (
@@ -118,7 +125,7 @@ export function SidebarLayout({
                 onNavigate(item.id);
                 setMobileOpen(false);
               }}
-              title={collapsed && !isMobile ? item.label : undefined}
+              title={collapsed && !isMobile ? label : undefined}
               className={`group flex w-full items-center gap-3 rounded-xl px-3 py-2.5 text-sm font-medium transition ${
                 isActive
                   ? "bg-blue-500/15 text-blue-300 ring-1 ring-inset ring-blue-500/30"
@@ -141,10 +148,10 @@ export function SidebarLayout({
               </span>
               {(!collapsed || isMobile) && (
                 <>
-                  <span className="truncate">{item.label}</span>
+                  <span className="truncate">{label}</span>
                   {showTwoFaAlert && (
                     <span
-                      title="尚未启用 2FA 双因素认证"
+                      title={t("sidebar.twoFaAlertTitle")}
                       className="ml-auto h-2 w-2 shrink-0 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.75)]"
                     />
                   )}
@@ -197,20 +204,20 @@ export function SidebarLayout({
           <button
             type="button"
             onClick={onOpenChangePassword}
-            title="修改密码"
+            title={t("sidebar.changePasswordTitle")}
             className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/80 px-2.5 py-1.5 text-xs text-slate-300 transition hover:bg-slate-800 hover:text-slate-100"
           >
             <KeyRound className="h-3.5 w-3.5" />
-            {(!collapsed || isMobile) && <span>改密码</span>}
+            {(!collapsed || isMobile) && <span>{t("sidebar.changePasswordShort")}</span>}
           </button>
           <button
             type="button"
             onClick={onLogout}
-            title="退出登录"
+            title={t("sidebar.logoutTitle")}
             className="flex flex-1 items-center justify-center gap-1.5 rounded-lg border border-rose-500/25 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20"
           >
             <LogOut className="h-3.5 w-3.5" />
-            {(!collapsed || isMobile) && <span>退出</span>}
+            {(!collapsed || isMobile) && <span>{t("sidebar.logoutShort")}</span>}
           </button>
         </div>
       </div>
@@ -250,16 +257,16 @@ export function SidebarLayout({
               type="button"
               onClick={() => setMobileOpen(true)}
               className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-300 lg:hidden"
-              aria-label="打开导航菜单"
+              aria-label={t("sidebar.openMenu")}
             >
               <Menu className="h-4 w-4" />
             </button>
             <div className="min-w-0">
               <h1 className="truncate text-base font-semibold text-slate-100">
-                {currentMeta.title}
+                {t(currentMetaKeys.titleKey)}
               </h1>
               <p className="hidden truncate text-xs text-slate-400 sm:block">
-                {currentMeta.desc}
+                {t(currentMetaKeys.descKey)}
               </p>
             </div>
           </div>
@@ -268,16 +275,17 @@ export function SidebarLayout({
             <button
               type="button"
               onClick={onOpenCommandPalette}
-              title="快速搜索与跳转 (Ctrl+K / ⌘K)"
+              title={t("sidebar.quickSearchTitle")}
               className="inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 text-xs text-slate-400 transition hover:border-blue-500/40 hover:text-slate-200"
             >
               <Search className="h-3.5 w-3.5 text-slate-400" />
-              <span className="hidden xl:inline">快速搜索...</span>
+              <span className="hidden xl:inline">{t("sidebar.quickSearchPlaceholder")}</span>
               <kbd className="rounded border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
                 ⌘K
               </kbd>
             </button>
 
+            <LanguageToggle />
             <ThemeToggle />
 
             <button
@@ -285,10 +293,10 @@ export function SidebarLayout({
               onClick={() => onNavigate("security")}
               title={
                 user.totp_enabled
-                  ? "当前账号已开启 TOTP 2FA，点击管理安全设置"
-                  : "尚未启用 TOTP 2FA，点击立即前往开启"
+                  ? t("sidebar.twoFaProtectedTitle")
+                  : t("sidebar.twoFaOffTitle")
               }
-              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium transition ${
+              className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium whitespace-nowrap transition ${
                 user.totp_enabled
                   ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/20"
                   : "border-amber-500/45 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
@@ -297,12 +305,12 @@ export function SidebarLayout({
               {user.totp_enabled ? (
                 <>
                   <ShieldCheck className="h-3.5 w-3.5 shrink-0" />
-                  <span>2FA 已保护</span>
+                  <span>{t("sidebar.twoFaProtected")}</span>
                 </>
               ) : (
                 <>
                   <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                  <span>未开启 2FA</span>
+                  <span>{t("sidebar.twoFaOff")}</span>
                 </>
               )}
             </button>
@@ -310,19 +318,19 @@ export function SidebarLayout({
             <button
               type="button"
               onClick={handleCopyOrigin}
-              title="点击复制 API Server 地址"
-              className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 font-mono text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300 md:inline-flex"
+              title={t("sidebar.copyOriginTitle")}
+              className="hidden items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/90 px-2.5 py-1.5 font-mono text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300 2xl:inline-flex"
             >
               <Globe className="h-3.5 w-3.5 text-cyan-400" />
-              <span className="max-w-[200px] truncate">{origin}</span>
+              <span className="max-w-[180px] truncate">{origin}</span>
               <Copy className="h-3 w-3 text-slate-500" />
             </button>
 
             <button
               type="button"
               onClick={onToggleAutoRefresh}
-              title="开启/关闭 15 秒自动刷新"
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition ${
+              title={t("sidebar.autoRefreshTitle")}
+              className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
                 autoRefresh
                   ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
                   : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
@@ -333,21 +341,21 @@ export function SidebarLayout({
                   autoRefresh ? "bg-emerald-400 animate-online-dot" : "bg-slate-600"
                 }`}
               />
-              <span className="hidden sm:inline">15s 自动刷新</span>
-              <span className="sm:hidden">自动</span>
+              <span className="hidden sm:inline">{t("sidebar.autoRefreshLabel")}</span>
+              <span className="sm:hidden">{t("sidebar.autoRefreshShort")}</span>
             </button>
 
             <button
               type="button"
               onClick={onManualRefresh}
               disabled={refreshing}
-              title="立即刷新数据"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+              title={t("sidebar.manualRefreshTitle")}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-1.5 text-xs font-medium whitespace-nowrap text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${refreshing ? "animate-spin text-blue-400" : ""}`}
               />
-              <span className="hidden sm:inline">刷新</span>
+              <span className="hidden sm:inline">{t("common.refresh")}</span>
             </button>
           </div>
         </header>

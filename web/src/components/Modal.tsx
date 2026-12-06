@@ -1,5 +1,6 @@
 import { useEffect, type ReactNode } from "react";
 import { X } from "lucide-react";
+import { useI18n } from "../i18n";
 
 export type ModalSize = "sm" | "md" | "lg" | "xl";
 
@@ -31,6 +32,7 @@ export function Modal({
   children,
   closeOnBackdrop = true,
 }: ModalProps) {
+  const { t } = useI18n();
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
@@ -78,7 +80,7 @@ export function Modal({
             type="button"
             onClick={onClose}
             className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-            aria-label="关闭弹窗"
+            aria-label={t("common.closeModal")}
           >
             <X className="h-4 w-4" />
           </button>

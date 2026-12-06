@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { KeyRound } from "lucide-react";
 import { changePassword } from "../api/auth";
+import { useI18n } from "../i18n";
 import { Modal } from "./Modal";
 import { useToast } from "./ToastProvider";
 
@@ -14,6 +15,7 @@ export function ChangePasswordModal({
   onClose,
 }: ChangePasswordModalProps) {
   const { showToast } = useToast();
+  const { t } = useI18n();
   const [oldPassword, setOldPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -32,25 +34,25 @@ export function ChangePasswordModal({
     e.preventDefault();
     setError("");
     if (!oldPassword || !newPassword) {
-      setError("请填写当前密码与新密码");
+      setError(t("pwd.errRequired"));
       return;
     }
     if (newPassword.length < 4) {
-      setError("新密码长度至少为 4 位");
+      setError(t("pwd.errMinLength"));
       return;
     }
     if (newPassword !== confirmPassword) {
-      setError("两次输入的新密码不一致");
+      setError(t("pwd.errMismatch"));
       return;
     }
 
     setSubmitting(true);
     try {
       await changePassword(oldPassword, newPassword);
-      showToast("密码已修改", "success");
+      showToast(t("pwd.success"), "success");
       resetAndClose();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "修改密码失败");
+      setError(err instanceof Error ? err.message : t("pwd.failed"));
     } finally {
       setSubmitting(false);
     }
@@ -60,8 +62,8 @@ export function ChangePasswordModal({
     <Modal
       open={open}
       onClose={resetAndClose}
-      title="修改当前账号密码"
-      subtitle="修改后将立即生效，下次登录请使用新密码"
+      title={t("pwd.title")}
+      subtitle={t("pwd.subtitle")}
       size="sm"
       footer={
         <>
@@ -70,7 +72,7 @@ export function ChangePasswordModal({
             onClick={resetAndClose}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 transition hover:bg-slate-700"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
@@ -79,7 +81,7 @@ export function ChangePasswordModal({
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-blue-500 disabled:opacity-50"
           >
             <KeyRound className="h-4 w-4" />
-            <span>{submitting ? "保存中..." : "确认修改"}</span>
+            <span>{submitting ? t("common.saving") : t("pwd.confirmSubmit")}</span>
           </button>
         </>
       }
@@ -96,7 +98,7 @@ export function ChangePasswordModal({
         )}
         <label className="block">
           <span className="mb-1.5 block text-xs font-medium text-slate-300">
-            当前密码
+            {t("pwd.oldLabel")}
           </span>
           <input
             type="password"
@@ -104,13 +106,13 @@ export function ChangePasswordModal({
             onChange={(e) => setOldPassword(e.target.value)}
             autoComplete="current-password"
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-            placeholder="请输入当前密码"
+            placeholder={t("pwd.oldPlaceholder")}
           />
         </label>
 
         <label className="block">
           <span className="mb-1.5 block text-xs font-medium text-slate-300">
-            新密码（至少 4 位）
+            {t("pwd.newLabel")}
           </span>
           <input
             type="password"
@@ -118,13 +120,13 @@ export function ChangePasswordModal({
             onChange={(e) => setNewPassword(e.target.value)}
             autoComplete="new-password"
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-            placeholder="请输入新密码"
+            placeholder={t("pwd.newPlaceholder")}
           />
         </label>
 
         <label className="block">
           <span className="mb-1.5 block text-xs font-medium text-slate-300">
-            确认新密码
+            {t("pwd.confirmLabel")}
           </span>
           <input
             type="password"
@@ -132,7 +134,7 @@ export function ChangePasswordModal({
             onChange={(e) => setConfirmPassword(e.target.value)}
             autoComplete="new-password"
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-            placeholder="再次输入新密码"
+            placeholder={t("pwd.confirmPlaceholder")}
           />
         </label>
       </form>

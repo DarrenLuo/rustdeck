@@ -18,6 +18,7 @@ import {
 import { DevicesTable } from "../components/devices/DevicesTable";
 import { EditDeviceModal } from "../components/devices/EditDeviceModal";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import { copyToClipboard, formatRustDeskId } from "../utils/format";
 
 type DeviceFilter = "all" | "online" | "unbound";
@@ -45,6 +46,7 @@ export function DevicesPage({
   initialSearch = null,
   onRefresh,
 }: DevicesPageProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const confirm = useConfirm();
   const [search, setSearch] = useState(initialSearch?.query ?? "");
@@ -104,36 +106,55 @@ export function DevicesPage({
 
   const handleCopyId = async (id: string) => {
     const ok = await copyToClipboard(id);
-    showToast(ok ? `已复制设备 ID：${id}` : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("cmd.copiedDeviceId", { id }) : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   const handleClaim = async (dev: Device) => {
     try {
       await claimDevice(dev.id);
-      showToast(`已认领设备 ${formatRustDeskId(dev.id)} 并加入个人地址簿`, "success");
+      showToast(
+        t("devices.claim.success", { id: formatRustDeskId(dev.id) }),
+        "success",
+      );
       await onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "认领失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("devices.claim.failed"),
+        "error",
+      );
     }
   };
 
   const handleWake = async (dev: Device) => {
     const target = dev.wol_broadcast || "255.255.255.255:9";
     const ok = await confirm({
-      title: "发送局域网唤醒 (WOL)",
-      message: `确认向设备「${dev.hostname || formatRustDeskId(dev.id)}」发送 WOL 魔术包？\nMAC 地址：${dev.mac_address}\n广播目标：${target}`,
-      confirmText: "发送唤醒包",
+      title: t("devices.wol.confirmTitle"),
+      message: t("devices.wol.confirmMessage", {
+        name: dev.hostname || formatRustDeskId(dev.id),
+        mac: dev.mac_address,
+        target,
+      }),
+      confirmText: t("devices.wol.confirmBtn"),
     });
     if (!ok) return;
     setWakingId(dev.id);
     try {
       const res = await wakeDevice(dev.id);
       showToast(
-        `已向 ${res.mac_address} 发送唤醒包 (${res.target})`,
+        t("devices.wol.success", {
+          mac: res.mac_address,
+          target: res.target,
+        }),
         "success",
       );
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "发送唤醒包失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("devices.wol.failed"),
+        "error",
+      );
     } finally {
       setWakingId(null);
     }
@@ -141,18 +162,24 @@ export function DevicesPage({
 
   const handleDelete = async (dev: Device) => {
     const ok = await confirm({
-      title: "删除设备",
-      message: `确定永久删除设备 ${dev.hostname || formatRustDeskId(dev.id)} (${formatRustDeskId(dev.id)})？`,
-      confirmText: "删除",
+      title: t("devices.delete.confirmTitle"),
+      message: t("devices.delete.confirmMessage", {
+        name: dev.hostname || formatRustDeskId(dev.id),
+        id: formatRustDeskId(dev.id),
+      }),
+      confirmText: t("common.delete"),
       danger: true,
     });
     if (!ok) return;
     try {
       await deleteDevice(dev.id);
-      showToast("设备已删除", "success");
+      showToast(t("devices.delete.success"), "success");
       await onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "删除失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("devices.delete.failed"),
+        "error",
+      );
     }
   };
 
@@ -166,7 +193,7 @@ export function DevicesPage({
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="搜索 ID / 主机名 / IP / 归属 / 策略..."
+              placeholder={t("devices.searchPlaceholder")}
               className="w-full rounded-xl border border-slate-700/80 bg-slate-950 py-2 pr-3 pl-9 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </div>
@@ -174,9 +201,9 @@ export function DevicesPage({
           <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs">
             {(
               [
-                ["all", `全部 (${counts.all})`],
-                ["online", `仅在线 (${counts.online})`],
-                ["unbound", `未绑定 (${counts.unbound})`],
+                ["all", t("devices.filter.all", { count: counts.all })],
+                ["online", t("devices.filter.online", { count: counts.online })],
+                ["unbound", t("devices.filter.unbound", { count: counts.unbound })],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -201,7 +228,7 @@ export function DevicesPage({
           className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition hover:bg-blue-500"
         >
           <Plus className="h-4 w-4" />
-          <span>手动添加设备</span>
+          <span>{t("devices.addBtn")}</span>
         </button>
       </div>
 

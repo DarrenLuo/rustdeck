@@ -1,23 +1,30 @@
+import { translate, type TranslationKey, type TranslationParams } from "../i18n";
+
+export type StrategyTranslator = (
+  key: TranslationKey,
+  params?: TranslationParams,
+) => string;
+
 export interface StrategyPermissionField {
   key: string;
-  label: string;
+  labelKey: TranslationKey;
 }
 
 export interface StrategySelectOption {
   value: string;
-  label: string;
+  labelKey: TranslationKey;
 }
 
 export interface StrategySelectField {
   key: string;
-  label: string;
+  labelKey: TranslationKey;
   options: StrategySelectOption[];
 }
 
 export interface StrategyTextField {
   key: string;
-  label: string;
-  placeholder: string;
+  labelKey: TranslationKey;
+  placeholderKey: TranslationKey;
   kind: "number" | "csv";
 }
 
@@ -33,77 +40,83 @@ export interface StrategyRuleDescription {
 
 /** 13 official permission switches (tri-state: "" = client default, "Y" = allow, "N" = deny) */
 export const STRATEGY_PERMISSION_FIELDS: StrategyPermissionField[] = [
-  { key: "enable-clipboard", label: "剪贴板" },
-  { key: "enable-file-transfer", label: "文件传输" },
-  { key: "enable-audio", label: "音频传输" },
-  { key: "enable-keyboard", label: "键鼠控制" },
-  { key: "enable-terminal", label: "远程终端" },
-  { key: "enable-tunnel", label: "TCP 隧道" },
-  { key: "enable-remote-restart", label: "远程重启" },
-  { key: "enable-remote-printer", label: "远程打印" },
-  { key: "enable-record-session", label: "会话录屏" },
-  { key: "enable-block-input", label: "阻止对方输入" },
-  { key: "enable-privacy-mode", label: "隐私模式" },
-  { key: "enable-camera", label: "摄像头" },
-  { key: "allow-remote-config-modification", label: "远程改配置" },
+  { key: "enable-clipboard", labelKey: "strategies.opt.enableClipboard" },
+  { key: "enable-file-transfer", labelKey: "strategies.opt.enableFileTransfer" },
+  { key: "enable-audio", labelKey: "strategies.opt.enableAudio" },
+  { key: "enable-keyboard", labelKey: "strategies.opt.enableKeyboard" },
+  { key: "enable-terminal", labelKey: "strategies.opt.enableTerminal" },
+  { key: "enable-tunnel", labelKey: "strategies.opt.enableTunnel" },
+  { key: "enable-remote-restart", labelKey: "strategies.opt.enableRemoteRestart" },
+  { key: "enable-remote-printer", labelKey: "strategies.opt.enableRemotePrinter" },
+  { key: "enable-record-session", labelKey: "strategies.opt.enableRecordSession" },
+  { key: "enable-block-input", labelKey: "strategies.opt.enableBlockInput" },
+  { key: "enable-privacy-mode", labelKey: "strategies.opt.enablePrivacyMode" },
+  { key: "enable-camera", labelKey: "strategies.opt.enableCamera" },
+  {
+    key: "allow-remote-config-modification",
+    labelKey: "strategies.opt.allowRemoteConfigModification",
+  },
 ];
 
 /** 6 official access & authentication select controls */
 export const STRATEGY_ACCESS_SELECTS: StrategySelectField[] = [
   {
     key: "access-mode",
-    label: "访问模式",
+    labelKey: "strategies.opt.accessMode",
     options: [
-      { value: "", label: "沿用客户端默认" },
-      { value: "full", label: "完全访问 (full)" },
-      { value: "view", label: "仅查看 (view)" },
+      { value: "", labelKey: "strategies.choice.clientDefault" },
+      { value: "full", labelKey: "strategies.choice.accessFull" },
+      { value: "view", labelKey: "strategies.choice.accessView" },
     ],
   },
   {
     key: "approve-mode",
-    label: "连接审批方式",
+    labelKey: "strategies.opt.approveMode",
     options: [
-      { value: "", label: "沿用客户端默认" },
-      { value: "password", label: "仅密码验证 (password)" },
-      { value: "click", label: "仅点击接受 (click)" },
+      { value: "", labelKey: "strategies.choice.clientDefault" },
+      { value: "password", labelKey: "strategies.choice.approvePassword" },
+      { value: "click", labelKey: "strategies.choice.approveClick" },
     ],
   },
   {
     key: "verification-method",
-    label: "密码认证方式",
+    labelKey: "strategies.opt.verificationMethod",
     options: [
-      { value: "", label: "沿用客户端默认" },
-      { value: "use-both-passwords", label: "临时 + 固定密码" },
-      { value: "use-temporary-password", label: "仅临时密码" },
-      { value: "use-permanent-password", label: "仅固定密码" },
+      { value: "", labelKey: "strategies.choice.clientDefault" },
+      { value: "use-both-passwords", labelKey: "strategies.choice.verifyBoth" },
+      { value: "use-temporary-password", labelKey: "strategies.choice.verifyTemp" },
+      {
+        value: "use-permanent-password",
+        labelKey: "strategies.choice.verifyPermanent",
+      },
     ],
   },
   {
     key: "temporary-password-length",
-    label: "临时密码长度",
+    labelKey: "strategies.opt.tempPasswordLength",
     options: [
-      { value: "", label: "沿用客户端默认" },
-      { value: "6", label: "6 位" },
-      { value: "8", label: "8 位" },
-      { value: "10", label: "10 位" },
+      { value: "", labelKey: "strategies.choice.clientDefault" },
+      { value: "6", labelKey: "strategies.choice.digits6" },
+      { value: "8", labelKey: "strategies.choice.digits8" },
+      { value: "10", labelKey: "strategies.choice.digits10" },
     ],
   },
   {
     key: "allow-auto-disconnect",
-    label: "空闲自动断开",
+    labelKey: "strategies.opt.allowAutoDisconnect",
     options: [
-      { value: "", label: "沿用客户端默认" },
-      { value: "Y", label: "开启 (Y)" },
-      { value: "N", label: "关闭 (N)" },
+      { value: "", labelKey: "strategies.choice.clientDefault" },
+      { value: "Y", labelKey: "strategies.choice.toggleOn" },
+      { value: "N", labelKey: "strategies.choice.toggleOff" },
     ],
   },
   {
     key: "allow-remove-wallpaper",
-    label: "连接时移除壁纸",
+    labelKey: "strategies.opt.allowRemoveWallpaper",
     options: [
-      { value: "", label: "沿用客户端默认" },
-      { value: "Y", label: "允许 (Y)" },
-      { value: "N", label: "禁止 (N)" },
+      { value: "", labelKey: "strategies.choice.clientDefault" },
+      { value: "Y", labelKey: "strategies.choice.allowYes" },
+      { value: "N", labelKey: "strategies.choice.allowNo" },
     ],
   },
 ];
@@ -111,28 +124,29 @@ export const STRATEGY_ACCESS_SELECTS: StrategySelectField[] = [
 /** 1 timeout + 2 whitelist keys (completes all 22 official RustDesk strategy keys) */
 export const STRATEGY_TIMEOUT_FIELD: StrategyTextField = {
   key: "auto-disconnect-timeout",
-  label: "空闲自动断开超时（分钟）",
-  placeholder: "留空沿用默认，例如 15",
+  labelKey: "strategies.opt.autoDisconnectTimeout",
+  placeholderKey: "strategies.opt.autoDisconnectTimeoutPlaceholder",
   kind: "number",
 };
 
 export const STRATEGY_WHITELIST_FIELDS: StrategyTextField[] = [
   {
     key: "whitelist",
-    label: "IP 白名单 (whitelist)",
-    placeholder: "例如 192.168.1.0/24, 10.0.0.5",
+    labelKey: "strategies.opt.whitelist",
+    placeholderKey: "strategies.opt.whitelistPlaceholder",
     kind: "csv",
   },
   {
     key: "id-whitelist",
-    label: "允许连接的 ID 白名单 (id-whitelist)",
-    placeholder: "例如 123456789, 987654321",
+    labelKey: "strategies.opt.idWhitelist",
+    placeholderKey: "strategies.opt.idWhitelistPlaceholder",
     kind: "csv",
   },
 ];
 
 export function describeStrategyOptions(
   configOptions?: Record<string, string> | null,
+  t: StrategyTranslator = translate,
 ): StrategyRuleDescription[] {
   const opts = configOptions && typeof configOptions === "object" ? configOptions : {};
   const items: StrategyRuleDescription[] = [];
@@ -142,28 +156,29 @@ export function describeStrategyOptions(
     const val = String(opts[field.key] ?? "").trim();
     if (!val) continue;
     seen.add(field.key);
+    const label = t(field.labelKey);
     if (val === "Y") {
       items.push({
         key: field.key,
-        label: field.label,
+        label,
         value: val,
-        text: `允许 ${field.label}`,
+        text: t("strategies.rule.allow", { label }),
         tone: "emerald",
       });
     } else if (val === "N") {
       items.push({
         key: field.key,
-        label: field.label,
+        label,
         value: val,
-        text: `禁止 ${field.label}`,
+        text: t("strategies.rule.deny", { label }),
         tone: "rose",
       });
     } else {
       items.push({
         key: field.key,
-        label: field.label,
+        label,
         value: val,
-        text: `${field.label}: ${val}`,
+        text: `${label}: ${val}`,
         tone: "slate",
       });
     }
@@ -173,8 +188,9 @@ export function describeStrategyOptions(
     const val = String(opts[sel.key] ?? "").trim();
     if (!val) continue;
     seen.add(sel.key);
+    const label = t(sel.labelKey);
     const matched = sel.options.find((o) => o.value === val);
-    const displayVal = matched ? matched.label : val;
+    const displayVal = matched ? t(matched.labelKey) : val;
     const tone: RuleTone =
       sel.key === "access-mode" && val === "view"
         ? "amber"
@@ -185,9 +201,9 @@ export function describeStrategyOptions(
             : "blue";
     items.push({
       key: sel.key,
-      label: sel.label,
+      label,
       value: val,
-      text: `${sel.label}: ${displayVal}`,
+      text: `${label}: ${displayVal}`,
       tone,
     });
   }
@@ -197,9 +213,9 @@ export function describeStrategyOptions(
     seen.add(STRATEGY_TIMEOUT_FIELD.key);
     items.push({
       key: STRATEGY_TIMEOUT_FIELD.key,
-      label: "空闲断开超时",
+      label: t("strategies.rule.timeoutLabel"),
       value: timeoutVal,
-      text: `空闲断开: ${timeoutVal} 分钟`,
+      text: t("strategies.rule.timeoutText", { minutes: timeoutVal }),
       tone: "amber",
     });
   }
@@ -210,9 +226,9 @@ export function describeStrategyOptions(
     const count = ipWl.split(",").map((s) => s.trim()).filter(Boolean).length;
     items.push({
       key: "whitelist",
-      label: "IP 白名单",
+      label: t("strategies.rule.ipWhitelistLabel"),
       value: ipWl,
-      text: `IP 白名单 (${count})`,
+      text: t("strategies.rule.ipWhitelistText", { count }),
       tone: "violet",
     });
   }
@@ -223,9 +239,9 @@ export function describeStrategyOptions(
     const count = idWl.split(",").map((s) => s.trim()).filter(Boolean).length;
     items.push({
       key: "id-whitelist",
-      label: "ID 白名单",
+      label: t("strategies.rule.idWhitelistLabel"),
       value: idWl,
-      text: `ID 白名单 (${count})`,
+      text: t("strategies.rule.idWhitelistText", { count }),
       tone: "violet",
     });
   }

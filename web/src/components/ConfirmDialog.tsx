@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from "react";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { useI18n } from "../i18n";
 import { Modal } from "./Modal";
 
 export interface ConfirmOptions {
@@ -25,6 +26,7 @@ interface ConfirmContextValue {
 const ConfirmContext = createContext<ConfirmContextValue | null>(null);
 
 export function ConfirmProvider({ children }: { children: ReactNode }) {
+  const { t } = useI18n();
   const [options, setOptions] = useState<ConfirmOptions | null>(null);
   const resolverRef = useRef<((accepted: boolean) => void) | null>(null);
 
@@ -53,7 +55,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
       <Modal
         open={Boolean(options)}
         onClose={() => settle(false)}
-        title={options?.title ?? "确认操作"}
+        title={options?.title ?? t("common.confirmAction")}
         size="sm"
         footer={
           <>
@@ -62,7 +64,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
               onClick={() => settle(false)}
               className="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
             >
-              {options?.cancelText ?? "取消"}
+              {options?.cancelText ?? t("common.cancel")}
             </button>
             <button
               type="button"
@@ -73,7 +75,7 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
                   : "bg-blue-600 hover:bg-blue-500"
               }`}
             >
-              {options?.confirmText ?? "确认"}
+              {options?.confirmText ?? t("common.confirm")}
             </button>
           </>
         }

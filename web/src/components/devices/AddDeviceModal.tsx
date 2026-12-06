@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import { createDevice } from "../../api/devices";
 import type { DeviceGroup, User } from "../../api/types";
+import { useI18n } from "../../i18n";
 import { cleanDeviceId } from "../../utils/format";
 import { Modal } from "../Modal";
 import { useToast } from "../ToastProvider";
@@ -22,6 +23,7 @@ export function AddDeviceModal({
   onClose,
   onSuccess,
 }: AddDeviceModalProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const [id, setId] = useState("");
   const [hostname, setHostname] = useState("");
@@ -54,7 +56,7 @@ export function AddDeviceModal({
     e.preventDefault();
     const cleaned = cleanDeviceId(id);
     if (!cleaned) {
-      showToast("请输入 RustDesk 设备 ID", "warning");
+      showToast(t("devices.add.errIdRequired"), "warning");
       return;
     }
     setSubmitting(true);
@@ -80,11 +82,14 @@ export function AddDeviceModal({
             }
           : {}),
       });
-      showToast("设备已添加", "success");
+      showToast(t("devices.add.success"), "success");
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "添加设备失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("devices.add.failed"),
+        "error",
+      );
     } finally {
       setSubmitting(false);
     }
@@ -94,8 +99,8 @@ export function AddDeviceModal({
     <Modal
       open={open}
       onClose={onClose}
-      title="手动登记设备"
-      subtitle="预先录入 RustDesk 设备 ID，客户端上线后将自动补全硬件信息"
+      title={t("devices.add.title")}
+      subtitle={t("devices.add.subtitle")}
       size="md"
       footer={
         <>
@@ -104,7 +109,7 @@ export function AddDeviceModal({
             onClick={onClose}
             className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
           >
-            取消
+            {t("common.cancel")}
           </button>
           <button
             type="submit"
@@ -112,7 +117,7 @@ export function AddDeviceModal({
             disabled={submitting}
             className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
-            {submitting ? "创建中..." : "添加设备"}
+            {submitting ? t("devices.add.creating") : t("devices.add.submit")}
           </button>
         </>
       }
@@ -121,25 +126,25 @@ export function AddDeviceModal({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              设备 ID <span className="text-rose-400">*</span>
+              {t("devices.field.deviceId")} <span className="text-rose-400">*</span>
             </span>
             <input
               type="text"
               value={id}
               onChange={(e) => setId(e.target.value)}
-              placeholder="例如 123456789"
+              placeholder={t("devices.field.deviceIdPlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              主机名 / 别名
+              {t("devices.field.hostnameAlias")}
             </span>
             <input
               type="text"
               value={hostname}
               onChange={(e) => setHostname(e.target.value)}
-              placeholder="例如 办公室台式机"
+              placeholder={t("devices.field.hostnamePlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
@@ -148,7 +153,7 @@ export function AddDeviceModal({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              操作系统平台
+              {t("devices.field.platform")}
             </span>
             <select
               value={platform}
@@ -159,22 +164,22 @@ export function AddDeviceModal({
               <option value="Mac OS">Mac OS</option>
               <option value="Linux">Linux</option>
               <option value="Android">Android</option>
-              <option value="">其他</option>
+              <option value="">{t("devices.field.platformOther")}</option>
             </select>
           </label>
 
           {isAdmin && (
             <label className="block">
               <span className="mb-1 block text-xs font-medium text-slate-300">
-                归属用户
+                {t("devices.field.owner")}
               </span>
               <select
                 value={userId}
                 onChange={(e) => setUserId(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
               >
-                <option value="">默认归属当前账号</option>
-                <option value="none">不绑定（未归属）</option>
+                <option value="">{t("devices.add.ownerDefault")}</option>
+                <option value="none">{t("devices.add.ownerNone")}</option>
                 {users.map((u) => (
                   <option key={u.id} value={u.id}>
                     {u.display_name ? `${u.display_name} (@${u.name})` : u.name}
@@ -188,14 +193,14 @@ export function AddDeviceModal({
         {isAdmin && (
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              所属设备群组
+              {t("devices.field.group")}
             </span>
             <select
               value={groupId}
               onChange={(e) => setGroupId(e.target.value)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             >
-              <option value="">不分配群组</option>
+              <option value="">{t("devices.add.groupNone")}</option>
               {groups.map((g) => (
                 <option key={g.id} value={g.id}>
                   {g.name}
@@ -206,12 +211,14 @@ export function AddDeviceModal({
         )}
 
         <label className="block">
-          <span className="mb-1 block text-xs font-medium text-slate-300">备注</span>
+          <span className="mb-1 block text-xs font-medium text-slate-300">
+            {t("devices.field.note")}
+          </span>
           <input
             type="text"
             value={note}
             onChange={(e) => setNote(e.target.value)}
-            placeholder="设备位置、用途等说明"
+            placeholder={t("devices.field.notePlaceholder")}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
           />
         </label>
@@ -219,7 +226,7 @@ export function AddDeviceModal({
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              MAC 地址 (用于局域网 WOL 唤醒)
+              {t("devices.field.mac")}
             </span>
             <input
               type="text"
@@ -231,7 +238,7 @@ export function AddDeviceModal({
           </label>
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              WOL 广播地址 (可选)
+              {t("devices.field.wolBroadcast")}
             </span>
             <input
               type="text"
@@ -251,9 +258,11 @@ export function AddDeviceModal({
             className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
           />
           <div>
-            <div className="text-xs font-medium text-slate-200">离线告警关注</div>
+            <div className="text-xs font-medium text-slate-200">
+              {t("devices.field.watchOfflineTitle")}
+            </div>
             <div className="text-[11px] text-slate-400">
-              设备离线超过超时时间时发送 Webhook 通知
+              {t("devices.field.watchOfflineDesc")}
             </div>
           </div>
         </label>
@@ -265,7 +274,7 @@ export function AddDeviceModal({
             onChange={(e) => setAddToAb(e.target.checked)}
             className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
           />
-          <span>同时加入归属用户的个人地址簿</span>
+          <span>{t("devices.add.addToAb")}</span>
         </label>
       </form>
     </Modal>

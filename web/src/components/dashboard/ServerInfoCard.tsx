@@ -1,5 +1,6 @@
 import { Copy, Database, QrCode, ShieldCheck } from "lucide-react";
 import type { DbBackend, ServerInfo } from "../../api/types";
+import { useI18n } from "../../i18n";
 import type { NavPageId } from "../SidebarLayout";
 import { ToneBadge, type BadgeTone } from "../StatusBadge";
 
@@ -20,6 +21,7 @@ export function ServerInfoCard({
   onCopy,
   onNavigate,
 }: ServerInfoCardProps) {
+  const { t } = useI18n();
   const dbMeta = serverInfo?.db_backend
     ? DB_ENGINE_META[serverInfo.db_backend] ?? {
         label: String(serverInfo.db_backend),
@@ -39,16 +41,16 @@ export function ServerInfoCard({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                服务状态与快速接入
+                {t("dashboard.server.title")}
               </h2>
               <p className="text-xs text-slate-400">
-                运行环境与多端扫码配置
+                {t("dashboard.server.subtitle")}
               </p>
             </div>
           </div>
 
           {dbMeta && (
-            <ToneBadge tone={dbMeta.tone} title="当前激活的数据存储引擎">
+            <ToneBadge tone={dbMeta.tone} title={t("dashboard.server.dbTooltip")}>
               <Database className="h-3 w-3" />
               <span>{dbMeta.label}</span>
             </ToneBadge>
@@ -61,20 +63,24 @@ export function ServerInfoCard({
               tone={serverInfo.trust_proxy ? "blue" : "slate"}
               title={
                 serverInfo.trust_proxy
-                  ? "已启用可信反向代理模式，信任 X-Forwarded-For / X-Real-IP"
-                  : "直连模式，忽略客户端伪造的 X-Forwarded-For 请求头"
+                  ? t("dashboard.server.trustProxyEnabledTip")
+                  : t("dashboard.server.trustProxyDirectTip")
               }
             >
               <ShieldCheck className="h-3 w-3" />
               <span>
-                可信代理：{serverInfo.trust_proxy ? "已开启" : "直连"}
+                {serverInfo.trust_proxy
+                  ? t("dashboard.server.trustProxyOn")
+                  : t("dashboard.server.trustProxyOff")}
               </span>
             </ToneBadge>
           )}
           {typeof retentionDays === "number" && (
-            <ToneBadge tone="slate" title="后台自动清理超过保留期的审计日志">
+            <ToneBadge tone="slate" title={t("dashboard.server.auditRetentionTip")}>
               <span>
-                审计保留：{retentionDays > 0 ? `${retentionDays} 天` : "永久"}
+                {retentionDays > 0
+                  ? t("dashboard.server.auditRetentionDays", { days: retentionDays })
+                  : t("dashboard.server.auditRetentionForever")}
               </span>
             </ToneBadge>
           )}
@@ -83,12 +89,14 @@ export function ServerInfoCard({
               tone={serverInfo.allow_unbound_register ? "slate" : "emerald"}
               title={
                 serverInfo.allow_unbound_register
-                  ? "允许未登记设备自动通过 sysinfo 上报注册"
-                  : "已禁止陌生设备自动注册，仅接受已登录或手动录入设备"
+                  ? t("dashboard.server.unboundAllowTip")
+                  : t("dashboard.server.unboundDenyTip")
               }
             >
               <span>
-                陌生设备注册：{serverInfo.allow_unbound_register ? "允许" : "禁止"}
+                {serverInfo.allow_unbound_register
+                  ? t("dashboard.server.unboundAllow")
+                  : t("dashboard.server.unboundDeny")}
               </span>
             </ToneBadge>
           )}
@@ -96,10 +104,12 @@ export function ServerInfoCard({
 
         <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-xs">
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">API 服务器</span>
+            <span className="text-slate-400">{t("dashboard.server.apiServer")}</span>
             <button
               type="button"
-              onClick={() => onCopy(window.location.origin, "API 地址")}
+              onClick={() =>
+                onCopy(window.location.origin, t("dashboard.server.apiUrlLabel"))
+              }
               className="inline-flex max-w-[180px] items-center gap-1 font-mono text-cyan-300 hover:underline"
             >
               <span className="truncate">{window.location.origin}</span>
@@ -107,21 +117,25 @@ export function ServerInfoCard({
             </button>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">ID 服务器</span>
+            <span className="text-slate-400">{t("dashboard.server.idServer")}</span>
             <span className="truncate font-mono text-slate-200">
-              {serverInfo?.id_server || "未预设"}
+              {serverInfo?.id_server || t("dashboard.server.notConfigured")}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">自动加入地址簿</span>
+            <span className="text-slate-400">{t("dashboard.server.autoAddAb")}</span>
             <ToneBadge tone={serverInfo?.auto_add_ab ? "emerald" : "slate"}>
-              {serverInfo?.auto_add_ab ? "已开启" : "已关闭"}
+              {serverInfo?.auto_add_ab
+                ? t("dashboard.server.on")
+                : t("dashboard.server.off")}
             </ToneBadge>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">在线心跳超时</span>
+            <span className="text-slate-400">
+              {t("dashboard.server.onlineTimeout")}
+            </span>
             <span className="font-mono text-slate-300">
-              {serverInfo?.online_timeout_secs ?? 90} 秒
+              {t("time.seconds", { n: serverInfo?.online_timeout_secs ?? 90 })}
             </span>
           </div>
         </div>
@@ -133,7 +147,7 @@ export function ServerInfoCard({
         className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-500"
       >
         <QrCode className="h-4 w-4" />
-        <span>前往生成配置与二维码</span>
+        <span>{t("dashboard.server.goSetup")}</span>
       </button>
     </section>
   );

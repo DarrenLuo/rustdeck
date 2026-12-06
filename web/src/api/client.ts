@@ -1,3 +1,5 @@
+import { translate } from "../i18n";
+
 export const TOKEN_STORAGE_KEY = "rd_console_token";
 
 type UnauthorizedHandler = () => void;
@@ -89,13 +91,13 @@ function extractErrorDetails(
     }
   }
 
-  if (status === 401) return { message: "登录状态已失效，请重新登录", retryAfter };
-  if (status === 403) return { message: "没有权限执行此操作", retryAfter };
-  if (status === 404) return { message: "请求的资源不存在", retryAfter };
+  if (status === 401) return { message: translate("api.unauthorized"), retryAfter };
+  if (status === 403) return { message: translate("api.forbidden"), retryAfter };
+  if (status === 404) return { message: translate("api.notFound"), retryAfter };
   if (status === 429) {
-    return { message: "尝试过于频繁，请稍后再试", retryAfter };
+    return { message: translate("api.rateLimited"), retryAfter };
   }
-  return { message: `请求失败 (HTTP ${status})`, retryAfter };
+  return { message: translate("api.requestFailed", { status }), retryAfter };
 }
 
 export async function apiFetch<T = void>(
@@ -132,7 +134,7 @@ export async function apiFetch<T = void>(
     if (err instanceof DOMException && err.name === "AbortError") {
       throw err;
     }
-    throw new ApiError("无法连接到服务端，请检查网络或服务运行状态", 0);
+    throw new ApiError(translate("api.networkError"), 0);
   }
 
   const rawText = await response.text();
@@ -181,7 +183,7 @@ export async function apiDownloadBlob(
     if (err instanceof DOMException && err.name === "AbortError") {
       throw err;
     }
-    throw new ApiError("无法连接到服务端，请检查网络或服务运行状态", 0);
+    throw new ApiError(translate("api.networkError"), 0);
   }
 
   if (response.status === 401 && shouldTriggerUnauthorized(path, {})) {

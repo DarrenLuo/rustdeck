@@ -18,6 +18,7 @@ import {
   StrategyFormModal,
 } from "../components/strategies/StrategyModals";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import { formatTime } from "../utils/format";
 import { describeStrategyOptions } from "../utils/strategyCatalog";
 
@@ -32,6 +33,7 @@ export function StrategiesPage({
   strategies,
   onRefresh,
 }: StrategiesPageProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const confirm = useConfirm();
   const [search, setSearch] = useState("");
@@ -43,27 +45,34 @@ export function StrategiesPage({
     const kw = search.trim().toLowerCase();
     if (!kw) return strategies;
     return strategies.filter((s) => {
-      const ruleText = describeStrategyOptions(s.config_options)
+      const ruleText = describeStrategyOptions(s.config_options, t)
         .map((r) => `${r.key} ${r.label} ${r.text}`)
         .join(" ");
       return `${s.name} ${s.note} ${ruleText}`.toLowerCase().includes(kw);
     });
-  }, [strategies, search]);
+  }, [strategies, search, t]);
 
   const handleDelete = async (strategy: Strategy) => {
     const ok = await confirm({
-      title: "删除策略模板",
-      message: `确定删除策略「${strategy.name}」？已绑定该策略的 ${strategy.device_count} 台设备和 ${strategy.group_count} 个群组将自动解除绑定。`,
-      confirmText: "删除",
+      title: t("strategies.deleteTitle"),
+      message: t("strategies.deleteConfirm", {
+        name: strategy.name,
+        devices: strategy.device_count,
+        groups: strategy.group_count,
+      }),
+      confirmText: t("common.delete"),
       danger: true,
     });
     if (!ok) return;
     try {
       await deleteStrategy(strategy.id);
-      showToast("策略模板已删除", "success");
+      showToast(t("strategies.deletedToast"), "success");
       await onRefresh();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "删除失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("strategies.deleteFailed"),
+        "error",
+      );
     }
   };
 
@@ -76,7 +85,7 @@ export function StrategiesPage({
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="搜索策略名称、备注或配置项..."
+            placeholder={t("strategies.searchPlaceholder")}
             className="w-full rounded-xl border border-slate-700/80 bg-slate-950 py-2 pr-3 pl-9 text-sm text-slate-100 outline-none focus:border-blue-500"
           />
         </div>
@@ -91,19 +100,19 @@ export function StrategiesPage({
             className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-sm font-medium text-white hover:bg-blue-500"
           >
             <Plus className="h-4 w-4" />
-            <span>新建策略模板</span>
+            <span>{t("strategies.createBtn")}</span>
           </button>
         )}
       </div>
 
       {filtered.length === 0 ? (
         <div className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-12 text-center text-sm text-slate-500">
-          暂无匹配的策略模板
+          {t("strategies.empty")}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
           {filtered.map((s) => {
-            const rules = describeStrategyOptions(s.config_options);
+            const rules = describeStrategyOptions(s.config_options, t);
             return (
               <article
                 key={s.id}
@@ -118,7 +127,9 @@ export function StrategiesPage({
                       <div>
                         <h3 className="font-semibold text-slate-100">{s.name}</h3>
                         <p className="text-[11px] text-slate-500">
-                          更新于 {formatTime(s.updated_at)}
+                          {t("strategies.updatedAt", {
+                            time: formatTime(s.updated_at),
+                          })}
                         </p>
                       </div>
                     </div>
@@ -141,7 +152,9 @@ export function StrategiesPage({
 
                   <div className="flex flex-wrap gap-1.5">
                     {rules.length === 0 ? (
-                      <ToneBadge tone="slate">无覆盖项（沿用客户端默认）</ToneBadge>
+                      <ToneBadge tone="slate">
+                        {t("strategies.noOverrides")}
+                      </ToneBadge>
                     ) : (
                       <>
                         {rules.slice(0, 8).map((r) => (
@@ -150,7 +163,11 @@ export function StrategiesPage({
                           </ToneBadge>
                         ))}
                         {rules.length > 8 && (
-                          <ToneBadge tone="slate">+{rules.length - 8} 项</ToneBadge>
+                          <ToneBadge tone="slate">
+                            {t("strategies.moreRules", {
+                              count: rules.length - 8,
+                            })}
+                          </ToneBadge>
                         )}
                       </>
                     )}
@@ -164,7 +181,7 @@ export function StrategiesPage({
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-800 bg-slate-950/70 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800"
                   >
                     <Eye className="h-3.5 w-3.5" />
-                    <span>查看规则</span>
+                    <span>{t("strategies.viewRules")}</span>
                   </button>
                   {currentUser.is_admin && (
                     <>
@@ -177,7 +194,7 @@ export function StrategiesPage({
                         className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
                       >
                         <Pencil className="h-3.5 w-3.5" />
-                        <span>编辑</span>
+                        <span>{t("common.edit")}</span>
                       </button>
                       <button
                         type="button"
@@ -185,7 +202,7 @@ export function StrategiesPage({
                         className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
-                        <span>删除</span>
+                        <span>{t("common.delete")}</span>
                       </button>
                     </>
                   )}

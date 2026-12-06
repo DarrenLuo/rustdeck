@@ -28,6 +28,7 @@ import { ConfirmProvider } from "./components/ConfirmDialog";
 import { SidebarLayout, type NavPageId } from "./components/SidebarLayout";
 import { ThemeProvider } from "./components/ThemeProvider";
 import { ToastProvider, useToast } from "./components/ToastProvider";
+import { I18nProvider, useI18n } from "./i18n";
 import { AddressBooksPage } from "./pages/AddressBooksPage";
 import { AuditsPage } from "./pages/AuditsPage";
 import { DashboardPage } from "./pages/DashboardPage";
@@ -74,6 +75,7 @@ function resolvePageFromPath(pathname: string): NavPageId {
 
 function ConsoleShell() {
   const { showToast } = useToast();
+  const { t } = useI18n();
 
   const [bootstrapping, setBootstrapping] = useState(true);
   const [user, setUser] = useState<User | null>(null);
@@ -113,10 +115,10 @@ function ConsoleShell() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       clearSessionState();
-      showToast("登录状态已过期，请重新登录", "warning");
+      showToast(t("api.sessionExpired"), "warning");
     });
     return () => setUnauthorizedHandler(null);
-  }, [clearSessionState, showToast]);
+  }, [clearSessionState, showToast, t]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -158,12 +160,12 @@ function ConsoleShell() {
       setRefreshTick((t) => t + 1);
     } catch (err) {
       if (!silent) {
-        showToast(err instanceof Error ? err.message : "刷新数据失败", "error");
+        showToast(err instanceof Error ? err.message : t("api.refreshFailed"), "error");
       }
     } finally {
       setRefreshing(false);
     }
-  }, [showToast]);
+  }, [showToast, t]);
 
   // Initial session bootstrap
   useEffect(() => {
@@ -213,7 +215,10 @@ function ConsoleShell() {
   const handleAuthenticated = async (token: string, authedUser: User) => {
     setStoredToken(token);
     setUser(authedUser);
-    showToast(`欢迎回来，${authedUser.display_name || authedUser.name}`, "success");
+    showToast(
+      t("auth.welcomeBack", { name: authedUser.display_name || authedUser.name }),
+      "success",
+    );
     await fetchAllData(true);
   };
 
@@ -224,7 +229,7 @@ function ConsoleShell() {
       // Clear local session regardless of network failure
     }
     clearSessionState();
-    showToast("已退出登录", "info");
+    showToast(t("auth.loggedOut"), "info");
   };
 
   if (bootstrapping) {
@@ -232,7 +237,7 @@ function ConsoleShell() {
       <div className="console-bg flex min-h-screen items-center justify-center text-slate-300">
         <div className="flex items-center gap-2.5 text-sm">
           <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
-          <span>正在加载控制台...</span>
+          <span>{t("common.loadingConsole")}</span>
         </div>
       </div>
     );
@@ -360,13 +365,15 @@ function ConsoleShell() {
 
 export function App() {
   return (
-    <ThemeProvider>
-      <ToastProvider>
-        <ConfirmProvider>
-          <ConsoleShell />
-        </ConfirmProvider>
-      </ToastProvider>
-    </ThemeProvider>
+    <I18nProvider>
+      <ThemeProvider>
+        <ToastProvider>
+          <ConfirmProvider>
+            <ConsoleShell />
+          </ConfirmProvider>
+        </ToastProvider>
+      </ThemeProvider>
+    </I18nProvider>
   );
 }
 

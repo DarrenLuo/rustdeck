@@ -13,6 +13,7 @@ import type { AuditLog } from "../api/types";
 import { Modal } from "../components/Modal";
 import { AuditTypeBadge, ToneBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { useI18n, type TranslationKey } from "../i18n";
 import {
   copyToClipboard,
   downloadBlob,
@@ -26,15 +27,16 @@ interface AuditsPageProps {
   refreshTick: number;
 }
 
-const FILTER_OPTIONS: Array<[AuditFilter, string]> = [
-  ["all", "全部"],
-  ["login", "登录 login"],
-  ["conn", "连接 conn"],
-  ["file", "文件 file"],
-  ["alarm", "告警 alarm"],
+const FILTER_OPTIONS: Array<[AuditFilter, TranslationKey]> = [
+  ["all", "common.all"],
+  ["login", "badge.auditLogin"],
+  ["conn", "badge.auditConn"],
+  ["file", "badge.auditFile"],
+  ["alarm", "badge.auditAlarm"],
 ];
 
 export function AuditsPage({ refreshTick }: AuditsPageProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const [audits, setAudits] = useState<AuditLog[]>([]);
   const [total, setTotal] = useState(0);
@@ -66,11 +68,14 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
       setAudits(res.data);
       setTotal(res.total);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "加载审计日志失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("audits.loadFailed"),
+        "error",
+      );
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, typeFilter, debouncedKeyword, showToast]);
+  }, [page, pageSize, typeFilter, debouncedKeyword, showToast, t]);
 
   useEffect(() => {
     void loadAudits();
@@ -92,9 +97,12 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
         keyword: keyword.trim() || undefined,
       });
       downloadBlob(blob, "rustdeck-audits.csv");
-      showToast("已导出审计日志 rustdeck-audits.csv", "success");
+      showToast(t("audits.exportedCsv"), "success");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "导出 CSV 失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("audits.exportCsvFailed"),
+        "error",
+      );
     } finally {
       setExporting(false);
     }
@@ -102,7 +110,10 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
 
   const handleCopyJson = async (audit: AuditLog) => {
     const ok = await copyToClipboard(JSON.stringify(audit, null, 2));
-    showToast(ok ? "已复制审计 JSON" : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("audits.copiedJson") : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   return (
@@ -110,7 +121,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4">
         <div className="flex flex-wrap items-center gap-2.5">
           <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs">
-            {FILTER_OPTIONS.map(([key, label]) => (
+            {FILTER_OPTIONS.map(([key, labelKey]) => (
               <button
                 key={key}
                 type="button"
@@ -124,7 +135,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                     : "text-slate-400 hover:text-slate-200"
                 }`}
               >
-                {label}
+                {t(labelKey)}
               </button>
             ))}
           </div>
@@ -138,7 +149,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                 setKeyword(e.target.value);
                 setPage(1);
               }}
-              placeholder="搜索设备 ID / 用户 / IP / 动作..."
+              placeholder={t("audits.searchPlaceholder")}
               className="w-full rounded-xl border border-slate-700/80 bg-slate-950 py-1.5 pr-3 pl-9 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </div>
@@ -146,7 +157,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
 
         <div className="flex flex-wrap items-center gap-2.5">
           <label className="flex items-center gap-2 text-xs text-slate-400">
-            <span>每页</span>
+            <span>{t("audits.perPage")}</span>
             <select
               value={pageSize}
               onChange={(e) => {
@@ -155,9 +166,9 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
               }}
               className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200 outline-none focus:border-blue-500"
             >
-              <option value={20}>20 条</option>
-              <option value={50}>50 条</option>
-              <option value={100}>100 条</option>
+              <option value={20}>{t("audits.pageSizeOption", { n: 20 })}</option>
+              <option value={50}>{t("audits.pageSizeOption", { n: 50 })}</option>
+              <option value={100}>{t("audits.pageSizeOption", { n: 100 })}</option>
             </select>
           </label>
 
@@ -172,7 +183,9 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
             ) : (
               <Download className="h-3.5 w-3.5" />
             )}
-            <span>{exporting ? "导出中..." : "导出 CSV"}</span>
+            <span>
+              {exporting ? t("audits.exporting") : t("audits.exportCsv")}
+            </span>
           </button>
         </div>
       </div>
@@ -182,25 +195,25 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
-                <th className="px-4 py-3">时间</th>
-                <th className="px-4 py-3">类型 / 动作</th>
-                <th className="px-4 py-3">受控设备 / 对端</th>
-                <th className="px-4 py-3">来源 IP</th>
-                <th className="px-4 py-3">备注 / 摘要</th>
-                <th className="px-4 py-3 text-right">详情</th>
+                <th className="px-4 py-3">{t("audits.colTime")}</th>
+                <th className="px-4 py-3">{t("audits.colTypeAction")}</th>
+                <th className="px-4 py-3">{t("audits.colDevicePeer")}</th>
+                <th className="px-4 py-3">{t("audits.colSourceIp")}</th>
+                <th className="px-4 py-3">{t("audits.colSummary")}</th>
+                <th className="px-4 py-3 text-right">{t("audits.colDetail")}</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {loading && audits.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">
-                    加载日志中...
+                    {t("audits.loading")}
                   </td>
                 </tr>
               ) : audits.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">
-                    暂无匹配的审计日志
+                    {t("audits.empty")}
                   </td>
                 </tr>
               ) : (
@@ -234,7 +247,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                       </div>
                       {a.peer_id && (
                         <div className="mt-0.5 text-slate-400">
-                          对端: {formatRustDeskId(a.peer_id)}
+                          {t("audits.peerPrefix", { id: formatRustDeskId(a.peer_id) })}
                         </div>
                       )}
                     </td>
@@ -244,7 +257,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                     <td className="max-w-xs truncate px-4 py-3 text-xs text-slate-400">
                       {a.note ||
                         (typeof a.info?.username === "string"
-                          ? `用户: ${a.info.username}`
+                          ? t("audits.userPrefix", { name: a.info.username })
                           : a.conn_id
                             ? `conn #${a.conn_id}`
                             : "-")}
@@ -269,13 +282,12 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
         {/* Pagination Footer */}
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 bg-slate-950/40 px-4 py-3 text-xs text-slate-400">
           <div className="flex items-center gap-2">
-            <span>
-              共 <span className="font-mono font-semibold text-slate-200">{total}</span> 条记录
+            <span className="tabular-nums text-slate-300">
+              {t("audits.totalRecords", { total })}
             </span>
             <span className="text-slate-600">·</span>
-            <span>
-              第 <span className="font-mono text-slate-200">{page}</span> /{" "}
-              <span className="font-mono text-slate-200">{totalPages}</span> 页
+            <span className="tabular-nums text-slate-300">
+              {t("audits.pageIndicator", { page, totalPages })}
             </span>
             {loading && (
               <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
@@ -290,7 +302,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
               className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
             >
               <ChevronLeft className="h-3.5 w-3.5" />
-              <span>上一页</span>
+              <span>{t("audits.prevPage")}</span>
             </button>
             <button
               type="button"
@@ -298,7 +310,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
               onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
               className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
             >
-              <span>下一页</span>
+              <span>{t("audits.nextPage")}</span>
               <ChevronRight className="h-3.5 w-3.5" />
             </button>
           </div>
@@ -308,7 +320,7 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
       <Modal
         open={Boolean(detailTarget)}
         onClose={() => setDetailTarget(null)}
-        title={`审计日志详情 #${detailTarget?.id ?? ""}`}
+        title={t("audits.detailTitle", { id: detailTarget?.id ?? "" })}
         subtitle={detailTarget ? `${formatTime(detailTarget.created_at)} · ${detailTarget.guid}` : ""}
         size="lg"
         footer={
@@ -320,14 +332,14 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                 className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
               >
                 <Copy className="h-3.5 w-3.5" />
-                <span>复制 JSON</span>
+                <span>{t("audits.copyJson")}</span>
               </button>
               <button
                 type="button"
                 onClick={() => setDetailTarget(null)}
                 className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"
               >
-                关闭
+                {t("common.close")}
               </button>
             </>
           )

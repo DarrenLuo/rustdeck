@@ -8,6 +8,7 @@ import {
   Smartphone,
   Terminal,
 } from "lucide-react";
+import { useI18n } from "../i18n";
 import { normalizePlatformLabel } from "../utils/format";
 
 export type BadgeTone =
@@ -57,6 +58,7 @@ export function OnlineDot({
   online: boolean;
   showLabel?: boolean;
 }) {
+  const { t } = useI18n();
   return (
     <span className="inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap">
       <span
@@ -68,7 +70,7 @@ export function OnlineDot({
       />
       {showLabel && (
         <span className={online ? "text-emerald-300" : "text-slate-400"}>
-          {online ? "在线" : "离线"}
+          {online ? t("common.online") : t("common.offline")}
         </span>
       )}
     </span>
@@ -82,12 +84,13 @@ export function PlatformBadge({
   platform?: string;
   os?: string;
 }) {
+  const { t } = useI18n();
   const label = normalizePlatformLabel(platform, os);
   if (!label) {
     return (
       <ToneBadge tone="slate">
         <Laptop className="h-3 w-3" />
-        <span>未知系统</span>
+        <span>{t("common.unknownOs")}</span>
       </ToneBadge>
     );
   }
@@ -124,33 +127,36 @@ export function PlatformBadge({
 }
 
 export function TwoFaBadge({ enabled }: { enabled?: boolean }) {
+  const { t } = useI18n();
   if (enabled) {
     return (
       <ToneBadge tone="emerald">
         <ShieldCheck className="h-3 w-3" />
-        <span>已启用 2FA</span>
+        <span>{t("badge.twoFaEnabled")}</span>
       </ToneBadge>
     );
   }
   return (
     <ToneBadge tone="slate">
       <ShieldOff className="h-3 w-3" />
-      <span>未启用</span>
+      <span>{t("badge.twoFaDisabled")}</span>
     </ToneBadge>
   );
 }
 
 export function AuditTypeBadge({ type }: { type: string }) {
-  const t = (type || "").toLowerCase();
-  if (t === "login") return <ToneBadge tone="blue">登录 login</ToneBadge>;
-  if (t === "conn") return <ToneBadge tone="cyan">连接 conn</ToneBadge>;
-  if (t === "file") return <ToneBadge tone="violet">文件 file</ToneBadge>;
-  if (t === "alarm") return <ToneBadge tone="rose">告警 alarm</ToneBadge>;
-  return <ToneBadge tone="slate">{type || "未知"}</ToneBadge>;
+  const { t } = useI18n();
+  const normalized = (type || "").toLowerCase();
+  if (normalized === "login") return <ToneBadge tone="blue">{t("badge.auditLogin")}</ToneBadge>;
+  if (normalized === "conn") return <ToneBadge tone="cyan">{t("badge.auditConn")}</ToneBadge>;
+  if (normalized === "file") return <ToneBadge tone="violet">{t("badge.auditFile")}</ToneBadge>;
+  if (normalized === "alarm") return <ToneBadge tone="rose">{t("badge.auditAlarm")}</ToneBadge>;
+  return <ToneBadge tone="slate">{type || t("common.unknown")}</ToneBadge>;
 }
 
 export function ShareRuleBadge({ rule }: { rule: number }) {
-  if (rule >= 3) return <ToneBadge tone="violet">完全控制 (F)</ToneBadge>;
-  if (rule === 2) return <ToneBadge tone="blue">读写 (RW)</ToneBadge>;
-  return <ToneBadge tone="slate">只读 (R)</ToneBadge>;
+  const { t } = useI18n();
+  if (rule >= 3) return <ToneBadge tone="violet">{t("badge.shareFull")}</ToneBadge>;
+  if (rule === 2) return <ToneBadge tone="blue">{t("badge.shareReadWrite")}</ToneBadge>;
+  return <ToneBadge tone="slate">{t("badge.shareReadOnly")}</ToneBadge>;
 }

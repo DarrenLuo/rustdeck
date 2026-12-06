@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   KeyRound,
   LogOut,
@@ -28,6 +28,7 @@ import {
 } from "../components/security/TwoFaModals";
 import { ToneBadge, TwoFaBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
+import { useI18n } from "../i18n";
 import {
   formatRelativeTime,
   formatRustDeskId,
@@ -45,6 +46,9 @@ export function SecurityPage({
   refreshTick,
   onUserUpdated,
 }: SecurityPageProps) {
+  const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const { showToast } = useToast();
   const confirm = useConfirm();
 
@@ -71,7 +75,10 @@ export function SecurityPage({
       setTwoFaStatus(statusRes);
       setSessions(sessionsRes);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "加载安全信息失败", "error");
+      showToast(
+        err instanceof Error ? err.message : tRef.current("security.loadFailed"),
+        "error",
+      );
     } finally {
       setLoading(false);
     }
@@ -87,7 +94,10 @@ export function SecurityPage({
       const res = await setupTwoFa();
       setSetupData(res);
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "生成 2FA 密钥失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("security.setupFailed"),
+        "error",
+      );
     } finally {
       setStartingSetup(false);
     }
@@ -95,37 +105,52 @@ export function SecurityPage({
 
   const handleRevokeSession = async (session: SessionInfo) => {
     const ok = await confirm({
-      title: "踢出终端会话",
+      title: t("security.revokeTitle"),
       message: session.is_current
-        ? "确认踢出当前正在使用的会话？操作后将立即退出控制台。"
-        : `确认强制下线终端「${session.device_name || session.device_id || "未知终端"}」(${session.ip || "未知 IP"})？`,
-      confirmText: "踢出下线",
+        ? t("security.revokeCurrentConfirm")
+        : t("security.revokeOtherConfirm", {
+            device:
+              session.device_name ||
+              session.device_id ||
+              t("security.unknownTerminal"),
+            ip: session.ip || t("security.unknownIp"),
+          }),
+      confirmText: t("security.revokeConfirmBtn"),
       danger: true,
     });
     if (!ok) return;
     try {
       await revokeSession(session.id);
-      showToast("该终端会话已踢出下线", "success");
+      showToast(t("security.revokedToast"), "success");
       await loadData();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "踢出失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("security.revokeFailed"),
+        "error",
+      );
     }
   };
 
   const handleRevokeOthers = async () => {
     const ok = await confirm({
-      title: "踢出其他全部终端",
-      message: "确认使当前账号在所有其他浏览器与 RustDesk 客户端的登录凭证全部失效？",
-      confirmText: "全部踢出",
+      title: t("security.revokeOthersTitle"),
+      message: t("security.revokeOthersConfirm"),
+      confirmText: t("security.revokeOthersConfirmBtn"),
       danger: true,
     });
     if (!ok) return;
     try {
       const res = await revokeOtherSessions();
-      showToast(`已踢出 ${res.revoked} 个其他终端会话`, "success");
+      showToast(
+        t("security.revokedOthersToast", { count: res.revoked }),
+        "success",
+      );
       await loadData();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "操作失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("security.actionFailed"),
+        "error",
+      );
     }
   };
 
@@ -155,18 +180,22 @@ export function SecurityPage({
             <div className="space-y-1.5">
               <div className="flex flex-wrap items-center gap-2">
                 <h2 className="text-base font-semibold text-slate-100">
-                  TOTP 双因素认证 (2FA)
+                  {t("security.twoFaTitle")}
                 </h2>
                 <TwoFaBadge enabled={twoFaStatus.enabled} />
                 {twoFaStatus.enabled && (
                   <ToneBadge tone="blue" className="font-mono">
                     <KeyRound className="h-3 w-3" />
-                    <span>剩余恢复码: {twoFaStatus.recovery_codes_remaining} / 8</span>
+                    <span>
+                      {t("security.recoveryRemaining", {
+                        count: twoFaStatus.recovery_codes_remaining,
+                      })}
+                    </span>
                   </ToneBadge>
                 )}
               </div>
               <p className="max-w-2xl text-xs leading-5 text-slate-400">
-                启用后，无论是 Web 控制台还是官方 RustDesk 客户端登录账号，均需通过标准 RFC 6238 TOTP 动态验证码或一次性恢复码完成二次校验。
+                {t("security.twoFaDesc")}
               </p>
             </div>
           </div>
@@ -179,7 +208,7 @@ export function SecurityPage({
                 className="inline-flex items-center gap-1.5 rounded-xl border border-rose-500/35 bg-rose-500/12 px-4 py-2 text-sm font-medium text-rose-300 transition hover:bg-rose-500/20"
               >
                 <ShieldOff className="h-4 w-4" />
-                <span>关闭 2FA</span>
+                <span>{t("security.disableTwoFaBtn")}</span>
               </button>
             ) : (
               <button
@@ -189,7 +218,11 @@ export function SecurityPage({
                 className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-sm font-medium text-white transition hover:bg-emerald-500 disabled:opacity-50"
               >
                 <ShieldCheck className="h-4 w-4" />
-                <span>{startingSetup ? "准备中..." : "启用 2FA"}</span>
+                <span>
+                  {startingSetup
+                    ? t("security.preparing")
+                    : t("security.enableTwoFaBtn")}
+                </span>
               </button>
             )}
           </div>
@@ -203,10 +236,10 @@ export function SecurityPage({
             <MonitorSmartphone className="h-4 w-4 text-blue-400" />
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                已登录终端会话 ({sessions.length})
+                {t("security.sessionsTitle", { count: sessions.length })}
               </h2>
               <p className="text-xs text-slate-400">
-                查看 Web 控制台与各 RustDesk 客户端持有的活跃登录令牌，可随时强制下线
+                {t("security.sessionsDesc")}
               </p>
             </div>
           </div>
@@ -223,7 +256,11 @@ export function SecurityPage({
                 }`}
               >
                 <Users className="h-3.5 w-3.5" />
-                <span>{showAllUsers ? "全部用户会话" : "仅查看我的会话"}</span>
+                <span>
+                  {showAllUsers
+                    ? t("security.allUsersSessions")
+                    : t("security.mySessionsOnly")}
+                </span>
               </button>
             )}
 
@@ -234,7 +271,7 @@ export function SecurityPage({
               className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/35 bg-amber-500/12 px-3 py-1.5 text-xs font-medium text-amber-300 transition hover:bg-amber-500/20 disabled:opacity-40"
             >
               <LogOut className="h-3.5 w-3.5" />
-              <span>踢出其他全部终端</span>
+              <span>{t("security.revokeOthersBtn")}</span>
             </button>
           </div>
         </div>
@@ -243,24 +280,34 @@ export function SecurityPage({
           <table className="w-full border-collapse text-left text-sm">
             <thead>
               <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
-                {showAllUsers && <th className="px-4 py-3">用户</th>}
-                <th className="px-4 py-3">终端与设备</th>
-                <th className="px-4 py-3">来源 IP</th>
-                <th className="px-4 py-3">最近活跃 / 过期时间</th>
-                <th className="px-4 py-3 text-right">操作</th>
+                {showAllUsers && (
+                  <th className="px-4 py-3">{t("security.tableUser")}</th>
+                )}
+                <th className="px-4 py-3">{t("security.tableDevice")}</th>
+                <th className="px-4 py-3">{t("security.tableIp")}</th>
+                <th className="px-4 py-3">{t("security.tableActivity")}</th>
+                <th className="px-4 py-3 text-right">
+                  {t("security.tableActions")}
+                </th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70">
               {loading && sessions.length === 0 ? (
                 <tr>
-                  <td colSpan={showAllUsers ? 5 : 4} className="px-4 py-10 text-center text-sm text-slate-500">
-                    加载会话中...
+                  <td
+                    colSpan={showAllUsers ? 5 : 4}
+                    className="px-4 py-10 text-center text-sm text-slate-500"
+                  >
+                    {t("security.loadingSessions")}
                   </td>
                 </tr>
               ) : sessions.length === 0 ? (
                 <tr>
-                  <td colSpan={showAllUsers ? 5 : 4} className="px-4 py-10 text-center text-sm text-slate-500">
-                    暂无活跃会话
+                  <td
+                    colSpan={showAllUsers ? 5 : 4}
+                    className="px-4 py-10 text-center text-sm text-slate-500"
+                  >
+                    {t("security.emptySessions")}
                   </td>
                 </tr>
               ) : (
@@ -274,10 +321,19 @@ export function SecurityPage({
                     <td className="px-4 py-3">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="font-medium text-slate-100">
-                          {s.device_name || (s.device_id ? "RustDesk 客户端" : "Web 终端")}
+                          {s.device_name ||
+                            (s.device_id
+                              ? t("security.rustdeskClient")
+                              : t("security.webTerminal"))}
                         </span>
-                        {s.is_current && <ToneBadge tone="emerald">当前会话</ToneBadge>}
-                        {s.device_os && <ToneBadge tone="slate">{s.device_os}</ToneBadge>}
+                        {s.is_current && (
+                          <ToneBadge tone="emerald">
+                            {t("security.currentSessionBadge")}
+                          </ToneBadge>
+                        )}
+                        {s.device_os && (
+                          <ToneBadge tone="slate">{s.device_os}</ToneBadge>
+                        )}
                       </div>
                       {s.device_id && (
                         <div className="mt-0.5 font-mono text-xs text-slate-400">
@@ -289,11 +345,21 @@ export function SecurityPage({
                       {s.ip || "-"}
                     </td>
                     <td className="px-4 py-3 text-xs">
-                      <div className="text-slate-200" title={formatTime(s.last_used_at)}>
-                        活跃: {formatRelativeTime(s.last_used_at, "刚登录")}
+                      <div
+                        className="text-slate-200"
+                        title={formatTime(s.last_used_at)}
+                      >
+                        {t("security.activeLabel", {
+                          time: formatRelativeTime(
+                            s.last_used_at,
+                            t("security.justSignedIn"),
+                          ),
+                        })}
                       </div>
                       <div className="mt-0.5 text-slate-500">
-                        过期: {formatTime(s.expires_at)}
+                        {t("security.expiresLabel", {
+                          time: formatTime(s.expires_at),
+                        })}
                       </div>
                     </td>
                     <td className="px-4 py-3 text-right">
@@ -303,7 +369,7 @@ export function SecurityPage({
                         className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
                       >
                         <LogOut className="h-3.5 w-3.5" />
-                        <span>踢出</span>
+                        <span>{t("security.revokeBtn")}</span>
                       </button>
                     </td>
                   </tr>

@@ -9,6 +9,7 @@ import {
 } from "lucide-react";
 import { exportBackupBlob, importBackup } from "../../api/system";
 import type { BackupSnapshot } from "../../api/types";
+import { useI18n, type TranslationKey } from "../../i18n";
 import { copyToClipboard, downloadBlob } from "../../utils/format";
 import { useConfirm } from "../ConfirmDialog";
 import { useToast } from "../ToastProvider";
@@ -17,17 +18,17 @@ interface BackupAndCliSectionProps {
   onBackupImported: () => Promise<void>;
 }
 
-const CLI_SNIPPETS = [
+const CLI_SNIPPETS: Array<{ titleKey: TranslationKey; cmd: string }> = [
   {
-    title: "重置管理员/用户密码并清理全部登录会话",
+    titleKey: "system.cli.resetPassword",
     cmd: "rustdeck --db data/rustdesk.db reset-password --user admin --password NewStrongPassword123",
   },
   {
-    title: "应急解绑账号 TOTP 双因素认证 (2FA)",
+    titleKey: "system.cli.reset2fa",
     cmd: "rustdeck --db data/rustdesk.db reset-2fa --user admin",
   },
   {
-    title: "SQLite 全量迁移至 PostgreSQL / MySQL（支持 --clear-target）",
+    titleKey: "system.cli.migrateData",
     cmd: "rustdeck migrate-data --from sqlite://data/rustdesk.db --to postgres://user:pass@127.0.0.1:5432/rustdesk",
   },
 ];
@@ -41,6 +42,7 @@ function todayStamp(): string {
 export function BackupAndCliSection({
   onBackupImported,
 }: BackupAndCliSectionProps) {
+  const { t } = useI18n();
   const { showToast } = useToast();
   const confirm = useConfirm();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -53,9 +55,12 @@ export function BackupAndCliSection({
       const blob = await exportBackupBlob();
       const filename = `rustdeck-backup-${todayStamp()}.json`;
       downloadBlob(blob, filename);
-      showToast(`已导出备份文件 ${filename}`, "success");
+      showToast(t("system.backup.exported", { filename }), "success");
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "导出备份失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("system.backup.exportFailed"),
+        "error",
+      );
     } finally {
       setExporting(false);
     }
@@ -71,12 +76,14 @@ export function BackupAndCliSection({
       const text = await file.text();
       const raw = JSON.parse(text) as unknown;
       if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-        throw new Error("备份文件内容必须是 JSON 对象");
+        throw new Error(t("system.backup.errNotObject"));
       }
       parsed = raw as BackupSnapshot;
     } catch (err) {
       showToast(
-        err instanceof Error ? `解析 JSON 失败：${err.message}` : "无法解析所选 JSON 文件",
+        err instanceof Error
+          ? t("system.backup.errParseDetail", { message: err.message })
+          : t("system.backup.errParseGeneric"),
         "error",
       );
       return;
@@ -98,17 +105,21 @@ export function BackupAndCliSection({
     const webhooksCount = Array.isArray(parsed.webhooks) ? parsed.webhooks.length : 0;
 
     const ok = await confirm({
-      title: "确认导入 JSON 备份",
+      title: t("system.backup.confirmTitle"),
       message: [
-        `文件：${file.name}`,
-        `即将以幂等合并方式导入以下资产（同名条目将被更新，不会删除已有密码/令牌）：`,
-        `• 策略模板：${strategiesCount} 条`,
-        `• 设备群组：${groupsCount} 个`,
-        `• 设备资产：${devicesCount} 台`,
-        `• 地址簿：${abCount} 个（含主机 ${peersCount} 条、标签 ${tagsCount} 个）`,
-        `• Webhook 渠道：${webhooksCount} 个`,
+        t("system.backup.confirmFile", { name: file.name }),
+        t("system.backup.confirmIntro"),
+        t("system.backup.confirmStrategies", { count: strategiesCount }),
+        t("system.backup.confirmGroups", { count: groupsCount }),
+        t("system.backup.confirmDevices", { count: devicesCount }),
+        t("system.backup.confirmAddressBooks", {
+          count: abCount,
+          peers: peersCount,
+          tags: tagsCount,
+        }),
+        t("system.backup.confirmWebhooks", { count: webhooksCount }),
       ].join("\n"),
-      confirmText: "开始导入",
+      confirmText: t("system.backup.confirmBtn"),
     });
     if (!ok) return;
 
@@ -117,12 +128,23 @@ export function BackupAndCliSection({
       const res = await importBackup(parsed);
       const c = res.imported;
       showToast(
-        `导入完成：策略 ${c.strategies}、群组 ${c.device_groups}、设备 ${c.devices}、地址簿 ${c.address_books}（主机 ${c.peers} / 标签 ${c.tags}）、Webhook ${c.webhooks}`,
+        t("system.backup.imported", {
+          strategies: c.strategies,
+          groups: c.device_groups,
+          devices: c.devices,
+          addressBooks: c.address_books,
+          peers: c.peers,
+          tags: c.tags,
+          webhooks: c.webhooks,
+        }),
         "success",
       );
       await onBackupImported();
     } catch (err) {
-      showToast(err instanceof Error ? err.message : "导入备份失败", "error");
+      showToast(
+        err instanceof Error ? err.message : t("system.backup.importFailed"),
+        "error",
+      );
     } finally {
       setImporting(false);
     }
@@ -130,7 +152,10 @@ export function BackupAndCliSection({
 
   const handleCopyCmd = async (cmd: string) => {
     const ok = await copyToClipboard(cmd);
-    showToast(ok ? "已复制 CLI 命令" : "复制失败", ok ? "success" : "error");
+    showToast(
+      ok ? t("system.cli.copied") : t("common.copyFailed"),
+      ok ? "success" : "error",
+    );
   };
 
   return (
@@ -144,17 +169,16 @@ export function BackupAndCliSection({
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
-                数据备份导出与导入
+                {t("system.backup.title")}
               </h2>
               <p className="text-xs text-slate-400">
-                便携 JSON 快照（含设备、群组、策略、地址簿、Webhook，不含密码哈希与令牌）
+                {t("system.backup.subtitle")}
               </p>
             </div>
           </div>
 
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs leading-5 text-slate-400">
-            导入操作支持跨实例恢复与配置迁移，按策略名、群组名、设备 ID、地址簿与 Webhook
-            名称执行幂等合并（存在则更新、缺失则补建），安全无破坏性。
+            {t("system.backup.desc")}
           </div>
         </div>
 
@@ -170,7 +194,11 @@ export function BackupAndCliSection({
             ) : (
               <Download className="h-3.5 w-3.5" />
             )}
-            <span>{exporting ? "导出中..." : "导出全量 JSON 备份"}</span>
+            <span>
+              {exporting
+                ? t("system.backup.exporting")
+                : t("system.backup.exportBtn")}
+            </span>
           </button>
 
           <input
@@ -191,7 +219,11 @@ export function BackupAndCliSection({
             ) : (
               <Upload className="h-3.5 w-3.5" />
             )}
-            <span>{importing ? "导入中..." : "导入 JSON 备份"}</span>
+            <span>
+              {importing
+                ? t("system.backup.importing")
+                : t("system.backup.importBtn")}
+            </span>
           </button>
         </div>
       </section>
@@ -204,10 +236,10 @@ export function BackupAndCliSection({
           </div>
           <div>
             <h2 className="text-sm font-semibold text-slate-100">
-              运维 CLI 速查
+              {t("system.cli.title")}
             </h2>
             <p className="text-xs text-slate-400">
-              在服务器终端直接执行紧急解锁与跨库迁移子命令
+              {t("system.cli.subtitle")}
             </p>
           </div>
         </div>
@@ -215,12 +247,12 @@ export function BackupAndCliSection({
         <div className="space-y-2.5">
           {CLI_SNIPPETS.map((item) => (
             <div
-              key={item.title}
+              key={item.titleKey}
               className="rounded-xl border border-slate-800 bg-slate-950/75 p-3"
             >
               <div className="mb-1.5 flex items-center justify-between gap-2">
                 <span className="text-[11px] font-medium text-slate-400">
-                  {item.title}
+                  {t(item.titleKey)}
                 </span>
                 <button
                   type="button"
@@ -228,7 +260,7 @@ export function BackupAndCliSection({
                   className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
                 >
                   <Copy className="h-3 w-3" />
-                  <span>复制</span>
+                  <span>{t("common.copy")}</span>
                 </button>
               </div>
               <code className="block overflow-x-auto font-mono text-[11px] leading-5 whitespace-nowrap text-cyan-200">
