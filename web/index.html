@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#070b14" />
+    <title>RustDeck — Self-Hosted Console</title>
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64' fill='none'%3E%3Crect x='2' y='2' width='60' height='60' rx='15' fill='%230B1220' stroke='%2338BDF8' stroke-opacity='0.45' stroke-width='2'/%3E%3Cpath d='M12 42.2L32 53L52 42.2L46.4 39L32 46.8L17.6 39Z' fill='%230284C7'/%3E%3Cpath d='M11.5 32.8L32 43.8L52.5 32.8L46.6 29.5L32 37.4L17.4 29.5Z' fill='%2306B6D4'/%3E%3Cpath d='M32 10.5L52.5 21.5L32 32.5L11.5 21.5Z' fill='%2313203A' stroke='%2338BDF8' stroke-width='1.8' stroke-linejoin='round'/%3E%3Cpath d='M15.2 19.5L32 10.5L48.8 19.5' stroke='%23F97316' stroke-width='3.2' stroke-linecap='round' stroke-linejoin='round'/%3E%3Ccircle cx='32' cy='21.5' r='5.6' fill='%230B1220' stroke='%2322D3EE' stroke-width='1.8'/%3E%3Ccircle cx='32' cy='21.5' r='3.1' fill='%23F97316'/%3E%3Ccircle cx='32' cy='21.5' r='1.2' fill='%23FFF7ED'/%3E%3C/svg%3E"
+    />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("rustdeck_theme");
+          var mode =
+            saved === "light" || saved === "dark" || saved === "system"
+              ? saved
+              : "system";
+          var prefersDark =
+            window.matchMedia &&
+            window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var resolved =
+            mode === "system" ? (prefersDark ? "dark" : "light") : mode;
+          var root = document.documentElement;
+          root.dataset.theme = resolved;
+          root.classList.toggle("dark", resolved === "dark");
+          root.style.colorScheme = resolved;
+          var meta = document.querySelector('meta[name="theme-color"]');
+          if (meta) {
+            meta.setAttribute(
+              "content",
+              resolved === "dark" ? "#070b14" : "#f4f7fb",
+            );
+          }
+        } catch (e) {}
+      })();
+    </script>
+  </head>
+  <body class="text-slate-100 antialiased selection:bg-blue-500/25">
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

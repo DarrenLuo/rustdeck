@@ -1,0 +1,130 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="RustDeck Logo">
+  <defs>
+    <!-- Obsidian-slate container gradient -->
+    <linearGradient id="bg-grad" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="55%" stop-color="#0E172A"/>
+      <stop offset="100%" stop-color="#111C33"/>
+    </linearGradient>
+
+    <!-- Subtle dual-theme container rim -->
+    <linearGradient id="rim-grad" x1="8" y1="4" x2="120" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.55"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.42"/>
+    </linearGradient>
+
+    <!-- Ambient background glow -->
+    <radialGradient id="amber-glow" cx="64" cy="42" r="42" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="cyan-glow" cx="64" cy="82" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Bottom deck plate: Sky Blue -->
+    <linearGradient id="plate-bottom-top" x1="26" y1="74" x2="102" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="plate-bottom-edge" x1="24" y1="88" x2="104" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0369A1"/>
+      <stop offset="100%" stop-color="#0C4A6E"/>
+    </linearGradient>
+
+    <!-- Middle deck plate: Electric Cyan -->
+    <linearGradient id="plate-mid-top" x1="26" y1="54" x2="102" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="plate-mid-edge" x1="24" y1="68" x2="104" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#155E75"/>
+    </linearGradient>
+
+    <!-- Top deck plate: Rust-Amber -->
+    <linearGradient id="plate-top-face" x1="26" y1="30" x2="102" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="plate-top-edge" x1="24" y1="48" x2="104" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C2410C"/>
+      <stop offset="100%" stop-color="#9A3412"/>
+    </linearGradient>
+
+    <!-- Central glowing connection node -->
+    <radialGradient id="node-halo" cx="64" cy="44" r="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#38BDF8" stop-opacity="0.7"/>
+      <stop offset="70%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Clip inside rounded tile -->
+    <clipPath id="tile-clip">
+      <rect x="4" y="4" width="120" height="120" rx="28"/>
+    </clipPath>
+  </defs>
+
+  <!-- Rounded obsidian-slate container -->
+  <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#bg-grad)"/>
+
+  <!-- Ambient radial glow inside container -->
+  <g clip-path="url(#tile-clip)">
+    <circle cx="64" cy="42" r="42" fill="url(#amber-glow)"/>
+    <circle cx="64" cy="82" r="46" fill="url(#cyan-glow)"/>
+  </g>
+
+  <!-- Crisp border for both GitHub Light & Dark themes -->
+  <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="url(#rim-grad)" stroke-width="1.5"/>
+
+  <!-- Layer 1 (Bottom): Sky Blue Command Deck Plate -->
+  <g>
+    <!-- 3D extruded bevel -->
+    <path d="M 58.6 73.2 Q 64 70.8 69.4 73.2 L 98.8 86.2 Q 104 88.5 98.8 90.8 L 69.4 103.8 Q 64 106.2 58.6 103.8 L 29.2 90.8 Q 24 88.5 29.2 86.2 Z"
+          fill="url(#plate-bottom-edge)"/>
+    <!-- Top face -->
+    <path d="M 58.6 69.2 Q 64 66.8 69.4 69.2 L 98.8 82.2 Q 104 84.5 98.8 86.8 L 69.4 99.8 Q 64 102.2 58.6 99.8 L 29.2 86.8 Q 24 84.5 29.2 82.2 Z"
+          fill="url(#plate-bottom-top)" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1"/>
+  </g>
+
+  <!-- Layer 2 (Middle): Electric Cyan Command Deck Plate -->
+  <g>
+    <!-- 3D extruded bevel -->
+    <path d="M 58.6 53.2 Q 64 50.8 69.4 53.2 L 98.8 66.2 Q 104 68.5 98.8 70.8 L 69.4 83.8 Q 64 86.2 58.6 83.8 L 29.2 70.8 Q 24 68.5 29.2 66.2 Z"
+          fill="url(#plate-mid-edge)"/>
+    <!-- Top face -->
+    <path d="M 58.6 49.2 Q 64 46.8 69.4 49.2 L 98.8 62.2 Q 104 64.5 98.8 66.8 L 69.4 79.8 Q 64 82.2 58.6 79.8 L 29.2 66.8 Q 24 64.5 29.2 62.2 Z"
+          fill="url(#plate-mid-top)" stroke="#A5F3FC" stroke-opacity="0.55" stroke-width="1"/>
+  </g>
+
+  <!-- Layer 3 (Top): Rust-Amber Accent Command Deck Plate -->
+  <g>
+    <!-- 3D extruded bevel -->
+    <path d="M 58.6 33.2 Q 64 30.8 69.4 33.2 L 98.8 46.2 Q 104 48.5 98.8 50.8 L 69.4 63.8 Q 64 66.2 58.6 63.8 L 29.2 50.8 Q 24 48.5 29.2 46.2 Z"
+          fill="url(#plate-top-edge)"/>
+    <!-- Top face -->
+    <path d="M 58.6 29.2 Q 64 26.8 69.4 29.2 L 98.8 42.2 Q 104 44.5 98.8 46.8 L 69.4 59.8 Q 64 62.2 58.6 59.8 L 29.2 46.8 Q 24 44.5 29.2 42.2 Z"
+          fill="url(#plate-top-face)" stroke="#FED7AA" stroke-opacity="0.65" stroke-width="1"/>
+  </g>
+
+  <!-- Central Glowing Connection Node on Top Command Deck -->
+  <g>
+    <!-- Subtle precision link traces -->
+    <line x1="42" y1="44.5" x2="51" y2="44.5" stroke="#0B1220" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+    <line x1="77" y1="44.5" x2="86" y2="44.5" stroke="#0B1220" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+
+    <!-- Isometric recessed obsidian socket -->
+    <ellipse cx="64" cy="44.5" rx="13.5" ry="6.8" fill="#0B1220" fill-opacity="0.92" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.2"/>
+
+    <!-- Luminous signal halo -->
+    <circle cx="64" cy="44" r="16" fill="url(#node-halo)"/>
+
+    <!-- Inner bright cyan ring and crisp white core -->
+    <ellipse cx="64" cy="44.2" rx="6.8" ry="3.8" fill="#06B6D4"/>
+    <circle cx="64" cy="43.8" r="3.4" fill="#F8FAFC"/>
+  </g>
+</svg>

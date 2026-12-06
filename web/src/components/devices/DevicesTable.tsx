@@ -1,0 +1,293 @@
+import {
+  BellRing,
+  BookPlus,
+  Copy,
+  ExternalLink,
+  FolderKanban,
+  Loader2,
+  Pencil,
+  Power,
+  SlidersHorizontal,
+  Trash2,
+  UserCheck,
+  User as UserIcon,
+} from "lucide-react";
+import type {
+  ActiveConnection,
+  Device,
+  DeviceGroup,
+  User,
+} from "../../api/types";
+import {
+  connectUrl,
+  formatRelativeTime,
+  formatRustDeskId,
+  formatTime,
+} from "../../utils/format";
+import { OnlineDot, PlatformBadge, ToneBadge } from "../StatusBadge";
+
+interface DevicesTableProps {
+  currentUser: User;
+  devices: Device[];
+  activeConns: ActiveConnection[];
+  groupMap: Map<number, DeviceGroup>;
+  wakingId: string | null;
+  onCopyId: (id: string) => void;
+  onClaim: (dev: Device) => void;
+  onWake: (dev: Device) => void;
+  onOpenAb: (dev: Device) => void;
+  onOpenEdit: (dev: Device) => void;
+  onOpenConns: (dev: Device) => void;
+  onDelete: (dev: Device) => void;
+}
+
+export function DevicesTable({
+  currentUser,
+  devices,
+  activeConns,
+  groupMap,
+  wakingId,
+  onCopyId,
+  onClaim,
+  onWake,
+  onOpenAb,
+  onOpenEdit,
+  onOpenConns,
+  onDelete,
+}: DevicesTableProps) {
+  return (
+    <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/75">
+      <div className="overflow-x-auto">
+        <table className="w-full border-collapse text-left text-sm">
+          <thead>
+            <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
+              <th className="px-4 py-3">状态 / 设备 ID</th>
+              <th className="px-4 py-3">主机与硬件</th>
+              <th className="px-4 py-3">归属 / 群组 / 策略</th>
+              <th className="px-4 py-3">网络与心跳</th>
+              <th className="px-4 py-3 text-right">操作</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-800/70">
+            {devices.length === 0 ? (
+              <tr>
+                <td colSpan={5} className="px-4 py-12 text-center text-sm text-slate-500">
+                  没有匹配的设备记录
+                </td>
+              </tr>
+            ) : (
+              devices.map((dev) => {
+                const canManage =
+                  currentUser.is_admin || dev.user_id === currentUser.id;
+                const inheritedGroup =
+                  !dev.strategy_name && dev.device_group_id
+                    ? groupMap.get(dev.device_group_id)
+                    : undefined;
+                const liveCount = Math.max(
+                  dev.active_conn_count,
+                  activeConns.filter((c) => c.device_id === dev.id).length,
+                );
+
+                return (
+                  <tr key={dev.id} className="transition hover:bg-slate-800/30">
+                    <td className="px-4 py-3.5 align-top">
+                      <div className="flex items-center gap-2">
+                        <OnlineDot online={dev.online} showLabel />
+                        {dev.status === 0 && <ToneBadge tone="rose">已停用</ToneBadge>}
+                      </div>
+                      <div className="mt-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onCopyId(dev.id)}
+                          title="点击复制设备 ID"
+                          className="inline-flex items-center gap-1 font-mono text-sm font-semibold text-blue-300 hover:text-blue-200"
+                        >
+                          <span>{formatRustDeskId(dev.id)}</span>
+                          <Copy className="h-3 w-3 text-slate-500" />
+                        </button>
+                      </div>
+                      {liveCount > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => onOpenConns(dev)}
+                          className="mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/25"
+                        >
+                          <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-live-dot" />
+                          <span>{liveCount} 路远控中 · 管理</span>
+                        </button>
+                      )}
+                    </td>
+
+                    <td className="px-4 py-3.5 align-top">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="font-medium text-slate-100">
+                          {dev.hostname || "未命名设备"}
+                        </span>
+                        {dev.watch_offline && (
+                          <ToneBadge
+                            tone="amber"
+                            title="已开启离线监控，设备失联或恢复上线时触发 Webhook 通知"
+                          >
+                            <BellRing className="h-3 w-3" />
+                            <span>离线监控</span>
+                          </ToneBadge>
+                        )}
+                        <PlatformBadge platform={dev.platform} os={dev.os} />
+                        {dev.version && (
+                          <ToneBadge tone="slate" className="font-mono">
+                            v{dev.version}
+                          </ToneBadge>
+                        )}
+                      </div>
+                      <div className="mt-1 space-y-0.5 text-xs text-slate-400">
+                        {(dev.cpu || dev.memory) && (
+                          <div
+                            className="max-w-xs truncate"
+                            title={`${dev.cpu} ${dev.memory}`}
+                          >
+                            {[dev.cpu, dev.memory].filter(Boolean).join(" · ")}
+                          </div>
+                        )}
+                        {dev.os_username && <div>系统用户: {dev.os_username}</div>}
+                        {dev.note && <div className="text-slate-500">备注: {dev.note}</div>}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3.5 align-top">
+                      <div className="flex flex-wrap gap-1.5">
+                        {dev.user_name ? (
+                          <ToneBadge tone="blue">
+                            <UserIcon className="h-3 w-3" />
+                            <span>{dev.user_name}</span>
+                          </ToneBadge>
+                        ) : (
+                          <ToneBadge tone="amber">未绑定用户</ToneBadge>
+                        )}
+
+                        {dev.device_group_name && (
+                          <ToneBadge tone="slate">
+                            <FolderKanban className="h-3 w-3" />
+                            <span>{dev.device_group_name}</span>
+                          </ToneBadge>
+                        )}
+
+                        {dev.strategy_name ? (
+                          <ToneBadge tone="violet" title="设备独立绑定策略">
+                            <SlidersHorizontal className="h-3 w-3" />
+                            <span>{dev.strategy_name}</span>
+                          </ToneBadge>
+                        ) : inheritedGroup?.strategy_name ? (
+                          <ToneBadge
+                            tone="slate"
+                            title={`继承自群组「${inheritedGroup.name}」的策略`}
+                          >
+                            <SlidersHorizontal className="h-3 w-3" />
+                            <span>继承: {inheritedGroup.strategy_name}</span>
+                          </ToneBadge>
+                        ) : null}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3.5 align-top text-xs">
+                      <div className="font-mono text-slate-200">{dev.ip || "-"}</div>
+                      {dev.mac_address && (
+                        <div
+                          className="mt-1 font-mono text-[11px] text-emerald-300/90"
+                          title={
+                            dev.wol_broadcast
+                              ? `WOL 广播目标: ${dev.wol_broadcast}`
+                              : "WOL 默认广播目标: 255.255.255.255:9"
+                          }
+                        >
+                          MAC: {dev.mac_address}
+                        </div>
+                      )}
+                      <div
+                        className="mt-1 text-slate-400"
+                        title={formatTime(dev.last_seen_at)}
+                      >
+                        {formatRelativeTime(dev.last_seen_at)}
+                      </div>
+                    </td>
+
+                    <td className="px-4 py-3.5 align-top">
+                      <div className="flex flex-wrap items-center justify-end gap-1.5">
+                        <a
+                          href={connectUrl(dev.id)}
+                          className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500"
+                          title="唤起 RustDesk 客户端连接"
+                        >
+                          <ExternalLink className="h-3.5 w-3.5" />
+                          <span>连接</span>
+                        </a>
+
+                        {canManage && Boolean(dev.mac_address) && (
+                          <button
+                            type="button"
+                            disabled={wakingId === dev.id}
+                            onClick={() => onWake(dev)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+                            title={`发送局域网唤醒魔术包至 ${dev.mac_address}`}
+                          >
+                            {wakingId === dev.id ? (
+                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                            ) : (
+                              <Power className="h-3.5 w-3.5" />
+                            )}
+                            <span>唤醒</span>
+                          </button>
+                        )}
+
+                        {dev.user_id === null && (
+                          <button
+                            type="button"
+                            onClick={() => onClaim(dev)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-300 hover:bg-emerald-500/20"
+                            title="认领到当前账号并加入地址簿"
+                          >
+                            <UserCheck className="h-3.5 w-3.5" />
+                            <span>认领</span>
+                          </button>
+                        )}
+
+                        <button
+                          type="button"
+                          onClick={() => onOpenAb(dev)}
+                          className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+                          title="加入地址簿"
+                        >
+                          <BookPlus className="h-3.5 w-3.5" />
+                        </button>
+
+                        {canManage && (
+                          <>
+                            <button
+                              type="button"
+                              onClick={() => onOpenEdit(dev)}
+                              className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+                              title="编辑设备"
+                            >
+                              <Pencil className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => onDelete(dev)}
+                              className="rounded-lg border border-rose-500/30 bg-rose-500/10 p-1.5 text-rose-300 transition hover:bg-rose-500/20"
+                              title="删除设备"
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })
+            )}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}

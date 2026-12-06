@@ -1,0 +1,524 @@
+<div align="center">
+
+![RustDeck Banner](assets/banner.svg)
+
+<br />
+
+[![GitHub Stars](https://img.shields.io/github/stars/DarrenLuo/rustdeck?style=flat-square&color=F59E0B)](https://github.com/DarrenLuo/rustdeck/stargazers)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-10B981?style=flat-square)](./LICENSE)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B%20%7C%20Axum%20%2B%20SeaORM-F97316?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![React](https://img.shields.io/badge/Frontend-React%2019%20%2B%20TypeScript-06B6D4?style=flat-square&logo=react&logoColor=white)](https://react.dev/)
+[![Database](https://img.shields.io/badge/Database-SQLite%20%7C%20PostgreSQL%20%7C%20MySQL-38BDF8?style=flat-square)](#%EF%B8%8F-多数据库支持与-migrate-data-一键迁库)
+[![Single Binary](https://img.shields.io/badge/Deploy-Single%20Binary%20%7C%20Docker-6366F1?style=flat-square)](#-快速开始)
+
+**开源、轻量、单二进制的 RustDesk 自托管控制平面与 API 服务器**
+
+原生兼容 RustDesk 桌面端与移动端登录协议 · 内嵌零依赖现代 Web 控制台 · 开箱支持 SQLite / PostgreSQL / MySQL
+
+[✨ 核心特性](#-核心特性一览) · [🏗️ 系统架构](#️-系统架构) · [🚀 快速开始](#-快速开始) · [📱 客户端接入](#-客户端接入指南) · [🗄️ 多数据库](#️-多数据库支持与-migrate-data-一键迁库) · [🛠️ CLI 运维](#️-应急-cli-运维命令) · [⚙️ 环境变量](#️-完整环境变量参考表)
+
+</div>
+
+---
+
+> [!IMPORTANT]
+> **独立项目与商标免责声明 / Independent Project & Trademark Disclaimer**
+>
+> **RustDeck** 是一个以 **[Apache License 2.0](./LICENSE)** 开源协议发布的独立第三方项目，与 RustDesk 官方团队或 **Purslane Tech Pte. Ltd.** 没有任何隶属、关联、赞助或背书关系。
+>
+> **RustDesk** 是 **Purslane Tech Pte. Ltd.** 的注册商标。本项目严格基于公开的客户端 HTTP 协议接口实现互操作，所有后端服务、前端界面、数据库模型与视觉资产均为从零独立编写，**未复制、未衍生自官方 AGPL-3.0 仓库的任何源代码或商业闭源组件**。
+
+---
+
+## 为什么选择 RustDeck？
+
+官方开源版 `hbbs` / `hbbr` 仅负责 **ID 注册、NAT 打洞与中继转发**，不包含账号体系、跨设备地址簿同步、策略管控与会话审计。日常多台电脑与手机切换时，往往需要手动记录设备 ID 与密码，也缺少集中安全治理能力。
+
+**RustDeck** 基于 **模块化 Rust (Axum) + SeaORM 多数据库存储** 与 **React 19 + TypeScript + Tailwind CSS Web 控制台** 构建，前端产物在编译期通过 `rust-embed` 直接嵌入单个可执行文件 `rustdeck` 中，零外部运行时依赖、零 CDN 依赖，可独立配合现有 `hbbs`/`hbbr`、公共服务器或内置全栈 Docker Compose 开箱运行。
+
+---
+
+## ✨ 核心特性一览
+
+| 能力模块 | 核心特性 |
+| --- | --- |
+| **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备。 |
+| **📒 地址簿 v2/v1 与共享权限** | 完整实现现代地址簿 v2 协议并向后兼容老版 `/api/ab` 整包接口；支持登录自动收录个人地址簿（`RUSTDESK_AUTO_ADD_AB`）、别名、ARGB 配色标签、备注，以及多用户共享地址簿（**只读 / 读写 / 完全控制**）与设备群组跨用户授权。 |
+| **🛡️ TOTP 2FA、会话管理与防爆破** | 标准 RFC 6238 TOTP 双因素认证（支持原生客户端两步验证，签发 **8 组一次性恢复码**，控制台侧栏/顶栏/概览横幅多入口直达）；支持查看与一键踢出已登录终端会话；内置滑动窗口登录防爆破限流（单 IP 5 次/5 分钟、单账号 15 次/5 分钟）、未认证遥测防刷限流（120 次/分钟/IP）、设备 **UUID 防篡改校验**、安全响应头与可信反代开关。 |
+| **🎛️ Strategy 策略下发与活跃连接踢断** | 内置 **22 项**客户端配置策略模板，通过心跳按 `modified_at` 增量下发，支持按单设备或设备群组绑定（单设备策略优先于群组策略）并自动过滤客户端受保护项；心跳实时上报活跃远控连接 `conns`，可在控制台随时查看并一键发送 `disconnect` 强制断开指令。 |
+| **🔔 Webhook 6 渠道实时通知** | 支持 **通用 JSON (`generic`)**、**Bark**、**Telegram**、**飞书**、**钉钉**、**企业微信** 6 种渠道，覆盖远控连入、账号登录、防爆破限流、重点设备离线与恢复上线 5 类业务事件，支持控制台一键发送测试消息。 |
+| **⚡ WOL 局域网唤醒与离线关注** | 纯 Rust 实现 102 字节标准 UDP Magic Packet，支持多种 MAC 地址格式自动规范化与自定义定向广播地址，在设备列表一键唤醒休眠/关机主机；支持为重点设备开启「离线告警关注」，后台每 30 秒巡检状态变化并推送告警。 |
+| **📦 JSON 备份恢复 & CSV 审计导出** | 管理员可一键导出/导入全量配置 JSON 快照（含策略、群组、设备与 WOL 配置、地址簿/标签、Webhook，**绝不含密码哈希或 Token**，导入自动幂等 Upsert）；审计日志记录登录、远控连接、文件传输与安全告警，支持数据库级分页筛选与 **UTF-8 BOM CSV** 导出（Excel 打开不乱码）。 |
+| **📲 多端接入向导 & 手机扫码导入** | Web 控制台内置交互式「客户端接入」向导，即时生成 Windows / macOS / Linux 一键导入配置串、`rustdesk--<config>.exe` 免配置安装包名与 `--config` 命令，并由服务端离线渲染高对比度 **`config=` SVG 二维码**供 Android / iOS 扫码导入。 |
+| **🎨 现代离线 Web 控制台体验** | 编译期通过 `rust-embed` 内嵌 React 19 SPA（零 CDN 依赖，支持离线内网秒开）；提供无闪烁 **浅色 / 深色 / 跟随系统** 三态主题切换与 **`Ctrl+K` / `⌘K` 全局命令面板**（快速跳转页面、搜索设备或复制 ID）。 |
+| **🗄️ 多数据库支持 & 单二进制部署** | 基于 SeaORM 异步存储层，默认零配置嵌入式 **SQLite (WAL)**，无缝支持 **PostgreSQL** 与 **MySQL / MariaDB**；首次启动自动建表与跨方言迁移，旧版 SQLite 自动无损升级，并内置 `migrate-data` 一键跨库迁移工具。 |
+
+---
+
+## 🏗️ 系统架构
+
+```mermaid
+flowchart LR
+    subgraph Clients["RustDesk 原生客户端 (Windows / macOS / Linux / Android / iOS)"]
+        C1["办公电脑 / 台式机"]
+        C2["笔记本 / 手机移动端"]
+    end
+
+    subgraph Browser["浏览器管理访问"]
+        WEB["管理员 / 成员浏览器 (浅色 / 深色控制台)"]
+    end
+
+    subgraph Proxy["可选：公网 HTTPS 反向代理 (Caddy / Nginx :443)"]
+        TLS["TLS 终止 + X-Forwarded-For 透传"]
+    end
+
+    subgraph Server["RustDeck 单二进制 (rustdeck · 端口 21114)"]
+        HTTP["Axum 原生 API + rust-embed React 19 Web 控制台"]
+        BG["后台任务: 过期清理 / 重点设备离线巡检 / Webhook 派发"]
+        DB[("SeaORM 存储层: SQLite (默认) / PostgreSQL / MySQL")]
+        HTTP <--> DB
+        BG <--> DB
+    end
+
+    subgraph Relay["可选：开源自建 hbbs + hbbr 或公共网络"]
+        HBBS["hbbs (:21115 在线查询 / :21116 ID与打洞)"]
+        HBBR["hbbr (:21117 中继转发)"]
+    end
+
+    C1 -- "HTTP/HTTPS (登录/2FA / 地址簿 / 策略 / 心跳与踢出 / 审计)" --> TLS
+    C2 -- "HTTP/HTTPS" --> TLS
+    WEB -- "HTTPS Web 控制台" --> TLS
+    TLS -- "HTTP :21114" --> HTTP
+    C1 -. "TCP/UDP :21115-21117 (P2P 打洞 / 中继 / 客户端绿点)" .-> HBBS
+    C2 -. "TCP/UDP :21115-21117" .-> HBBS
+    HBBS --- HBBR
+```
+
+> **部署灵活度**：`RustDeck` 可完全独立运行——你可以搭配**已有的 `hbbs`/`hbbr`**、搭配**公共中继服务器**，或通过本仓库自带的 Docker Compose `--profile full` 一键拉起全套自托管服务。
+
+### 已实现的核心 API 概览
+
+所有原生客户端接口均兼容省略 `Content-Type: application/json` 请求头及地址簿变更返回空 Body (`200 ""`) 等原生协议细节：
+
+| 分类 | 方法与路径 | 说明 |
+| --- | --- | --- |
+| **认证与 2FA** | `GET /api/login-options` | 返回登录方式列表（返回 `[]`） |
+| | `POST /api/login` | 账号密码登录 + 防爆破限流；开启 2FA 时触发原生 `tfa_check` 两步验证（支持 TOTP 或恢复码），成功后签发 Bearer Token 并登记设备 |
+| | `POST /api/currentUser`、`POST /api/logout` | 获取当前登录用户信息并补全设备归属；注销当前会话并吊销 Token |
+| **遥测、策略与审计** | `POST /api/sysinfo`、`POST /api/sysinfo_ver` | 上报主机名、系统用户、OS、CPU、内存与版本号（支持 UUID 防篡改与陌生设备入库开关） |
+| | `POST /api/heartbeat` | 设备在线心跳；上报活跃远控连接 `conns`，按需触发 `{"sysinfo": 1}`、下发 `disconnect` 踢出指令及增量 `strategy` 配置 |
+| | `POST /api/audit/{conn,file,alarm}`、`PUT /api/audit` | 记录远程连接、文件传输、安全告警审计事件并支持更新备注 |
+| **群组与可访问设备** | `GET /api/device-group/accessible`、`GET /api/users`、`GET /api/peers` | 获取当前用户有权访问的设备群组、可见账号与分页设备列表 |
+| **地址簿 v2 & v1** | `POST /api/ab/{personal,settings,shared/profiles,peers}`、`POST /api/ab/tags/{guid}` | 现代地址簿 GUID、配置、共享权限、实时关联设备与 ARGB 标签 |
+| | `POST/PUT/DELETE /api/ab/peer/*` & `/api/ab/tag/*`、`GET/POST /api/ab` | 地址簿设备与标签增删改（v2）及旧版整包读写兼容（v1） |
+| **控制台与健康探针** | `GET /`、`GET /healthz`、`/api/console/*` | 嵌入式 React 19 SPA 控制台、健康检查探针，以及概览、设备/WOL/活跃踢出、地址簿、群组、策略、用户/2FA/会话、Webhook、JSON 备份恢复、分页审计与 CSV 导出接口 |
+
+---
+
+## 🚀 快速开始
+
+### 方式一：Docker Compose 一键部署（推荐）
+
+内置三阶段 `Dockerfile` 自动使用 Node 22 编译前端并构建精简 Rust 运行镜像，宿主机无需安装 Node.js 或 Rust。
+
+先克隆仓库、复制环境变量模板并**务必修改默认管理员密码**：
+
+```bash
+git clone https://github.com/DarrenLuo/rustdeck.git
+cd rustdeck
+cp .env.example .env
+# 编辑 .env，将 RUSTDESK_ADMIN_PASS 修改为强密码
+```
+
+根据你的需求任选以下 **4 种内置部署组合**（也可直接连接已有外部数据库）：
+
+#### 1. 仅运行 RustDeck（Standalone，默认 SQLite）
+
+适合已有 `hbbs`/`hbbr` 或使用公共中继服务器的场景：
+
+```bash
+docker compose up -d
+```
+
+#### 2. 完整自托管全栈（RustDeck + `hbbs` + `hbbr`）
+
+一键拉起 `rustdeck`、官方开源 `hbbs`（ID/打洞服务器）与 `hbbr`（中继服务器）：
+
+```bash
+docker compose --profile full up -d
+
+# 查看 hbbs 自动生成的公钥（填入客户端 Key 与 .env 中的 RUSTDESK_KEY）
+cat ./data/hbbs/id_ed25519.pub
+```
+
+#### 3. RustDeck + 内置 PostgreSQL 16
+
+```bash
+# 先在 .env 中设置（如修改了 RUSTDESK_PG_PASS，请同步替换密码）：
+# RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+
+docker compose --profile postgres up -d
+
+# 如需同时启动 hbbs + hbbr 全栈：
+docker compose --profile postgres --profile full up -d
+```
+
+#### 4. RustDeck + 内置 MySQL 8.4
+
+```bash
+# 先在 .env 中设置（如修改了 RUSTDESK_MYSQL_PASS，请同步替换密码）：
+# RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+
+docker compose --profile mysql up -d
+
+# 如需同时启动 hbbs + hbbr 全栈：
+docker compose --profile mysql --profile full up -d
+```
+
+> 若连接**已有外部 PostgreSQL / MySQL / MariaDB**，只需在 `.env` 中填入外部 `RUSTDESK_DATABASE_URL`，直接运行 `docker compose up -d`（或 `--profile full`）即可。
+
+启动后验证健康检查：
+
+```bash
+curl http://127.0.0.1:21114/healthz
+# 预期返回: {"status":"ok"}
+```
+
+浏览器打开 `http://<你的服务器IP>:21114/`，使用初始管理员账号登录（默认 `admin` / `admin123456`）。
+
+---
+
+### 方式二：本地单二进制 `rustdeck` 与 `.env` 自动探测
+
+`rustdeck` 为完全自包含的单文件可执行程序（内嵌全部 Web 控制台静态资源与 SQLite 引擎），启动时会在初始化日志与异步运行时**之前**自动探测并加载 `.env` 文件（因此在 `.env` 中配置 `RUST_LOG` 同样生效）：
+
+1. **`.env` 自动查找顺序**（命中第一个即停止，均不存在时静默跳过）：
+   - `--env-file <路径>` 命令行参数，或系统环境变量 `RUSTDESK_ENV_FILE`（**显式指定时文件必须存在**，否则启动报错退出）
+   - 当前工作目录 `./.env`
+   - 可执行文件同目录 `<exe_dir>/.env`（适合直接运行或通过 systemd / 计划任务以绝对路径启动）
+2. **配置生效优先级（从高到低）**：
+   `命令行参数 (CLI) > 系统环境变量 (OS Env) > .env 文件 > 内置默认值 (Default)`
+   `.env` **永远不会覆盖**已存在的系统环境变量。
+3. **运行示例**：
+
+```bash
+cp .env.example .env
+./rustdeck                # 自动加载 ./.env 或 <exe_dir>/.env
+./rustdeck --help         # 查看全部 CLI 参数与运维子命令
+```
+
+---
+
+### 方式三：从源码构建 React 19 + Rust 单二进制
+
+环境要求：
+- **Node.js >= 20**（推荐 Node 22 LTS）
+- **Rust >= 1.85**（项目使用 Rust `edition = "2024"`）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
+
+#### 编译生产版单二进制（先构建前端，再编译 Rust）
+
+因为 Rust 编译期通过 `rust-embed` 嵌入 `web/dist/` 目录，**首次编译或修改前端后必须先构建前端**：
+
+```bash
+# 克隆源码
+git clone https://github.com/DarrenLuo/rustdeck.git
+cd rustdeck
+
+# 第一步：安装前端依赖并构建生产包到 web/dist/
+cd web
+npm install
+npm run build
+cd ..
+
+# 第二步：编译发布版单二进制（前端与 SQLite 全部内嵌，运行时无需 web/ 目录）
+cargo build --release
+
+# 第三步：运行服务
+./target/release/rustdeck
+```
+
+#### 前后端联调开发模式 & 自动化测试
+
+```bash
+# 终端 1（项目根目录）：启动 RustDeck API 服务（默认监听 :21114）
+cargo run
+
+# 终端 2（web 目录）：启动 Vite 开发服务器（支持 HMR 热更新，/api 与 /healthz 自动代理至 127.0.0.1:21114）
+cd web && npm run dev
+
+# 运行全部单元测试与集成测试套件
+cargo test
+```
+
+---
+
+## 📱 客户端接入指南
+
+### 推荐：使用 Web 控制台「客户端接入」向导一键导入
+
+在 `.env` 中填入自建服务器的 `RUSTDESK_ID_SERVER`、`RUSTDESK_RELAY_SERVER` 与 `RUSTDESK_KEY`（或在控制台页面在线填写），进入 **「客户端接入」** 即可即时生成：
+
+- **Windows / macOS / Linux 桌面端**：
+  - 一键复制配置字符串，在客户端「网络 -> ID/中继服务器」点击导入；
+  - 生成免配置安装包命名 `rustdesk--<config>.exe`（Windows 双击安装自动写入配置）；
+  - 一键复制各平台 `--config` 命令行初始化指令。
+- **Android / iOS 移动端**：
+  - 在 RustDesk App「设置 -> ID/中继服务器」点击扫码图标，直接扫描控制台离线生成的 **`config=` 高对比度 SVG 二维码** 一键配置完成。
+
+### 手动配置步骤
+
+- **桌面端（Windows / macOS / Linux）**：
+  1. 打开 RustDesk 客户端，进入 **设置 (Settings) -> 网络 (Network)** 并点击 **解锁网络设置**。
+  2. 打开 **ID/中继服务器**：
+     - **API 服务器**：内网/IP 直连填 `http://<你的服务器IP>:21114`；公网 HTTPS 填 `https://rd.example.com`（**不要加 `:21114`**，见下方避坑提示）。
+     - **ID 服务器 / 中继服务器 / Key**（可选）：若启用了 `--profile full` 或已有自建 `hbbs`/`hbbr`，分别填入域名/IP 与 `id_ed25519.pub` 公钥内容；若留空则通过公共网络中继，同时使用 RustDeck 管理账号与地址簿。
+  3. 点击 **应用**，返回主界面点击 **登录**（如已开启 2FA，在验证码框输入 6 位 TOTP 动态码或恢复码）。
+- **移动端（Android / iOS）**：
+  1. 打开 RustDesk App，进入 **设置 -> ID/中继服务器**，扫码或手动填入 API 服务器及可选 ID/中继服务器与 Key 后保存。
+  2. 登录账号即可实时看到名下全部电脑与地址簿设备。
+
+### 两个关键机制提示
+
+1. **ID 服务器自动推导 API 服务器**：当你在客户端填写了自建 `ID 服务器`（默认 `21116`）但将 `API 服务器` 留空时，官方客户端会自动将端口减 2 推导为 `http://<ID服务器>:21114`。若启用了 **HTTPS** 或将 RustDeck 与 `hbbs` 分离部署，请务必**显式填写 `API 服务器`**。
+2. **「在线绿点」来源差异**：
+   - **客户端内的实时绿点**：由客户端直连 `hbbs` 的 **TCP `21115`** 端口探测决定（自建 `hbbs` 时请确保防火墙放行 `21115/tcp`）。
+   - **Web 控制台内的在线绿点**：由客户端定时上报 `POST /api/heartbeat` 决定，超过 `RUSTDESK_ONLINE_TIMEOUT_SECS`（默认 90 秒）未收到心跳即判定离线。
+
+---
+
+### HTTPS 反向代理配置（Caddy & Nginx）
+
+> [!WARNING]
+> **避坑提示：官方客户端 `:21114` HTTPS 端口剥离规则**
+>
+> RustDesk 客户端内置规则：当 `API 服务器` 以 `https://` 开头且以 `:21114` 结尾时，客户端会自动删去 `:21114` 并改连标准 **443** 端口。因此公网 HTTPS 反代请**务必使用标准 443 端口**（如 `https://rd.example.com`），不要把 HTTPS 挂在 `:21114` 上。
+
+#### Caddy 示例（自动申请与续期 TLS 证书）
+
+```caddyfile
+rd.example.com {
+    reverse_proxy 127.0.0.1:21114 {
+        header_up X-Real-IP {remote_host}
+        header_up X-Forwarded-For {remote_host}
+    }
+}
+```
+
+#### Nginx 示例
+
+```nginx
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name rd.example.com;
+
+    ssl_certificate     /etc/letsencrypt/live/rd.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/rd.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+
+    client_max_body_size 16m;
+
+    location / {
+        proxy_pass http://127.0.0.1:21114;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_read_timeout 60s;
+    }
+}
+```
+
+> 启用反向代理后，建议将 `docker-compose.yml` 中的端口映射改为 `127.0.0.1:21114:21114`（避免明文直连），并在 `.env` 中设置 **`RUSTDESK_TRUST_PROXY=true`**，确保防爆破限流与审计日志准确记录客户端真实 IP。
+
+### 防火墙端口参考
+
+| 端口 | 协议 | 所属服务 | 用途 |
+| --- | --- | --- | --- |
+| `443` | TCP | Caddy / Nginx | 推荐的公网 HTTPS API 与 Web 控制台入口 |
+| `21114` | TCP | `rustdeck` | HTTP API 与 Web 控制台（公网建议仅监听 `127.0.0.1` + 反代走 443） |
+| `21115` | TCP | `hbbs`（可选） | NAT 类型测试与客户端在线绿点查询 |
+| `21116` | TCP & UDP | `hbbs`（可选） | ID 注册、心跳保活与 TCP/UDP 打洞（TCP 与 UDP 均需放行） |
+| `21117` | TCP | `hbbr`（可选） | P2P 打洞失败时的流量中继转发 |
+| `21118` / `21119` | TCP | `hbbs` / `hbbr`（可选） | 官方 `hbbs`/`hbbr` 可选 WebSocket 端口 |
+
+---
+
+## 🗄️ 多数据库支持与 `migrate-data` 一键迁库
+
+RustDeck 基于 **SeaORM** 异步存储层，开箱默认零配置嵌入式 **SQLite (WAL)**，同时原生支持 **PostgreSQL** 与 **MySQL / MariaDB**。启动时会自动建表并执行跨方言迁移，日志中自动脱敏数据库密码（替换为 `***`），控制台概览页会直观显示当前生效的存储引擎（`sqlite` / `postgres` / `mysql`）。
+
+### 连接串格式（`RUSTDESK_DATABASE_URL`）
+
+当 `RUSTDESK_DATABASE_URL` 留空时自动回退至 `RUSTDESK_API_DB`（本地默认 `./data/rustdesk.db`，Docker 默认 `/data/rustdesk.db`）：
+
+| 数据库 | `RUSTDESK_DATABASE_URL` 示例 | 说明 |
+| --- | --- | --- |
+| **SQLite（默认）** | *(留空)* 或 `sqlite://./data/rustdesk.db?mode=rwc` | 留空即回退至 `RUSTDESK_API_DB`；支持 `:memory:` / `sqlite::memory:` |
+| **PostgreSQL** | `postgres://user:pass@127.0.0.1:5432/rustdesk` | 推荐 PostgreSQL 14+；自动规范化 `postgresql://` 前缀 |
+| **MySQL / MariaDB** | `mysql://user:pass@127.0.0.1:3306/rustdesk` | 推荐 MySQL 8.0+ / MariaDB 10.6+；兼容 `mariadb://`，建议库字符集 `utf8mb4` |
+
+> 使用外部 PostgreSQL / MySQL / MariaDB 前，只需提前创建空库（如 `CREATE DATABASE rustdesk;`）并授予建表与读写权限即可。可通过 `RUSTDESK_DB_MAX_CONNECTIONS`（默认 `16`）与 `RUSTDESK_DB_MIN_CONNECTIONS`（默认 `1`）调整连接池大小。
+
+### 跨数据库一键无损迁移（`migrate-data`）
+
+从初期 SQLite 平滑升级至 PostgreSQL / MySQL（或在数据库引擎之间迁移）时，可直接使用单二进制内置的 `migrate-data` 子命令，在事务内按外键拓扑顺序完整复制**全部 13 张表**、保留原始主键 ID，并在目标为 PostgreSQL 时自动重置自增序列：
+
+```bash
+# 将本地 SQLite 数据无损迁移到 PostgreSQL（--clear-target 会在导入前先清空目标库）
+./rustdeck migrate-data \
+  --from sqlite://./data/rustdesk.db \
+  --to postgres://rustdesk:password@127.0.0.1:5432/rustdesk \
+  --clear-target
+```
+
+> **升级兼容性与单节点说明**：已有旧版 SQLite 数据库文件（升级前创建的 `rustdesk.db`）首次启动新版本时会自动安全迁移，零数据丢失。为保证心跳与登录限流的低延迟，活跃连接内存态（`live_conns`）与防爆破滑动窗口驻留在进程内存中，因此外部数据库定位为单实例持久化方案。
+
+---
+
+## 🛠️ 应急 CLI 运维命令
+
+所有 CLI 子命令均遵循 `.env` 自动探测规则，也可显式通过 `--db` 或 `--database-url` 指定目标数据库：
+
+```bash
+# 1. 紧急重置指定用户密码，并立即吊销该用户所有已登录终端的 Token
+./rustdeck reset-password --user admin --password "NewStrongPassword123"
+
+# 2. 紧急解除指定用户的 TOTP 2FA（手机丢失且 8 组恢复码均遗失时使用）
+./rustdeck reset-2fa --user admin
+
+# 3. 跨数据库引擎全量无损迁移（SQLite <-> PostgreSQL <-> MySQL）
+./rustdeck migrate-data \
+  --from sqlite://./data/rustdesk.db \
+  --to mysql://rustdesk:password@127.0.0.1:3306/rustdesk \
+  --clear-target
+```
+
+Docker Compose 部署环境下可直接通过容器执行：
+
+```bash
+docker exec -it rustdeck rustdeck reset-password --user admin --password "NewStrongPassword123"
+docker exec -it rustdeck rustdeck reset-2fa --user admin
+```
+
+### 公网部署安全建议
+
+1. **立即修改默认管理员密码**：部署前在 `.env` 修改 `RUSTDESK_ADMIN_PASS`，或首次登录后立即在控制台修改密码。
+2. **开启 TOTP 2FA 并离线保管恢复码**：通过控制台左侧 **「安全与 2FA」** 或顶栏状态胶囊绑定身份验证器，妥善保存 8 组一次性恢复码。
+3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备，并收紧 `RUSTDESK_CORS_ORIGIN`。
+4. **定期备份配置与密钥**：在控制台「通知与备份」定期导出逻辑快照 JSON，同时备份数据库文件（或 `pg_dump`/`mysqldump`）与自建 `hbbs` 密钥（`./data/hbbs/id_ed25519*`）。
+
+---
+
+## ⚙️ 完整环境变量参考表
+
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **20 个核心配置项**一一对应：
+
+| 环境变量 | CLI 参数 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `RUSTDESK_ENV_FILE` | `--env-file` | *(自动探测)* | 可选，显式指定 `.env` 文件路径（优先级最高，指定路径不存在将拒绝启动） |
+| `RUSTDESK_API_ADDR` | `--addr` | `0.0.0.0:21114` | HTTP 监听地址与端口（Docker 容器内固定为 `0.0.0.0:21114`） |
+| `RUSTDESK_API_DB` | `--db` | `./data/rustdesk.db` | SQLite 数据库文件路径（当 `RUSTDESK_DATABASE_URL` 留空时生效；Docker 内为 `/data/rustdesk.db`） |
+| `RUSTDESK_DATABASE_URL` | `--database-url` | `""` | 可选，多数据库连接串（支持 `sqlite://`、`postgres://`/`postgresql://`、`mysql://`/`mariadb://`） |
+| `RUSTDESK_DB_MAX_CONNECTIONS` | `--db-max-connections` | `16` | 数据库连接池最大连接数（适用于 PostgreSQL / MySQL；SQLite 自动限制安全并发） |
+| `RUSTDESK_DB_MIN_CONNECTIONS` | `--db-min-connections` | `1` | 数据库连接池最小空闲连接数 |
+| `RUSTDESK_ADMIN_USER` | `--admin-user` | `admin` | 初始管理员用户名（仅数据库尚无任何用户时自动创建） |
+| `RUSTDESK_ADMIN_PASS` | `--admin-pass` | `admin123456` | 初始管理员密码（仅数据库为空时生效，**部署前务必修改为强密码**） |
+| `RUSTDESK_ADMIN_DISPLAY` | `--admin-display` | `Administrator` | 初始管理员显示名称 |
+| `RUSTDESK_AUTO_ADD_AB` | `--auto-add-ab` | `true` | 设备登录时是否自动加入用户个人地址簿（`true` / `false`） |
+| `RUSTDESK_TOKEN_TTL_DAYS` | `--token-ttl-days` | `90` | 登录 Access Token 有效天数（最小 `1`） |
+| `RUSTDESK_ONLINE_TIMEOUT_SECS` | `--online-timeout-secs` | `90` | Web 控制台判定设备在线的心跳超时时间（秒，最小 `10`） |
+| `RUSTDESK_ID_SERVER` | `--id-server` | `""` | 可选，用于「客户端接入」向导生成桌面端命令与手机二维码的 ID 服务器地址 |
+| `RUSTDESK_RELAY_SERVER` | `--relay-server` | `""` | 可选，用于「客户端接入」向导展示与配置生成的中继服务器地址 |
+| `RUSTDESK_KEY` | `--key` | `""` | 可选，用于「客户端接入」向导展示与配置生成的自建 `hbbs` 公钥 |
+| `RUSTDESK_TRUST_PROXY` | `--trust-proxy` | `false` | 是否信任反代透传的 `X-Forwarded-For` / `X-Real-IP`（仅位于受信任 Caddy/Nginx 后设为 `true`） |
+| `RUSTDESK_ALLOW_UNBOUND_REGISTER` | `--allow-unbound-register` | `true` | 是否允许未绑定陌生设备通过 `/api/sysinfo` / `/api/heartbeat` 自动入库（公网私有部署建议 `false`） |
+| `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | 审计日志自动保留天数（每小时后台清理过期 Token、2FA 挑战与超期审计；设 `0` 永久保留审计） |
+| `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `*` | 允许的 CORS Origin（公网可限制为控制台域名，多个域名用英文逗号分隔） |
+| `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | 单个 HTTP 请求体最大字节数（默认 `2 MiB`，最小 `65536`） |
+
+### 日志与 Docker Compose 辅助环境变量
+
+| 环境变量 | 适用范围 | 默认值 | 说明 |
+| --- | --- | --- | --- |
+| `RUST_LOG` | 全局运行时 | `info` | 日志输出级别（`error` / `warn` / `info` / `debug` / `trace`） |
+| `RUSTDESK_API_HOST_PORT` | Docker Compose | `21114` | 宿主机对外映射端口 |
+| `RUSTDESK_PG_PASS` | Docker Compose (`--profile postgres`) | `rustdesk123456` | 内置 PostgreSQL 容器的 `rustdesk` 用户密码 |
+| `RUSTDESK_MYSQL_PASS` | Docker Compose (`--profile mysql`) | `rustdesk123456` | 内置 MySQL 容器的 `rustdesk` 用户密码 |
+| `RUSTDESK_MYSQL_ROOT_PASS` | Docker Compose (`--profile mysql`) | `root123456` | 内置 MySQL 容器的 `root` 用户密码 |
+
+---
+
+## 📁 项目目录结构
+
+```text
+rustdesk-selfhost-api/
+├── LICENSE                     # Apache License 2.0 完整开源协议文本
+├── README.md                   # 项目说明与部署运维文档
+├── assets/
+│   ├── logo.svg                # RustDeck 原创几何矢量标志
+│   └── banner.svg              # RustDeck 仓库头图横幅
+├── Cargo.toml                  # Rust Crate 清单（包名与二进制名：rustdeck，协议：Apache-2.0）
+├── src/
+│   ├── main.rs                 # 启动入口（加载 .env、分派 CLI 子命令或启动服务与后台巡检）
+│   ├── lib.rs                  # 应用装配入口 build_app()
+│   ├── env_loader.rs           # 零依赖 .env 自动探测与解析器
+│   ├── config.rs               # clap CLI 参数与 20 项核心环境变量定义
+│   ├── cli.rs                  # CLI 运维子命令（reset-password / reset-2fa / migrate-data）
+│   ├── wol.rs                  # 纯 Rust Wake-on-LAN MAC 校验与 Magic Packet 发送
+│   ├── notify.rs               # 异步 6 渠道 Webhook 通知派发器
+│   ├── background.rs           # 后台定时任务（过期记录清理 + 重点设备离线/恢复巡检）
+│   ├── totp.rs                 # RFC 6238 TOTP 校验、otpauth:// URI 与 8 组恢复码
+│   ├── error.rs                # 统一 AppError / AppResult 与 HTTP 错误响应
+│   ├── store/                  # SeaORM 多数据库存储层（SQLite / PostgreSQL / MySQL）
+│   │   ├── mod.rs              # 连接池管理、URL 规范化与自动迁移
+│   │   ├── entities/           # 13 张核心数据表实体定义
+│   │   ├── migration/          # 跨方言 Schema 迁移与旧版 SQLite 无损升级
+│   │   ├── users.rs            # 用户管理与 bcrypt 鉴权
+│   │   ├── sessions.rs         # Token 会话签发与多终端吊销
+│   │   ├── two_fa.rs           # TOTP 密钥绑定、挑战令牌与恢复码管理
+│   │   ├── devices/            # 设备管理、WOL/关注、UUID 防篡改与心跳同步
+│   │   ├── groups.rs           # 设备群组与跨用户授权
+│   │   ├── live_conns.rs       # 活跃远控连接内存态与远程断开指令队列
+│   │   ├── addressbook/        # 地址簿（个人/共享、设备条目与 ARGB 标签）
+│   │   ├── strategies.rs       # Strategy 策略模板、绑定优先级与受保护项过滤
+│   │   ├── webhooks.rs         # Webhook 渠道配置存储
+│   │   ├── backup.rs           # JSON 逻辑备份导出/幂等导入与过期清理
+│   │   └── audit.rs            # 审计写入、备注更新与分页检索
+│   └── api/                    # Axum HTTP 路由与协议处理层
+│       ├── mod.rs              # 路由装配、安全响应头、可信代理 IP、限流、CORS 与 SPA 托管
+│       ├── auth.rs             # 原生登录、2FA 两步验证、currentUser 与登出
+│       ├── device.rs           # sysinfo、heartbeat（策略下发 + 活跃踢出）与审计上报
+│       ├── group.rs            # 可访问群组、用户与分页设备查询
+│       ├── ab.rs               # 地址簿 v2 与旧版 v1 兼容协议
+│       └── console/            # Web 控制台全量管理 API
+├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS 控制台前端
+│   ├── index.html              # 含无闪烁主题初始化脚本与内联 RustDeck SVG Favicon
+│   ├── vite.config.ts          # 开发代理配置（/api、/healthz -> 127.0.0.1:21114）
+│   └── src/                    # 模块化 api/、components/（含主题切换与命令面板）、pages/、utils/
+├── tests/                      # 按领域拆分的 6 套完整集成测试
+├── Dockerfile                  # 三阶段生产镜像构建（Node 22 -> Rust -> Debian 精简运行）
+├── docker-compose.yml          # Standalone / full / postgres / mysql 编排模板
+└── .env.example                # 环境变量配置示例
+```
+
+---
+
+## 📄 开源协议
+
+本项目基于 **[Apache License, Version 2.0](./LICENSE)** 协议开源。
+
+```text
+Copyright 2026 RustDeck Contributors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+```
+
+你可以自由使用、修改、分发或将本项目用于商业与非商业自托管场景，只需遵循 Apache-2.0 协议要求保留版权声明与协议文本。完整条款请参阅 [LICENSE](./LICENSE)。
+
+如遇使用问题或有功能建议，欢迎在 [GitHub Issues](https://github.com/DarrenLuo/rustdeck/issues) 反馈交流，也欢迎提交 Pull Request 共建 **RustDeck**。

@@ -1,0 +1,243 @@
+import { useEffect, useState, type FormEvent } from "react";
+import { Save } from "lucide-react";
+import { addAbPeer, updateAbPeer } from "../../api/addressbook";
+import type { AbPeer, AbTag } from "../../api/types";
+import { argbToHex, cleanDeviceId } from "../../utils/format";
+import { Modal } from "../Modal";
+import { useToast } from "../ToastProvider";
+
+interface AbPeerModalProps {
+  open: boolean;
+  guid: string;
+  editingPeer: AbPeer | null;
+  tags: AbTag[];
+  onClose: () => void;
+  onSuccess: () => Promise<void>;
+}
+
+export function AbPeerModal({
+  open,
+  guid,
+  editingPeer,
+  tags,
+  onClose,
+  onSuccess,
+}: AbPeerModalProps) {
+  const { showToast } = useToast();
+  const [peerId, setPeerId] = useState("");
+  const [alias, setAlias] = useState("");
+  const [hostname, setHostname] = useState("");
+  const [username, setUsername] = useState("");
+  const [platform, setPlatform] = useState("Windows");
+  const [note, setNote] = useState("");
+  const [selectedTags, setSelectedTags] = useState<string[]>([]);
+  const [forceRelay, setForceRelay] = useState(false);
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    if (editingPeer) {
+      setPeerId(editingPeer.id);
+      setAlias(editingPeer.alias || "");
+      setHostname(editingPeer.hostname || "");
+      setUsername(editingPeer.username || "");
+      setPlatform(editingPeer.platform || "Windows");
+      setNote(editingPeer.note || "");
+      setSelectedTags(editingPeer.tags ?? []);
+      setForceRelay(editingPeer.forceAlwaysRelay === "true");
+    } else {
+      setPeerId("");
+      setAlias("");
+      setHostname("");
+      setUsername("");
+      setPlatform("Windows");
+      setNote("");
+      setSelectedTags([]);
+      setForceRelay(false);
+    }
+  }, [open, editingPeer]);
+
+  const toggleTag = (tagName: string) => {
+    setSelectedTags((prev) =>
+      prev.includes(tagName)
+        ? prev.filter((t) => t !== tagName)
+        : [...prev, tagName],
+    );
+  };
+
+  const handleSubmit = async (e: FormEvent) => {
+    e.preventDefault();
+    const cleaned = cleanDeviceId(peerId);
+    if (!cleaned) {
+      showToast("请输入设备 ID", "warning");
+      return;
+    }
+    setSubmitting(true);
+    try {
+      const payload = {
+        id: cleaned,
+        alias: alias.trim(),
+        hostname: hostname.trim(),
+        username: username.trim(),
+        platform,
+        note: note.trim(),
+        tags: selectedTags,
+        forceAlwaysRelay: forceRelay,
+      };
+      if (editingPeer) {
+        await updateAbPeer(guid, payload);
+        showToast("主机记录已更新", "success");
+      } else {
+        await addAbPeer(guid, payload);
+        showToast("主机已添加到地址簿", "success");
+      }
+      onClose();
+      await onSuccess();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "保存失败", "error");
+    } finally {
+      setSubmitting(false);
+    }
+  };
+
+  return (
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={editingPeer ? `编辑主机 · ${editingPeer.id}` : "添加主机到地址簿"}
+      size="md"
+      footer={
+        <>
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+          >
+            取消
+          </button>
+          <button
+            type="submit"
+            form="ab-peer-form"
+            disabled={submitting}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+          >
+            <Save className="h-4 w-4" />
+            <span>{submitting ? "保存中..." : "保存"}</span>
+          </button>
+        </>
+      }
+    >
+      <form id="ab-peer-form" onSubmit={handleSubmit} className="space-y-4">
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-slate-300">
+              设备 ID <span className="text-rose-400">*</span>
+            </span>
+            <input
+              type="text"
+              value={peerId}
+              disabled={Boolean(editingPeer)}
+              onChange={(e) => setPeerId(e.target.value)}
+              placeholder="例如 123456789"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500 disabled:opacity-60"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-slate-300">别名</span>
+            <input
+              type="text"
+              value={alias}
+              onChange={(e) => setAlias(e.target.value)}
+              placeholder="显示在客户端的别名"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-slate-300">主机名</span>
+            <input
+              type="text"
+              value={hostname}
+              onChange={(e) => setHostname(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-slate-300">系统用户</span>
+            <input
+              type="text"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
+          </label>
+          <label className="block">
+            <span className="mb-1 block text-xs font-medium text-slate-300">平台</span>
+            <select
+              value={platform}
+              onChange={(e) => setPlatform(e.target.value)}
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+            >
+              <option value="Windows">Windows</option>
+              <option value="Mac OS">Mac OS</option>
+              <option value="Linux">Linux</option>
+              <option value="Android">Android</option>
+              <option value="">其他</option>
+            </select>
+          </label>
+        </div>
+
+        <label className="block">
+          <span className="mb-1 block text-xs font-medium text-slate-300">备注</span>
+          <input
+            type="text"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+          />
+        </label>
+
+        {tags.length > 0 && (
+          <div>
+            <span className="mb-1.5 block text-xs font-medium text-slate-300">标签</span>
+            <div className="flex flex-wrap gap-1.5">
+              {tags.map((tag) => {
+                const active = selectedTags.includes(tag.name);
+                return (
+                  <button
+                    key={tag.name}
+                    type="button"
+                    onClick={() => toggleTag(tag.name)}
+                    className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                      active
+                        ? "border-blue-400 bg-blue-500/20 text-blue-200"
+                        : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+                    }`}
+                  >
+                    <span
+                      className="h-2.5 w-2.5 rounded-full"
+                      style={{ backgroundColor: argbToHex(tag.color) }}
+                    />
+                    <span>{tag.name}</span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        <label className="flex items-center gap-2 text-xs text-slate-300">
+          <input
+            type="checkbox"
+            checked={forceRelay}
+            onChange={(e) => setForceRelay(e.target.checked)}
+            className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
+          />
+          <span>强制始终通过中继服务器连接 (forceAlwaysRelay)</span>
+        </label>
+      </form>
+    </Modal>
+  );
+}

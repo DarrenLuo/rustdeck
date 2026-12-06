@@ -1,0 +1,416 @@
+use super::deserialize_double_option;
+use crate::{
+    api::{AppState, AuthSession, parse_json_body, parse_optional_json_body},
+    error::{AppError, AppResult},
+    store::{AddABPeerInput, Device, SHARE_RULE_READ_WRITE, UpdateDeviceInput, clean_device_id},
+};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, State},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+#[derive(Debug, Default, Deserialize)]
+struct CreateDeviceRequest {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    user_id: Option<Option<i64>>,
+    #[serde(default)]
+    device_group_id: Option<i64>,
+    #[serde(default)]
+    add_to_ab: Option<bool>,
+    #[serde(default)]
+    mac_address: Option<String>,
+    #[serde(default)]
+    wol_broadcast: Option<String>,
+    #[serde(default)]
+    watch_offline: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct UpdateDeviceRequest {
+    #[serde(default)]
+    hostname: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    status: Option<i64>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    user_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    device_group_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    strategy_id: Option<Option<i64>>,
+    #[serde(default)]
+    mac_address: Option<String>,
+    #[serde(default)]
+    wol_broadcast: Option<String>,
+    #[serde(default)]
+    watch_offline: Option<bool>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AddDeviceToAbRequest {
+    #[serde(default)]
+    ab_guid: Option<String>,
+    #[serde(default)]
+    alias: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct DisconnectDeviceRequest {
+    conn_id: i32,
+}
+
+pub async fn list_devices(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> AppResult<Json<Value>> {
+    let timeout = state.config.online_timeout();
+    let devices = if session.user.is_admin {
+        state.store.list_all_devices(timeout).await?
+    } else {
+        state
+            .store
+            .list_accessible_devices(&session.user, None, timeout)
+            .await?
+    };
+    Ok(Json(json!({ "data": devices })))
+}
+
+fn normalize_optional_mac(raw: Option<String>) -> AppResult<Option<String>> {
+    match raw {
+        None => Ok(None),
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(Some(String::new()))
+            } else {
+                let parsed =
+                    crate::wol::parse_mac_address(trimmed).map_err(AppError::bad_request)?;
+                Ok(Some(crate::wol::format_mac_address(parsed)))
+            }
+        }
+    }
+}
+
+pub async fn create_device(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    body: Bytes,
+) -> AppResult<Json<Device>> {
+    let req: CreateDeviceRequest = parse_json_body(&body)?;
+    let device_id = clean_device_id(&req.id);
+    if device_id.is_empty() {
+        return Err(AppError::bad_request("Device ID is required"));
+    }
+
+    let mac_address = normalize_optional_mac(req.mac_address)?;
+    let wol_broadcast = req.wol_broadcast.map(|s| s.trim().to_string());
+    let watch_offline = req.watch_offline;
+
+    let (user_id, group_id) = if session.user.is_admin {
+        let uid = match req.user_id {
+            Some(explicit) => explicit,
+            None => Some(session.user.id),
+        };
+        (uid, req.device_group_id)
+    } else {
+        (Some(session.user.id), None)
+    };
+
+    let timeout = state.config.online_timeout();
+    let mut dev = state
+        .store
+        .create_manual_device(
+            &device_id,
+            req.hostname.as_deref().unwrap_or(""),
+            req.platform.as_deref().unwrap_or(""),
+            req.note.as_deref().unwrap_or(""),
+            user_id,
+            group_id,
+            timeout,
+        )
+        .await?;
+
+    if mac_address.is_some() || wol_broadcast.is_some() || watch_offline.is_some() {
+        dev = state
+            .store
+            .update_device(
+                &device_id,
+                UpdateDeviceInput {
+                    mac_address,
+                    wol_broadcast,
+                    watch_offline,
+                    ..Default::default()
+                },
+                timeout,
+            )
+            .await?;
+    }
+
+    if req.add_to_ab.unwrap_or(true) {
+        if let Some(owner_id) = dev.user_id {
+            state
+                .store
+                .ensure_device_in_personal_ab(owner_id, &dev)
+                .await?;
+        }
+    }
+
+    Ok(Json(dev))
+}
+
+pub async fn update_device(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> AppResult<Json<Device>> {
+    let device_id = clean_device_id(&id);
+    let timeout = state.config.online_timeout();
+    let existing = state
+        .store
+        .get_device_by_device_id(&device_id, timeout)
+        .await?;
+
+    if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+        return Err(AppError::forbidden(
+            "You do not have permission to edit this device",
+        ));
+    }
+
+    let req: UpdateDeviceRequest = parse_json_body(&body)?;
+    let mac_address = normalize_optional_mac(req.mac_address)?;
+    let wol_broadcast = req.wol_broadcast.map(|s| s.trim().to_string());
+
+    let input = if session.user.is_admin {
+        UpdateDeviceInput {
+            user_id: req.user_id,
+            device_group_id: req.device_group_id,
+            strategy_id: req.strategy_id,
+            hostname: req.hostname,
+            note: req.note,
+            status: req.status,
+            mac_address,
+            wol_broadcast,
+            watch_offline: req.watch_offline,
+        }
+    } else {
+        UpdateDeviceInput {
+            user_id: None,
+            device_group_id: None,
+            strategy_id: None,
+            hostname: req.hostname,
+            note: req.note,
+            status: None,
+            mac_address,
+            wol_broadcast,
+            watch_offline: req.watch_offline,
+        }
+    };
+
+    let updated = state.store.update_device(&device_id, input, timeout).await?;
+    Ok(Json(updated))
+}
+
+pub async fn claim_device(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> AppResult<Json<Device>> {
+    let device_id = clean_device_id(&id);
+    let timeout = state.config.online_timeout();
+    let existing = state
+        .store
+        .get_device_by_device_id(&device_id, timeout)
+        .await?;
+
+    if !session.user.is_admin
+        && existing.user_id.is_some()
+        && existing.user_id != Some(session.user.id)
+    {
+        return Err(AppError::forbidden(
+            "Device is already bound to another user",
+        ));
+    }
+
+    let updated = state
+        .store
+        .update_device(
+            &device_id,
+            UpdateDeviceInput {
+                user_id: Some(Some(session.user.id)),
+                ..Default::default()
+            },
+            timeout,
+        )
+        .await?;
+
+    state
+        .store
+        .ensure_device_in_personal_ab(session.user.id, &updated)
+        .await?;
+
+    Ok(Json(updated))
+}
+
+pub async fn add_device_to_ab(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    let device_id = clean_device_id(&id);
+    let timeout = state.config.online_timeout();
+    let dev = state
+        .store
+        .get_device_by_device_id(&device_id, timeout)
+        .await?;
+    let req: AddDeviceToAbRequest = parse_optional_json_body(&body)?;
+
+    let target_guid = match req
+        .ab_guid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(guid) => {
+            let (_ab, rule) = state
+                .store
+                .check_ab_permission(guid, &session.user)
+                .await?;
+            if rule < SHARE_RULE_READ_WRITE {
+                return Err(AppError::forbidden(
+                    "No write permission for target address book",
+                ));
+            }
+            guid.to_string()
+        }
+        None => state.store.ensure_personal_ab(session.user.id).await?.guid,
+    };
+
+    let alias = req.alias.unwrap_or_else(|| dev.hostname.clone());
+    let note = req.note.unwrap_or_else(|| dev.note.clone());
+
+    state
+        .store
+        .upsert_ab_peer(
+            &target_guid,
+            AddABPeerInput {
+                id: dev.id,
+                hash: String::new(),
+                password: String::new(),
+                username: dev.os_username,
+                hostname: dev.hostname,
+                platform: dev.platform,
+                alias,
+                tags: Vec::new(),
+                note,
+                force_always_relay: false,
+                rdp_port: String::new(),
+                rdp_username: String::new(),
+            },
+        )
+        .await?;
+
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn delete_device(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let device_id = clean_device_id(&id);
+    let timeout = state.config.online_timeout();
+    let existing = state
+        .store
+        .get_device_by_device_id(&device_id, timeout)
+        .await?;
+
+    if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+        return Err(AppError::forbidden(
+            "You do not have permission to delete this device",
+        ));
+    }
+
+    state.store.delete_device(&device_id).await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn list_active_connections(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> AppResult<Json<Value>> {
+    let conns = state
+        .store
+        .list_active_connections(&session.user, state.config.online_timeout())
+        .await?;
+    Ok(Json(json!({ "data": conns })))
+}
+
+pub async fn disconnect_device_conn(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    let device_id = clean_device_id(&id);
+    let existing = state
+        .store
+        .get_device_by_device_id(&device_id, state.config.online_timeout())
+        .await?;
+
+    if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+        return Err(AppError::forbidden(
+            "You do not have permission to disconnect sessions on this device",
+        ));
+    }
+
+    let req: DisconnectDeviceRequest = parse_json_body(&body)?;
+    state.store.queue_disconnect(&device_id, req.conn_id);
+    Ok(Json(json!({ "ok": true })))
+}
+
+pub async fn wake_device(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let device_id = clean_device_id(&id);
+    let existing = state
+        .store
+        .get_device_by_device_id(&device_id, state.config.online_timeout())
+        .await?;
+
+    if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+        return Err(AppError::forbidden(
+            "You do not have permission to wake this device",
+        ));
+    }
+
+    if existing.mac_address.trim().is_empty() {
+        return Err(AppError::bad_request(
+            "Device has no MAC address configured",
+        ));
+    }
+
+    let (mac, target) = crate::wol::send_wol(&existing.mac_address, &existing.wol_broadcast)?;
+    Ok(Json(json!({
+        "ok": true,
+        "mac_address": mac,
+        "target": target,
+    })))
+}

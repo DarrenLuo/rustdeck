@@ -1,0 +1,170 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useState,
+  type ReactNode,
+} from "react";
+import { Monitor, Moon, Sun } from "lucide-react";
+
+export type ThemeMode = "system" | "light" | "dark";
+export type ResolvedTheme = "light" | "dark";
+
+export const THEME_STORAGE_KEY = "rustdeck_theme";
+const THEME_COLORS: Record<ResolvedTheme, string> = {
+  dark: "#070b14",
+  light: "#f4f7fb",
+};
+
+interface ThemeContextValue {
+  mode: ThemeMode;
+  resolvedTheme: ResolvedTheme;
+  setMode: (mode: ThemeMode) => void;
+}
+
+const ThemeContext = createContext<ThemeContextValue | null>(null);
+
+function isThemeMode(value: string | null): value is ThemeMode {
+  return value === "system" || value === "light" || value === "dark";
+}
+
+function readStoredThemeMode(): ThemeMode {
+  try {
+    const raw = localStorage.getItem(THEME_STORAGE_KEY);
+    return isThemeMode(raw) ? raw : "system";
+  } catch {
+    return "system";
+  }
+}
+
+function getSystemTheme(): ResolvedTheme {
+  if (typeof window === "undefined" || !window.matchMedia) return "dark";
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
+function applyThemeToDocument(resolved: ResolvedTheme): void {
+  const root = document.documentElement;
+  root.dataset.theme = resolved;
+  root.classList.toggle("dark", resolved === "dark");
+  root.style.colorScheme = resolved;
+
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute("content", THEME_COLORS[resolved]);
+  }
+  const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+  if (schemeMeta) {
+    schemeMeta.setAttribute("content", resolved);
+  }
+}
+
+export function ThemeProvider({ children }: { children: ReactNode }) {
+  const [mode, setModeState] = useState<ThemeMode>(() => readStoredThemeMode());
+  const [systemTheme, setSystemTheme] = useState<ResolvedTheme>(() =>
+    getSystemTheme(),
+  );
+
+  const resolvedTheme: ResolvedTheme = mode === "system" ? systemTheme : mode;
+
+  useEffect(() => {
+    applyThemeToDocument(resolvedTheme);
+  }, [resolvedTheme]);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || !window.matchMedia) return;
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const handleChange = (e: MediaQueryListEvent) => {
+      setSystemTheme(e.matches ? "dark" : "light");
+    };
+    setSystemTheme(mq.matches ? "dark" : "light");
+    if (typeof mq.addEventListener === "function") {
+      mq.addEventListener("change", handleChange);
+      return () => mq.removeEventListener("change", handleChange);
+    }
+    mq.addListener(handleChange);
+    return () => mq.removeListener(handleChange);
+  }, []);
+
+  useEffect(() => {
+    const handleStorage = (e: StorageEvent) => {
+      if (e.key !== THEME_STORAGE_KEY) return;
+      setModeState(isThemeMode(e.newValue) ? e.newValue : "system");
+    };
+    window.addEventListener("storage", handleStorage);
+    return () => window.removeEventListener("storage", handleStorage);
+  }, []);
+
+  const setMode = useCallback((next: ThemeMode) => {
+    setModeState(next);
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {
+      // Ignore storage errors in restricted environments
+    }
+  }, []);
+
+  const value = useMemo(
+    () => ({ mode, resolvedTheme, setMode }),
+    [mode, resolvedTheme, setMode],
+  );
+
+  return (
+    <ThemeContext.Provider value={value}>{children}</ThemeContext.Provider>
+  );
+}
+
+export function useTheme(): ThemeContextValue {
+  const ctx = useContext(ThemeContext);
+  if (!ctx) {
+    throw new Error("useTheme must be used within ThemeProvider");
+  }
+  return ctx;
+}
+
+const THEME_OPTIONS: Array<{
+  id: ThemeMode;
+  label: string;
+  Icon: typeof Sun;
+}> = [
+  { id: "light", label: "浅色模式", Icon: Sun },
+  { id: "dark", label: "深色模式", Icon: Moon },
+  { id: "system", label: "跟随系统", Icon: Monitor },
+];
+
+export function ThemeToggle({ className = "" }: { className?: string }) {
+  const { mode, setMode } = useTheme();
+
+  return (
+    <div
+      role="radiogroup"
+      aria-label="外观主题切换"
+      className={`inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 ${className}`}
+    >
+      {THEME_OPTIONS.map(({ id, label, Icon }) => {
+        const active = mode === id;
+        return (
+          <button
+            key={id}
+            type="button"
+            role="radio"
+            aria-checked={active}
+            aria-label={label}
+            title={label}
+            onClick={() => setMode(id)}
+            className={`inline-flex items-center justify-center rounded-md p-1.5 transition ${
+              active
+                ? "bg-blue-500/15 text-blue-300 ring-1 ring-inset ring-blue-500/35"
+                : "text-slate-400 hover:text-slate-200"
+            }`}
+          >
+            <Icon className="h-3.5 w-3.5" />
+          </button>
+        );
+      })}
+    </div>
+  );
+}

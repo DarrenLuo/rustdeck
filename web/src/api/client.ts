@@ -1,0 +1,203 @@
+export const TOKEN_STORAGE_KEY = "rd_console_token";
+
+type UnauthorizedHandler = () => void;
+let unauthorizedHandler: UnauthorizedHandler | null = null;
+
+export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
+  unauthorizedHandler = handler;
+}
+
+export function getStoredToken(): string {
+  try {
+    return localStorage.getItem(TOKEN_STORAGE_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+export function setStoredToken(token: string): void {
+  try {
+    localStorage.setItem(TOKEN_STORAGE_KEY, token);
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
+
+export function clearStoredToken(): void {
+  try {
+    localStorage.removeItem(TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export class ApiError extends Error {
+  readonly status: number;
+  readonly retryAfter?: number;
+
+  constructor(message: string, status: number, retryAfter?: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.retryAfter = retryAfter;
+  }
+}
+
+export interface ApiFetchOptions {
+  method?: "GET" | "POST" | "PUT" | "DELETE" | "PATCH";
+  body?: unknown;
+  skipAuth?: boolean;
+  skipUnauthorizedEvent?: boolean;
+  signal?: AbortSignal;
+}
+
+const SKIP_UNAUTH_PATHS = ["/api/login", "/api/console/change-password"];
+
+function shouldTriggerUnauthorized(path: string, opts: ApiFetchOptions): boolean {
+  if (opts.skipUnauthorizedEvent) return false;
+  return !SKIP_UNAUTH_PATHS.some((prefix) => path.startsWith(prefix));
+}
+
+function extractErrorDetails(
+  rawText: string,
+  status: number,
+  retryHeader: string | null,
+): { message: string; retryAfter?: number } {
+  let retryAfter: number | undefined;
+  if (retryHeader) {
+    const parsedHeader = Number(retryHeader);
+    if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+      retryAfter = Math.ceil(parsedHeader);
+    }
+  }
+
+  const trimmed = rawText.trim();
+  if (trimmed) {
+    try {
+      const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+      if (typeof parsed.retry_after === "number" && parsed.retry_after > 0) {
+        retryAfter = Math.ceil(parsed.retry_after);
+      }
+      const msg =
+        (typeof parsed.error === "string" && parsed.error.trim()) ||
+        (typeof parsed.message === "string" && parsed.message.trim());
+      if (msg) {
+        return { message: msg, retryAfter };
+      }
+    } catch {
+      return { message: trimmed.slice(0, 240), retryAfter };
+    }
+  }
+
+  if (status === 401) return { message: "登录状态已失效，请重新登录", retryAfter };
+  if (status === 403) return { message: "没有权限执行此操作", retryAfter };
+  if (status === 404) return { message: "请求的资源不存在", retryAfter };
+  if (status === 429) {
+    return { message: "尝试过于频繁，请稍后再试", retryAfter };
+  }
+  return { message: `请求失败 (HTTP ${status})`, retryAfter };
+}
+
+export async function apiFetch<T = void>(
+  path: string,
+  options: ApiFetchOptions = {},
+): Promise<T> {
+  const { method = "GET", body, skipAuth = false, signal } = options;
+  const headers: Record<string, string> = {
+    Accept: "application/json, text/plain, */*",
+  };
+
+  if (!skipAuth) {
+    const token = getStoredToken();
+    if (token) {
+      headers.Authorization = `Bearer ${token}`;
+    }
+  }
+
+  let serializedBody: string | undefined;
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    serializedBody = JSON.stringify(body);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers,
+      body: serializedBody,
+      signal,
+    });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    throw new ApiError("无法连接到服务端，请检查网络或服务运行状态", 0);
+  }
+
+  const rawText = await response.text();
+
+  if (response.status === 401 && shouldTriggerUnauthorized(path, options)) {
+    clearStoredToken();
+    unauthorizedHandler?.();
+  }
+
+  if (!response.ok) {
+    const { message, retryAfter } = extractErrorDetails(
+      rawText,
+      response.status,
+      response.headers.get("Retry-After"),
+    );
+    throw new ApiError(message, response.status, retryAfter);
+  }
+
+  // Native RustDesk /api/ab/* mutations intentionally return 200 with empty body ""
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return undefined as T;
+  }
+
+  try {
+    return JSON.parse(trimmed) as T;
+  } catch {
+    return trimmed as unknown as T;
+  }
+}
+
+export async function apiDownloadBlob(
+  path: string,
+  accept = "*/*",
+): Promise<Blob> {
+  const headers: Record<string, string> = { Accept: accept };
+  const token = getStoredToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(path, { method: "GET", headers });
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw err;
+    }
+    throw new ApiError("无法连接到服务端，请检查网络或服务运行状态", 0);
+  }
+
+  if (response.status === 401 && shouldTriggerUnauthorized(path, {})) {
+    clearStoredToken();
+    unauthorizedHandler?.();
+  }
+
+  if (!response.ok) {
+    const rawText = await response.text();
+    const { message, retryAfter } = extractErrorDetails(
+      rawText,
+      response.status,
+      response.headers.get("Retry-After"),
+    );
+    throw new ApiError(message, response.status, retryAfter);
+  }
+
+  return response.blob();
+}

@@ -1,0 +1,22 @@
+# Rust build outputs
+/target
+
+# Frontend dependencies & build outputs
+web/node_modules/
+web/dist/
+
+# Runtime database & hbbs/hbbr persistent data
+/data
+*.db
+*.db-wal
+*.db-shm
+
+# Local environment overrides
+.env
+.env.local
+
+# OS & editor artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.log

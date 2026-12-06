@@ -1,0 +1,110 @@
+import {
+  createContext,
+  useCallback,
+  useContext,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
+import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { Modal } from "./Modal";
+
+export interface ConfirmOptions {
+  title: string;
+  message: string;
+  confirmText?: string;
+  cancelText?: string;
+  danger?: boolean;
+}
+
+interface ConfirmContextValue {
+  confirm: (options: ConfirmOptions) => Promise<boolean>;
+}
+
+const ConfirmContext = createContext<ConfirmContextValue | null>(null);
+
+export function ConfirmProvider({ children }: { children: ReactNode }) {
+  const [options, setOptions] = useState<ConfirmOptions | null>(null);
+  const resolverRef = useRef<((accepted: boolean) => void) | null>(null);
+
+  const settle = useCallback((accepted: boolean) => {
+    const resolve = resolverRef.current;
+    resolverRef.current = null;
+    setOptions(null);
+    resolve?.(accepted);
+  }, []);
+
+  const confirm = useCallback((nextOptions: ConfirmOptions): Promise<boolean> => {
+    if (resolverRef.current) {
+      resolverRef.current(false);
+    }
+    setOptions(nextOptions);
+    return new Promise<boolean>((resolve) => {
+      resolverRef.current = resolve;
+    });
+  }, []);
+
+  const value = useMemo(() => ({ confirm }), [confirm]);
+
+  return (
+    <ConfirmContext.Provider value={value}>
+      {children}
+      <Modal
+        open={Boolean(options)}
+        onClose={() => settle(false)}
+        title={options?.title ?? "确认操作"}
+        size="sm"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => settle(false)}
+              className="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
+            >
+              {options?.cancelText ?? "取消"}
+            </button>
+            <button
+              type="button"
+              onClick={() => settle(true)}
+              className={`rounded-lg px-4 py-2 text-sm font-medium text-white transition ${
+                options?.danger
+                  ? "bg-rose-600 hover:bg-rose-500"
+                  : "bg-blue-600 hover:bg-blue-500"
+              }`}
+            >
+              {options?.confirmText ?? "确认"}
+            </button>
+          </>
+        }
+      >
+        <div className="flex items-start gap-3">
+          <div
+            className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border ${
+              options?.danger
+                ? "border-rose-500/30 bg-rose-500/10 text-rose-400"
+                : "border-amber-500/30 bg-amber-500/10 text-amber-400"
+            }`}
+          >
+            {options?.danger ? (
+              <ShieldAlert className="h-5 w-5" />
+            ) : (
+              <AlertTriangle className="h-5 w-5" />
+            )}
+          </div>
+          <p className="pt-0.5 text-sm leading-6 text-slate-300 whitespace-pre-line">
+            {options?.message}
+          </p>
+        </div>
+      </Modal>
+    </ConfirmContext.Provider>
+  );
+}
+
+export function useConfirm(): (options: ConfirmOptions) => Promise<boolean> {
+  const ctx = useContext(ConfirmContext);
+  if (!ctx) {
+    throw new Error("useConfirm must be used within ConfirmProvider");
+  }
+  return ctx.confirm;
+}

@@ -1,0 +1,662 @@
+use crate::config::{Config, normalize_database_url};
+use crate::error::{AppError, AppResult};
+use crate::store::entities::{
+    ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
+    device_group_access, strategy, tfa_challenge, token, user, webhook_config,
+};
+use crate::store::{Store, UpdateUserInput};
+use clap::{Parser, Subcommand};
+use sea_orm::{
+    ActiveModelBehavior, ConnectionTrait, DatabaseBackend, EntityTrait, IntoActiveModel,
+    PaginatorTrait, QueryOrder, Set, TransactionTrait,
+};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "rustdeck",
+    version,
+    about = "RustDeck — Open-Source Self-Hosted Control Plane & API Server for RustDesk"
+)]
+pub struct Cli {
+    #[command(flatten)]
+    pub config: Config,
+
+    #[command(subcommand)]
+    pub command: Option<CliCommand>,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum CliCommand {
+    /// Reset a user's password and revoke all active sessions
+    ResetPassword {
+        /// Target username
+        #[arg(long)]
+        user: String,
+        /// New password (minimum 4 characters)
+        #[arg(long)]
+        password: String,
+    },
+    /// Disable two-factor authentication (TOTP) for a user
+    #[command(name = "reset-2fa")]
+    Reset2fa {
+        /// Target username
+        #[arg(long)]
+        user: String,
+    },
+    /// Copy all 13 database tables between SQLite, PostgreSQL, and MySQL/MariaDB
+    MigrateData {
+        /// Source database URL or SQLite path
+        #[arg(long)]
+        from: String,
+        /// Target database URL or SQLite path
+        #[arg(long)]
+        to: String,
+        /// Clear existing rows in the target database before migrating
+        #[arg(long, default_value_t = false)]
+        clear_target: bool,
+    },
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MigrationCounts {
+    pub users: usize,
+    pub strategies: usize,
+    pub device_groups: usize,
+    pub device_group_access: usize,
+    pub devices: usize,
+    pub address_books: usize,
+    pub address_book_shares: usize,
+    pub ab_peers: usize,
+    pub ab_tags: usize,
+    pub tokens: usize,
+    pub tfa_challenges: usize,
+    pub audit_logs: usize,
+    pub webhook_configs: usize,
+}
+
+impl MigrationCounts {
+    pub fn total(&self) -> usize {
+        self.users
+            + self.strategies
+            + self.device_groups
+            + self.device_group_access
+            + self.devices
+            + self.address_books
+            + self.address_book_shares
+            + self.ab_peers
+            + self.ab_tags
+            + self.tokens
+            + self.tfa_challenges
+            + self.audit_logs
+            + self.webhook_configs
+    }
+}
+
+impl fmt::Display for MigrationCounts {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "users={}, strategies={}, device_groups={}, device_group_access={}, devices={}, \
+             address_books={}, address_book_shares={}, ab_peers={}, ab_tags={}, tokens={}, \
+             tfa_challenges={}, audit_logs={}, webhook_configs={} (total={})",
+            self.users,
+            self.strategies,
+            self.device_groups,
+            self.device_group_access,
+            self.devices,
+            self.address_books,
+            self.address_book_shares,
+            self.ab_peers,
+            self.ab_tags,
+            self.tokens,
+            self.tfa_challenges,
+            self.audit_logs,
+            self.webhook_configs,
+            self.total()
+        )
+    }
+}
+
+/// Resets a user's password and revokes all of their active login tokens.
+pub async fn run_reset_password(
+    store: &Store,
+    username: &str,
+    new_password: &str,
+) -> AppResult<()> {
+    let trimmed = username.trim();
+    let target = store
+        .get_user_by_username(trimmed)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("User '{trimmed}' not found")))?;
+
+    store
+        .update_user(
+            target.id,
+            UpdateUserInput {
+                new_password: Some(new_password.to_string()),
+                ..Default::default()
+            },
+        )
+        .await?;
+
+    store.revoke_all_user_sessions(target.id).await?;
+    Ok(())
+}
+
+/// Disables TOTP 2FA and clears recovery codes/challenges for a user.
+pub async fn run_reset_2fa(store: &Store, username: &str) -> AppResult<()> {
+    let trimmed = username.trim();
+    let target = store
+        .get_user_by_username(trimmed)
+        .await?
+        .ok_or_else(|| AppError::not_found(format!("User '{trimmed}' not found")))?;
+
+    store.disable_totp(target.id).await?;
+    Ok(())
+}
+
+async fn insert_batches<E, C>(
+    db: &C,
+    mut models: Vec<E::ActiveModel>,
+) -> Result<usize, sea_orm::DbErr>
+where
+    E: EntityTrait,
+    E::ActiveModel: ActiveModelBehavior + Send,
+    E::Model: IntoActiveModel<E::ActiveModel>,
+    C: ConnectionTrait,
+{
+    const BATCH_SIZE: usize = 32;
+    let total = models.len();
+    while !models.is_empty() {
+        let split_idx = models.len().min(BATCH_SIZE);
+        let batch: Vec<_> = models.drain(..split_idx).collect();
+        E::insert_many(batch).exec_without_returning(db).await?;
+    }
+    Ok(total)
+}
+
+async fn target_has_existing_data<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
+    if user::Entity::find().count(db).await? > 0
+        || strategy::Entity::find().count(db).await? > 0
+        || device_group::Entity::find().count(db).await? > 0
+        || device::Entity::find().count(db).await? > 0
+        || address_book::Entity::find().count(db).await? > 0
+        || audit_log::Entity::find().count(db).await? > 0
+        || webhook_config::Entity::find().count(db).await? > 0
+    {
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+async fn reset_postgres_sequences<C: ConnectionTrait>(db: &C) -> Result<(), sea_orm::DbErr> {
+    const SERIAL_TABLES: &[&str] = &[
+        "users",
+        "strategies",
+        "device_groups",
+        "devices",
+        "tokens",
+        "audit_logs",
+        "webhook_configs",
+    ];
+
+    for table in SERIAL_TABLES {
+        let sql = format!(
+            "SELECT setval(\
+                pg_get_serial_sequence('{table}', 'id'), \
+                COALESCE((SELECT MAX(id) FROM {table}), 1), \
+                (SELECT COUNT(*) > 0 FROM {table})\
+             )"
+        );
+        db.execute_unprepared(&sql).await?;
+    }
+    Ok(())
+}
+
+/// Copies all 13 tables from `from_url` into `to_url` preserving primary keys and
+/// foreign-key relationships, resetting PostgreSQL sequences when targeting Postgres.
+pub async fn run_migrate_data(
+    from_url: &str,
+    to_url: &str,
+    clear_target: bool,
+) -> AppResult<MigrationCounts> {
+    let from_trimmed = from_url.trim();
+    let to_trimmed = to_url.trim();
+    if from_trimmed.is_empty() || to_trimmed.is_empty() {
+        return Err(AppError::bad_request(
+            "Both --from and --to database URLs are required",
+        ));
+    }
+
+    let norm_from = normalize_database_url(from_trimmed);
+    let norm_to = normalize_database_url(to_trimmed);
+    if norm_from == norm_to {
+        return Err(AppError::bad_request(
+            "Source and target database URLs must be different",
+        ));
+    }
+
+    let source = Store::open(from_trimmed).await?;
+    let target = Store::open(to_trimmed).await?;
+
+    let src_db = source.db();
+    let users = user::Entity::find()
+        .order_by_asc(user::Column::Id)
+        .all(src_db)
+        .await?;
+    let strategies = strategy::Entity::find()
+        .order_by_asc(strategy::Column::Id)
+        .all(src_db)
+        .await?;
+    let device_groups = device_group::Entity::find()
+        .order_by_asc(device_group::Column::Id)
+        .all(src_db)
+        .await?;
+    let device_group_accesses = device_group_access::Entity::find()
+        .order_by_asc(device_group_access::Column::GroupId)
+        .order_by_asc(device_group_access::Column::UserId)
+        .all(src_db)
+        .await?;
+    let devices = device::Entity::find()
+        .order_by_asc(device::Column::Id)
+        .all(src_db)
+        .await?;
+    let address_books = address_book::Entity::find()
+        .order_by_asc(address_book::Column::Guid)
+        .all(src_db)
+        .await?;
+    let address_book_shares = address_book_share::Entity::find()
+        .order_by_asc(address_book_share::Column::AbGuid)
+        .order_by_asc(address_book_share::Column::UserId)
+        .all(src_db)
+        .await?;
+    let ab_peers = ab_peer::Entity::find()
+        .order_by_asc(ab_peer::Column::AbGuid)
+        .order_by_asc(ab_peer::Column::PeerId)
+        .all(src_db)
+        .await?;
+    let ab_tags = ab_tag::Entity::find()
+        .order_by_asc(ab_tag::Column::AbGuid)
+        .order_by_asc(ab_tag::Column::Name)
+        .all(src_db)
+        .await?;
+    let tokens = token::Entity::find()
+        .order_by_asc(token::Column::Id)
+        .all(src_db)
+        .await?;
+    let tfa_challenges = tfa_challenge::Entity::find()
+        .order_by_asc(tfa_challenge::Column::Secret)
+        .all(src_db)
+        .await?;
+    let audit_logs = audit_log::Entity::find()
+        .order_by_asc(audit_log::Column::Id)
+        .all(src_db)
+        .await?;
+    let webhook_configs = webhook_config::Entity::find()
+        .order_by_asc(webhook_config::Column::Id)
+        .all(src_db)
+        .await?;
+
+    let target_backend = target.db().get_database_backend();
+    let tx = target.db().begin().await?;
+
+    if clear_target {
+        // Delete in strict reverse FK topological order.
+        webhook_config::Entity::delete_many().exec(&tx).await?;
+        audit_log::Entity::delete_many().exec(&tx).await?;
+        tfa_challenge::Entity::delete_many().exec(&tx).await?;
+        token::Entity::delete_many().exec(&tx).await?;
+        ab_tag::Entity::delete_many().exec(&tx).await?;
+        ab_peer::Entity::delete_many().exec(&tx).await?;
+        address_book_share::Entity::delete_many().exec(&tx).await?;
+        address_book::Entity::delete_many().exec(&tx).await?;
+        device::Entity::delete_many().exec(&tx).await?;
+        device_group_access::Entity::delete_many().exec(&tx).await?;
+        device_group::Entity::delete_many().exec(&tx).await?;
+        strategy::Entity::delete_many().exec(&tx).await?;
+        user::Entity::delete_many().exec(&tx).await?;
+    } else if target_has_existing_data(&tx).await? {
+        return Err(AppError::conflict(
+            "Target database already contains data; pass --clear-target to overwrite it",
+        ));
+    }
+
+    // Insert all 13 tables in strict topological FK order preserving primary keys.
+    let counts = MigrationCounts {
+        users: insert_batches::<user::Entity, _>(
+            &tx,
+            users
+                .into_iter()
+                .map(|m| user::ActiveModel {
+                    id: Set(m.id),
+                    username: Set(m.username),
+                    password_hash: Set(m.password_hash),
+                    display_name: Set(m.display_name),
+                    email: Set(m.email),
+                    note: Set(m.note),
+                    avatar: Set(m.avatar),
+                    status: Set(m.status),
+                    is_admin: Set(m.is_admin),
+                    totp_secret: Set(m.totp_secret),
+                    totp_pending_secret: Set(m.totp_pending_secret),
+                    totp_enabled: Set(m.totp_enabled),
+                    recovery_codes_json: Set(m.recovery_codes_json),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
+        strategies: insert_batches::<strategy::Entity, _>(
+            &tx,
+            strategies
+                .into_iter()
+                .map(|m| strategy::ActiveModel {
+                    id: Set(m.id),
+                    name: Set(m.name),
+                    note: Set(m.note),
+                    config_options_json: Set(m.config_options_json),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
+        device_groups: insert_batches::<device_group::Entity, _>(
+            &tx,
+            device_groups
+                .into_iter()
+                .map(|m| device_group::ActiveModel {
+                    id: Set(m.id),
+                    name: Set(m.name),
+                    note: Set(m.note),
+                    strategy_id: Set(m.strategy_id),
+                    created_at: Set(m.created_at),
+                })
+                .collect(),
+        )
+        .await?,
+        device_group_access: insert_batches::<device_group_access::Entity, _>(
+            &tx,
+            device_group_accesses
+                .into_iter()
+                .map(|m| device_group_access::ActiveModel {
+                    group_id: Set(m.group_id),
+                    user_id: Set(m.user_id),
+                })
+                .collect(),
+        )
+        .await?,
+        devices: insert_batches::<device::Entity, _>(
+            &tx,
+            devices
+                .into_iter()
+                .map(|m| device::ActiveModel {
+                    id: Set(m.id),
+                    device_id: Set(m.device_id),
+                    uuid: Set(m.uuid),
+                    user_id: Set(m.user_id),
+                    device_group_id: Set(m.device_group_id),
+                    strategy_id: Set(m.strategy_id),
+                    hostname: Set(m.hostname),
+                    os_username: Set(m.os_username),
+                    os: Set(m.os),
+                    platform: Set(m.platform),
+                    cpu: Set(m.cpu),
+                    memory: Set(m.memory),
+                    version: Set(m.version),
+                    ip: Set(m.ip),
+                    note: Set(m.note),
+                    status: Set(m.status),
+                    last_seen_at: Set(m.last_seen_at),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                    mac_address: Set(m.mac_address),
+                    wol_broadcast: Set(m.wol_broadcast),
+                    watch_offline: Set(m.watch_offline),
+                })
+                .collect(),
+        )
+        .await?,
+        address_books: insert_batches::<address_book::Entity, _>(
+            &tx,
+            address_books
+                .into_iter()
+                .map(|m| address_book::ActiveModel {
+                    guid: Set(m.guid),
+                    name: Set(m.name),
+                    owner_user_id: Set(m.owner_user_id),
+                    is_personal: Set(m.is_personal),
+                    note: Set(m.note),
+                    info: Set(m.info),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
+        address_book_shares: insert_batches::<address_book_share::Entity, _>(
+            &tx,
+            address_book_shares
+                .into_iter()
+                .map(|m| address_book_share::ActiveModel {
+                    ab_guid: Set(m.ab_guid),
+                    user_id: Set(m.user_id),
+                    rule: Set(m.rule),
+                })
+                .collect(),
+        )
+        .await?,
+        ab_peers: insert_batches::<ab_peer::Entity, _>(
+            &tx,
+            ab_peers
+                .into_iter()
+                .map(|m| ab_peer::ActiveModel {
+                    ab_guid: Set(m.ab_guid),
+                    peer_id: Set(m.peer_id),
+                    hash: Set(m.hash),
+                    password: Set(m.password),
+                    username: Set(m.username),
+                    hostname: Set(m.hostname),
+                    platform: Set(m.platform),
+                    alias: Set(m.alias),
+                    tags_json: Set(m.tags_json),
+                    note: Set(m.note),
+                    force_always_relay: Set(m.force_always_relay),
+                    rdp_port: Set(m.rdp_port),
+                    rdp_username: Set(m.rdp_username),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
+        ab_tags: insert_batches::<ab_tag::Entity, _>(
+            &tx,
+            ab_tags
+                .into_iter()
+                .map(|m| ab_tag::ActiveModel {
+                    ab_guid: Set(m.ab_guid),
+                    name: Set(m.name),
+                    color: Set(m.color),
+                })
+                .collect(),
+        )
+        .await?,
+        tokens: insert_batches::<token::Entity, _>(
+            &tx,
+            tokens
+                .into_iter()
+                .map(|m| token::ActiveModel {
+                    id: Set(m.id),
+                    token: Set(m.token),
+                    user_id: Set(m.user_id),
+                    device_id: Set(m.device_id),
+                    device_uuid: Set(m.device_uuid),
+                    device_name: Set(m.device_name),
+                    device_os: Set(m.device_os),
+                    ip: Set(m.ip),
+                    created_at: Set(m.created_at),
+                    expires_at: Set(m.expires_at),
+                    last_used_at: Set(m.last_used_at),
+                })
+                .collect(),
+        )
+        .await?,
+        tfa_challenges: insert_batches::<tfa_challenge::Entity, _>(
+            &tx,
+            tfa_challenges
+                .into_iter()
+                .map(|m| tfa_challenge::ActiveModel {
+                    secret: Set(m.secret),
+                    user_id: Set(m.user_id),
+                    device_id: Set(m.device_id),
+                    device_uuid: Set(m.device_uuid),
+                    device_name: Set(m.device_name),
+                    device_os: Set(m.device_os),
+                    ip: Set(m.ip),
+                    attempts: Set(m.attempts),
+                    created_at: Set(m.created_at),
+                    expires_at: Set(m.expires_at),
+                })
+                .collect(),
+        )
+        .await?,
+        audit_logs: insert_batches::<audit_log::Entity, _>(
+            &tx,
+            audit_logs
+                .into_iter()
+                .map(|m| audit_log::ActiveModel {
+                    id: Set(m.id),
+                    guid: Set(m.guid),
+                    audit_type: Set(m.audit_type),
+                    device_id: Set(m.device_id),
+                    peer_id: Set(m.peer_id),
+                    conn_id: Set(m.conn_id),
+                    session_id: Set(m.session_id),
+                    action: Set(m.action),
+                    ip: Set(m.ip),
+                    info_json: Set(m.info_json),
+                    note: Set(m.note),
+                    nonce: Set(m.nonce),
+                    created_at: Set(m.created_at),
+                })
+                .collect(),
+        )
+        .await?,
+        webhook_configs: insert_batches::<webhook_config::Entity, _>(
+            &tx,
+            webhook_configs
+                .into_iter()
+                .map(|m| webhook_config::ActiveModel {
+                    id: Set(m.id),
+                    name: Set(m.name),
+                    provider: Set(m.provider),
+                    url: Set(m.url),
+                    secret: Set(m.secret),
+                    events_json: Set(m.events_json),
+                    enabled: Set(m.enabled),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
+    };
+
+    if target_backend == DatabaseBackend::Postgres {
+        reset_postgres_sequences(&tx).await?;
+    }
+
+    tx.commit().await?;
+    Ok(counts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_default_cli_and_subcommands() {
+        let configured = Cli::try_parse_from([
+            "rustdeck",
+            "--trust-proxy",
+            "true",
+            "--allow-unbound-register",
+            "false",
+            "--audit-retention-days",
+            "30",
+            "--cors-origin",
+            "https://console.example.com",
+            "--max-body-bytes",
+            "1048576",
+        ])
+        .unwrap();
+        assert!(configured.command.is_none());
+        assert!(configured.config.trust_proxy);
+        assert!(!configured.config.allow_unbound_register);
+        assert_eq!(configured.config.audit_retention_days, 30);
+        assert_eq!(configured.config.cors_origin, "https://console.example.com");
+        assert_eq!(configured.config.max_body_bytes, 1_048_576);
+
+        let reset_pw = Cli::try_parse_from([
+            "rustdeck",
+            "--db",
+            "temp.db",
+            "reset-password",
+            "--user",
+            "admin",
+            "--password",
+            "NewPass123",
+        ])
+        .unwrap();
+        assert_eq!(reset_pw.config.db, "temp.db");
+        match reset_pw.command {
+            Some(CliCommand::ResetPassword { user, password }) => {
+                assert_eq!(user, "admin");
+                assert_eq!(password, "NewPass123");
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let reset_2fa = Cli::try_parse_from([
+            "rustdeck",
+            "reset-2fa",
+            "--db",
+            "temp2.db",
+            "--user",
+            "alice",
+        ])
+        .unwrap();
+        assert_eq!(reset_2fa.config.db, "temp2.db");
+        match reset_2fa.command {
+            Some(CliCommand::Reset2fa { user }) => assert_eq!(user, "alice"),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        let migrate = Cli::try_parse_from([
+            "rustdeck",
+            "migrate-data",
+            "--from",
+            "sqlite://a.db",
+            "--to",
+            "sqlite://b.db",
+            "--clear-target",
+        ])
+        .unwrap();
+        match migrate.command {
+            Some(CliCommand::MigrateData {
+                from,
+                to,
+                clear_target,
+            }) => {
+                assert_eq!(from, "sqlite://a.db");
+                assert_eq!(to, "sqlite://b.db");
+                assert!(clear_target);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+}

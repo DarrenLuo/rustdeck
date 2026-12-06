@@ -1,0 +1,183 @@
+# =============================================================================
+# RustDeck — Open-Source Self-Hosted Web Console & API Server for RustDesk
+#
+# 支持多种数据库与部署组合（开箱默认 SQLite，亦可按需开启 PostgreSQL / MySQL / 全栈）：
+#   1) 默认 SQLite（仅运行 RustDeck API 与 Web 控制台，适合已有 hbbs/hbbr 或使用公共服务器的场景）：
+#        docker compose up -d
+#   2) SQLite + 官方开源 hbbs/hbbr 完整自托管全栈：
+#        docker compose --profile full up -d
+#   3) 使用内置 PostgreSQL 16：
+#        先在 .env 中设置：
+#          RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+#        再运行：
+#          docker compose --profile postgres up -d
+#        （可与全栈叠加：docker compose --profile postgres --profile full up -d）
+#   4) 使用内置 MySQL 8.4：
+#        先在 .env 中设置：
+#          RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+#        再运行：
+#          docker compose --profile mysql up -d
+#        （可与全栈叠加：docker compose --profile mysql --profile full up -d）
+#   5) 连接外部已有 PostgreSQL / MySQL / MariaDB：
+#        在 .env 中设置 RUSTDESK_DATABASE_URL 后直接运行 docker compose up -d 即可。
+#
+# 使用前请先复制环境变量模板并修改默认管理员与数据库密码：
+#   cp .env.example .env
+# =============================================================================
+
+services:
+  rustdeck:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: rustdeck:latest
+    container_name: rustdeck
+    restart: unless-stopped
+    ports:
+      # 如需通过本机 Caddy/Nginx 反代且不希望公网直连明文端口，可改为 "127.0.0.1:21114:21114"
+      - "${RUSTDESK_API_HOST_PORT:-21114}:21114"
+    volumes:
+      - ./data:/data
+    environment:
+      # 容器内监听地址固定映射到 21114
+      RUSTDESK_API_ADDR: 0.0.0.0:21114
+      # 多数据库连接串（留空时自动回退到下方 RUSTDESK_API_DB 指定的 SQLite 文件，保持开箱即用）
+      RUSTDESK_DATABASE_URL: ${RUSTDESK_DATABASE_URL:-}
+      RUSTDESK_API_DB: /data/rustdesk.db
+      # 数据库连接池配置（适用于 PostgreSQL / MySQL；SQLite 会自动限制安全并发）
+      RUSTDESK_DB_MAX_CONNECTIONS: ${RUSTDESK_DB_MAX_CONNECTIONS:-16}
+      RUSTDESK_DB_MIN_CONNECTIONS: ${RUSTDESK_DB_MIN_CONNECTIONS:-1}
+      # 初始管理员配置（仅在数据库首次初始化、尚无用户时生效）
+      RUSTDESK_ADMIN_USER: ${RUSTDESK_ADMIN_USER:-admin}
+      RUSTDESK_ADMIN_PASS: ${RUSTDESK_ADMIN_PASS:-admin123456}
+      RUSTDESK_ADMIN_DISPLAY: ${RUSTDESK_ADMIN_DISPLAY:-Administrator}
+      # 业务行为配置
+      RUSTDESK_AUTO_ADD_AB: ${RUSTDESK_AUTO_ADD_AB:-true}
+      RUSTDESK_TOKEN_TTL_DAYS: ${RUSTDESK_TOKEN_TTL_DAYS:-90}
+      RUSTDESK_ONLINE_TIMEOUT_SECS: ${RUSTDESK_ONLINE_TIMEOUT_SECS:-90}
+      # 公网安全加固与运维配置
+      RUSTDESK_TRUST_PROXY: ${RUSTDESK_TRUST_PROXY:-false}
+      RUSTDESK_ALLOW_UNBOUND_REGISTER: ${RUSTDESK_ALLOW_UNBOUND_REGISTER:-true}
+      RUSTDESK_AUDIT_RETENTION_DAYS: ${RUSTDESK_AUDIT_RETENTION_DAYS:-90}
+      RUSTDESK_CORS_ORIGIN: "${RUSTDESK_CORS_ORIGIN:-*}"
+      RUSTDESK_MAX_BODY_BYTES: ${RUSTDESK_MAX_BODY_BYTES:-2097152}
+      # 可选：用于 Web 控制台「客户端接入」页面展示你的 ID/中继服务器与公钥
+      RUSTDESK_ID_SERVER: ${RUSTDESK_ID_SERVER:-}
+      RUSTDESK_RELAY_SERVER: ${RUSTDESK_RELAY_SERVER:-}
+      RUSTDESK_KEY: ${RUSTDESK_KEY:-}
+      # 日志级别（error / warn / info / debug / trace）
+      RUST_LOG: ${RUST_LOG:-info}
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:21114/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    networks:
+      - rustdeck-net
+
+  # ---------------------------------------------------------------------------
+  # 可选数据库组件：PostgreSQL 16
+  # 启用方式：
+  #   1) 在 .env 中设置：
+  #      RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+  #   2) 运行：docker compose --profile postgres up -d
+  #      （如需同时启动 hbbs/hbbr：docker compose --profile postgres --profile full up -d）
+  # 注意：如修改了 RUSTDESK_PG_PASS，请同步更新 RUSTDESK_DATABASE_URL 中的密码
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    container_name: rustdeck-postgres
+    profiles: ["postgres"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: rustdesk
+      POSTGRES_USER: rustdesk
+      POSTGRES_PASSWORD: ${RUSTDESK_PG_PASS:-rustdesk123456}
+    volumes:
+      - ./data/postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rustdesk -d rustdesk"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    networks:
+      - rustdeck-net
+
+  # ---------------------------------------------------------------------------
+  # 可选数据库组件：MySQL 8.4
+  # 启用方式：
+  #   1) 在 .env 中设置：
+  #      RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+  #   2) 运行：docker compose --profile mysql up -d
+  #      （如需同时启动 hbbs/hbbr：docker compose --profile mysql --profile full up -d）
+  # 注意：如修改了 RUSTDESK_MYSQL_PASS，请同步更新 RUSTDESK_DATABASE_URL 中的密码
+  # ---------------------------------------------------------------------------
+  mysql:
+    image: mysql:8.4
+    container_name: rustdeck-mysql
+    profiles: ["mysql"]
+    restart: unless-stopped
+    environment:
+      MYSQL_DATABASE: rustdesk
+      MYSQL_USER: rustdesk
+      MYSQL_PASSWORD: ${RUSTDESK_MYSQL_PASS:-rustdesk123456}
+      MYSQL_ROOT_PASSWORD: ${RUSTDESK_MYSQL_ROOT_PASS:-root123456}
+    volumes:
+      - ./data/mysql:/var/lib/mysql
+    healthcheck:
+      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - rustdeck-net
+
+  # ---------------------------------------------------------------------------
+  # 可选全栈组件：官方开源 RustDesk ID/注册服务器 (hbbs)
+  # 启用方式：docker compose --profile full up -d
+  # 首次启动后会在 ./data/hbbs/id_ed25519.pub 生成公钥（填入客户端 Key）
+  # ---------------------------------------------------------------------------
+  hbbs:
+    image: rustdesk/rustdesk-server:latest
+    container_name: rustdeck-hbbs
+    profiles: ["full"]
+    # 如需强制下发指定中继地址，可改为: command: hbbs -r your.domain.com:21117
+    command: hbbs
+    restart: unless-stopped
+    ports:
+      - "21115:21115"       # TCP: NAT 类型测试 & 客户端在线绿点查询
+      - "21116:21116"       # TCP: ID 注册与 TCP 打洞
+      - "21116:21116/udp"   # UDP: ID 注册与心跳保活
+      - "21118:21118"       # TCP: hbbs WebSocket 端口（可选）
+    volumes:
+      - ./data/hbbs:/root
+    depends_on:
+      - hbbr
+    networks:
+      - rustdeck-net
+
+  # ---------------------------------------------------------------------------
+  # 可选全栈组件：官方开源 RustDesk 中继服务器 (hbbr)
+  # 启用方式：docker compose --profile full up -d
+  # ---------------------------------------------------------------------------
+  hbbr:
+    image: rustdesk/rustdesk-server:latest
+    container_name: rustdeck-hbbr
+    profiles: ["full"]
+    command: hbbr
+    restart: unless-stopped
+    ports:
+      - "21117:21117"       # TCP: 中继转发服务
+      - "21119:21119"       # TCP: hbbr WebSocket 端口（可选）
+    volumes:
+      # 与 hbbs 共享 /root 目录以便读取同一份 id_ed25519.pub 公钥
+      - ./data/hbbs:/root
+    networks:
+      - rustdeck-net
+
+networks:
+  rustdeck-net:
+    driver: bridge

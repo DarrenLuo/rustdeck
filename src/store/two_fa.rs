@@ -1,0 +1,348 @@
+use crate::error::{AppError, AppResult};
+use crate::store::entities::{tfa_challenge, user};
+use crate::store::{Store, clean_device_id, now_ts};
+use rand::RngCore;
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
+};
+use serde::Serialize;
+
+const RECOVERY_BCRYPT_COST: u32 = 8;
+const MAX_TFA_CHALLENGE_ATTEMPTS: i64 = 5;
+
+#[derive(Debug, Clone)]
+pub struct TfaChallenge {
+    pub secret: String,
+    pub user_id: i64,
+    pub device_id: String,
+    pub device_uuid: String,
+    pub device_name: String,
+    pub device_os: String,
+    pub ip: String,
+    pub attempts: i64,
+    pub expires_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct TwoFaStatus {
+    pub enabled: bool,
+    pub recovery_codes_remaining: usize,
+}
+
+fn normalize_recovery_code(code: &str) -> String {
+    code.chars()
+        .filter(|c| !c.is_ascii_whitespace() && *c != '-')
+        .map(|c| c.to_ascii_uppercase())
+        .collect()
+}
+
+impl Store {
+    pub async fn get_two_fa_status(&self, user_id: i64) -> AppResult<TwoFaStatus> {
+        let model = user::Entity::find_by_id(user_id)
+            .one(self.db())
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        let hashes: Vec<String> =
+            serde_json::from_str(&model.recovery_codes_json).unwrap_or_default();
+        Ok(TwoFaStatus {
+            enabled: model.totp_enabled != 0,
+            recovery_codes_remaining: hashes.len(),
+        })
+    }
+
+    pub async fn start_totp_setup(&self, user_id: i64, secret: &str) -> AppResult<()> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Err(AppError::bad_request("TOTP secret is required"));
+        }
+
+        let existing = user::Entity::find_by_id(user_id)
+            .one(self.db())
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        let mut active: user::ActiveModel = existing.into();
+        active.totp_pending_secret = Set(secret.to_string());
+        active.updated_at = Set(now_ts());
+        active.update(self.db()).await?;
+        Ok(())
+    }
+
+    pub async fn confirm_totp_enable(&self, user_id: i64, code: &str) -> AppResult<Vec<String>> {
+        let existing = user::Entity::find_by_id(user_id)
+            .one(self.db())
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        let pending_secret = existing.totp_pending_secret.trim().to_string();
+        if pending_secret.is_empty() {
+            return Err(AppError::bad_request(
+                "No pending 2FA setup found, please start setup first",
+            ));
+        }
+
+        if !crate::totp::verify_totp(&pending_secret, code) {
+            return Err(AppError::bad_request("Invalid verification code"));
+        }
+
+        // Hash recovery codes with bcrypt on Tokio's blocking thread pool.
+        let recovery_codes = crate::totp::generate_recovery_codes(8);
+        let codes_for_hash = recovery_codes.clone();
+        let hashes = tokio::task::spawn_blocking(move || -> AppResult<Vec<String>> {
+            let mut out = Vec::with_capacity(codes_for_hash.len());
+            for plain in &codes_for_hash {
+                let normalized = normalize_recovery_code(plain);
+                let hash = bcrypt::hash(&normalized, RECOVERY_BCRYPT_COST).map_err(|e| {
+                    AppError::internal(format!("Failed to hash recovery code: {e}"))
+                })?;
+                out.push(hash);
+            }
+            Ok(out)
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Hash task failed: {e}")))??;
+
+        let hashes_json = serde_json::to_string(&hashes).map_err(|e| {
+            AppError::internal(format!("Failed to serialize recovery codes: {e}"))
+        })?;
+
+        let now = now_ts();
+        let tx = self.db().begin().await?;
+        let latest = user::Entity::find_by_id(user_id)
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        let mut active: user::ActiveModel = latest.into();
+        active.totp_secret = Set(pending_secret);
+        active.totp_pending_secret = Set(String::new());
+        active.totp_enabled = Set(1);
+        active.recovery_codes_json = Set(hashes_json);
+        active.updated_at = Set(now);
+        active.update(&tx).await?;
+        tx.commit().await?;
+
+        Ok(recovery_codes)
+    }
+
+    pub async fn verify_user_totp_or_recovery(
+        &self,
+        user_id: i64,
+        code: &str,
+    ) -> AppResult<bool> {
+        let model = user::Entity::find_by_id(user_id)
+            .one(self.db())
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        if model.totp_enabled == 0 || model.totp_secret.trim().is_empty() {
+            return Ok(false);
+        }
+
+        if crate::totp::verify_totp(&model.totp_secret, code) {
+            return Ok(true);
+        }
+
+        let normalized = normalize_recovery_code(code);
+        if normalized.len() != 8 {
+            return Ok(false);
+        }
+
+        let hashes: Vec<String> =
+            serde_json::from_str(&model.recovery_codes_json).unwrap_or_default();
+        if hashes.is_empty() {
+            return Ok(false);
+        }
+
+        // Verify bcrypt recovery hashes on Tokio's blocking thread pool.
+        let matched_hash = tokio::task::spawn_blocking(move || {
+            hashes
+                .into_iter()
+                .find(|h| bcrypt::verify(&normalized, h).unwrap_or(false))
+        })
+        .await
+        .map_err(|e| AppError::internal(format!("Hash task failed: {e}")))?;
+
+        let Some(matched_hash) = matched_hash else {
+            return Ok(false);
+        };
+
+        // Atomically consume the matched single-use recovery code in a transaction.
+        let now = now_ts();
+        let tx = self.db().begin().await?;
+        let Some(latest) = user::Entity::find_by_id(user_id).one(&tx).await? else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        if latest.totp_enabled == 0 {
+            tx.commit().await?;
+            return Ok(false);
+        }
+
+        let mut latest_hashes: Vec<String> =
+            serde_json::from_str(&latest.recovery_codes_json).unwrap_or_default();
+        let Some(pos) = latest_hashes.iter().position(|h| h == &matched_hash) else {
+            tx.commit().await?;
+            return Ok(false);
+        };
+        latest_hashes.remove(pos);
+
+        let updated_json = serde_json::to_string(&latest_hashes).map_err(|e| {
+            AppError::internal(format!("Failed to serialize recovery codes: {e}"))
+        })?;
+        let mut active: user::ActiveModel = latest.into();
+        active.recovery_codes_json = Set(updated_json);
+        active.updated_at = Set(now);
+        active.update(&tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn disable_totp(&self, user_id: i64) -> AppResult<()> {
+        let now = now_ts();
+        let tx = self.db().begin().await?;
+        let existing = user::Entity::find_by_id(user_id)
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        let mut active: user::ActiveModel = existing.into();
+        active.totp_enabled = Set(0);
+        active.totp_secret = Set(String::new());
+        active.totp_pending_secret = Set(String::new());
+        active.recovery_codes_json = Set("[]".to_string());
+        active.updated_at = Set(now);
+        active.update(&tx).await?;
+
+        tfa_challenge::Entity::delete_many()
+            .filter(tfa_challenge::Column::UserId.eq(user_id))
+            .exec(&tx)
+            .await?;
+
+        tx.commit().await?;
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_tfa_challenge(
+        &self,
+        user_id: i64,
+        device_id: &str,
+        device_uuid: &str,
+        device_name: &str,
+        device_os: &str,
+        ip: &str,
+        ttl_secs: i64,
+    ) -> AppResult<String> {
+        let secret = {
+            let mut buf = [0u8; 32];
+            rand::rng().fill_bytes(&mut buf);
+            hex::encode(buf)
+        };
+
+        let now = now_ts();
+        let expires_at = now + ttl_secs.max(1);
+        let clean_id = clean_device_id(device_id);
+
+        tfa_challenge::Entity::delete_many()
+            .filter(tfa_challenge::Column::ExpiresAt.lte(now))
+            .exec(self.db())
+            .await?;
+
+        let active = tfa_challenge::ActiveModel {
+            secret: Set(secret.clone()),
+            user_id: Set(user_id),
+            device_id: Set(clean_id),
+            device_uuid: Set(device_uuid.trim().to_string()),
+            device_name: Set(device_name.trim().to_string()),
+            device_os: Set(device_os.trim().to_string()),
+            ip: Set(ip.trim().to_string()),
+            attempts: Set(0),
+            created_at: Set(now),
+            expires_at: Set(expires_at),
+        };
+        active.insert(self.db()).await?;
+        Ok(secret)
+    }
+
+    pub async fn get_tfa_challenge(&self, secret: &str) -> AppResult<TfaChallenge> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Err(AppError::unauthorized(
+                "Verification session invalid or expired",
+            ));
+        }
+
+        let Some(model) = tfa_challenge::Entity::find_by_id(secret.to_string())
+            .one(self.db())
+            .await?
+        else {
+            return Err(AppError::unauthorized(
+                "Verification session invalid or expired",
+            ));
+        };
+
+        let now = now_ts();
+        if model.expires_at <= now || model.attempts >= MAX_TFA_CHALLENGE_ATTEMPTS {
+            let _ = tfa_challenge::Entity::delete_by_id(secret.to_string())
+                .exec(self.db())
+                .await;
+            return Err(AppError::unauthorized(
+                "Verification session expired, please login again",
+            ));
+        }
+
+        Ok(TfaChallenge {
+            secret: model.secret,
+            user_id: model.user_id,
+            device_id: model.device_id,
+            device_uuid: model.device_uuid,
+            device_name: model.device_name,
+            device_os: model.device_os,
+            ip: model.ip,
+            attempts: model.attempts,
+            expires_at: model.expires_at,
+        })
+    }
+
+    pub async fn increment_tfa_challenge_attempt(&self, secret: &str) -> AppResult<i64> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Ok(MAX_TFA_CHALLENGE_ATTEMPTS);
+        }
+
+        let tx = self.db().begin().await?;
+        let Some(existing) = tfa_challenge::Entity::find_by_id(secret.to_string())
+            .one(&tx)
+            .await?
+        else {
+            tx.commit().await?;
+            return Ok(MAX_TFA_CHALLENGE_ATTEMPTS);
+        };
+
+        let attempts = existing.attempts.saturating_add(1);
+        if attempts >= MAX_TFA_CHALLENGE_ATTEMPTS {
+            tfa_challenge::Entity::delete_by_id(secret.to_string())
+                .exec(&tx)
+                .await?;
+        } else {
+            let mut active: tfa_challenge::ActiveModel = existing.into();
+            active.attempts = Set(attempts);
+            active.update(&tx).await?;
+        }
+        tx.commit().await?;
+        Ok(attempts)
+    }
+
+    pub async fn consume_tfa_challenge(&self, secret: &str) -> AppResult<()> {
+        let secret = secret.trim();
+        if secret.is_empty() {
+            return Ok(());
+        }
+        tfa_challenge::Entity::delete_by_id(secret.to_string())
+            .exec(self.db())
+            .await?;
+        Ok(())
+    }
+}

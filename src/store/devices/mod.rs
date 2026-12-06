@@ -1,0 +1,487 @@
+mod sync;
+
+use crate::error::{AppError, AppResult};
+use crate::store::entities::{device, device_group, device_group_access, strategy, user};
+use crate::store::users::User;
+use crate::store::{Store, clean_device_id, format_peer_os, normalize_platform, now_ts};
+use sea_orm::{
+    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
+    QueryFilter, QueryOrder, Set, TransactionTrait,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Device {
+    pub row_id: i64,
+    pub id: String,
+    pub uuid: String,
+    pub user_id: Option<i64>,
+    pub user_name: String,
+    pub device_group_id: Option<i64>,
+    pub device_group_name: String,
+    pub strategy_id: Option<i64>,
+    pub strategy_name: String,
+    pub hostname: String,
+    pub os_username: String,
+    pub os: String,
+    pub platform: String,
+    pub cpu: String,
+    pub memory: String,
+    pub version: String,
+    pub ip: String,
+    pub note: String,
+    pub status: i64,
+    pub last_seen_at: i64,
+    pub online: bool,
+    pub active_conn_count: usize,
+    #[serde(default)]
+    pub mac_address: String,
+    #[serde(default)]
+    pub wol_broadcast: String,
+    #[serde(default)]
+    pub watch_offline: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct LoginDeviceUpsert {
+    pub device_id: String,
+    pub uuid: String,
+    pub user_id: i64,
+    pub hostname: String,
+    pub os: String,
+    pub ip: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct SysinfoUpsert {
+    pub device_id: String,
+    pub uuid: String,
+    pub hostname: String,
+    pub os_username: String,
+    pub os: String,
+    pub cpu: String,
+    pub memory: String,
+    pub version: String,
+    pub ip: String,
+}
+
+#[derive(Debug, Default, Clone)]
+pub struct UpdateDeviceInput {
+    pub user_id: Option<Option<i64>>,
+    pub device_group_id: Option<Option<i64>>,
+    pub strategy_id: Option<Option<i64>>,
+    pub hostname: Option<String>,
+    pub note: Option<String>,
+    pub status: Option<i64>,
+    pub mac_address: Option<String>,
+    pub wol_broadcast: Option<String>,
+    pub watch_offline: Option<bool>,
+}
+
+fn compute_online(last_seen_at: i64, now: i64, online_timeout: Duration) -> bool {
+    if last_seen_at <= 0 {
+        return false;
+    }
+    now.saturating_sub(last_seen_at) <= online_timeout.as_secs() as i64
+}
+
+async fn hydrate_devices<C: ConnectionTrait>(
+    db: &C,
+    models: Vec<device::Model>,
+    now: i64,
+    online_timeout: Duration,
+) -> AppResult<Vec<Device>> {
+    if models.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let user_ids: Vec<i64> = models
+        .iter()
+        .filter_map(|m| m.user_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let group_ids: Vec<i64> = models
+        .iter()
+        .filter_map(|m| m.device_group_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let strategy_ids: Vec<i64> = models
+        .iter()
+        .filter_map(|m| m.strategy_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+
+    let users_map: HashMap<i64, String> = if user_ids.is_empty() {
+        HashMap::new()
+    } else {
+        user::Entity::find()
+            .filter(user::Column::Id.is_in(user_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|u| (u.id, u.username))
+            .collect()
+    };
+
+    let groups_map: HashMap<i64, String> = if group_ids.is_empty() {
+        HashMap::new()
+    } else {
+        device_group::Entity::find()
+            .filter(device_group::Column::Id.is_in(group_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|g| (g.id, g.name))
+            .collect()
+    };
+
+    let strategies_map: HashMap<i64, String> = if strategy_ids.is_empty() {
+        HashMap::new()
+    } else {
+        strategy::Entity::find()
+            .filter(strategy::Column::Id.is_in(strategy_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|s| (s.id, s.name))
+            .collect()
+    };
+
+    let devices = models
+        .into_iter()
+        .map(|m| {
+            let platform = if !m.platform.is_empty() {
+                m.platform
+            } else {
+                normalize_platform(&m.os)
+            };
+            let user_name = m
+                .user_id
+                .and_then(|uid| users_map.get(&uid))
+                .cloned()
+                .unwrap_or_default();
+            let device_group_name = m
+                .device_group_id
+                .and_then(|gid| groups_map.get(&gid))
+                .cloned()
+                .unwrap_or_default();
+            let strategy_name = m
+                .strategy_id
+                .and_then(|sid| strategies_map.get(&sid))
+                .cloned()
+                .unwrap_or_default();
+            let online = compute_online(m.last_seen_at, now, online_timeout);
+
+            Device {
+                row_id: m.id,
+                id: m.device_id,
+                uuid: m.uuid,
+                user_id: m.user_id,
+                user_name,
+                device_group_id: m.device_group_id,
+                device_group_name,
+                strategy_id: m.strategy_id,
+                strategy_name,
+                hostname: m.hostname,
+                os_username: m.os_username,
+                os: m.os,
+                platform,
+                cpu: m.cpu,
+                memory: m.memory,
+                version: m.version,
+                ip: m.ip,
+                note: m.note,
+                status: m.status,
+                last_seen_at: m.last_seen_at,
+                online,
+                active_conn_count: 0,
+                mac_address: m.mac_address,
+                wol_broadcast: m.wol_broadcast,
+                watch_offline: m.watch_offline != 0,
+                created_at: m.created_at,
+                updated_at: m.updated_at,
+            }
+        })
+        .collect();
+
+    Ok(devices)
+}
+
+impl Store {
+    pub async fn get_device_by_device_id(
+        &self,
+        device_id: &str,
+        online_timeout: Duration,
+    ) -> AppResult<Device> {
+        let clean_id = clean_device_id(device_id);
+        let now = now_ts();
+        let model = device::Entity::find()
+            .filter(device::Column::DeviceId.eq(&clean_id))
+            .one(self.db())
+            .await?
+            .ok_or_else(|| AppError::not_found("Device not found"))?;
+        let mut list = hydrate_devices(self.db(), vec![model], now, online_timeout).await?;
+        let mut dev = list.remove(0);
+        self.populate_active_conn_counts(std::slice::from_mut(&mut dev), now, online_timeout);
+        Ok(dev)
+    }
+
+    pub async fn list_all_devices(&self, online_timeout: Duration) -> AppResult<Vec<Device>> {
+        let now = now_ts();
+        let models = device::Entity::find()
+            .order_by_desc(device::Column::LastSeenAt)
+            .order_by_desc(device::Column::Id)
+            .all(self.db())
+            .await?;
+        let mut devices = hydrate_devices(self.db(), models, now, online_timeout).await?;
+        self.populate_active_conn_counts(&mut devices, now, online_timeout);
+        Ok(devices)
+    }
+
+    pub async fn list_watched_devices(&self, online_timeout: Duration) -> AppResult<Vec<Device>> {
+        let now = now_ts();
+        let models = device::Entity::find()
+            .filter(device::Column::WatchOffline.ne(0))
+            .order_by_asc(device::Column::DeviceId)
+            .all(self.db())
+            .await?;
+        let mut devices = hydrate_devices(self.db(), models, now, online_timeout).await?;
+        self.populate_active_conn_counts(&mut devices, now, online_timeout);
+        Ok(devices)
+    }
+
+    pub async fn list_accessible_devices(
+        &self,
+        viewer: &User,
+        status_filter: Option<i64>,
+        online_timeout: Duration,
+    ) -> AppResult<Vec<Device>> {
+        let now = now_ts();
+        let mut query = device::Entity::find();
+        if let Some(status) = status_filter {
+            query = query.filter(device::Column::Status.eq(status));
+        }
+
+        if !viewer.is_admin {
+            let group_ids: Vec<i64> = device_group_access::Entity::find()
+                .filter(device_group_access::Column::UserId.eq(viewer.id))
+                .all(self.db())
+                .await?
+                .into_iter()
+                .map(|r| r.group_id)
+                .collect();
+
+            if group_ids.is_empty() {
+                query = query.filter(device::Column::UserId.eq(viewer.id));
+            } else {
+                query = query.filter(
+                    Condition::any()
+                        .add(device::Column::UserId.eq(viewer.id))
+                        .add(device::Column::DeviceGroupId.is_in(group_ids)),
+                );
+            }
+        }
+
+        let models = query
+            .order_by_desc(device::Column::LastSeenAt)
+            .order_by_asc(device::Column::DeviceId)
+            .all(self.db())
+            .await?;
+
+        let mut devices = hydrate_devices(self.db(), models, now, online_timeout).await?;
+        self.populate_active_conn_counts(&mut devices, now, online_timeout);
+        Ok(devices)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_manual_device(
+        &self,
+        device_id: &str,
+        hostname: &str,
+        platform: &str,
+        note: &str,
+        user_id: Option<i64>,
+        group_id: Option<i64>,
+        online_timeout: Duration,
+    ) -> AppResult<Device> {
+        let clean_id = clean_device_id(device_id);
+        if clean_id.is_empty() {
+            return Err(AppError::bad_request("Device ID is required"));
+        }
+
+        let hostname = hostname.trim().to_string();
+        let platform_raw = platform.trim();
+        let norm_platform = normalize_platform(platform_raw);
+        let final_platform = if !norm_platform.is_empty() {
+            norm_platform
+        } else {
+            platform_raw.to_string()
+        };
+        let os = format_peer_os("", &final_platform);
+        let note = note.trim().to_string();
+        let now = now_ts();
+
+        let tx = self.db().begin().await?;
+        let exists = device::Entity::find()
+            .filter(device::Column::DeviceId.eq(&clean_id))
+            .one(&tx)
+            .await?;
+        if exists.is_some() {
+            return Err(AppError::conflict("Device ID already exists"));
+        }
+
+        if let Some(uid) = user_id {
+            if user::Entity::find_by_id(uid).one(&tx).await?.is_none() {
+                return Err(AppError::bad_request("Assigned user does not exist"));
+            }
+        }
+        if let Some(gid) = group_id {
+            if device_group::Entity::find_by_id(gid)
+                .one(&tx)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::bad_request(
+                    "Assigned device group does not exist",
+                ));
+            }
+        }
+
+        let active = device::ActiveModel {
+            id: NotSet,
+            device_id: Set(clean_id),
+            uuid: Set(String::new()),
+            user_id: Set(user_id),
+            device_group_id: Set(group_id),
+            strategy_id: Set(None),
+            hostname: Set(hostname),
+            os_username: Set(String::new()),
+            os: Set(os),
+            platform: Set(final_platform),
+            cpu: Set(String::new()),
+            memory: Set(String::new()),
+            version: Set(String::new()),
+            ip: Set(String::new()),
+            note: Set(note),
+            status: Set(1),
+            last_seen_at: Set(0),
+            created_at: Set(now),
+            updated_at: Set(now),
+            mac_address: Set(String::new()),
+            wol_broadcast: Set(String::new()),
+            watch_offline: Set(0),
+        };
+        let created = active.insert(&tx).await?;
+        let mut list = hydrate_devices(&tx, vec![created], now, online_timeout).await?;
+        tx.commit().await?;
+
+        let mut dev = list.remove(0);
+        self.populate_active_conn_counts(std::slice::from_mut(&mut dev), now, online_timeout);
+        Ok(dev)
+    }
+
+    pub async fn update_device(
+        &self,
+        device_id: &str,
+        input: UpdateDeviceInput,
+        online_timeout: Duration,
+    ) -> AppResult<Device> {
+        let clean_id = clean_device_id(device_id);
+        let now = now_ts();
+
+        let tx = self.db().begin().await?;
+        let existing = device::Entity::find()
+            .filter(device::Column::DeviceId.eq(&clean_id))
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("Device not found"))?;
+
+        let new_user_id = input.user_id.unwrap_or(existing.user_id);
+        let new_group_id = input.device_group_id.unwrap_or(existing.device_group_id);
+        let new_strategy_id = input.strategy_id.unwrap_or(existing.strategy_id);
+
+        if let Some(uid) = new_user_id {
+            if user::Entity::find_by_id(uid).one(&tx).await?.is_none() {
+                return Err(AppError::bad_request("Assigned user does not exist"));
+            }
+        }
+        if let Some(gid) = new_group_id {
+            if device_group::Entity::find_by_id(gid)
+                .one(&tx)
+                .await?
+                .is_none()
+            {
+                return Err(AppError::bad_request(
+                    "Assigned device group does not exist",
+                ));
+            }
+        }
+        if let Some(sid) = new_strategy_id {
+            if strategy::Entity::find_by_id(sid).one(&tx).await?.is_none() {
+                return Err(AppError::bad_request("Assigned strategy does not exist"));
+            }
+        }
+
+        let new_hostname = input
+            .hostname
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.hostname.clone());
+        let new_note = input
+            .note
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.note.clone());
+        let new_status = input.status.unwrap_or(existing.status);
+        let new_mac_address = input
+            .mac_address
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.mac_address.clone());
+        let new_wol_broadcast = input
+            .wol_broadcast
+            .map(|s| s.trim().to_string())
+            .unwrap_or_else(|| existing.wol_broadcast.clone());
+        let new_watch_offline = input
+            .watch_offline
+            .map(|b| if b { 1 } else { 0 })
+            .unwrap_or(existing.watch_offline);
+
+        let mut active: device::ActiveModel = existing.into();
+        active.user_id = Set(new_user_id);
+        active.device_group_id = Set(new_group_id);
+        active.strategy_id = Set(new_strategy_id);
+        active.hostname = Set(new_hostname);
+        active.note = Set(new_note);
+        active.status = Set(new_status);
+        active.mac_address = Set(new_mac_address);
+        active.wol_broadcast = Set(new_wol_broadcast);
+        active.watch_offline = Set(new_watch_offline);
+        active.updated_at = Set(now);
+
+        let updated_model = active.update(&tx).await?;
+        let mut list = hydrate_devices(&tx, vec![updated_model], now, online_timeout).await?;
+        tx.commit().await?;
+
+        let mut updated = list.remove(0);
+        self.populate_active_conn_counts(std::slice::from_mut(&mut updated), now, online_timeout);
+        Ok(updated)
+    }
+
+    pub async fn delete_device(&self, device_id: &str) -> AppResult<()> {
+        let clean_id = clean_device_id(device_id);
+        let res = device::Entity::delete_many()
+            .filter(device::Column::DeviceId.eq(&clean_id))
+            .exec(self.db())
+            .await?;
+        if res.rows_affected == 0 {
+            return Err(AppError::not_found("Device not found"));
+        }
+        self.clear_live_device_state(&clean_id);
+        Ok(())
+    }
+}

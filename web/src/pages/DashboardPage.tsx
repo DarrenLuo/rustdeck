@@ -1,0 +1,361 @@
+import { useState } from "react";
+import {
+  Activity,
+  ArrowRight,
+  BookUser,
+  Copy,
+  ExternalLink,
+  FolderKanban,
+  Monitor,
+  PowerOff,
+  Radio,
+  ShieldAlert,
+  SlidersHorizontal,
+  Users,
+  X,
+} from "lucide-react";
+import { disconnectConn } from "../api/devices";
+import type { ActiveConnection, Device, OverviewResponse } from "../api/types";
+import { useConfirm } from "../components/ConfirmDialog";
+import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
+import type { NavPageId } from "../components/SidebarLayout";
+import { OnlineDot, PlatformBadge, ToneBadge } from "../components/StatusBadge";
+import { useToast } from "../components/ToastProvider";
+import {
+  connectUrl,
+  copyToClipboard,
+  formatDurationSince,
+  formatRelativeTime,
+  formatRustDeskId,
+} from "../utils/format";
+
+interface DashboardPageProps {
+  overview: OverviewResponse | null;
+  devices: Device[];
+  activeConns: ActiveConnection[];
+  onNavigate: (page: NavPageId) => void;
+  onRefresh: () => Promise<void>;
+}
+
+export function DashboardPage({
+  overview,
+  devices,
+  activeConns,
+  onNavigate,
+  onRefresh,
+}: DashboardPageProps) {
+  const { showToast } = useToast();
+  const confirm = useConfirm();
+  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const stats = overview?.stats;
+  const serverInfo = overview?.server_info;
+  const showTwoFaBanner =
+    Boolean(overview?.user) && !overview?.user?.totp_enabled && !bannerDismissed;
+
+  const recentOnline = devices
+    .filter((d) => d.online)
+    .sort((a, b) => b.last_seen_at - a.last_seen_at)
+    .slice(0, 6);
+
+  const statCards: Array<{
+    label: string;
+    value: number;
+    icon: typeof Monitor;
+    accent: string;
+    page: NavPageId;
+    sub?: string;
+  }> = [
+    {
+      label: "在线设备",
+      value: stats?.online_devices ?? 0,
+      icon: Radio,
+      accent: "text-emerald-400 bg-emerald-500/12 border-emerald-500/25",
+      page: "devices",
+      sub: `共 ${stats?.total_devices ?? 0} 台`,
+    },
+    {
+      label: "总设备数",
+      value: stats?.total_devices ?? 0,
+      icon: Monitor,
+      accent: "text-blue-400 bg-blue-500/12 border-blue-500/25",
+      page: "devices",
+    },
+    {
+      label: "活跃远控连接",
+      value: activeConns.length,
+      icon: Activity,
+      accent: "text-cyan-400 bg-cyan-500/12 border-cyan-500/25",
+      page: "devices",
+    },
+    {
+      label: "地址簿",
+      value: stats?.total_address_books ?? 0,
+      icon: BookUser,
+      accent: "text-indigo-400 bg-indigo-500/12 border-indigo-500/25",
+      page: "address-books",
+    },
+    {
+      label: "设备群组",
+      value: stats?.total_groups ?? 0,
+      icon: FolderKanban,
+      accent: "text-amber-400 bg-amber-500/12 border-amber-500/25",
+      page: "groups",
+    },
+    {
+      label: "策略模板",
+      value: stats?.total_strategies ?? 0,
+      icon: SlidersHorizontal,
+      accent: "text-violet-400 bg-violet-500/12 border-violet-500/25",
+      page: "strategies",
+    },
+    {
+      label: "用户数",
+      value: stats?.total_users ?? 0,
+      icon: Users,
+      accent: "text-slate-300 bg-slate-700/40 border-slate-700",
+      page: overview?.user?.is_admin ? "users" : "security",
+    },
+  ];
+
+  const handleDisconnect = async (conn: ActiveConnection) => {
+    const ok = await confirm({
+      title: "强制断开远控连接",
+      message: `确认向受控设备 ${conn.device_hostname || conn.device_id} (${formatRustDeskId(conn.device_id)}) 下发断开指令，终止会话 #${conn.conn_id}？`,
+      confirmText: "强制断开",
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await disconnectConn(conn.device_id, conn.conn_id);
+      showToast("已下发断开指令，将在下次心跳（3-15 秒）生效", "success");
+      await onRefresh();
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "断开失败", "error");
+    }
+  };
+
+  const handleCopy = async (text: string, label: string) => {
+    const ok = await copyToClipboard(text);
+    showToast(ok ? `已复制${label}` : "复制失败", ok ? "success" : "error");
+  };
+
+  return (
+    <div className="space-y-6">
+      {showTwoFaBanner && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+            <span className="leading-relaxed">
+              当前账号尚未启用 TOTP 双因素认证 (2FA)，公网访问建议开启
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => onNavigate("security")}
+              className="inline-flex items-center gap-1 rounded-lg bg-amber-500/25 px-3 py-1.5 text-xs font-semibold text-amber-100 ring-1 ring-inset ring-amber-400/40 transition hover:bg-amber-500/35"
+            >
+              <span>立即前往配置 2FA</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setBannerDismissed(true)}
+              className="rounded-lg p-1 text-amber-300/70 transition hover:bg-amber-500/20 hover:text-amber-100"
+              aria-label="暂时关闭提示"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Stat cards */}
+      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 xl:grid-cols-7">
+        {statCards.map((card) => {
+          const Icon = card.icon;
+          return (
+            <button
+              key={card.label}
+              type="button"
+              onClick={() => onNavigate(card.page)}
+              className="group flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4 text-left transition hover:border-slate-700 hover:bg-slate-900"
+            >
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-slate-400">
+                  {card.label}
+                </span>
+                <span
+                  className={`flex h-7 w-7 items-center justify-center rounded-lg border ${card.accent}`}
+                >
+                  <Icon className="h-3.5 w-3.5" />
+                </span>
+              </div>
+              <div className="mt-3 flex items-baseline justify-between gap-2">
+                <span className="font-mono text-2xl font-bold tabular-nums text-slate-100">
+                  {card.value}
+                </span>
+                {card.sub && (
+                  <span className="text-[11px] text-slate-500">{card.sub}</span>
+                )}
+              </div>
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Live Active Connections */}
+      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <span
+              className={`h-2 w-2 rounded-full ${
+                activeConns.length > 0
+                  ? "bg-cyan-400 animate-live-dot"
+                  : "bg-slate-600"
+              }`}
+            />
+            <h2 className="text-sm font-semibold text-slate-100">
+              当前活跃远控连接
+            </h2>
+            <ToneBadge tone={activeConns.length > 0 ? "cyan" : "slate"}>
+              {activeConns.length} 个会话
+            </ToneBadge>
+          </div>
+          <span className="text-xs text-slate-500">
+            心跳实时上报，支持远程强制踢断异常连接
+          </span>
+        </div>
+
+        {activeConns.length === 0 ? (
+          <div className="px-5 py-8 text-center text-sm text-slate-500">
+            当前暂无进行中的远控连接
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-800/70">
+            {activeConns.map((conn) => (
+              <div
+                key={`${conn.device_id}-${conn.conn_id}`}
+                className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
+              >
+                <div className="min-w-0 space-y-0.5">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-medium text-slate-100">
+                      {conn.device_hostname || "未命名设备"}
+                    </span>
+                    <span className="font-mono text-xs text-blue-300">
+                      {formatRustDeskId(conn.device_id)}
+                    </span>
+                    <ToneBadge tone="cyan" className="font-mono">
+                      conn #{conn.conn_id}
+                    </ToneBadge>
+                    {conn.user_name && (
+                      <ToneBadge tone="slate">归属: {conn.user_name}</ToneBadge>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+                    <span>
+                      来源控制端：
+                      <code className="font-mono text-slate-200">
+                        {conn.peer_id ? formatRustDeskId(conn.peer_id) : "未知"}
+                      </code>
+                    </span>
+                    {conn.peer_ip && (
+                      <span className="font-mono text-slate-400">{conn.peer_ip}</span>
+                    )}
+                    <span>已持续 {formatDurationSince(conn.started_at)}</span>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => handleDisconnect(conn)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
+                >
+                  <PowerOff className="h-3.5 w-3.5" />
+                  <span>强制断开</span>
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Bottom 2 columns: Recent online devices + Quick Setup */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
+        <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 lg:col-span-2">
+          <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-3.5">
+            <h2 className="text-sm font-semibold text-slate-100">最近在线设备</h2>
+            <button
+              type="button"
+              onClick={() => onNavigate("devices")}
+              className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 transition hover:text-blue-300"
+            >
+              <span>查看全部设备</span>
+              <ArrowRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          {recentOnline.length === 0 ? (
+            <div className="px-5 py-10 text-center text-sm text-slate-500">
+              暂无在线设备，请在客户端配置 API 服务器并登录账号
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-800/70">
+              {recentOnline.map((dev) => (
+                <div
+                  key={dev.id}
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition hover:bg-slate-800/30"
+                >
+                  <div className="min-w-0 flex-1 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <OnlineDot online={dev.online} />
+                      <span className="truncate font-medium text-slate-100">
+                        {dev.hostname || "未命名设备"}
+                      </span>
+                      <PlatformBadge platform={dev.platform} os={dev.os} />
+                      {dev.active_conn_count > 0 && (
+                        <ToneBadge tone="cyan">
+                          {dev.active_conn_count} 远控中
+                        </ToneBadge>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
+                      <span className="font-mono text-slate-300">
+                        {formatRustDeskId(dev.id)}
+                      </span>
+                      {dev.ip && <span className="font-mono">{dev.ip}</span>}
+                      <span>心跳 {formatRelativeTime(dev.last_seen_at)}</span>
+                    </div>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(dev.id, "设备 ID")}
+                      className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+                      title="复制设备 ID"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                    </button>
+                    <a
+                      href={connectUrl(dev.id)}
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500"
+                    >
+                      <ExternalLink className="h-3.5 w-3.5" />
+                      <span>连接</span>
+                    </a>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        <ServerInfoCard
+          serverInfo={serverInfo}
+          onCopy={(text, label) => void handleCopy(text, label)}
+          onNavigate={onNavigate}
+        />
+      </div>
+    </div>
+  );
+}

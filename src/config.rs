@@ -1,0 +1,299 @@
+use clap::Parser;
+use std::time::Duration;
+
+#[derive(Debug, Clone, Parser)]
+#[command(
+    name = "rustdeck",
+    version,
+    about = "RustDeck — Open-Source Self-Hosted Control Plane & API Server for RustDesk"
+)]
+pub struct Config {
+    /// Optional path to a .env configuration file (auto-detected from ./.env or <exe_dir>/.env when omitted)
+    #[arg(long = "env-file", env = "RUSTDESK_ENV_FILE", global = true)]
+    pub env_file: Option<String>,
+
+    /// HTTP listen address (RustDesk default API port is 21114)
+    #[arg(long, env = "RUSTDESK_API_ADDR", default_value = "0.0.0.0:21114")]
+    pub addr: String,
+
+    /// SQLite database file path (legacy fallback when --database-url / RUSTDESK_DATABASE_URL is not set)
+    #[arg(
+        long,
+        env = "RUSTDESK_API_DB",
+        default_value = "./data/rustdesk.db",
+        global = true
+    )]
+    pub db: String,
+
+    /// Database connection URL (supports SQLite, PostgreSQL, and MySQL / MariaDB)
+    #[arg(long = "database-url", env = "RUSTDESK_DATABASE_URL", global = true)]
+    pub database_url: Option<String>,
+
+    /// Maximum database connection pool size
+    #[arg(
+        long = "db-max-connections",
+        env = "RUSTDESK_DB_MAX_CONNECTIONS",
+        default_value_t = 16,
+        global = true
+    )]
+    pub db_max_connections: u32,
+
+    /// Minimum database connection pool size
+    #[arg(
+        long = "db-min-connections",
+        env = "RUSTDESK_DB_MIN_CONNECTIONS",
+        default_value_t = 1,
+        global = true
+    )]
+    pub db_min_connections: u32,
+
+    /// Initial administrator username (created automatically when the database has no users)
+    #[arg(long, env = "RUSTDESK_ADMIN_USER", default_value = "admin")]
+    pub admin_user: String,
+
+    /// Initial administrator password (created automatically when the database has no users)
+    #[arg(long, env = "RUSTDESK_ADMIN_PASS", default_value = "admin123456")]
+    pub admin_pass: String,
+
+    /// Initial administrator display name
+    #[arg(long, env = "RUSTDESK_ADMIN_DISPLAY", default_value = "Administrator")]
+    pub admin_display: String,
+
+    /// Automatically add logged-in devices to the user's personal address book
+    #[arg(long, env = "RUSTDESK_AUTO_ADD_AB", default_value_t = true, action = clap::ArgAction::Set)]
+    pub auto_add_ab: bool,
+
+    /// Access token lifetime in days
+    #[arg(long, env = "RUSTDESK_TOKEN_TTL_DAYS", default_value_t = 90)]
+    pub token_ttl_days: i64,
+
+    /// Seconds since last heartbeat to consider a device online in the Web Console
+    #[arg(long, env = "RUSTDESK_ONLINE_TIMEOUT_SECS", default_value_t = 90)]
+    pub online_timeout_secs: u64,
+
+    /// Optional ID server address displayed in Web Console setup guide
+    #[arg(long, env = "RUSTDESK_ID_SERVER", default_value = "")]
+    pub id_server: String,
+
+    /// Optional Relay server address displayed in Web Console setup guide
+    #[arg(long, env = "RUSTDESK_RELAY_SERVER", default_value = "")]
+    pub relay_server: String,
+
+    /// Optional RustDesk public key displayed in Web Console setup guide
+    #[arg(long, env = "RUSTDESK_KEY", default_value = "")]
+    pub key: String,
+
+    /// Trust X-Forwarded-For / X-Real-IP headers from a reverse proxy
+    #[arg(
+        long,
+        env = "RUSTDESK_TRUST_PROXY",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub trust_proxy: bool,
+
+    /// Allow unauthenticated /api/sysinfo and /api/heartbeat to auto-register unknown devices
+    #[arg(
+        long,
+        env = "RUSTDESK_ALLOW_UNBOUND_REGISTER",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub allow_unbound_register: bool,
+
+    /// Days to retain audit logs during periodic cleanup (0 disables pruning)
+    #[arg(long, env = "RUSTDESK_AUDIT_RETENTION_DAYS", default_value_t = 90)]
+    pub audit_retention_days: i64,
+
+    /// Allowed CORS origins ("*" or comma-separated origins)
+    #[arg(long, env = "RUSTDESK_CORS_ORIGIN", default_value = "*")]
+    pub cors_origin: String,
+
+    /// Maximum HTTP request body size in bytes
+    #[arg(long, env = "RUSTDESK_MAX_BODY_BYTES", default_value_t = 2_097_152)]
+    pub max_body_bytes: usize,
+}
+
+impl Config {
+    pub fn online_timeout(&self) -> Duration {
+        Duration::from_secs(self.online_timeout_secs.max(10))
+    }
+
+    pub fn token_ttl_days(&self) -> i64 {
+        self.token_ttl_days.max(1)
+    }
+
+    /// Resolves the effective SeaORM database connection URL from `--database-url` /
+    /// `RUSTDESK_DATABASE_URL` (if non-empty) or legacy `--db` / `RUSTDESK_API_DB`.
+    pub fn effective_database_url(&self) -> String {
+        let raw = self
+            .database_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| self.db.trim());
+        normalize_database_url(raw)
+    }
+
+    /// Masks any password in a database connection URL (`scheme://user:pass@host/...` ->
+    /// `scheme://user:***@host/...`) so secrets never appear in logs.
+    pub fn redact_database_url(url: &str) -> String {
+        let Some(scheme_idx) = url.find("://") else {
+            return url.to_string();
+        };
+        let after_scheme_idx = scheme_idx + 3;
+        let after_scheme = &url[after_scheme_idx..];
+        let authority_end = after_scheme
+            .find(['/', '?'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        let Some(at_rel) = authority.rfind('@') else {
+            return url.to_string();
+        };
+        let userinfo = &authority[..at_rel];
+        let Some(colon_rel) = userinfo.find(':') else {
+            return url.to_string();
+        };
+        let user = &userinfo[..colon_rel];
+        let rest_from_at = &after_scheme[at_rel..];
+        format!("{}{user}:***{rest_from_at}", &url[..after_scheme_idx])
+    }
+}
+
+/// Normalizes a database URL or local SQLite file path into a SeaORM-compatible URL:
+/// - `postgresql://...` -> `postgres://...`
+/// - `mariadb://...` -> `mysql://...`
+/// - `:memory:` / `sqlite::memory:` / `sqlite://:memory:` -> `sqlite::memory:`
+/// - `sqlite://...` -> slash-normalized, ensuring `?mode=rwc` if no `mode=` parameter is present
+/// - Plain file path (e.g. `./data/rustdesk.db`, `C:\data\rd.db`) -> `sqlite://<slash-path>?mode=rwc`
+pub fn normalize_database_url(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == ":memory:"
+        || trimmed.eq_ignore_ascii_case("sqlite::memory:")
+        || trimmed.eq_ignore_ascii_case("sqlite://:memory:")
+    {
+        return "sqlite::memory:".to_string();
+    }
+
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "postgresql://") {
+        return format!("postgres://{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "postgres://") {
+        return format!("postgres://{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "mariadb://") {
+        return format!("mysql://{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "mysql://") {
+        return format!("mysql://{rest}");
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "sqlite://") {
+        return normalize_sqlite_rest(rest, true);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "sqlite:") {
+        if rest.eq_ignore_ascii_case(":memory:") {
+            return "sqlite::memory:".to_string();
+        }
+        return normalize_sqlite_rest(rest, false);
+    }
+    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "file:") {
+        return format!("sqlite:file:{}", rest.replace('\\', "/"));
+    }
+
+    let normalized_path = trimmed.replace('\\', "/").replace(' ', "%20");
+    format!("sqlite://{normalized_path}?mode=rwc")
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
+    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn normalize_sqlite_rest(rest: &str, had_double_slash: bool) -> String {
+    let (path_part, query_part) = match rest.split_once('?') {
+        Some((p, q)) => (p.replace('\\', "/").replace(' ', "%20"), Some(q)),
+        None => (rest.replace('\\', "/").replace(' ', "%20"), None),
+    };
+    let prefix = if had_double_slash {
+        "sqlite://"
+    } else {
+        "sqlite:"
+    };
+    if path_part.eq_ignore_ascii_case(":memory:") {
+        return "sqlite::memory:".to_string();
+    }
+    match query_part {
+        Some(q) if has_mode_param(q) => format!("{prefix}{path_part}?{q}"),
+        Some(q) if !q.is_empty() => format!("{prefix}{path_part}?{q}&mode=rwc"),
+        _ => format!("{prefix}{path_part}?mode=rwc"),
+    }
+}
+
+fn has_mode_param(query: &str) -> bool {
+    query
+        .split('&')
+        .any(|kv| kv.split('=').next().is_some_and(|k| k.eq_ignore_ascii_case("mode")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_database_urls() {
+        assert_eq!(normalize_database_url(":memory:"), "sqlite::memory:");
+        assert_eq!(normalize_database_url("sqlite::memory:"), "sqlite::memory:");
+        assert_eq!(
+            normalize_database_url("./data/rustdesk.db"),
+            "sqlite://./data/rustdesk.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_database_url(r"C:\Temp\rustdesk.db"),
+            "sqlite://C:/Temp/rustdesk.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_database_url("/data/rustdesk.db"),
+            "sqlite:///data/rustdesk.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_database_url("sqlite://./data/rustdesk.db?mode=rwc"),
+            "sqlite://./data/rustdesk.db?mode=rwc"
+        );
+        assert_eq!(
+            normalize_database_url("postgresql://user:pass@localhost:5432/rustdesk"),
+            "postgres://user:pass@localhost:5432/rustdesk"
+        );
+        assert_eq!(
+            normalize_database_url("mariadb://user:pass@localhost:3306/rustdesk"),
+            "mysql://user:pass@localhost:3306/rustdesk"
+        );
+    }
+
+    #[test]
+    fn redact_database_url_masks_passwords() {
+        assert_eq!(
+            Config::redact_database_url("postgres://rustdesk:s3cr3t@postgres:5432/rustdesk"),
+            "postgres://rustdesk:***@postgres:5432/rustdesk"
+        );
+        assert_eq!(
+            Config::redact_database_url("mysql://root:p@ss:word@127.0.0.1:3306/rustdesk?ssl=1"),
+            "mysql://root:***@127.0.0.1:3306/rustdesk?ssl=1"
+        );
+        assert_eq!(
+            Config::redact_database_url("postgres://rustdesk@localhost:5432/rustdesk"),
+            "postgres://rustdesk@localhost:5432/rustdesk"
+        );
+        assert_eq!(
+            Config::redact_database_url("sqlite://./data/rustdesk.db?mode=rwc"),
+            "sqlite://./data/rustdesk.db?mode=rwc"
+        );
+        assert_eq!(
+            Config::redact_database_url("sqlite::memory:"),
+            "sqlite::memory:"
+        );
+    }
+}

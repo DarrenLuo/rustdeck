@@ -1,0 +1,1009 @@
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in table_statements() {
+            manager.create_table(table).await?;
+        }
+        for index in index_statements() {
+            manager.create_index(index).await?;
+        }
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in [
+            Table::drop().table(AuditLogs::Table).if_exists().to_owned(),
+            Table::drop().table(AbTags::Table).if_exists().to_owned(),
+            Table::drop().table(AbPeers::Table).if_exists().to_owned(),
+            Table::drop()
+                .table(AddressBookShares::Table)
+                .if_exists()
+                .to_owned(),
+            Table::drop()
+                .table(AddressBooks::Table)
+                .if_exists()
+                .to_owned(),
+            Table::drop().table(Devices::Table).if_exists().to_owned(),
+            Table::drop()
+                .table(DeviceGroupAccess::Table)
+                .if_exists()
+                .to_owned(),
+            Table::drop()
+                .table(DeviceGroups::Table)
+                .if_exists()
+                .to_owned(),
+            Table::drop()
+                .table(TfaChallenges::Table)
+                .if_exists()
+                .to_owned(),
+            Table::drop().table(Tokens::Table).if_exists().to_owned(),
+            Table::drop()
+                .table(Strategies::Table)
+                .if_exists()
+                .to_owned(),
+            Table::drop().table(Users::Table).if_exists().to_owned(),
+        ] {
+            manager.drop_table(table).await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn table_statements() -> Vec<TableCreateStatement> {
+    vec![
+        // 1. users
+        Table::create()
+            .table(Users::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(Users::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(Users::Username)
+                    .string_len(191)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(
+                ColumnDef::new(Users::PasswordHash)
+                    .string_len(255)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(Users::DisplayName)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Users::Email)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(Users::Note).text().not_null())
+            .col(ColumnDef::new(Users::Avatar).text().not_null())
+            .col(
+                ColumnDef::new(Users::Status)
+                    .big_integer()
+                    .not_null()
+                    .default(1),
+            )
+            .col(
+                ColumnDef::new(Users::IsAdmin)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(Users::TotpSecret)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Users::TotpPendingSecret)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Users::TotpEnabled)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(ColumnDef::new(Users::RecoveryCodesJson).text().not_null())
+            .col(ColumnDef::new(Users::CreatedAt).big_integer().not_null())
+            .col(ColumnDef::new(Users::UpdatedAt).big_integer().not_null())
+            .to_owned(),
+        // 2. strategies (created before device_groups and devices for FK ordering)
+        Table::create()
+            .table(Strategies::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(Strategies::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(Strategies::Name)
+                    .string_len(191)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(ColumnDef::new(Strategies::Note).text().not_null())
+            .col(
+                ColumnDef::new(Strategies::ConfigOptionsJson)
+                    .text()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(Strategies::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(Strategies::UpdatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .to_owned(),
+        // 3. tokens
+        Table::create()
+            .table(Tokens::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(Tokens::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(Tokens::Token)
+                    .string_len(191)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(ColumnDef::new(Tokens::UserId).big_integer().not_null())
+            .col(
+                ColumnDef::new(Tokens::DeviceId)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Tokens::DeviceUuid)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Tokens::DeviceName)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Tokens::DeviceOs)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Tokens::Ip)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(Tokens::CreatedAt).big_integer().not_null())
+            .col(ColumnDef::new(Tokens::ExpiresAt).big_integer().not_null())
+            .col(ColumnDef::new(Tokens::LastUsedAt).big_integer().not_null())
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_tokens_user_id")
+                    .from(Tokens::Table, Tokens::UserId)
+                    .to(Users::Table, Users::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 4. tfa_challenges
+        Table::create()
+            .table(TfaChallenges::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(TfaChallenges::Secret)
+                    .string_len(191)
+                    .not_null()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::UserId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::DeviceId)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::DeviceUuid)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::DeviceName)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::DeviceOs)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::Ip)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::Attempts)
+                    .big_integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(TfaChallenges::ExpiresAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_tfa_challenges_user_id")
+                    .from(TfaChallenges::Table, TfaChallenges::UserId)
+                    .to(Users::Table, Users::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 5. device_groups
+        Table::create()
+            .table(DeviceGroups::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(DeviceGroups::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(DeviceGroups::Name)
+                    .string_len(191)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(ColumnDef::new(DeviceGroups::Note).text().not_null())
+            .col(ColumnDef::new(DeviceGroups::StrategyId).big_integer().null())
+            .col(
+                ColumnDef::new(DeviceGroups::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_device_groups_strategy_id")
+                    .from(DeviceGroups::Table, DeviceGroups::StrategyId)
+                    .to(Strategies::Table, Strategies::Id)
+                    .on_delete(ForeignKeyAction::SetNull),
+            )
+            .to_owned(),
+        // 6. device_group_access
+        Table::create()
+            .table(DeviceGroupAccess::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(DeviceGroupAccess::GroupId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(DeviceGroupAccess::UserId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .primary_key(
+                Index::create()
+                    .col(DeviceGroupAccess::GroupId)
+                    .col(DeviceGroupAccess::UserId),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_dga_group_id")
+                    .from(DeviceGroupAccess::Table, DeviceGroupAccess::GroupId)
+                    .to(DeviceGroups::Table, DeviceGroups::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_dga_user_id")
+                    .from(DeviceGroupAccess::Table, DeviceGroupAccess::UserId)
+                    .to(Users::Table, Users::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 7. devices
+        Table::create()
+            .table(Devices::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(Devices::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(Devices::DeviceId)
+                    .string_len(64)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(
+                ColumnDef::new(Devices::Uuid)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(Devices::UserId).big_integer().null())
+            .col(ColumnDef::new(Devices::DeviceGroupId).big_integer().null())
+            .col(ColumnDef::new(Devices::StrategyId).big_integer().null())
+            .col(
+                ColumnDef::new(Devices::Hostname)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::OsUsername)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::Os)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::Platform)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::Cpu)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::Memory)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::Version)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(Devices::Ip)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(Devices::Note).text().not_null())
+            .col(
+                ColumnDef::new(Devices::Status)
+                    .big_integer()
+                    .not_null()
+                    .default(1),
+            )
+            .col(
+                ColumnDef::new(Devices::LastSeenAt)
+                    .big_integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(ColumnDef::new(Devices::CreatedAt).big_integer().not_null())
+            .col(ColumnDef::new(Devices::UpdatedAt).big_integer().not_null())
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_devices_user_id")
+                    .from(Devices::Table, Devices::UserId)
+                    .to(Users::Table, Users::Id)
+                    .on_delete(ForeignKeyAction::SetNull),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_devices_group_id")
+                    .from(Devices::Table, Devices::DeviceGroupId)
+                    .to(DeviceGroups::Table, DeviceGroups::Id)
+                    .on_delete(ForeignKeyAction::SetNull),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_devices_strategy_id")
+                    .from(Devices::Table, Devices::StrategyId)
+                    .to(Strategies::Table, Strategies::Id)
+                    .on_delete(ForeignKeyAction::SetNull),
+            )
+            .to_owned(),
+        // 8. address_books
+        Table::create()
+            .table(AddressBooks::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(AddressBooks::Guid)
+                    .string_len(64)
+                    .not_null()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(AddressBooks::Name)
+                    .string_len(255)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(AddressBooks::OwnerUserId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(AddressBooks::IsPersonal)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(ColumnDef::new(AddressBooks::Note).text().not_null())
+            .col(ColumnDef::new(AddressBooks::Info).text().not_null())
+            .col(
+                ColumnDef::new(AddressBooks::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(AddressBooks::UpdatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_address_books_owner_user_id")
+                    .from(AddressBooks::Table, AddressBooks::OwnerUserId)
+                    .to(Users::Table, Users::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 9. address_book_shares
+        Table::create()
+            .table(AddressBookShares::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(AddressBookShares::AbGuid)
+                    .string_len(64)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(AddressBookShares::UserId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(AddressBookShares::Rule)
+                    .big_integer()
+                    .not_null()
+                    .default(1),
+            )
+            .primary_key(
+                Index::create()
+                    .col(AddressBookShares::AbGuid)
+                    .col(AddressBookShares::UserId),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_ab_shares_ab_guid")
+                    .from(AddressBookShares::Table, AddressBookShares::AbGuid)
+                    .to(AddressBooks::Table, AddressBooks::Guid)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_ab_shares_user_id")
+                    .from(AddressBookShares::Table, AddressBookShares::UserId)
+                    .to(Users::Table, Users::Id)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 10. ab_peers
+        Table::create()
+            .table(AbPeers::Table)
+            .if_not_exists()
+            .col(ColumnDef::new(AbPeers::AbGuid).string_len(64).not_null())
+            .col(ColumnDef::new(AbPeers::PeerId).string_len(64).not_null())
+            .col(
+                ColumnDef::new(AbPeers::Hash)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AbPeers::Password)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AbPeers::Username)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AbPeers::Hostname)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AbPeers::Platform)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AbPeers::Alias)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(AbPeers::TagsJson).text().not_null())
+            .col(ColumnDef::new(AbPeers::Note).text().not_null())
+            .col(
+                ColumnDef::new(AbPeers::ForceAlwaysRelay)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(AbPeers::RdpPort)
+                    .string_len(32)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AbPeers::RdpUsername)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(AbPeers::CreatedAt).big_integer().not_null())
+            .col(ColumnDef::new(AbPeers::UpdatedAt).big_integer().not_null())
+            .primary_key(Index::create().col(AbPeers::AbGuid).col(AbPeers::PeerId))
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_ab_peers_ab_guid")
+                    .from(AbPeers::Table, AbPeers::AbGuid)
+                    .to(AddressBooks::Table, AddressBooks::Guid)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 11. ab_tags
+        Table::create()
+            .table(AbTags::Table)
+            .if_not_exists()
+            .col(ColumnDef::new(AbTags::AbGuid).string_len(64).not_null())
+            .col(ColumnDef::new(AbTags::Name).string_len(120).not_null())
+            .col(
+                ColumnDef::new(AbTags::Color)
+                    .big_integer()
+                    .not_null()
+                    .default(0),
+            )
+            .primary_key(Index::create().col(AbTags::AbGuid).col(AbTags::Name))
+            .foreign_key(
+                ForeignKey::create()
+                    .name("fk_ab_tags_ab_guid")
+                    .from(AbTags::Table, AbTags::AbGuid)
+                    .to(AddressBooks::Table, AddressBooks::Guid)
+                    .on_delete(ForeignKeyAction::Cascade),
+            )
+            .to_owned(),
+        // 12. audit_logs
+        Table::create()
+            .table(AuditLogs::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(AuditLogs::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::Guid)
+                    .string_len(64)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::AuditType)
+                    .string_len(32)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::DeviceId)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::PeerId)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::ConnId)
+                    .big_integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::SessionId)
+                    .big_integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::Action)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::Ip)
+                    .string_len(64)
+                    .not_null()
+                    .default(""),
+            )
+            .col(ColumnDef::new(AuditLogs::InfoJson).text().not_null())
+            .col(ColumnDef::new(AuditLogs::Note).text().not_null())
+            .col(
+                ColumnDef::new(AuditLogs::Nonce)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(AuditLogs::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .to_owned(),
+    ]
+}
+
+pub(crate) fn index_statements() -> Vec<IndexCreateStatement> {
+    vec![
+        Index::create()
+            .if_not_exists()
+            .name("idx_tokens_user_id")
+            .table(Tokens::Table)
+            .col(Tokens::UserId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_tokens_expires_at")
+            .table(Tokens::Table)
+            .col(Tokens::ExpiresAt)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_tfa_challenges_user_id")
+            .table(TfaChallenges::Table)
+            .col(TfaChallenges::UserId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_tfa_challenges_expires_at")
+            .table(TfaChallenges::Table)
+            .col(TfaChallenges::ExpiresAt)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_device_groups_strategy_id")
+            .table(DeviceGroups::Table)
+            .col(DeviceGroups::StrategyId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_dga_user_id")
+            .table(DeviceGroupAccess::Table)
+            .col(DeviceGroupAccess::UserId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_devices_user_id")
+            .table(Devices::Table)
+            .col(Devices::UserId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_devices_group_id")
+            .table(Devices::Table)
+            .col(Devices::DeviceGroupId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_devices_strategy_id")
+            .table(Devices::Table)
+            .col(Devices::StrategyId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_devices_last_seen")
+            .table(Devices::Table)
+            .col(Devices::LastSeenAt)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_ab_owner_user_id")
+            .table(AddressBooks::Table)
+            .col(AddressBooks::OwnerUserId)
+            .col(AddressBooks::IsPersonal)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_ab_shares_user_id")
+            .table(AddressBookShares::Table)
+            .col(AddressBookShares::UserId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_ab_peers_peer_id")
+            .table(AbPeers::Table)
+            .col(AbPeers::PeerId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_audit_logs_created_at")
+            .table(AuditLogs::Table)
+            .col(AuditLogs::CreatedAt)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_audit_logs_device_id")
+            .table(AuditLogs::Table)
+            .col(AuditLogs::DeviceId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_audit_logs_peer_id")
+            .table(AuditLogs::Table)
+            .col(AuditLogs::PeerId)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_audit_logs_nonce")
+            .table(AuditLogs::Table)
+            .col(AuditLogs::Nonce)
+            .to_owned(),
+        Index::create()
+            .if_not_exists()
+            .name("idx_audit_logs_conn_lookup")
+            .table(AuditLogs::Table)
+            .col(AuditLogs::AuditType)
+            .col(AuditLogs::DeviceId)
+            .col(AuditLogs::ConnId)
+            .col(AuditLogs::Id)
+            .to_owned(),
+    ]
+}
+
+#[derive(DeriveIden)]
+enum Users {
+    Table,
+    Id,
+    Username,
+    PasswordHash,
+    DisplayName,
+    Email,
+    Note,
+    Avatar,
+    Status,
+    IsAdmin,
+    TotpSecret,
+    TotpPendingSecret,
+    TotpEnabled,
+    RecoveryCodesJson,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum Strategies {
+    Table,
+    Id,
+    Name,
+    Note,
+    ConfigOptionsJson,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum Tokens {
+    Table,
+    Id,
+    Token,
+    UserId,
+    DeviceId,
+    DeviceUuid,
+    DeviceName,
+    DeviceOs,
+    Ip,
+    CreatedAt,
+    ExpiresAt,
+    LastUsedAt,
+}
+
+#[derive(DeriveIden)]
+enum TfaChallenges {
+    Table,
+    Secret,
+    UserId,
+    DeviceId,
+    DeviceUuid,
+    DeviceName,
+    DeviceOs,
+    Ip,
+    Attempts,
+    CreatedAt,
+    ExpiresAt,
+}
+
+#[derive(DeriveIden)]
+enum DeviceGroups {
+    Table,
+    Id,
+    Name,
+    Note,
+    StrategyId,
+    CreatedAt,
+}
+
+#[derive(DeriveIden)]
+enum DeviceGroupAccess {
+    Table,
+    GroupId,
+    UserId,
+}
+
+#[derive(DeriveIden)]
+enum Devices {
+    Table,
+    Id,
+    DeviceId,
+    Uuid,
+    UserId,
+    DeviceGroupId,
+    StrategyId,
+    Hostname,
+    OsUsername,
+    Os,
+    Platform,
+    Cpu,
+    Memory,
+    Version,
+    Ip,
+    Note,
+    Status,
+    LastSeenAt,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum AddressBooks {
+    Table,
+    Guid,
+    Name,
+    OwnerUserId,
+    IsPersonal,
+    Note,
+    Info,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum AddressBookShares {
+    Table,
+    AbGuid,
+    UserId,
+    Rule,
+}
+
+#[derive(DeriveIden)]
+enum AbPeers {
+    Table,
+    AbGuid,
+    PeerId,
+    Hash,
+    Password,
+    Username,
+    Hostname,
+    Platform,
+    Alias,
+    TagsJson,
+    Note,
+    ForceAlwaysRelay,
+    RdpPort,
+    RdpUsername,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum AbTags {
+    Table,
+    AbGuid,
+    Name,
+    Color,
+}
+
+#[derive(DeriveIden)]
+enum AuditLogs {
+    Table,
+    Id,
+    Guid,
+    AuditType,
+    DeviceId,
+    PeerId,
+    ConnId,
+    SessionId,
+    Action,
+    Ip,
+    InfoJson,
+    Note,
+    Nonce,
+    CreatedAt,
+}

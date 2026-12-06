@@ -1,0 +1,205 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 320" width="1200" height="320" role="img" aria-label="RustDeck — Open-Source Self-Hosted Web Console and API Server for RustDesk">
+  <defs>
+    <!-- Obsidian slate card backdrop -->
+    <linearGradient id="banner-bg" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#070D19"/>
+      <stop offset="48%" stop-color="#0B1324"/>
+      <stop offset="100%" stop-color="#101B33"/>
+    </linearGradient>
+
+    <!-- Card border stroke -->
+    <linearGradient id="banner-border" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.38"/>
+      <stop offset="50%" stop-color="#334155" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.35"/>
+    </linearGradient>
+
+    <!-- Ambient cyan & amber radial lighting -->
+    <radialGradient id="glow-left" cx="170" cy="160" r="240" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="55%" stop-color="#06B6D4" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-top-amber" cx="215" cy="95" r="190" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F97316" stop-opacity="0.20"/>
+      <stop offset="65%" stop-color="#F97316" stop-opacity="0.04"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="glow-right" cx="1090" cy="120" r="250" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Tech grid pattern -->
+    <pattern id="tech-grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#94A3B8" stroke-opacity="0.06" stroke-width="1"/>
+      <circle cx="0" cy="0" r="1" fill="#38BDF8" fill-opacity="0.12"/>
+    </pattern>
+
+    <!-- Soft fade mask for tech grid -->
+    <linearGradient id="grid-fade" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.8"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.9"/>
+    </linearGradient>
+    <mask id="grid-mask">
+      <rect x="0" y="0" width="1200" height="320" fill="url(#grid-fade)"/>
+    </mask>
+
+    <!-- Clip card corners -->
+    <clipPath id="card-clip">
+      <rect x="1" y="1" width="1198" height="318" rx="20"/>
+    </clipPath>
+
+    <!-- Emblem gradients -->
+    <linearGradient id="emblem-bg" x1="12" y1="8" x2="116" y2="120" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0B1220"/>
+      <stop offset="100%" stop-color="#13203A"/>
+    </linearGradient>
+    <linearGradient id="emblem-rim" x1="8" y1="4" x2="120" y2="124" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.55"/>
+      <stop offset="50%" stop-color="#475569" stop-opacity="0.5"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0.5"/>
+    </linearGradient>
+    <linearGradient id="b-plate-bottom-top" x1="26" y1="74" x2="102" y2="100" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#0284C7"/>
+    </linearGradient>
+    <linearGradient id="b-plate-bottom-edge" x1="24" y1="88" x2="104" y2="106" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0369A1"/>
+      <stop offset="100%" stop-color="#0C4A6E"/>
+    </linearGradient>
+    <linearGradient id="b-plate-mid-top" x1="26" y1="54" x2="102" y2="80" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#22D3EE"/>
+      <stop offset="100%" stop-color="#06B6D4"/>
+    </linearGradient>
+    <linearGradient id="b-plate-mid-edge" x1="24" y1="68" x2="104" y2="86" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2"/>
+      <stop offset="100%" stop-color="#155E75"/>
+    </linearGradient>
+    <linearGradient id="b-plate-top-face" x1="26" y1="30" x2="102" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FB923C"/>
+      <stop offset="55%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#EA580C"/>
+    </linearGradient>
+    <linearGradient id="b-plate-top-edge" x1="24" y1="48" x2="104" y2="66" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#C2410C"/>
+      <stop offset="100%" stop-color="#9A3412"/>
+    </linearGradient>
+    <radialGradient id="b-node-halo" cx="64" cy="44" r="18" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.95"/>
+      <stop offset="35%" stop-color="#38BDF8" stop-opacity="0.7"/>
+      <stop offset="75%" stop-color="#06B6D4" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Brand wordmark cyan accent gradient -->
+    <linearGradient id="deck-text-grad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#22D3EE"/>
+    </linearGradient>
+
+    <!-- Top subtle light hairline -->
+    <linearGradient id="top-sheen" x1="120" y1="0" x2="1080" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0"/>
+      <stop offset="25%" stop-color="#38BDF8" stop-opacity="0.45"/>
+      <stop offset="65%" stop-color="#F97316" stop-opacity="0.35"/>
+      <stop offset="100%" stop-color="#F97316" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Main rounded dark obsidian card -->
+  <rect x="1" y="1" width="1198" height="318" rx="20" fill="url(#banner-bg)"/>
+
+  <!-- Clipped background atmosphere, grid & decorative topology lines -->
+  <g clip-path="url(#card-clip)">
+    <rect x="0" y="0" width="1200" height="320" fill="url(#tech-grid)" mask="url(#grid-mask)"/>
+    <circle cx="170" cy="160" r="240" fill="url(#glow-left)"/>
+    <circle cx="215" cy="95" r="190" fill="url(#glow-top-amber)"/>
+    <circle cx="1090" cy="120" r="250" fill="url(#glow-right)"/>
+
+    <!-- Subtle top sheen line -->
+    <rect x="120" y="1" width="960" height="1.5" fill="url(#top-sheen)"/>
+
+    <!-- Subtle decorative control-plane telemetry arcs on right side -->
+    <g opacity="0.28" fill="none">
+      <circle cx="1115" cy="110" r="74" stroke="#38BDF8" stroke-width="1" stroke-dasharray="4 6"/>
+      <circle cx="1115" cy="110" r="118" stroke="#06B6D4" stroke-width="1" stroke-opacity="0.55"/>
+      <circle cx="1115" cy="110" r="164" stroke="#F97316" stroke-width="1" stroke-opacity="0.35" stroke-dasharray="2 8"/>
+      <line x1="1041" y1="110" x2="985" y2="110" stroke="#38BDF8" stroke-width="1" stroke-opacity="0.5"/>
+      <line x1="1115" y1="184" x2="1115" y2="255" stroke="#06B6D4" stroke-width="1" stroke-opacity="0.4"/>
+      <circle cx="1115" cy="110" r="5" fill="#38BDF8" fill-opacity="0.7"/>
+      <circle cx="1041" cy="110" r="3.5" fill="#F97316" fill-opacity="0.85"/>
+      <circle cx="1115" cy="184" r="3.5" fill="#22D3EE" fill-opacity="0.8"/>
+    </g>
+  </g>
+
+  <!-- Crisp outer card border -->
+  <rect x="1" y="1" width="1198" height="318" rx="20" fill="none" stroke="url(#banner-border)" stroke-width="1.5"/>
+
+  <!-- Left: RustDeck Emblem (168x168 positioned at x=64, y=76) -->
+  <g transform="translate(64, 76) scale(1.3125)">
+    <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#emblem-bg)"/>
+    <rect x="4.75" y="4.75" width="118.5" height="118.5" rx="27.25" fill="none" stroke="url(#emblem-rim)" stroke-width="1.5"/>
+
+    <!-- Bottom plate -->
+    <path d="M 58.6 73.2 Q 64 70.8 69.4 73.2 L 98.8 86.2 Q 104 88.5 98.8 90.8 L 69.4 103.8 Q 64 106.2 58.6 103.8 L 29.2 90.8 Q 24 88.5 29.2 86.2 Z" fill="url(#b-plate-bottom-edge)"/>
+    <path d="M 58.6 69.2 Q 64 66.8 69.4 69.2 L 98.8 82.2 Q 104 84.5 98.8 86.8 L 69.4 99.8 Q 64 102.2 58.6 99.8 L 29.2 86.8 Q 24 84.5 29.2 82.2 Z" fill="url(#b-plate-bottom-top)" stroke="#7DD3FC" stroke-opacity="0.45" stroke-width="1"/>
+
+    <!-- Middle plate -->
+    <path d="M 58.6 53.2 Q 64 50.8 69.4 53.2 L 98.8 66.2 Q 104 68.5 98.8 70.8 L 69.4 83.8 Q 64 86.2 58.6 83.8 L 29.2 70.8 Q 24 68.5 29.2 66.2 Z" fill="url(#b-plate-mid-edge)"/>
+    <path d="M 58.6 49.2 Q 64 46.8 69.4 49.2 L 98.8 62.2 Q 104 64.5 98.8 66.8 L 69.4 79.8 Q 64 82.2 58.6 79.8 L 29.2 66.8 Q 24 64.5 29.2 62.2 Z" fill="url(#b-plate-mid-top)" stroke="#A5F3FC" stroke-opacity="0.55" stroke-width="1"/>
+
+    <!-- Top plate -->
+    <path d="M 58.6 33.2 Q 64 30.8 69.4 33.2 L 98.8 46.2 Q 104 48.5 98.8 50.8 L 69.4 63.8 Q 64 66.2 58.6 63.8 L 29.2 50.8 Q 24 48.5 29.2 46.2 Z" fill="url(#b-plate-top-edge)"/>
+    <path d="M 58.6 29.2 Q 64 26.8 69.4 29.2 L 98.8 42.2 Q 104 44.5 98.8 46.8 L 69.4 59.8 Q 64 62.2 58.6 59.8 L 29.2 46.8 Q 24 44.5 29.2 42.2 Z" fill="url(#b-plate-top-face)" stroke="#FED7AA" stroke-opacity="0.65" stroke-width="1"/>
+
+    <!-- Central glowing connection node -->
+    <line x1="42" y1="44.5" x2="51" y2="44.5" stroke="#0B1220" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+    <line x1="77" y1="44.5" x2="86" y2="44.5" stroke="#0B1220" stroke-opacity="0.45" stroke-width="2" stroke-linecap="round"/>
+    <ellipse cx="64" cy="44.5" rx="13.5" ry="6.8" fill="#0B1220" fill-opacity="0.92" stroke="#38BDF8" stroke-opacity="0.7" stroke-width="1.2"/>
+    <circle cx="64" cy="44" r="16" fill="url(#b-node-halo)"/>
+    <ellipse cx="64" cy="44.2" rx="6.8" ry="3.8" fill="#06B6D4"/>
+    <circle cx="64" cy="43.8" r="3.4" fill="#F8FAFC"/>
+  </g>
+
+  <!-- Right: Typography & Stack Pill Badges -->
+  <g font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+    <!-- Eyebrow label -->
+    <g transform="translate(276, 86)">
+      <rect x="0" y="-12" width="8" height="8" rx="2" fill="#F97316"/>
+      <text x="16" y="-4" fill="#38BDF8" font-size="13" font-weight="600" letter-spacing="2.2">SELF-HOSTED CONTROL PLANE</text>
+    </g>
+
+    <!-- Primary Title: RustDeck -->
+    <text x="274" y="152" font-size="64" font-weight="800" letter-spacing="-1.2">
+      <tspan fill="#F8FAFC">Rust</tspan><tspan fill="url(#deck-text-grad)">Deck</tspan>
+    </text>
+
+    <!-- Subtitle -->
+    <text x="276" y="194" fill="#CBD5E1" font-size="21" font-weight="400" letter-spacing="0.1">Open-Source Self-Hosted Web Console &amp; API Server for RustDesk</text>
+
+    <!-- Pill Badges Row -->
+    <g transform="translate(276, 224)" font-size="13.5" font-weight="600">
+      <!-- Pill 1: Rust + Axum + SeaORM -->
+      <rect x="0" y="0" width="194" height="34" rx="17" fill="#131F36" stroke="#334155" stroke-width="1.2"/>
+      <circle cx="18" cy="17" r="4.5" fill="#F97316"/>
+      <text x="31" y="21.5" fill="#E2E8F0">Rust + Axum + SeaORM</text>
+
+      <!-- Pill 2: React 19 + TypeScript -->
+      <rect x="206" y="0" width="194" height="34" rx="17" fill="#131F36" stroke="#334155" stroke-width="1.2"/>
+      <circle cx="224" cy="17" r="4.5" fill="#22D3EE"/>
+      <text x="237" y="21.5" fill="#E2E8F0">React 19 + TypeScript</text>
+
+      <!-- Pill 3: SQLite / PostgreSQL / MySQL -->
+      <rect x="412" y="0" width="236" height="34" rx="17" fill="#131F36" stroke="#334155" stroke-width="1.2"/>
+      <circle cx="430" cy="17" r="4.5" fill="#38BDF8"/>
+      <text x="443" y="21.5" fill="#E2E8F0">SQLite / PostgreSQL / MySQL</text>
+
+      <!-- Pill 4: Apache-2.0 -->
+      <rect x="660" y="0" width="118" height="34" rx="17" fill="#0F2622" stroke="#10B981" stroke-opacity="0.45" stroke-width="1.2"/>
+      <circle cx="678" cy="17" r="4.5" fill="#10B981"/>
+      <text x="691" y="21.5" fill="#A7F3D0">Apache-2.0</text>
+    </g>
+  </g>
+</svg>

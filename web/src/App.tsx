@@ -1,0 +1,373 @@
+import { useCallback, useEffect, useState } from "react";
+import { Loader2 } from "lucide-react";
+import { listAddressBooks } from "./api/addressbook";
+import { logout } from "./api/auth";
+import {
+  clearStoredToken,
+  getStoredToken,
+  setStoredToken,
+  setUnauthorizedHandler,
+} from "./api/client";
+import { listActiveConns, listDevices } from "./api/devices";
+import { listGroups } from "./api/groups";
+import { getOverview } from "./api/overview";
+import { listStrategies } from "./api/strategies";
+import type {
+  ActiveConnection,
+  AddressBook,
+  Device,
+  DeviceGroup,
+  OverviewResponse,
+  Strategy,
+  User,
+} from "./api/types";
+import { listUsers } from "./api/users";
+import { ChangePasswordModal } from "./components/ChangePasswordModal";
+import { CommandPalette } from "./components/CommandPalette";
+import { ConfirmProvider } from "./components/ConfirmDialog";
+import { SidebarLayout, type NavPageId } from "./components/SidebarLayout";
+import { ThemeProvider } from "./components/ThemeProvider";
+import { ToastProvider, useToast } from "./components/ToastProvider";
+import { AddressBooksPage } from "./pages/AddressBooksPage";
+import { AuditsPage } from "./pages/AuditsPage";
+import { DashboardPage } from "./pages/DashboardPage";
+import { DevicesPage } from "./pages/DevicesPage";
+import { GroupsPage } from "./pages/GroupsPage";
+import { LoginPage } from "./pages/LoginPage";
+import { SecurityPage } from "./pages/SecurityPage";
+import { SetupPage } from "./pages/SetupPage";
+import { StrategiesPage } from "./pages/StrategiesPage";
+import { SystemPage } from "./pages/SystemPage";
+import { UsersPage } from "./pages/UsersPage";
+
+const PATH_TO_PAGE: Record<string, NavPageId> = {
+  "/": "dashboard",
+  "/dashboard": "dashboard",
+  "/devices": "devices",
+  "/address-books": "address-books",
+  "/groups": "groups",
+  "/strategies": "strategies",
+  "/security": "security",
+  "/users": "users",
+  "/audits": "audits",
+  "/system": "system",
+  "/setup": "setup",
+};
+
+const PAGE_TO_PATH: Record<NavPageId, string> = {
+  dashboard: "/",
+  devices: "/devices",
+  "address-books": "/address-books",
+  groups: "/groups",
+  strategies: "/strategies",
+  security: "/security",
+  users: "/users",
+  audits: "/audits",
+  system: "/system",
+  setup: "/setup",
+};
+
+function resolvePageFromPath(pathname: string): NavPageId {
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  return PATH_TO_PAGE[clean] ?? "dashboard";
+}
+
+function ConsoleShell() {
+  const { showToast } = useToast();
+
+  const [bootstrapping, setBootstrapping] = useState(true);
+  const [user, setUser] = useState<User | null>(null);
+  const [activePage, setActivePage] = useState<NavPageId>(() =>
+    resolvePageFromPath(window.location.pathname),
+  );
+  const [autoRefresh, setAutoRefresh] = useState(true);
+  const [refreshing, setRefreshing] = useState(false);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [changePwdOpen, setChangePwdOpen] = useState(false);
+  const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
+  const [deviceJump, setDeviceJump] = useState<{
+    query: string;
+    seq: number;
+  } | null>(null);
+
+  const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [activeConns, setActiveConns] = useState<ActiveConnection[]>([]);
+  const [addressBooks, setAddressBooks] = useState<AddressBook[]>([]);
+  const [groups, setGroups] = useState<DeviceGroup[]>([]);
+  const [strategies, setStrategies] = useState<Strategy[]>([]);
+  const [users, setUsers] = useState<User[]>([]);
+
+  const clearSessionState = useCallback(() => {
+    clearStoredToken();
+    setUser(null);
+    setOverview(null);
+    setDevices([]);
+    setActiveConns([]);
+    setAddressBooks([]);
+    setGroups([]);
+    setStrategies([]);
+    setUsers([]);
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      clearSessionState();
+      showToast("登录状态已过期，请重新登录", "warning");
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [clearSessionState, showToast]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActivePage(resolvePageFromPath(window.location.pathname));
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
+
+  const navigate = useCallback((page: NavPageId) => {
+    setActivePage(page);
+    const targetPath = PAGE_TO_PATH[page];
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState(null, "", targetPath);
+    }
+  }, []);
+
+  const fetchAllData = useCallback(async (silent = false) => {
+    if (!getStoredToken()) return;
+    setRefreshing(true);
+    try {
+      const [ov, devs, conns, abs, grps, strats, usrs] = await Promise.all([
+        getOverview(),
+        listDevices(),
+        listActiveConns(),
+        listAddressBooks(),
+        listGroups(),
+        listStrategies(),
+        listUsers(),
+      ]);
+      setOverview(ov);
+      setUser(ov.user);
+      setDevices(devs);
+      setActiveConns(conns);
+      setAddressBooks(abs);
+      setGroups(grps);
+      setStrategies(strats);
+      setUsers(usrs);
+      setRefreshTick((t) => t + 1);
+    } catch (err) {
+      if (!silent) {
+        showToast(err instanceof Error ? err.message : "刷新数据失败", "error");
+      }
+    } finally {
+      setRefreshing(false);
+    }
+  }, [showToast]);
+
+  // Initial session bootstrap
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      const token = getStoredToken();
+      if (!token) {
+        if (active) setBootstrapping(false);
+        return;
+      }
+      try {
+        await fetchAllData(true);
+      } finally {
+        if (active) setBootstrapping(false);
+      }
+    };
+    void init();
+    return () => {
+      active = false;
+    };
+  }, [fetchAllData]);
+
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  useEffect(() => {
+    if (!user) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmdPaletteOpen((v) => !v);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [user]);
+
+  // 15s auto-refresh loop when logged in
+  useEffect(() => {
+    if (!user || !autoRefresh) return;
+    const id = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void fetchAllData(true);
+      }
+    }, 15_000);
+    return () => window.clearInterval(id);
+  }, [user, autoRefresh, fetchAllData]);
+
+  const handleAuthenticated = async (token: string, authedUser: User) => {
+    setStoredToken(token);
+    setUser(authedUser);
+    showToast(`欢迎回来，${authedUser.display_name || authedUser.name}`, "success");
+    await fetchAllData(true);
+  };
+
+  const handleLogout = async () => {
+    try {
+      await logout();
+    } catch {
+      // Clear local session regardless of network failure
+    }
+    clearSessionState();
+    showToast("已退出登录", "info");
+  };
+
+  if (bootstrapping) {
+    return (
+      <div className="console-bg flex min-h-screen items-center justify-center text-slate-300">
+        <div className="flex items-center gap-2.5 text-sm">
+          <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
+          <span>正在加载控制台...</span>
+        </div>
+      </div>
+    );
+  }
+
+  if (!user) {
+    return <LoginPage onAuthenticated={handleAuthenticated} />;
+  }
+
+  const effectivePage: NavPageId =
+    (activePage === "users" || activePage === "system") && !user.is_admin
+      ? "dashboard"
+      : activePage;
+
+  return (
+    <>
+      <SidebarLayout
+        user={user}
+        activePage={effectivePage}
+        onNavigate={navigate}
+        autoRefresh={autoRefresh}
+        onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
+        refreshing={refreshing}
+        onManualRefresh={() => void fetchAllData(false)}
+        onOpenCommandPalette={() => setCmdPaletteOpen(true)}
+        onOpenChangePassword={() => setChangePwdOpen(true)}
+        onLogout={() => void handleLogout()}
+        activeConnCount={activeConns.length}
+      >
+        {effectivePage === "dashboard" && (
+          <DashboardPage
+            overview={overview}
+            devices={devices}
+            activeConns={activeConns}
+            onNavigate={navigate}
+            onRefresh={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "devices" && (
+          <DevicesPage
+            currentUser={user}
+            devices={devices}
+            activeConns={activeConns}
+            users={users}
+            groups={groups}
+            strategies={strategies}
+            addressBooks={addressBooks}
+            initialSearch={deviceJump}
+            onRefresh={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "address-books" && (
+          <AddressBooksPage
+            currentUser={user}
+            addressBooks={addressBooks}
+            users={users}
+            onRefreshList={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "groups" && (
+          <GroupsPage
+            currentUser={user}
+            groups={groups}
+            users={users}
+            strategies={strategies}
+            onRefresh={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "strategies" && (
+          <StrategiesPage
+            currentUser={user}
+            strategies={strategies}
+            onRefresh={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "security" && (
+          <SecurityPage
+            currentUser={user}
+            refreshTick={refreshTick}
+            onUserUpdated={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "users" && (
+          <UsersPage
+            currentUser={user}
+            users={users}
+            onRefresh={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "audits" && <AuditsPage refreshTick={refreshTick} />}
+        {effectivePage === "system" && (
+          <SystemPage
+            refreshTick={refreshTick}
+            onBackupImported={() => fetchAllData(true)}
+          />
+        )}
+        {effectivePage === "setup" && (
+          <SetupPage serverInfo={overview?.server_info} />
+        )}
+      </SidebarLayout>
+
+      <ChangePasswordModal
+        open={changePwdOpen}
+        onClose={() => setChangePwdOpen(false)}
+      />
+
+      <CommandPalette
+        open={cmdPaletteOpen}
+        onClose={() => setCmdPaletteOpen(false)}
+        user={user}
+        devices={devices}
+        onNavigate={(page) => {
+          if (page === "devices") setDeviceJump(null);
+          navigate(page);
+        }}
+        onJumpToDevice={(dev) => {
+          setDeviceJump({ query: dev.id, seq: Date.now() });
+          navigate("devices");
+        }}
+        onOpenChangePassword={() => setChangePwdOpen(true)}
+      />
+    </>
+  );
+}
+
+export function App() {
+  return (
+    <ThemeProvider>
+      <ToastProvider>
+        <ConfirmProvider>
+          <ConsoleShell />
+        </ConfirmProvider>
+      </ToastProvider>
+    </ThemeProvider>
+  );
+}
+
+export default App;

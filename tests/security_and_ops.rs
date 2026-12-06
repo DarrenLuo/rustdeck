@@ -1,0 +1,1422 @@
+mod common;
+
+use axum::http::{Method, StatusCode, header};
+use common::{
+    delete_json, expect_ok_empty_json, expect_ok_json, get_json, header_str, login_as,
+    login_like_flutter, login_like_flutter_with_ip, now_unix_secs, post_heartbeat, post_json,
+    post_sysinfo, put_json, send_empty, send_raw, send_raw_with_headers, setup_app,
+    setup_app_with_config, test_config,
+};
+use rustdeck::{
+    build_app,
+    cli::{run_migrate_data, run_reset_2fa, run_reset_password},
+    store::Store,
+};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+struct TempSqliteCleanup(std::path::PathBuf);
+
+impl Drop for TempSqliteCleanup {
+    fn drop(&mut self) {
+        let base = self.0.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{base}-wal"));
+        let _ = std::fs::remove_file(format!("{base}-shm"));
+    }
+}
+
+fn sqlite_url_for(path: &std::path::Path) -> String {
+    let slash = path.to_string_lossy().replace('\\', "/");
+    format!("sqlite://{slash}?mode=rwc")
+}
+
+#[tokio::test]
+async fn test_security_headers_and_trust_proxy_enforcement() {
+    let mut cfg = test_config();
+    cfg.trust_proxy = false;
+    cfg.cors_origin = "https://console.example.com".to_string();
+    let (app, _store) = setup_app_with_config(cfg).await;
+
+    // 1. Verify security headers & configured CORS origin on /healthz
+    let (status, headers, _) = send_raw_with_headers(
+        &app,
+        Method::GET,
+        "/healthz",
+        None,
+        None,
+        &[("origin", "https://console.example.com")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    assert_eq!(
+        headers.get("x-frame-options").and_then(|v| v.to_str().ok()),
+        Some("DENY")
+    );
+    assert_eq!(
+        headers.get("referrer-policy").and_then(|v| v.to_str().ok()),
+        Some("same-origin")
+    );
+    assert_eq!(
+        header_str(&headers, &header::ACCESS_CONTROL_ALLOW_ORIGIN),
+        "https://console.example.com"
+    );
+
+    // Disallowed CORS origin must not receive Access-Control-Allow-Origin
+    let (status, evil_headers, _) = send_raw_with_headers(
+        &app,
+        Method::GET,
+        "/healthz",
+        None,
+        None,
+        &[("origin", "https://evil.example.com")],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        evil_headers
+            .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+            .is_none(),
+        "disallowed origin must not be reflected in CORS header"
+    );
+
+    // 2. With trust_proxy = false, spoofed X-Forwarded-For must be ignored
+    let (status, login_headers, body, raw) = login_like_flutter_with_ip(
+        &app,
+        "admin",
+        "admin123456",
+        Some("101202303"),
+        Some("u-trust-proxy"),
+        Some("Proxy-Check-PC"),
+        Some("linux"),
+        Some("203.0.113.99"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "login failed: {raw}");
+    assert_eq!(
+        login_headers
+            .get("x-content-type-options")
+            .and_then(|v| v.to_str().ok()),
+        Some("nosniff")
+    );
+    let token = body["access_token"].as_str().expect("access_token");
+
+    // Session IP must be empty (no ConnectInfo in oneshot), NOT the spoofed header IP
+    let sessions =
+        expect_ok_json(&app, Method::GET, "/api/console/sessions", Some(token), None).await;
+    let sess_list = sessions["data"].as_array().expect("sessions array");
+    assert_eq!(sess_list.len(), 1);
+    assert_eq!(
+        sess_list[0]["ip"], "",
+        "trust_proxy=false must ignore X-Forwarded-For on session record"
+    );
+
+    // Login audit IP must also be empty, NOT the spoofed X-Forwarded-For IP
+    let audits = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/audits?audit_type=login",
+        Some(token),
+        None,
+    )
+    .await;
+    let audit_list = audits["data"].as_array().expect("login audits array");
+    let login_ok = audit_list
+        .iter()
+        .find(|a| a["action"] == "login_ok")
+        .expect("login_ok audit entry");
+    assert_eq!(
+        login_ok["ip"], "",
+        "trust_proxy=false must ignore X-Forwarded-For on login audit"
+    );
+
+    // Overview server_info reflects security flags
+    let overview =
+        expect_ok_json(&app, Method::GET, "/api/console/overview", Some(token), None).await;
+    assert_eq!(overview["server_info"]["trust_proxy"], false);
+    assert_eq!(overview["server_info"]["allow_unbound_register"], true);
+    assert_eq!(overview["server_info"]["audit_retention_days"], 90);
+}
+
+#[tokio::test]
+async fn test_unbound_register_guard_and_uuid_spoof_protection() {
+    let mut cfg = test_config();
+    cfg.allow_unbound_register = false;
+    let (app, _store) = setup_app_with_config(cfg).await;
+
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    let overview = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(overview["server_info"]["allow_unbound_register"], false);
+
+    // 1. Unknown device sysinfo & heartbeat must be rejected without inserting into DB
+    let (status, text) = post_sysinfo(
+        &app,
+        Some("text/plain"),
+        json!({
+            "id": "444555666",
+            "uuid": "unknown-uuid",
+            "hostname": "Rogue-PC",
+            "username": "rogue",
+            "os": "linux / Debian 12",
+            "version": "1.3.7"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "ID_NOT_FOUND");
+
+    let (status, hb, raw) = post_heartbeat(
+        &app,
+        Some("text/plain"),
+        json!({
+            "id": "444555666",
+            "uuid": "unknown-uuid",
+            "ver": 10307
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "heartbeat failed: {raw}");
+    assert!(
+        hb.get("sysinfo").is_none(),
+        "rejected unbound heartbeat must not prompt for sysinfo: {hb}"
+    );
+
+    let devs_before = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        devs_before["data"].as_array().unwrap().len(),
+        0,
+        "unbound device must NOT be inserted into DB when allow_unbound_register=false"
+    );
+
+    // 2. Device logs in and binds real-uuid
+    let (status, _, raw) = login_like_flutter(
+        &app,
+        "admin",
+        "admin123456",
+        Some("444555666"),
+        Some("real-uuid"),
+        Some("Initial-PC"),
+        Some("windows"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "device login failed: {raw}");
+
+    // 3. Matching UUID sysinfo succeeds with SYSINFO_UPDATED
+    let (status, text) = post_sysinfo(
+        &app,
+        Some("text/plain"),
+        json!({
+            "id": "444555666",
+            "uuid": "real-uuid",
+            "hostname": "Real-Workstation",
+            "username": "alice",
+            "os": "windows / Windows 11 Pro",
+            "cpu": "AMD Ryzen 7",
+            "memory": "32GB",
+            "version": "1.3.7"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "SYSINFO_UPDATED");
+
+    // 4. Spoofed sysinfo with attacker-uuid returns ID_NOT_FOUND and does NOT overwrite real metadata
+    let (status, text) = post_sysinfo(
+        &app,
+        Some("text/plain"),
+        json!({
+            "id": "444555666",
+            "uuid": "attacker-uuid",
+            "hostname": "Hijacked-Host",
+            "username": "attacker",
+            "os": "linux / Kali",
+            "version": "9.9.9"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(text, "ID_NOT_FOUND");
+
+    // Spoofed heartbeat with mismatched UUID also must not corrupt device
+    let (status, _, _) = post_heartbeat(
+        &app,
+        Some("text/plain"),
+        json!({
+            "id": "444555666",
+            "uuid": "attacker-uuid",
+            "ver": 10307
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let devs_after = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let dev = devs_after["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "444555666")
+        .expect("bound device 444555666");
+    assert_eq!(dev["hostname"], "Real-Workstation");
+    assert_eq!(dev["os_username"], "alice");
+}
+
+#[tokio::test]
+async fn test_device_wol_and_watch_offline_fields() {
+    let (app, store) = setup_app_with_config(test_config()).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // 1. Create device with hyphenated lowercase MAC, custom broadcast, and watch_offline=true
+    let created = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices",
+        Some(&admin_token),
+        Some(json!({
+            "id": "700100200",
+            "hostname": "WOL-Server",
+            "platform": "Linux",
+            "note": "wakeable node",
+            "add_to_ab": false,
+            "mac_address": "aa-bb-cc-dd-ee-ff",
+            "wol_broadcast": "127.0.0.1:9",
+            "watch_offline": true
+        })),
+    )
+    .await;
+    assert_eq!(created["mac_address"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(created["wol_broadcast"], "127.0.0.1:9");
+    assert_eq!(created["watch_offline"], true);
+
+    // 2. Verify GET /api/console/devices returns canonical MAC & watch_offline
+    let devs = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let dev = devs["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "700100200")
+        .expect("WOL-Server in list");
+    assert_eq!(dev["mac_address"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(dev["wol_broadcast"], "127.0.0.1:9");
+    assert_eq!(dev["watch_offline"], true);
+
+    // Invalid MAC on update is rejected with 400
+    let (status, err_body, _) = put_json(
+        &app,
+        "/api/console/devices/700100200",
+        Some(&admin_token),
+        Some(json!({ "mac_address": "not-a-valid-mac" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!err_body["error"].as_str().unwrap_or("").is_empty());
+
+    // 3. POST /api/console/devices/700100200/wol succeeds with canonical MAC and target
+    let wol_resp = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/700100200/wol",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(wol_resp["ok"], true);
+    assert_eq!(wol_resp["mac_address"], "AA:BB:CC:DD:EE:FF");
+    assert_eq!(wol_resp["target"], "127.0.0.1:9");
+
+    // 4. Device without MAC returns 400 on WOL
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices",
+        Some(&admin_token),
+        Some(json!({
+            "id": "700100201",
+            "hostname": "No-MAC-Box",
+            "platform": "Windows",
+            "add_to_ab": false
+        })),
+    )
+    .await;
+
+    let (status, err_body, raw) = post_json(
+        &app,
+        "/api/console/devices/700100201/wol",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 without MAC: {raw}");
+    assert!(!err_body["error"].as_str().unwrap_or("").is_empty());
+
+    // Store watched devices query returns only 700100200
+    let watched = store
+        .list_watched_devices(Duration::from_secs(90))
+        .await
+        .expect("list_watched_devices");
+    assert_eq!(watched.len(), 1);
+    assert_eq!(watched[0].id, "700100200");
+
+    // 5. Unrelated non-admin user cannot wake admin's device
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({"username": "bob", "password": "bobpassword", "is_admin": false})),
+    )
+    .await;
+    let bob_token = login_as(&app, "bob", "bobpassword").await;
+    let (status, _, _) = post_json(
+        &app,
+        "/api/console/devices/700100200/wol",
+        Some(&bob_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn test_webhooks_crud_and_permissions() {
+    let app = setup_app().await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({"username": "bob", "password": "bobpassword", "is_admin": false})),
+    )
+    .await;
+    let bob_token = login_as(&app, "bob", "bobpassword").await;
+
+    // 1. Non-admin gets 403 on list & create
+    let (status, _, _) = get_json(&app, "/api/console/webhooks", Some(&bob_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = post_json(
+        &app,
+        "/api/console/webhooks",
+        Some(&bob_token),
+        Some(json!({
+            "name": "Bob Hook",
+            "provider": "generic",
+            "url": "https://hooks.example.com/bob",
+            "events": ["conn_incoming"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 2. Admin lists empty webhooks
+    let initial = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/webhooks",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(initial["data"].as_array().unwrap().len(), 0);
+
+    // Invalid URL & invalid provider are rejected with 400
+    let (status, _, _) = post_json(
+        &app,
+        "/api/console/webhooks",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Bad URL",
+            "provider": "generic",
+            "url": "ftp://invalid.example.com",
+            "events": ["conn_incoming"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let (status, _, _) = post_json(
+        &app,
+        "/api/console/webhooks",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Bad Provider",
+            "provider": "unsupported",
+            "url": "https://hooks.example.com/test",
+            "events": ["conn_incoming"]
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // 3. Admin creates webhook
+    let created = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/webhooks",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Ops Generic",
+            "provider": "generic",
+            "url": "https://hooks.example.com/rustdesk",
+            "secret": "my-secret",
+            "events": ["conn_incoming", "login_rate_limited"],
+            "enabled": true
+        })),
+    )
+    .await;
+    let wh_id = created["id"].as_i64().expect("webhook id");
+    assert!(wh_id > 0);
+    assert_eq!(created["name"], "Ops Generic");
+    assert_eq!(created["provider"], "generic");
+    assert_eq!(created["url"], "https://hooks.example.com/rustdesk");
+    assert_eq!(created["secret"], "my-secret");
+    assert_eq!(
+        created["events"],
+        json!(["conn_incoming", "login_rate_limited"])
+    );
+    assert_eq!(created["enabled"], true);
+
+    // 4. Admin lists webhooks
+    let listed = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/webhooks",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(listed["data"].as_array().unwrap().len(), 1);
+    assert_eq!(listed["data"][0]["id"], wh_id);
+
+    // 5. Admin updates webhook
+    let updated = expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/webhooks/{wh_id}"),
+        Some(&admin_token),
+        Some(json!({
+            "name": "Feishu Alerts",
+            "provider": "feishu",
+            "url": "https://open.feishu.cn/open-apis/bot/v2/hook/demo",
+            "secret": "",
+            "events": ["device_offline", "device_online"],
+            "enabled": false
+        })),
+    )
+    .await;
+    assert_eq!(updated["name"], "Feishu Alerts");
+    assert_eq!(updated["provider"], "feishu");
+    assert_eq!(updated["enabled"], false);
+    assert_eq!(updated["events"], json!(["device_offline", "device_online"]));
+
+    // Non-admin gets 403 on update & delete
+    let (status, _, _) = put_json(
+        &app,
+        &format!("/api/console/webhooks/{wh_id}"),
+        Some(&bob_token),
+        Some(json!({
+            "name": "Hack",
+            "provider": "generic",
+            "url": "https://evil.example.com",
+            "events": []
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, _, _) = delete_json(
+        &app,
+        &format!("/api/console/webhooks/{wh_id}"),
+        Some(&bob_token),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 6. Admin deletes webhook
+    let deleted = expect_ok_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/console/webhooks/{wh_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(deleted["ok"], true);
+
+    let after_del = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/webhooks",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(after_del["data"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_backup_export_and_import_round_trip() {
+    // --- App A: Populate full inventory ---
+    let (app_a, _store_a) = setup_app_with_config(test_config()).await;
+    let token_a = login_as(&app_a, "admin", "admin123456").await;
+
+    // Non-admin permission guard on backup endpoints
+    expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/users",
+        Some(&token_a),
+        Some(json!({"username": "viewer", "password": "viewerpass", "is_admin": false})),
+    )
+    .await;
+    let viewer_token = login_as(&app_a, "viewer", "viewerpass").await;
+
+    let (status, _, _) = get_json(&app_a, "/api/console/backup/export", Some(&viewer_token)).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = post_json(
+        &app_a,
+        "/api/console/backup/import",
+        Some(&viewer_token),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 1. Strategy
+    let strat = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/strategies",
+        Some(&token_a),
+        Some(json!({
+            "name": "Backup Policy",
+            "note": "Hardened baseline",
+            "config_options": {
+                "enable-clipboard": "N",
+                "allow-auto-disconnect": "Y"
+            }
+        })),
+    )
+    .await;
+    let strat_id = strat["id"].as_i64().expect("strategy id");
+
+    // 2. Device Group
+    let group = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/groups",
+        Some(&token_a),
+        Some(json!({
+            "name": "Prod Group",
+            "note": "Production servers",
+            "user_ids": [],
+            "strategy_id": strat_id
+        })),
+    )
+    .await;
+    let group_id = group["id"].as_i64().expect("group id");
+
+    // 3. Device with MAC / WOL / watch_offline + group + strategy
+    expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/devices",
+        Some(&token_a),
+        Some(json!({
+            "id": "888111222",
+            "hostname": "Backup-Host",
+            "platform": "Linux",
+            "note": "critical host",
+            "device_group_id": group_id,
+            "add_to_ab": false,
+            "mac_address": "11:22:33:44:55:66",
+            "wol_broadcast": "192.168.1.255:9",
+            "watch_offline": true
+        })),
+    )
+    .await;
+    expect_ok_json(
+        &app_a,
+        Method::PUT,
+        "/api/console/devices/888111222",
+        Some(&token_a),
+        Some(json!({ "strategy_id": strat_id })),
+    )
+    .await;
+
+    // 4. Personal AB (tag + peer)
+    let personal_ab =
+        expect_ok_json(&app_a, Method::POST, "/api/ab/personal", Some(&token_a), None).await;
+    let personal_guid = personal_ab["guid"].as_str().expect("personal guid");
+
+    expect_ok_empty_json(
+        &app_a,
+        Method::POST,
+        &format!("/api/ab/tag/add/{personal_guid}"),
+        Some(&token_a),
+        Some(json!({"name": "prod", "color": 4282073846_i64})),
+    )
+    .await;
+    expect_ok_empty_json(
+        &app_a,
+        Method::POST,
+        &format!("/api/ab/peer/add/{personal_guid}"),
+        Some(&token_a),
+        Some(json!({
+            "id": "888111222",
+            "alias": "Backup-Alias",
+            "hostname": "Backup-Host",
+            "platform": "Linux",
+            "tags": ["prod"],
+            "note": "personal peer"
+        })),
+    )
+    .await;
+
+    // 5. Shared AB (tag + peer)
+    let shared_ab = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/address-books",
+        Some(&token_a),
+        Some(json!({
+            "name": "Team Shared AB",
+            "note": "Ops shared directory",
+            "shares": []
+        })),
+    )
+    .await;
+    let shared_guid = shared_ab["guid"].as_str().expect("shared guid");
+
+    expect_ok_empty_json(
+        &app_a,
+        Method::POST,
+        &format!("/api/ab/tag/add/{shared_guid}"),
+        Some(&token_a),
+        Some(json!({"name": "team", "color": 4279355265_i64})),
+    )
+    .await;
+    expect_ok_empty_json(
+        &app_a,
+        Method::POST,
+        &format!("/api/ab/peer/add/{shared_guid}"),
+        Some(&token_a),
+        Some(json!({
+            "id": "888333444",
+            "alias": "Shared-Node",
+            "hostname": "shared-01",
+            "platform": "Linux",
+            "tags": ["team"],
+            "note": "shared peer"
+        })),
+    )
+    .await;
+
+    // 6. Webhook
+    expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/webhooks",
+        Some(&token_a),
+        Some(json!({
+            "name": "Backup Alert",
+            "provider": "bark",
+            "url": "https://api.day.app/testkey",
+            "secret": "",
+            "events": ["conn_incoming", "device_offline"],
+            "enabled": true
+        })),
+    )
+    .await;
+
+    // 7. Export JSON backup from App A
+    let (status, headers, raw_backup) = send_empty(
+        &app_a,
+        Method::GET,
+        "/api/console/backup/export",
+        Some(&token_a),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "export failed: {raw_backup}");
+    assert!(
+        header_str(&headers, &header::CONTENT_DISPOSITION).contains("rustdesk-backup.json"),
+        "expected attachment filename in Content-Disposition"
+    );
+    // Portable backup must NEVER leak password hashes or access tokens
+    assert!(!raw_backup.contains("password_hash"));
+    assert!(!raw_backup.contains("$2b$"));
+    assert!(!raw_backup.contains("$2a$"));
+    assert!(!raw_backup.contains(&token_a));
+
+    let snapshot: Value = serde_json::from_str(&raw_backup).expect("valid backup JSON");
+    assert_eq!(snapshot["version"], 1);
+
+    // --- App B: Import into fresh instance & verify everything restored ---
+    let (app_b, _store_b) = setup_app_with_config(test_config()).await;
+    let token_b = login_as(&app_b, "admin", "admin123456").await;
+
+    let import_resp = expect_ok_json(
+        &app_b,
+        Method::POST,
+        "/api/console/backup/import",
+        Some(&token_b),
+        Some(snapshot.clone()),
+    )
+    .await;
+    assert_eq!(import_resp["ok"], true);
+    let imported = &import_resp["imported"];
+    assert!(imported["strategies"].as_u64().unwrap_or(0) >= 1);
+    assert!(imported["device_groups"].as_u64().unwrap_or(0) >= 1);
+    assert!(imported["devices"].as_u64().unwrap_or(0) >= 1);
+    assert!(imported["address_books"].as_u64().unwrap_or(0) >= 2);
+    assert!(imported["peers"].as_u64().unwrap_or(0) >= 2);
+    assert!(imported["tags"].as_u64().unwrap_or(0) >= 2);
+    assert!(imported["webhooks"].as_u64().unwrap_or(0) >= 1);
+
+    // Verify strategies
+    let strats_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/strategies",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let strat_b = strats_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "Backup Policy")
+        .expect("restored strategy");
+    assert_eq!(strat_b["config_options"]["enable-clipboard"], "N");
+    assert_eq!(strat_b["config_options"]["allow-auto-disconnect"], "Y");
+
+    // Verify device groups
+    let groups_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/groups",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let group_b = groups_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|g| g["name"] == "Prod Group")
+        .expect("restored device group");
+    assert_eq!(group_b["strategy_name"], "Backup Policy");
+
+    // Verify device with MAC / WOL / watch_offline / bindings
+    let devs_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/devices",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let dev_b = devs_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "888111222")
+        .expect("restored device");
+    assert_eq!(dev_b["hostname"], "Backup-Host");
+    assert_eq!(dev_b["mac_address"], "11:22:33:44:55:66");
+    assert_eq!(dev_b["wol_broadcast"], "192.168.1.255:9");
+    assert_eq!(dev_b["watch_offline"], true);
+    assert_eq!(dev_b["device_group_name"], "Prod Group");
+    assert_eq!(dev_b["strategy_name"], "Backup Policy");
+
+    // Verify personal & shared AB tags and peers
+    let abs_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/address-books",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let abs_arr = abs_b["data"].as_array().expect("address books array");
+    let personal_b = abs_arr
+        .iter()
+        .find(|ab| ab["is_personal"] == true)
+        .expect("personal AB in App B");
+    let shared_b = abs_arr
+        .iter()
+        .find(|ab| ab["name"] == "Team Shared AB")
+        .expect("shared AB in App B");
+
+    let personal_detail = expect_ok_json(
+        &app_b,
+        Method::GET,
+        &format!(
+            "/api/console/address-books/{}/detail",
+            personal_b["guid"].as_str().unwrap()
+        ),
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert!(
+        personal_detail["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "prod")
+    );
+    assert!(
+        personal_detail["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "888111222" && p["alias"] == "Backup-Alias")
+    );
+
+    let shared_detail = expect_ok_json(
+        &app_b,
+        Method::GET,
+        &format!(
+            "/api/console/address-books/{}/detail",
+            shared_b["guid"].as_str().unwrap()
+        ),
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert!(
+        shared_detail["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "team")
+    );
+    assert!(
+        shared_detail["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "888333444" && p["alias"] == "Shared-Node")
+    );
+
+    // Verify webhooks
+    let hooks_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/webhooks",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let hook_b = hooks_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["name"] == "Backup Alert")
+        .expect("restored webhook");
+    assert_eq!(hook_b["provider"], "bark");
+    assert_eq!(hook_b["url"], "https://api.day.app/testkey");
+    assert_eq!(hook_b["events"], json!(["conn_incoming", "device_offline"]));
+
+    // Re-importing the exact same snapshot is idempotent (no duplicate items)
+    expect_ok_json(
+        &app_b,
+        Method::POST,
+        "/api/console/backup/import",
+        Some(&token_b),
+        Some(snapshot),
+    )
+    .await;
+    let hooks_after = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/webhooks",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert_eq!(hooks_after["data"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn test_audits_pagination_csv_export_and_cleanup() {
+    let (app, store) = setup_app_with_config(test_config()).await;
+    // Generates 1 `login` audit
+    let token = login_as(&app, "admin", "admin123456").await;
+
+    // Seed 3 `conn` audits
+    for idx in 1..=3_i64 {
+        let (status, _, text) = send_raw(
+            &app,
+            Method::POST,
+            "/api/audit/conn",
+            None,
+            Some("text/plain"),
+            json!({
+                "id": "111000111",
+                "peer_id": format!("99900011{idx}"),
+                "conn_id": idx,
+                "session_id": idx * 10,
+                "action": "new",
+                "ip": format!("10.0.0.{idx}")
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "audit/conn {idx} failed: {text}");
+    }
+
+    // Seed 1 `file` audit with unique searchable keyword
+    let (status, _, text) = send_raw(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        None,
+        json!({
+            "id": "111000111",
+            "peer_id": "999000111",
+            "conn_id": 1,
+            "action": "send",
+            "info": {"path": "/tmp/unique_audit_target.pdf", "size": 2048}
+        })
+        .to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "audit/file failed: {text}");
+
+    // 1. Paginated filtered query: page=1, page_size=2, audit_type=conn
+    let page1 = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/audits?page=1&page_size=2&audit_type=conn",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(page1["page"], 1);
+    assert_eq!(page1["page_size"], 2);
+    assert_eq!(page1["total"], 3);
+    let page1_rows = page1["data"].as_array().expect("page1 data array");
+    assert_eq!(page1_rows.len(), 2);
+    assert!(page1_rows.iter().all(|r| r["audit_type"] == "conn"));
+
+    // Page 2 returns remaining 1 conn audit
+    let page2 = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/audits?page=2&page_size=2&audit_type=conn",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(page2["page"], 2);
+    assert_eq!(page2["page_size"], 2);
+    assert_eq!(page2["total"], 3);
+    assert_eq!(page2["data"].as_array().unwrap().len(), 1);
+
+    // Keyword filter matches the file audit
+    let by_kw = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/audits?keyword=unique_audit_target",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(by_kw["total"], 1);
+    assert_eq!(by_kw["data"][0]["audit_type"], "file");
+
+    // 2. CSV export with UTF-8 BOM and header columns
+    let (status, headers, csv_body) = send_empty(
+        &app,
+        Method::GET,
+        "/api/console/audits/export?audit_type=conn",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "audit export failed: {csv_body}");
+    assert!(
+        header_str(&headers, &header::CONTENT_TYPE).contains("text/csv"),
+        "expected text/csv content-type, got: {}",
+        header_str(&headers, &header::CONTENT_TYPE)
+    );
+    assert!(
+        header_str(&headers, &header::CONTENT_DISPOSITION).contains("rustdesk-audits.csv"),
+        "expected rustdesk-audits.csv filename"
+    );
+    assert!(
+        csv_body.starts_with('\u{feff}'),
+        "CSV export must start with UTF-8 BOM"
+    );
+    let without_bom = csv_body.trim_start_matches('\u{feff}');
+    let lines: Vec<&str> = without_bom
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        lines.len(),
+        4,
+        "expected 1 header + 3 conn rows, got: {lines:?}"
+    );
+    assert_eq!(
+        lines[0],
+        "id,guid,audit_type,device_id,peer_id,conn_id,session_id,action,ip,note,info,created_at"
+    );
+    assert!(lines[1..].iter().all(|l| l.contains("111000111")));
+
+    // 3. Cleanup runs cleanly
+    let report = store
+        .cleanup_expired_records(90)
+        .await
+        .expect("cleanup_expired_records");
+    assert_eq!(report.expired_tokens, 0);
+    assert_eq!(report.expired_challenges, 0);
+    assert_eq!(report.old_audits, 0);
+}
+
+#[tokio::test]
+async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
+    let suffix = format!("{}_{}", std::process::id(), uuid::Uuid::new_v4());
+    let db_a_path = std::env::temp_dir().join(format!("rustdesk_cli_src_{suffix}.db"));
+    let db_b_path = std::env::temp_dir().join(format!("rustdesk_cli_dst_{suffix}.db"));
+    let _cleanup_a = TempSqliteCleanup(db_a_path.clone());
+    let _cleanup_b = TempSqliteCleanup(db_b_path.clone());
+
+    let url_a = sqlite_url_for(&db_a_path);
+    let url_b = sqlite_url_for(&db_b_path);
+
+    // 1. Boot App A backed by temp SQLite DB A
+    let mut cfg_a = test_config();
+    cfg_a.db = db_a_path.to_string_lossy().into_owned();
+    let (app_a, store_a) = setup_app_with_config(cfg_a).await;
+
+    let token_initial = login_as(&app_a, "admin", "admin123456").await;
+
+    // 2. Enable 2FA on admin, verify 2FA challenge active, then reset via CLI `run_reset_2fa`
+    let setup = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/2fa/setup",
+        Some(&token_initial),
+        None,
+    )
+    .await;
+    let secret = setup["secret"].as_str().expect("totp secret");
+    let code = rustdeck::totp::generate_totp_at(secret, now_unix_secs())
+        .expect("generate totp");
+    expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/2fa/enable",
+        Some(&token_initial),
+        Some(json!({ "code": code })),
+    )
+    .await;
+
+    let (status, step1, _) =
+        login_like_flutter(&app_a, "admin", "admin123456", None, None, None, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(step1["tfa_type"], "tfa_check");
+
+    run_reset_2fa(&store_a, "admin")
+        .await
+        .expect("cli run_reset_2fa");
+
+    let (status, direct_login, raw) =
+        login_like_flutter(&app_a, "admin", "admin123456", None, None, None, None).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "direct login after cli reset-2fa failed: {raw}"
+    );
+    assert_eq!(direct_login["type"], "access_token");
+    assert_eq!(direct_login["user"]["totp_enabled"], false);
+    let pre_reset_token = direct_login["access_token"].as_str().unwrap().to_string();
+
+    // 3. Reset admin password via CLI `run_reset_password` -> revokes existing tokens & updates hash
+    run_reset_password(&store_a, "admin", "CliResetPass999!")
+        .await
+        .expect("cli run_reset_password");
+
+    let (status, _, _) =
+        post_json(&app_a, "/api/currentUser", Some(&pre_reset_token), None).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "reset-password must revoke all existing tokens"
+    );
+
+    let (status, _, _) =
+        login_like_flutter(&app_a, "admin", "admin123456", None, None, None, None).await;
+    assert_ne!(status, StatusCode::OK, "old password must no longer work");
+
+    let token_a = login_as(&app_a, "admin", "CliResetPass999!").await;
+
+    // 4. Populate DB A with users, strategies, groups, devices, AB peers/tags, and webhooks
+    let bob = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/users",
+        Some(&token_a),
+        Some(json!({
+            "username": "migrated_user",
+            "password": "userpass123",
+            "display_name": "Migrated User",
+            "is_admin": false
+        })),
+    )
+    .await;
+    let bob_id = bob["id"].as_i64().unwrap();
+
+    let strat = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/strategies",
+        Some(&token_a),
+        Some(json!({
+            "name": "Migrate-Strat",
+            "note": "migrated policy",
+            "config_options": { "enable-file-transfer": "N" }
+        })),
+    )
+    .await;
+    let strat_id = strat["id"].as_i64().unwrap();
+
+    let grp = expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/groups",
+        Some(&token_a),
+        Some(json!({
+            "name": "Migrate-Group",
+            "note": "migrated group",
+            "user_ids": [bob_id],
+            "strategy_id": strat_id
+        })),
+    )
+    .await;
+    let grp_id = grp["id"].as_i64().unwrap();
+
+    expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/devices",
+        Some(&token_a),
+        Some(json!({
+            "id": "666777888",
+            "hostname": "Migrate-PC",
+            "platform": "Linux",
+            "note": "migrated host",
+            "device_group_id": grp_id,
+            "add_to_ab": false,
+            "mac_address": "aa:bb:cc:11:22:33",
+            "wol_broadcast": "127.0.0.1:9",
+            "watch_offline": true
+        })),
+    )
+    .await;
+
+    let personal_ab =
+        expect_ok_json(&app_a, Method::POST, "/api/ab/personal", Some(&token_a), None).await;
+    let personal_guid = personal_ab["guid"].as_str().unwrap();
+
+    expect_ok_empty_json(
+        &app_a,
+        Method::POST,
+        &format!("/api/ab/tag/add/{personal_guid}"),
+        Some(&token_a),
+        Some(json!({"name": "migrated-tag", "color": 4282073846_i64})),
+    )
+    .await;
+    expect_ok_empty_json(
+        &app_a,
+        Method::POST,
+        &format!("/api/ab/peer/add/{personal_guid}"),
+        Some(&token_a),
+        Some(json!({
+            "id": "666777888",
+            "alias": "Migrated-Alias",
+            "hostname": "Migrate-PC",
+            "platform": "Linux",
+            "tags": ["migrated-tag"],
+            "note": "migrated peer"
+        })),
+    )
+    .await;
+
+    expect_ok_json(
+        &app_a,
+        Method::POST,
+        "/api/console/webhooks",
+        Some(&token_a),
+        Some(json!({
+            "name": "Migrate-Hook",
+            "provider": "dingtalk",
+            "url": "https://oapi.dingtalk.com/robot/send?access_token=demo",
+            "secret": "",
+            "events": ["conn_incoming"],
+            "enabled": true
+        })),
+    )
+    .await;
+
+    // Close DB A handles before migrating on Windows
+    drop(app_a);
+    drop(store_a);
+
+    // 5. Migrate DB A -> fresh temp SQLite DB B via CLI `run_migrate_data`
+    let _counts = run_migrate_data(&url_a, &url_b, true)
+        .await
+        .expect("cli run_migrate_data");
+
+    // 6. Open DB B directly (without re-seeding) and verify all data migrated intact
+    let store_b = Store::open(&url_b).await.expect("open migrated db b");
+    let mut cfg_b = test_config();
+    cfg_b.db = db_b_path.to_string_lossy().into_owned();
+    let app_b = build_app(store_b.clone(), cfg_b);
+
+    let token_b = login_as(&app_b, "admin", "CliResetPass999!").await;
+    let _bob_token_b = login_as(&app_b, "migrated_user", "userpass123").await;
+
+    let users_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/users",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let user_names: Vec<&str> = users_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|u| u["name"].as_str())
+        .collect();
+    assert!(user_names.contains(&"admin"));
+    assert!(user_names.contains(&"migrated_user"));
+
+    let strats_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/strategies",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert!(
+        strats_b["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["name"] == "Migrate-Strat"
+                && s["config_options"]["enable-file-transfer"] == "N")
+    );
+
+    let devs_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/devices",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    let dev_b = devs_b["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["id"] == "666777888")
+        .expect("migrated device 666777888");
+    assert_eq!(dev_b["hostname"], "Migrate-PC");
+    assert_eq!(dev_b["mac_address"], "AA:BB:CC:11:22:33");
+    assert_eq!(dev_b["watch_offline"], true);
+    assert_eq!(dev_b["device_group_name"], "Migrate-Group");
+
+    let personal_b =
+        expect_ok_json(&app_b, Method::POST, "/api/ab/personal", Some(&token_b), None).await;
+    let personal_b_guid = personal_b["guid"].as_str().unwrap();
+    let ab_detail_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        &format!("/api/console/address-books/{personal_b_guid}/detail"),
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert!(
+        ab_detail_b["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|t| t["name"] == "migrated-tag")
+    );
+    assert!(
+        ab_detail_b["peers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == "666777888" && p["alias"] == "Migrated-Alias")
+    );
+
+    let hooks_b = expect_ok_json(
+        &app_b,
+        Method::GET,
+        "/api/console/webhooks",
+        Some(&token_b),
+        None,
+    )
+    .await;
+    assert!(
+        hooks_b["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["name"] == "Migrate-Hook" && w["provider"] == "dingtalk")
+    );
+
+    // Release SQLite file locks before TempSqliteCleanup removes temp files on Windows
+    drop(app_b);
+    drop(store_b);
+}

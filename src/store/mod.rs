@@ -1,0 +1,249 @@
+pub mod addressbook;
+pub mod audit;
+pub mod backup;
+pub mod devices;
+pub mod entities;
+pub mod groups;
+pub mod live_conns;
+pub mod migration;
+pub mod sessions;
+pub mod strategies;
+pub mod two_fa;
+pub mod users;
+pub mod webhooks;
+
+pub use addressbook::*;
+pub use audit::*;
+pub use backup::*;
+pub use devices::*;
+pub use groups::*;
+pub use live_conns::*;
+pub use sessions::*;
+pub use strategies::*;
+pub use two_fa::*;
+pub use users::*;
+pub use webhooks::*;
+
+use crate::config::normalize_database_url;
+use crate::error::{AppError, AppResult};
+use live_conns::LiveRuntime;
+use migration::Migrator;
+use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection};
+use sea_orm_migration::MigratorTrait;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Clone)]
+pub struct Store {
+    db: DatabaseConnection,
+    runtime: Arc<Mutex<LiveRuntime>>,
+}
+
+impl Store {
+    pub async fn open(db_url_or_path: &str) -> AppResult<Self> {
+        Self::open_with_options(db_url_or_path, 16, 1).await
+    }
+
+    pub async fn open_with_options(
+        db_url_or_path: &str,
+        max_conns: u32,
+        min_conns: u32,
+    ) -> AppResult<Self> {
+        let normalized_url = normalize_database_url(db_url_or_path);
+        let is_sqlite = normalized_url.starts_with("sqlite:");
+        let is_memory = is_sqlite_memory_url(&normalized_url);
+
+        if is_sqlite && !is_memory {
+            if let Some(file_path) = extract_sqlite_file_path(&normalized_url) {
+                if let Some(parent) = Path::new(&file_path).parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent).map_err(|e| {
+                            AppError::internal(format!("Failed to create database directory: {e}"))
+                        })?;
+                    }
+                }
+            }
+        }
+
+        let mut opts = ConnectOptions::new(normalized_url);
+        opts.sqlx_logging(false)
+            .connect_timeout(Duration::from_secs(15))
+            .acquire_timeout(Duration::from_secs(15));
+
+        if is_sqlite {
+            // Single shared connection for SQLite guarantees in-memory DB persistence
+            // and ensures per-connection PRAGMAs (foreign_keys, busy_timeout, WAL)
+            // apply consistently across all queries without lock contention.
+            opts.max_connections(1).min_connections(1);
+        } else {
+            let max_c = max_conns.max(1);
+            let min_c = min_conns.min(max_c);
+            opts.max_connections(max_c).min_connections(min_c);
+        }
+
+        let db = Database::connect(opts).await?;
+
+        if db.get_database_backend() == DatabaseBackend::Sqlite {
+            db.execute_unprepared("PRAGMA busy_timeout = 5000;").await?;
+            if !is_memory {
+                db.execute_unprepared("PRAGMA journal_mode = WAL;").await?;
+            }
+            migration::legacy_sqlite::upgrade_if_needed(&db).await?;
+            db.execute_unprepared("PRAGMA foreign_keys = ON;").await?;
+        }
+
+        Migrator::up(&db, None).await?;
+
+        Ok(Self {
+            db,
+            runtime: Arc::new(Mutex::new(LiveRuntime::default())),
+        })
+    }
+
+    pub(crate) fn db(&self) -> &DatabaseConnection {
+        &self.db
+    }
+
+    pub fn backend_name(&self) -> &'static str {
+        match self.db.get_database_backend() {
+            DatabaseBackend::Sqlite => "sqlite",
+            DatabaseBackend::Postgres => "postgres",
+            DatabaseBackend::MySql => "mysql",
+        }
+    }
+
+    fn lock_runtime(&self) -> AppResult<MutexGuard<'_, LiveRuntime>> {
+        self.runtime
+            .lock()
+            .map_err(|_| AppError::internal("Runtime mutex poisoned"))
+    }
+}
+
+fn is_sqlite_memory_url(url: &str) -> bool {
+    if url.eq_ignore_ascii_case("sqlite::memory:") || url.eq_ignore_ascii_case("sqlite://:memory:")
+    {
+        return true;
+    }
+    if let Some((_, query)) = url.split_once('?') {
+        return query
+            .split('&')
+            .any(|kv| kv.eq_ignore_ascii_case("mode=memory"));
+    }
+    false
+}
+
+fn extract_sqlite_file_path(url: &str) -> Option<String> {
+    let rest = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))?;
+    if rest.starts_with("file:") || rest.eq_ignore_ascii_case(":memory:") {
+        return None;
+    }
+    let path_part = rest.split_once('?').map(|(p, _)| p).unwrap_or(rest);
+    if path_part.is_empty() || path_part.eq_ignore_ascii_case(":memory:") {
+        return None;
+    }
+    Some(path_part.replace("%20", " "))
+}
+
+pub(crate) fn now_ts() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub(crate) fn non_empty_or(primary: &str, fallback: &str) -> String {
+    let trimmed = primary.trim();
+    if !trimmed.is_empty() {
+        trimmed.to_string()
+    } else {
+        fallback.trim().to_string()
+    }
+}
+
+/// Trims whitespace and removes all internal spaces from a RustDesk device ID.
+pub fn clean_device_id(id: &str) -> String {
+    id.trim().chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// Normalizes an OS string to RustDesk client platform constants:
+/// `"Windows"`, `"Mac OS"`, `"Android"`, `"Linux"`, or `""`.
+pub fn normalize_platform(os_str: &str) -> String {
+    let s = os_str.trim().to_lowercase();
+    if s.is_empty() {
+        return String::new();
+    }
+
+    if s.contains("windows") || s == "win" || s.starts_with("win32") || s.starts_with("win64") {
+        return "Windows".to_string();
+    }
+
+    if s.contains("macos")
+        || s.contains("mac os")
+        || s.contains("darwin")
+        || s.contains("osx")
+        || s == "mac"
+        || s.starts_with("mac ")
+    {
+        return "Mac OS".to_string();
+    }
+
+    if s.contains("android") {
+        return "Android".to_string();
+    }
+
+    const LINUX_KEYWORDS: &[&str] = &[
+        "linux", "ubuntu", "debian", "fedora", "arch", "centos", "alpine", "manjaro", "mint",
+        "opensuse", "suse", "nixos", "kali", "pop", "rhel", "rocky", "alma", "gentoo", "deepin",
+    ];
+
+    if LINUX_KEYWORDS.iter().any(|kw| s.contains(kw)) {
+        return "Linux".to_string();
+    }
+
+    String::new()
+}
+
+/// Formats `info.os` for `/api/peers` so RustDesk's `PeerPayload._platform()`
+/// always sees a leading `"windows"`, `"macos"`, `"android"`, or `"linux"`
+/// token before `" / "` and renders the right OS icon.
+pub fn format_peer_os(raw_os: &str, platform: &str) -> String {
+    let raw = raw_os.trim();
+    let effective_platform = {
+        let p = normalize_platform(platform);
+        if !p.is_empty() {
+            p
+        } else {
+            normalize_platform(raw)
+        }
+    };
+
+    let prefix = match effective_platform.as_str() {
+        "Windows" => "windows",
+        "Mac OS" => "macos",
+        "Android" => "android",
+        "Linux" => "linux",
+        _ => "",
+    };
+
+    if prefix.is_empty() {
+        return raw.to_string();
+    }
+    if raw.is_empty() {
+        return prefix.to_string();
+    }
+
+    let first_segment = raw
+        .split(" / ")
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_lowercase();
+    if first_segment == prefix {
+        raw.to_string()
+    } else {
+        format!("{prefix} / {raw}")
+    }
+}

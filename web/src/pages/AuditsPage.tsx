@@ -1,0 +1,344 @@
+import { useCallback, useEffect, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Copy,
+  Download,
+  Eye,
+  Loader2,
+  Search,
+} from "lucide-react";
+import { exportAuditsCsv, listAudits } from "../api/audits";
+import type { AuditLog } from "../api/types";
+import { Modal } from "../components/Modal";
+import { AuditTypeBadge, ToneBadge } from "../components/StatusBadge";
+import { useToast } from "../components/ToastProvider";
+import {
+  copyToClipboard,
+  downloadBlob,
+  formatRustDeskId,
+  formatTime,
+} from "../utils/format";
+
+type AuditFilter = "all" | "login" | "conn" | "file" | "alarm";
+
+interface AuditsPageProps {
+  refreshTick: number;
+}
+
+const FILTER_OPTIONS: Array<[AuditFilter, string]> = [
+  ["all", "全部"],
+  ["login", "登录 login"],
+  ["conn", "连接 conn"],
+  ["file", "文件 file"],
+  ["alarm", "告警 alarm"],
+];
+
+export function AuditsPage({ refreshTick }: AuditsPageProps) {
+  const { showToast } = useToast();
+  const [audits, setAudits] = useState<AuditLog[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [typeFilter, setTypeFilter] = useState<AuditFilter>("all");
+  const [keyword, setKeyword] = useState("");
+  const [debouncedKeyword, setDebouncedKeyword] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [detailTarget, setDetailTarget] = useState<AuditLog | null>(null);
+
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      setDebouncedKeyword(keyword.trim());
+    }, 300);
+    return () => window.clearTimeout(id);
+  }, [keyword]);
+
+  const loadAudits = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await listAudits({
+        page,
+        page_size: pageSize,
+        audit_type: typeFilter === "all" ? undefined : typeFilter,
+        keyword: debouncedKeyword || undefined,
+      });
+      setAudits(res.data);
+      setTotal(res.total);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "加载审计日志失败", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [page, pageSize, typeFilter, debouncedKeyword, showToast]);
+
+  useEffect(() => {
+    void loadAudits();
+  }, [loadAudits, refreshTick]);
+
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+
+  useEffect(() => {
+    if (page > totalPages) {
+      setPage(totalPages);
+    }
+  }, [page, totalPages]);
+
+  const handleExportCsv = async () => {
+    setExporting(true);
+    try {
+      const blob = await exportAuditsCsv({
+        audit_type: typeFilter === "all" ? undefined : typeFilter,
+        keyword: keyword.trim() || undefined,
+      });
+      downloadBlob(blob, "rustdeck-audits.csv");
+      showToast("已导出审计日志 rustdeck-audits.csv", "success");
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : "导出 CSV 失败", "error");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleCopyJson = async (audit: AuditLog) => {
+    const ok = await copyToClipboard(JSON.stringify(audit, null, 2));
+    showToast(ok ? "已复制审计 JSON" : "复制失败", ok ? "success" : "error");
+  };
+
+  return (
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div className="inline-flex flex-wrap rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs">
+            {FILTER_OPTIONS.map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => {
+                  setTypeFilter(key);
+                  setPage(1);
+                }}
+                className={`rounded-lg px-2.5 py-1.5 font-medium transition ${
+                  typeFilter === key
+                    ? "bg-blue-600 text-white"
+                    : "text-slate-400 hover:text-slate-200"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+
+          <div className="relative min-w-[200px]">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={keyword}
+              onChange={(e) => {
+                setKeyword(e.target.value);
+                setPage(1);
+              }}
+              placeholder="搜索设备 ID / 用户 / IP / 动作..."
+              className="w-full rounded-xl border border-slate-700/80 bg-slate-950 py-1.5 pr-3 pl-9 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <label className="flex items-center gap-2 text-xs text-slate-400">
+            <span>每页</span>
+            <select
+              value={pageSize}
+              onChange={(e) => {
+                setPageSize(Number(e.target.value));
+                setPage(1);
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1.5 font-mono text-xs text-slate-200 outline-none focus:border-blue-500"
+            >
+              <option value={20}>20 条</option>
+              <option value={50}>50 条</option>
+              <option value={100}>100 条</option>
+            </select>
+          </label>
+
+          <button
+            type="button"
+            disabled={exporting}
+            onClick={() => void handleExportCsv()}
+            className="inline-flex items-center gap-1.5 rounded-xl border border-emerald-500/35 bg-emerald-500/12 px-3 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+          >
+            {exporting ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            <span>{exporting ? "导出中..." : "导出 CSV"}</span>
+          </button>
+        </div>
+      </div>
+
+      <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/75">
+        <div className="overflow-x-auto">
+          <table className="w-full border-collapse text-left text-sm">
+            <thead>
+              <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
+                <th className="px-4 py-3">时间</th>
+                <th className="px-4 py-3">类型 / 动作</th>
+                <th className="px-4 py-3">受控设备 / 对端</th>
+                <th className="px-4 py-3">来源 IP</th>
+                <th className="px-4 py-3">备注 / 摘要</th>
+                <th className="px-4 py-3 text-right">详情</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-800/70">
+              {loading && audits.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">
+                    加载日志中...
+                  </td>
+                </tr>
+              ) : audits.length === 0 ? (
+                <tr>
+                  <td colSpan={6} className="px-4 py-10 text-center text-sm text-slate-500">
+                    暂无匹配的审计日志
+                  </td>
+                </tr>
+              ) : (
+                audits.map((a) => (
+                  <tr key={a.id} className="hover:bg-slate-800/30">
+                    <td className="px-4 py-3 font-mono text-xs whitespace-nowrap text-slate-400">
+                      {formatTime(a.created_at)}
+                    </td>
+                    <td className="px-4 py-3">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <AuditTypeBadge type={a.audit_type} />
+                        {a.action && (
+                          <ToneBadge
+                            tone={
+                              a.action.includes("fail") || a.action.includes("limit")
+                                ? "rose"
+                                : a.action.includes("ok") || a.action === "new"
+                                  ? "emerald"
+                                  : "slate"
+                            }
+                            className="font-mono"
+                          >
+                            {a.action}
+                          </ToneBadge>
+                        )}
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs">
+                      <div className="text-slate-200">
+                        {a.device_id ? formatRustDeskId(a.device_id) : "-"}
+                      </div>
+                      {a.peer_id && (
+                        <div className="mt-0.5 text-slate-400">
+                          对端: {formatRustDeskId(a.peer_id)}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-xs text-slate-300">
+                      {a.ip || "-"}
+                    </td>
+                    <td className="max-w-xs truncate px-4 py-3 text-xs text-slate-400">
+                      {a.note ||
+                        (typeof a.info?.username === "string"
+                          ? `用户: ${a.info.username}`
+                          : a.conn_id
+                            ? `conn #${a.conn_id}`
+                            : "-")}
+                    </td>
+                    <td className="px-4 py-3 text-right">
+                      <button
+                        type="button"
+                        onClick={() => setDetailTarget(a)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1 text-xs text-slate-200 hover:bg-slate-700"
+                      >
+                        <Eye className="h-3.5 w-3.5" />
+                        <span>JSON</span>
+                      </button>
+                    </td>
+                  </tr>
+                ))
+              )}
+            </tbody>
+          </table>
+        </div>
+
+        {/* Pagination Footer */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-800/80 bg-slate-950/40 px-4 py-3 text-xs text-slate-400">
+          <div className="flex items-center gap-2">
+            <span>
+              共 <span className="font-mono font-semibold text-slate-200">{total}</span> 条记录
+            </span>
+            <span className="text-slate-600">·</span>
+            <span>
+              第 <span className="font-mono text-slate-200">{page}</span> /{" "}
+              <span className="font-mono text-slate-200">{totalPages}</span> 页
+            </span>
+            {loading && (
+              <Loader2 className="h-3.5 w-3.5 animate-spin text-blue-400" />
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              disabled={page <= 1 || loading}
+              onClick={() => setPage((p) => Math.max(1, p - 1))}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
+            >
+              <ChevronLeft className="h-3.5 w-3.5" />
+              <span>上一页</span>
+            </button>
+            <button
+              type="button"
+              disabled={page >= totalPages || loading}
+              onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-slate-800 disabled:opacity-40"
+            >
+              <span>下一页</span>
+              <ChevronRight className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <Modal
+        open={Boolean(detailTarget)}
+        onClose={() => setDetailTarget(null)}
+        title={`审计日志详情 #${detailTarget?.id ?? ""}`}
+        subtitle={detailTarget ? `${formatTime(detailTarget.created_at)} · ${detailTarget.guid}` : ""}
+        size="lg"
+        footer={
+          detailTarget && (
+            <>
+              <button
+                type="button"
+                onClick={() => void handleCopyJson(detailTarget)}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+              >
+                <Copy className="h-3.5 w-3.5" />
+                <span>复制 JSON</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setDetailTarget(null)}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-medium text-white hover:bg-blue-500"
+              >
+                关闭
+              </button>
+            </>
+          )
+        }
+      >
+        {detailTarget && (
+          <pre className="max-h-[58vh] overflow-auto rounded-xl border border-slate-800 bg-slate-950 p-4 font-mono text-xs leading-5 text-cyan-200">
+            {JSON.stringify(detailTarget, null, 2)}
+          </pre>
+        )}
+      </Modal>
+    </div>
+  );
+}
