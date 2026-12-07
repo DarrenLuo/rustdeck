@@ -1,4 +1,4 @@
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useRef, type ReactNode } from "react";
 import { X } from "lucide-react";
 import { useI18n } from "../i18n";
 
@@ -13,6 +13,7 @@ interface ModalProps {
   footer?: ReactNode;
   children: ReactNode;
   closeOnBackdrop?: boolean;
+  zIndexClass?: string;
 }
 
 const SIZE_CLASSES: Record<ModalSize, string> = {
@@ -21,6 +22,28 @@ const SIZE_CLASSES: Record<ModalSize, string> = {
   lg: "max-w-2xl",
   xl: "max-w-4xl",
 };
+
+// Module-level modal stack and ref-counted body scroll lock so nested modals
+// (e.g. ConfirmDialog over a detail modal) only close the top-most layer on Escape
+// and never corrupt document.body.style.overflow on unmount.
+const openModalStack: symbol[] = [];
+let bodyLockCount = 0;
+let savedBodyOverflow = "";
+
+function lockBodyScroll(): void {
+  if (bodyLockCount === 0) {
+    savedBodyOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
+  }
+  bodyLockCount += 1;
+}
+
+function unlockBodyScroll(): void {
+  bodyLockCount = Math.max(0, bodyLockCount - 1);
+  if (bodyLockCount === 0) {
+    document.body.style.overflow = savedBodyOverflow;
+  }
+}
 
 export function Modal({
   open,
@@ -31,30 +54,39 @@ export function Modal({
   footer,
   children,
   closeOnBackdrop = true,
+  zIndexClass = "z-50",
 }: ModalProps) {
   const { t } = useI18n();
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   useEffect(() => {
     if (!open) return;
+    const token = Symbol("modal");
+    openModalStack.push(token);
+    lockBodyScroll();
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && openModalStack[openModalStack.length - 1] === token) {
         e.stopPropagation();
-        onClose();
+        onCloseRef.current();
       }
     };
     document.addEventListener("keydown", onKeyDown);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
+
     return () => {
       document.removeEventListener("keydown", onKeyDown);
-      document.body.style.overflow = prevOverflow;
+      const idx = openModalStack.lastIndexOf(token);
+      if (idx !== -1) openModalStack.splice(idx, 1);
+      unlockBodyScroll();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
   return (
     <div
-      className="modal-scrim fixed inset-0 z-50 flex items-center justify-center p-4 backdrop-blur-sm"
+      className={`modal-scrim fixed inset-0 ${zIndexClass} flex items-center justify-center p-4 backdrop-blur-sm`}
       role="dialog"
       aria-modal="true"
       aria-label={title}

@@ -181,9 +181,17 @@ impl Store {
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !clean_ids.is_empty() {
-                    scope = scope
-                        .add(audit_log::Column::DeviceId.is_in(clean_ids.clone()))
-                        .add(audit_log::Column::PeerId.is_in(clean_ids));
+                    // Device-scoped audit access covers connection/file/alarm events on
+                    // accessible devices, never other users' account login records.
+                    scope = scope.add(
+                        Condition::all()
+                            .add(audit_log::Column::AuditType.ne("login"))
+                            .add(
+                                Condition::any()
+                                    .add(audit_log::Column::DeviceId.is_in(clean_ids.clone()))
+                                    .add(audit_log::Column::PeerId.is_in(clean_ids)),
+                            ),
+                    );
                     has_clause = true;
                 }
             }
@@ -194,26 +202,9 @@ impl Store {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let escaped_user =
-                    serde_json::to_string(uname).unwrap_or_else(|_| format!("\"{uname}\""));
-                let json_needle_compact = format!("%\"username\":{escaped_user}%");
-                let json_needle_spaced = format!("%\"username\": {escaped_user}%");
                 let login_cond = Condition::all()
                     .add(audit_log::Column::AuditType.eq("login"))
-                    .add(
-                        Condition::any()
-                            .add(audit_log::Column::PeerId.eq(uname))
-                            .add(SimpleExpr::Binary(
-                                Box::new(SimpleExpr::from(Expr::col(audit_log::Column::InfoJson))),
-                                BinOper::Like,
-                                Box::new(Expr::value(json_needle_compact)),
-                            ))
-                            .add(SimpleExpr::Binary(
-                                Box::new(SimpleExpr::from(Expr::col(audit_log::Column::InfoJson))),
-                                BinOper::Like,
-                                Box::new(Expr::value(json_needle_spaced)),
-                            )),
-                    );
+                    .add(audit_log::Column::PeerId.eq(uname));
                 scope = scope.add(login_cond);
                 has_clause = true;
             }

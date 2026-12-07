@@ -97,19 +97,22 @@ flowchart LR
         C2["Laptops / Mobile Devices"]
     end
 
-    subgraph Browser["Browser Management Access"]
-        WEB["Admin / Member Browser (Light / Dark Console)"]
+    subgraph Browser["Browser Access"]
+        WEB["Admin / Member Browser (Web Console + Web Remote Control)"]
     end
 
     subgraph Proxy["Optional: Public HTTPS Reverse Proxy (Caddy / Nginx :443)"]
-        TLS["TLS Termination + X-Forwarded-For Forwarding"]
+        TLS["TLS Termination + WebSocket Upgrade + X-Forwarded-For"]
     end
 
     subgraph Server["RustDeck Single Binary (rustdeck · Port 21114)"]
-        HTTP["Axum Native API + rust-embed React 19 Web Console"]
+        HTTP["Axum API + rust-embed React 19 Web Console"]
+        WRC["Clean-Room Web Remote Bridge (Zero-Transcode + NaCl E2EE)"]
+        KX["Optional: hbbs TCP KeyExchange Proxy"]
         BG["Background Jobs: Expiry Cleanup / Offline Watch / Webhook Dispatch"]
         DB[("SeaORM Storage: SQLite (Default) / PostgreSQL / MySQL")]
         HTTP <--> DB
+        WRC <--> DB
         BG <--> DB
     end
 
@@ -120,9 +123,13 @@ flowchart LR
 
     C1 -- "HTTP/HTTPS (Login/2FA / Address Book / Policies / Heartbeat & Kick / Audit)" --> TLS
     C2 -- "HTTP/HTTPS" --> TLS
-    WEB -- "HTTPS Web Console" --> TLS
-    TLS -- "HTTP :21114" --> HTTP
-    C1 -. "TCP/UDP :21115-21117 (P2P Hole Punch / Relay / Client Green Dot)" .-> HBBS
+    WEB -- "HTTPS + WSS (WebCodecs / Live WebM MSE)" --> TLS
+    TLS -- "HTTP/WS :21114" --> HTTP
+    HTTP --- WRC
+    WRC -. "LAN Direct / hbbr Relay (NaCl E2EE)" .-> HBBR
+    WRC -. "Signaling" .-> HBBS
+    C1 -. "TCP/UDP :21115-21117" .-> KX
+    KX -. "Plaintext Upstream" .-> HBBS
     C2 -. "TCP/UDP :21115-21117" .-> HBBS
     HBBS --- HBBR
 ```
@@ -299,7 +306,7 @@ Copy-Item .env.example .env
 ### Option 3: Build from Source (React 19 + Rust Single Binary)
 
 Prerequisites:
-- **Node.js >= 20** (Node 22 LTS recommended)
+- **Node.js >= 20.19 / 22.12** (Node 22 LTS recommended, required by Vite 8)
 - **Rust >= 1.94** (uses Rust `edition = "2024"` and SeaORM 2.0). SQLite is bundled, and PostgreSQL/MySQL drivers use pure-Rust async TLS—no system database development libraries required.
 
 #### Build Production Single Binary (Frontend First, Then Rust)
@@ -313,12 +320,12 @@ cd rustdeck
 
 # Step 1: Install frontend dependencies and build production bundle to web/dist/
 cd web
-npm install
+npm ci
 npm run build
 cd ..
 
 # Step 2: Build release single binary (embeds frontend & SQLite; no web/ folder needed at runtime)
-cargo build --release
+cargo build --release --locked
 
 # Step 3: Run the server
 ./target/release/rustdeck
@@ -330,12 +337,12 @@ cargo build --release
 # Terminal 1 (repo root): Run RustDeck server (build frontend once first so web/dist/ exists)
 cargo run
 
-# Terminal 2 (web/): Start Vite dev server with HMR (/api & /healthz proxy to 127.0.0.1:21114)
+# Terminal 2 (web/): Start Vite dev server with HMR (/api including WebSocket & /healthz proxy to 127.0.0.1:21114)
 cd web && npm run dev
 
-# Type-check & full automated test suite (22 unit tests + 20 integration tests)
+# Type-check & full automated test suite (unit tests + 7 domain integration suites)
 cd web && npm run typecheck && cd ..
-cargo test
+cargo test --locked
 ```
 
 ---
@@ -393,12 +400,18 @@ rd.example.com {
 }
 ```
 
-#### Nginx Example
+#### Nginx Example (with Web Remote WebSocket Support)
 
 ```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name rd.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/rd.example.com/fullchain.pem;
@@ -410,11 +423,14 @@ server {
     location / {
         proxy_pass http://127.0.0.1:21114;
         proxy_http_version 1.1;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $connection_upgrade;
         proxy_set_header Host              $host;
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }
 ```
@@ -589,7 +605,7 @@ rustdeck/
 │   │   └── docker.yml          # Multi-arch (amd64/arm64) native build & publish to GHCR
 │   ├── ISSUE_TEMPLATE/         # Bug report & feature request forms
 │   ├── PULL_REQUEST_TEMPLATE.md
-│   └── dependabot.yml          # Weekly Cargo / npm / Docker / Actions dependency updates
+│   └── dependabot.yml          # Monthly Cargo / npm / Docker / Actions dependency updates
 ├── LICENSE                     # Full Apache License 2.0 text
 ├── README.md                   # Chinese documentation & deployment guide
 ├── README_EN.md                # English documentation & deployment guide
@@ -603,8 +619,8 @@ rustdeck/
 │   ├── main.rs                 # Entry point (.env loader, CLI subcommand dispatch, server & background tasks)
 │   ├── lib.rs                  # App assembly entry build_app()
 │   ├── env_loader.rs           # Zero-dependency .env auto-discovery & parser
-│   ├── config.rs               # clap CLI flags & 20 core environment variables
-│   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / migrate-data)
+│   ├── config.rs               # clap CLI flags & 23 core environment variables
+│   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / migrate-data / healthcheck)
 │   ├── hbbs_proxy.rs           # Pure-Rust hbbs TCP KeyExchange (v0/v1) proxy & plaintext passthrough
 │   ├── remote/                 # Clean-room Apache-2.0 Web Remote backend (Protobuf wire codec, NaCl E2EE, hbbs/hbbr bridge & session limits)
 │   ├── wol.rs                  # Pure-Rust Wake-on-LAN MAC validation & Magic Packet sender

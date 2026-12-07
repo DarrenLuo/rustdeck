@@ -313,7 +313,7 @@ pub fn decode_addr_mangle(bytes: &[u8]) -> Option<SocketAddr> {
     let number = u128::from_le_bytes(padded);
     let tm = (number >> 17) & (u32::MAX as u128);
     let ip_raw = ((number >> 49).wrapping_sub(tm) as u32).to_le_bytes();
-    let port_raw = (number & 0xFF_FFFF).wrapping_sub(tm & 0xFFFF);
+    let port_raw = (number & 0x1_FFFF).wrapping_sub(tm & 0xFFFF);
     Some(SocketAddr::V4(SocketAddrV4::new(
         Ipv4Addr::new(ip_raw[0], ip_raw[1], ip_raw[2], ip_raw[3]),
         port_raw as u16,
@@ -610,6 +610,7 @@ pub fn encode_clipboard_text(text: &str) -> Vec<u8> {
 }
 
 pub fn encode_misc_switch_display(display: i32) -> Vec<u8> {
+    let display = display.max(0);
     let mut sd = Vec::with_capacity(8);
     if display != 0 {
         encode_varint_field(1, display as u32 as u64, &mut sd);
@@ -624,6 +625,7 @@ pub fn encode_misc_switch_display(display: i32) -> Vec<u8> {
 /// Encodes `Message { misc: Misc { capture_displays: CaptureDisplays { set: [display] } } }`
 /// so RustDesk >= 1.2.4 unsubscribes from previous displays when switching monitors.
 pub fn encode_misc_capture_displays_set(display: i32) -> Vec<u8> {
+    let display = display.max(0);
     let mut packed = Vec::with_capacity(5);
     encode_varint(display as u32 as u64, &mut packed);
     let mut cd = Vec::with_capacity(packed.len() + 4);
@@ -1128,7 +1130,11 @@ fn encode_tag(field_num: u32, wire_type: u8, out: &mut Vec<u8>) {
 
 fn decode_tag(data: &[u8], pos: &mut usize) -> Result<(u32, u8), String> {
     let tag = decode_varint(data, pos)?;
-    Ok(((tag >> 3) as u32, (tag & 0x07) as u8))
+    let field_num = tag >> 3;
+    if field_num == 0 || field_num > u32::MAX as u64 {
+        return Err("invalid protobuf tag field number".to_string());
+    }
+    Ok((field_num as u32, (tag & 0x07) as u8))
 }
 
 fn encode_varint_field(field_num: u32, value: u64, out: &mut Vec<u8>) {
@@ -1165,7 +1171,9 @@ fn encode_string_field(field_num: u32, s: &str, out: &mut Vec<u8>) {
 }
 
 fn decode_bytes<'a>(data: &'a [u8], pos: &mut usize) -> Result<&'a [u8], String> {
-    let len = decode_varint(data, pos)? as usize;
+    let raw_len = decode_varint(data, pos)?;
+    let len = usize::try_from(raw_len)
+        .map_err(|_| "protobuf bytes length exceeds platform usize".to_string())?;
     if data.len().saturating_sub(*pos) < len {
         return Err("truncated protobuf bytes field".to_string());
     }

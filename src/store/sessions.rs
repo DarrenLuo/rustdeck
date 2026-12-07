@@ -9,13 +9,25 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct TokenSession {
     pub token: String,
     pub user: User,
     pub device_id: String,
     pub device_uuid: String,
     pub expires_at: i64,
+}
+
+impl std::fmt::Debug for TokenSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TokenSession")
+            .field("token", &"[REDACTED]")
+            .field("user_id", &self.user.id)
+            .field("username", &self.user.username)
+            .field("device_id", &self.device_id)
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -129,9 +141,13 @@ impl Store {
         let device_uuid = tok_model.device_uuid.clone();
         let expires_at = tok_model.expires_at;
 
-        let mut active: token::ActiveModel = tok_model.into();
-        active.last_used_at = Set(now);
-        active.update(self.db()).await?;
+        // Throttle last_used_at updates to at most once per 60s to avoid SQLite WAL
+        // write amplification on every authenticated GET request.
+        if now.saturating_sub(tok_model.last_used_at) >= 60 {
+            let mut active: token::ActiveModel = tok_model.into();
+            active.last_used_at = Set(now);
+            active.update(self.db()).await?;
+        }
 
         Ok(TokenSession {
             token: raw_token,

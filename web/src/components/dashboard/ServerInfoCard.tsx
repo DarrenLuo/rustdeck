@@ -130,6 +130,16 @@ export function ServerInfoCard({
                 : t("dashboard.server.off")}
             </ToneBadge>
           </div>
+          {typeof serverInfo?.web_remote_enabled === "boolean" && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">{t("dashboard.server.webRemote")}</span>
+              <ToneBadge tone={serverInfo.web_remote_enabled ? "cyan" : "slate"}>
+                {serverInfo.web_remote_enabled
+                  ? t("dashboard.server.on")
+                  : t("dashboard.server.off")}
+              </ToneBadge>
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">
               {t("dashboard.server.onlineTimeout")}

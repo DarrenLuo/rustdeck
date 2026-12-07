@@ -134,7 +134,7 @@ pub async fn heartbeat(
         return Ok(Json(json!({})).into_response());
     }
 
-    let need_sysinfo = state
+    let need_sysinfo = match state
         .store
         .record_heartbeat(
             &device_id,
@@ -142,7 +142,13 @@ pub async fn heartbeat(
             &client_ip,
             state.config.allow_unbound_register,
         )
-        .await?;
+        .await?
+    {
+        crate::store::HeartbeatOutcome::Rejected => {
+            return Ok(Json(json!({})).into_response());
+        }
+        crate::store::HeartbeatOutcome::Accepted { need_sysinfo } => need_sysinfo,
+    };
 
     let conns = req.conns.unwrap_or_default();
     state.store.update_live_conns(&device_id, &conns);

@@ -2,6 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::store::entities::{tfa_challenge, user};
 use crate::store::{Store, clean_device_id, now_ts};
 use rand::RngCore;
+use sea_orm::sea_query::Expr;
 use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
 use serde::Serialize;
 
@@ -148,11 +149,15 @@ impl Store {
             return Ok(false);
         }
 
-        // Verify bcrypt recovery hashes on Tokio's blocking thread pool.
+        // Verify all bcrypt recovery hashes without short-circuiting to avoid timing leaks.
         let matched_hash = tokio::task::spawn_blocking(move || {
-            hashes
-                .into_iter()
-                .find(|h| bcrypt::verify(&normalized, h).unwrap_or(false))
+            let mut found: Option<String> = None;
+            for h in hashes {
+                if bcrypt::verify(&normalized, &h).unwrap_or(false) && found.is_none() {
+                    found = Some(h);
+                }
+            }
+            found
         })
         .await
         .map_err(|e| AppError::internal(format!("Hash task failed: {e}")))?;
@@ -161,7 +166,8 @@ impl Store {
             return Ok(false);
         };
 
-        // Atomically consume the matched single-use recovery code in a transaction.
+        // Atomically consume the matched single-use recovery code via optimistic CAS so
+        // concurrent requests with the same code cannot both succeed.
         let now = now_ts();
         let tx = self.db().begin().await?;
         let Some(latest) = user::Entity::find_by_id(user_id).one(&tx).await? else {
@@ -173,8 +179,9 @@ impl Store {
             return Ok(false);
         }
 
+        let original_json = latest.recovery_codes_json.clone();
         let mut latest_hashes: Vec<String> =
-            serde_json::from_str(&latest.recovery_codes_json).unwrap_or_default();
+            serde_json::from_str(&original_json).unwrap_or_default();
         let Some(pos) = latest_hashes.iter().position(|h| h == &matched_hash) else {
             tx.commit().await?;
             return Ok(false);
@@ -183,12 +190,16 @@ impl Store {
 
         let updated_json = serde_json::to_string(&latest_hashes)
             .map_err(|e| AppError::internal(format!("Failed to serialize recovery codes: {e}")))?;
-        let mut active: user::ActiveModel = latest.into();
-        active.recovery_codes_json = Set(updated_json);
-        active.updated_at = Set(now);
-        active.update(&tx).await?;
+        let res = user::Entity::update_many()
+            .col_expr(user::Column::RecoveryCodesJson, Expr::value(updated_json))
+            .col_expr(user::Column::UpdatedAt, Expr::value(now))
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::TotpEnabled.ne(0))
+            .filter(user::Column::RecoveryCodesJson.eq(original_json))
+            .exec(&tx)
+            .await?;
         tx.commit().await?;
-        Ok(true)
+        Ok(res.rows_affected == 1)
     }
 
     pub async fn disable_totp(&self, user_id: i64) -> AppResult<()> {
@@ -304,37 +315,63 @@ impl Store {
             return Ok(MAX_TFA_CHALLENGE_ATTEMPTS);
         }
 
+        let now = now_ts();
         let tx = self.db().begin().await?;
-        let Some(existing) = tfa_challenge::Entity::find_by_id(secret.to_string())
-            .one(&tx)
-            .await?
-        else {
+        let res = tfa_challenge::Entity::update_many()
+            .col_expr(
+                tfa_challenge::Column::Attempts,
+                sea_orm::ExprTrait::add(Expr::col(tfa_challenge::Column::Attempts), 1),
+            )
+            .filter(tfa_challenge::Column::Secret.eq(secret))
+            .filter(tfa_challenge::Column::ExpiresAt.gt(now))
+            .filter(tfa_challenge::Column::Attempts.lt(MAX_TFA_CHALLENGE_ATTEMPTS))
+            .exec(&tx)
+            .await?;
+
+        if res.rows_affected == 0 {
+            tfa_challenge::Entity::delete_by_id(secret.to_string())
+                .exec(&tx)
+                .await?;
             tx.commit().await?;
             return Ok(MAX_TFA_CHALLENGE_ATTEMPTS);
-        };
+        }
 
-        let attempts = existing.attempts.saturating_add(1);
+        let attempts = tfa_challenge::Entity::find_by_id(secret.to_string())
+            .one(&tx)
+            .await?
+            .map(|m| m.attempts)
+            .unwrap_or(MAX_TFA_CHALLENGE_ATTEMPTS);
+
         if attempts >= MAX_TFA_CHALLENGE_ATTEMPTS {
             tfa_challenge::Entity::delete_by_id(secret.to_string())
                 .exec(&tx)
                 .await?;
-        } else {
-            let mut active: tfa_challenge::ActiveModel = existing.into();
-            active.attempts = Set(attempts);
-            active.update(&tx).await?;
         }
         tx.commit().await?;
         Ok(attempts)
     }
 
+    /// Atomically consumes a valid 2FA challenge. Fails with `Unauthorized` if the
+    /// challenge was already consumed concurrently, expired, or exceeded max attempts.
     pub async fn consume_tfa_challenge(&self, secret: &str) -> AppResult<()> {
         let secret = secret.trim();
         if secret.is_empty() {
-            return Ok(());
+            return Err(AppError::unauthorized(
+                "Verification session invalid or expired",
+            ));
         }
-        tfa_challenge::Entity::delete_by_id(secret.to_string())
+        let now = now_ts();
+        let res = tfa_challenge::Entity::delete_many()
+            .filter(tfa_challenge::Column::Secret.eq(secret))
+            .filter(tfa_challenge::Column::ExpiresAt.gt(now))
+            .filter(tfa_challenge::Column::Attempts.lt(MAX_TFA_CHALLENGE_ATTEMPTS))
             .exec(self.db())
             .await?;
+        if res.rows_affected != 1 {
+            return Err(AppError::unauthorized(
+                "Verification session invalid or expired",
+            ));
+        }
         Ok(())
     }
 }

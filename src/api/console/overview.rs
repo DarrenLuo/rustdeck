@@ -1,6 +1,6 @@
 use super::render_qr_svg;
 use crate::{
-    api::{AppState, AuthSession, UserPayload, parse_json_body},
+    api::{AppState, AuthSession, ClientIp, UserPayload, parse_json_body},
     error::{AppError, AppResult},
     store::AuditQuery as StoreAuditQuery,
 };
@@ -202,12 +202,39 @@ pub async fn client_config(
 pub async fn change_password(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
+    ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> AppResult<Json<Value>> {
+    if let Err(retry_after) = state
+        .login_limiter
+        .check_allowed(&client_ip, &session.user.username)
+    {
+        return Err(AppError::too_many_requests(format!(
+            "Too many attempts, please retry in {retry_after}s"
+        )));
+    }
+
     let req: ChangePasswordRequest = parse_json_body(&body)?;
-    state
+    match state
         .store
         .change_password(session.user.id, &req.old_password, &req.new_password)
-        .await?;
-    Ok(Json(json!({ "ok": true })))
+        .await
+    {
+        Ok(()) => {
+            state
+                .login_limiter
+                .record_success(&client_ip, &session.user.username);
+            let _ = state
+                .store
+                .revoke_other_sessions(session.user.id, &session.token)
+                .await;
+            Ok(Json(json!({ "ok": true })))
+        }
+        Err(err) => {
+            state
+                .login_limiter
+                .record_failure(&client_ip, &session.user.username);
+            Err(err)
+        }
+    }
 }

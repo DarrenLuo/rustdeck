@@ -70,6 +70,15 @@ pub enum CliCommand {
         #[arg(long, default_value_t = false)]
         clear_target: bool,
     },
+    /// Probe the running RustDeck HTTP server's /healthz endpoint (used by Docker HEALTHCHECK)
+    Healthcheck {
+        /// Optional explicit healthcheck URL (defaults to http://127.0.0.1:<port>/healthz from RUSTDESK_API_ADDR)
+        #[arg(long)]
+        url: Option<String>,
+        /// Request timeout in seconds
+        #[arg(long, default_value_t = 3)]
+        timeout_secs: u64,
+    },
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +139,60 @@ impl fmt::Display for MigrationCounts {
             self.total()
         )
     }
+}
+
+/// Resolves the loopback `/healthz` URL from the configured listen address (`RUSTDESK_API_ADDR`).
+pub fn resolve_healthcheck_url(listen_addr: &str, override_url: Option<&str>) -> String {
+    if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
+        return url.to_string();
+    }
+    let port = listen_addr
+        .trim()
+        .rsplit(':')
+        .next()
+        .and_then(|p| p.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(21114);
+    format!("http://127.0.0.1:{port}/healthz")
+}
+
+/// Probes the local RustDeck server's `/healthz` endpoint for container health checks
+/// without requiring external `curl` or `wget` binaries in the runtime image.
+pub async fn run_healthcheck(
+    listen_addr: &str,
+    override_url: Option<&str>,
+    timeout_secs: u64,
+) -> AppResult<()> {
+    let url = resolve_healthcheck_url(listen_addr, override_url);
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(timeout_secs.clamp(1, 30)))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|e| AppError::internal(format!("Failed to build HTTP client: {e}")))?;
+
+    let resp = client.get(&url).send().await.map_err(|e| {
+        AppError::internal(format!("Healthcheck request failed: {}", e.without_url()))
+    })?;
+
+    if !resp.status().is_success() {
+        return Err(AppError::internal(format!(
+            "Healthcheck returned HTTP {}",
+            resp.status().as_u16()
+        )));
+    }
+
+    let body: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| AppError::internal(format!("Healthcheck response is not valid JSON: {e}")))?;
+
+    if body.get("status").and_then(|v| v.as_str()) != Some("ok") {
+        return Err(AppError::internal(
+            "Healthcheck payload did not report status=ok",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Creates the initial administrator account when the database has no users yet.
@@ -706,5 +769,26 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+
+        let hc = Cli::try_parse_from(["rustdeck", "healthcheck"]).unwrap();
+        assert!(matches!(
+            hc.command,
+            Some(CliCommand::Healthcheck {
+                url: None,
+                timeout_secs: 3
+            })
+        ));
+        assert_eq!(
+            resolve_healthcheck_url("0.0.0.0:21114", None),
+            "http://127.0.0.1:21114/healthz"
+        );
+        assert_eq!(
+            resolve_healthcheck_url("[::]:8080", None),
+            "http://127.0.0.1:8080/healthz"
+        );
+        assert_eq!(
+            resolve_healthcheck_url("0.0.0.0:21114", Some("http://127.0.0.1:9999/healthz")),
+            "http://127.0.0.1:9999/healthz"
+        );
     }
 }

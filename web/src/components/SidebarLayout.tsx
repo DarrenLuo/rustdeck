@@ -185,7 +185,7 @@ export function SidebarLayout({
                 </span>
                 {user.is_admin && (
                   <span className="rounded bg-blue-500/20 px-1.5 py-0.5 text-[10px] font-medium text-blue-300">
-                    Admin
+                    {t("common.admin")}
                   </span>
                 )}
               </div>

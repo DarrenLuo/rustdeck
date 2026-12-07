@@ -97,19 +97,22 @@ flowchart LR
         C2["笔记本 / 手机移动端"]
     end
 
-    subgraph Browser["浏览器管理访问"]
-        WEB["管理员 / 成员浏览器 (浅色 / 深色控制台)"]
+    subgraph Browser["浏览器访问"]
+        WEB["管理员 / 成员浏览器 (Web 控制台 + Web 远程控制)"]
     end
 
     subgraph Proxy["可选：公网 HTTPS 反向代理 (Caddy / Nginx :443)"]
-        TLS["TLS 终止 + X-Forwarded-For 透传"]
+        TLS["TLS 终止 + WebSocket 升级 + X-Forwarded-For"]
     end
 
     subgraph Server["RustDeck 单二进制 (rustdeck · 端口 21114)"]
-        HTTP["Axum 原生 API + rust-embed React 19 Web 控制台"]
+        HTTP["Axum API + rust-embed React 19 Web 控制台"]
+        WRC["净室 Web 远控桥接 (零转码 + NaCl E2EE)"]
+        KX["可选：hbbs TCP KeyExchange 握手代理"]
         BG["后台任务: 过期清理 / 重点设备离线巡检 / Webhook 派发"]
         DB[("SeaORM 存储层: SQLite (默认) / PostgreSQL / MySQL")]
         HTTP <--> DB
+        WRC <--> DB
         BG <--> DB
     end
 
@@ -120,9 +123,13 @@ flowchart LR
 
     C1 -- "HTTP/HTTPS (登录/2FA / 地址簿 / 策略 / 心跳与踢出 / 审计)" --> TLS
     C2 -- "HTTP/HTTPS" --> TLS
-    WEB -- "HTTPS Web 控制台" --> TLS
-    TLS -- "HTTP :21114" --> HTTP
-    C1 -. "TCP/UDP :21115-21117 (P2P 打洞 / 中继 / 客户端绿点)" .-> HBBS
+    WEB -- "HTTPS + WSS (WebCodecs / Live WebM MSE)" --> TLS
+    TLS -- "HTTP/WS :21114" --> HTTP
+    HTTP --- WRC
+    WRC -. "LAN 直连 / hbbr 中继 (NaCl E2EE)" .-> HBBR
+    WRC -. "信令查询" .-> HBBS
+    C1 -. "TCP/UDP :21115-21117" .-> KX
+    KX -. "明文转发" .-> HBBS
     C2 -. "TCP/UDP :21115-21117" .-> HBBS
     HBBS --- HBBR
 ```
@@ -299,7 +306,7 @@ Copy-Item .env.example .env
 ### 方式三：从源码构建 React 19 + Rust 单二进制
 
 环境要求：
-- **Node.js >= 20**（推荐 Node 22 LTS）
+- **Node.js >= 20.19 / 22.12**（推荐 Node 22 LTS，满足 Vite 8 要求）
 - **Rust >= 1.94**（项目使用 Rust `edition = "2024"` 与 SeaORM 2.0）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
 
 #### 编译生产版单二进制（先构建前端，再编译 Rust）
@@ -313,12 +320,12 @@ cd rustdeck
 
 # 第一步：安装前端依赖并构建生产包到 web/dist/
 cd web
-npm install
+npm ci
 npm run build
 cd ..
 
 # 第二步：编译发布版单二进制（前端与 SQLite 全部内嵌，运行时无需 web/ 目录）
-cargo build --release
+cargo build --release --locked
 
 # 第三步：运行服务
 ./target/release/rustdeck
@@ -330,12 +337,12 @@ cargo build --release
 # 终端 1（项目根目录）：启动 RustDeck 服务（首次需先执行一次前端 build 生成 web/dist/）
 cargo run
 
-# 终端 2（web 目录）：启动 Vite 开发服务器（支持 HMR 热更新，/api 与 /healthz 自动代理至 127.0.0.1:21114）
+# 终端 2（web 目录）：启动 Vite 开发服务器（支持 HMR 热更新，/api（含 WebSocket）与 /healthz 自动代理至 127.0.0.1:21114）
 cd web && npm run dev
 
-# 类型检查与全量自动化测试（22 个单元测试 + 20 个集成测试）
+# 类型检查与全量自动化测试（覆盖单元测试 + 7 套领域集成测试）
 cd web && npm run typecheck && cd ..
-cargo test
+cargo test --locked
 ```
 
 ---
@@ -393,12 +400,18 @@ rd.example.com {
 }
 ```
 
-#### Nginx 示例
+#### Nginx 示例（含 Web 远控 WebSocket 透传）
 
 ```nginx
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
 server {
-    listen 443 ssl http2;
-    listen [::]:443 ssl http2;
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
     server_name rd.example.com;
 
     ssl_certificate     /etc/letsencrypt/live/rd.example.com/fullchain.pem;
@@ -410,11 +423,14 @@ server {
     location / {
         proxy_pass http://127.0.0.1:21114;
         proxy_http_version 1.1;
+        proxy_set_header Upgrade           $http_upgrade;
+        proxy_set_header Connection        $connection_upgrade;
         proxy_set_header Host              $host;
         proxy_set_header X-Real-IP         $remote_addr;
         proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 60s;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
     }
 }
 ```
@@ -589,7 +605,7 @@ rustdeck/
 │   │   └── docker.yml          # 多架构 (amd64/arm64) 原生构建并发布至 GHCR
 │   ├── ISSUE_TEMPLATE/         # Bug 反馈与功能建议表单模板
 │   ├── PULL_REQUEST_TEMPLATE.md
-│   └── dependabot.yml          # Cargo / npm / Docker / Actions 每周自动依赖更新
+│   └── dependabot.yml          # Cargo / npm / Docker / Actions 每月自动依赖更新
 ├── LICENSE                     # Apache License 2.0 完整开源协议文本
 ├── README.md                   # 中文项目说明与部署运维文档
 ├── README_EN.md                # 英文项目说明与部署运维文档
@@ -603,8 +619,8 @@ rustdeck/
 │   ├── main.rs                 # 启动入口（加载 .env、分派 CLI 子命令或启动服务与后台巡检）
 │   ├── lib.rs                  # 应用装配入口 build_app()
 │   ├── env_loader.rs           # 零依赖 .env 自动探测与解析器
-│   ├── config.rs               # clap CLI 参数与 20 项核心环境变量定义
-│   ├── cli.rs                  # CLI 运维子命令（init-admin / reset-password / reset-2fa / migrate-data）
+│   ├── config.rs               # clap CLI 参数与 23 项核心环境变量定义
+│   ├── cli.rs                  # CLI 运维子命令（init-admin / reset-password / reset-2fa / migrate-data / healthcheck）
 │   ├── hbbs_proxy.rs           # 纯 Rust hbbs TCP KeyExchange（v0/v1）透明握手代理与明文双模直通
 │   ├── remote/                 # 净室 Apache-2.0 Web 远控后端引擎（Protobuf 编解码、NaCl E2EE、hbbs/hbbr 桥接与会话限流）
 │   ├── wol.rs                  # 纯 Rust Wake-on-LAN MAC 校验与 Magic Packet 发送

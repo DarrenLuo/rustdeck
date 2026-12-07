@@ -16,7 +16,9 @@ export const fleet = {
   "dashboard.copiedLabel": "已复制{label}",
   "dashboard.disconnect.title": "强制断开远控连接",
   "dashboard.disconnect.confirmMessage": "确认向受控设备 {device} ({id}) 下发断开指令，终止会话 #{connId}？",
+  "dashboard.disconnect.webConfirmMessage": "确认立即断开 {user} 对设备 {device} ({id}) 的 Web 远控会话？",
   "dashboard.disconnect.sent": "已下发断开指令，将在下次心跳（3-15 秒）生效",
+  "dashboard.disconnect.webSent": "已立即踢断该 Web 远控会话",
   "dashboard.disconnect.failed": "断开失败",
 
   // Dashboard active connections
@@ -26,6 +28,8 @@ export const fleet = {
   "dashboard.activeConns.subtitle": "心跳实时上报，支持远程强制踢断异常连接",
   "dashboard.activeConns.empty": "当前暂无进行中的远控连接",
   "dashboard.activeConns.owner": "归属: {name}",
+  "dashboard.activeConns.viewer": "操作者: @{name}",
+  "dashboard.activeConns.webBadge": "Web 远控",
   "dashboard.activeConns.controller": "来源控制端：",
   "dashboard.activeConns.duration": "已持续 {duration}",
 
@@ -56,6 +60,7 @@ export const fleet = {
   "dashboard.server.idServer": "ID 服务器",
   "dashboard.server.notConfigured": "未预设",
   "dashboard.server.autoAddAb": "自动加入地址簿",
+  "dashboard.server.webRemote": "Web 远程控制",
   "dashboard.server.on": "已开启",
   "dashboard.server.off": "已关闭",
   "dashboard.server.onlineTimeout": "在线心跳超时",
@@ -171,7 +176,9 @@ export const fleet = {
   "devices.conns.duration": "持续 {duration}",
   "devices.conns.disconnectTitle": "强制断开连接",
   "devices.conns.disconnectMessage": "确认断开设备 {id} 的远控会话 #{connId}？",
+  "devices.conns.webDisconnectMessage": "确认立即踢断对设备 {id} 的 Web 远控会话？",
   "devices.conns.disconnectSent": "已下发强制断开指令，将在下次心跳生效",
+  "devices.conns.webDisconnectSent": "已立即踢断该 Web 远控会话",
   "devices.conns.actionFailed": "操作失败",
 
   // Groups page

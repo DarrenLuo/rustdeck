@@ -34,6 +34,13 @@ services:
     image: rustdeck:latest
     container_name: rustdeck
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     ports:
       # 如需通过本机 Caddy/Nginx 反代且不希望公网直连明文端口，可改为 "127.0.0.1:21114:21114"
       - "${RUSTDESK_API_HOST_PORT:-21114}:21114"
@@ -78,7 +85,7 @@ services:
       # 日志级别（error / warn / info / debug / trace）
       RUST_LOG: ${RUST_LOG:-info}
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:21114/healthz"]
+      test: ["CMD", "/usr/local/bin/rustdeck", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
@@ -137,7 +144,7 @@ services:
     volumes:
       - ./data/mysql:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER -p$$MYSQL_PASSWORD --silent"]
+      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER --silent"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -161,7 +168,7 @@ services:
       - "21115:21115"       # TCP: NAT 类型测试 & 客户端在线绿点查询
       - "21116:21116"       # TCP: ID 注册与 TCP 打洞
       - "21116:21116/udp"   # UDP: ID 注册与心跳保活
-      - "21118:21118"       # TCP: hbbs WebSocket 端口（可选）
+      # - "21118:21118"     # TCP: hbbs WebSocket 端口（RustDeck 内置 Web 远控走 21114，无需暴露此端口）
     volumes:
       - ./data/hbbs:/root
     depends_on:
@@ -181,7 +188,7 @@ services:
     restart: unless-stopped
     ports:
       - "21117:21117"       # TCP: 中继转发服务
-      - "21119:21119"       # TCP: hbbr WebSocket 端口（可选）
+      # - "21119:21119"     # TCP: hbbr WebSocket 端口（RustDeck 内置 Web 远控走 21114，无需暴露此端口）
     volumes:
       # 与 hbbs 共享 /root 目录以便读取同一份 id_ed25519.pub 公钥
       - ./data/hbbs:/root

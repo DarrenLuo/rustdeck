@@ -1614,3 +1614,227 @@ async fn test_cli_init_admin_creates_initial_admin_and_rejects_reinit() {
     let second = run_init_admin(&store, "other", "AnotherStrongPass!2026", "").await;
     assert!(second.is_err(), "init-admin must fail when users exist");
 }
+
+#[tokio::test]
+async fn test_security_hardening_regressions() {
+    use rustdeck::config::normalize_database_url;
+
+    // 1. Non-ASCII SQLite path normalization must never panic on UTF-8 char boundaries
+    let non_ascii = normalize_database_url("数据/rustdesk.db");
+    assert!(non_ascii.starts_with("sqlite://"));
+    assert!(non_ascii.contains("数据/rustdesk.db"));
+
+    // 2. Setup app with allow_unbound_register = false and trust_proxy = true
+    let mut cfg = test_config();
+    cfg.allow_unbound_register = false;
+    cfg.trust_proxy = true;
+    let (app, store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // /api/* responses include Cache-Control: no-store
+    let (st, hdrs, _) = send_raw_with_headers(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&admin_token),
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(header_str(&hdrs, &header::CACHE_CONTROL), "no-store");
+
+    // 3. Create two regular users: alice & bob
+    let _alice = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "alice",
+            "password": "AlicePassword1!",
+            "display_name": "Alice"
+        })),
+    )
+    .await;
+    let _bob = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "bob",
+            "password": "BobPassword1!",
+            "display_name": "Bob"
+        })),
+    )
+    .await;
+
+    // Alice binds device 555666777 on login
+    let (st, _, _) = login_like_flutter(
+        &app,
+        "alice",
+        "AlicePassword1!",
+        Some("555666777"),
+        Some("uuid-alice-555"),
+        Some("Alice-Laptop"),
+        Some("windows"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Bob tries to hijack Alice's device by sending Alice's device ID on his own login
+    let (st, _, _) = login_like_flutter(
+        &app,
+        "bob",
+        "BobPassword1!",
+        Some("555666777"),
+        Some("uuid-bob-evil"),
+        Some("Evil-Laptop"),
+        Some("windows"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Device must STILL belong to alice with original UUID!
+    let dev = store
+        .get_device_by_device_id("555666777", std::time::Duration::from_secs(90))
+        .await
+        .expect("device exists");
+    assert_eq!(
+        dev.user_name, "alice",
+        "non-admin login must not hijack device ownership"
+    );
+    assert_eq!(
+        dev.uuid, "uuid-alice-555",
+        "non-admin login must not overwrite device uuid"
+    );
+
+    // 4. Unregistered device heartbeat must NOT pollute live_conns when allow_unbound_register=false
+    let (st, _, _) = post_json(
+        &app,
+        "/api/heartbeat",
+        None,
+        Some(json!({
+            "id": "999888777",
+            "uuid": "rogue-uuid",
+            "conns": [12345]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let conns = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices/active-conns",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert!(
+        conns["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["device_id"] != "999888777"),
+        "rejected heartbeat must never pollute active connections"
+    );
+
+    // 5. Last active admin cannot be demoted or disabled
+    let users = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/users",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let admin_id = users["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["name"] == "admin")
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    let (st, _, raw) = put_json(
+        &app,
+        &format!("/api/console/users/{admin_id}"),
+        Some(&admin_token),
+        Some(json!({ "is_admin": false })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "must block demoting last admin: {raw}"
+    );
+
+    let (st, _, raw) = put_json(
+        &app,
+        &format!("/api/console/users/{admin_id}"),
+        Some(&admin_token),
+        Some(json!({ "status": 0 })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "must block disabling last admin: {raw}"
+    );
+
+    // 6. X-Forwarded-For uses right-most trusted proxy IP (ignores client-spoofed left-most IP)
+    let (st, _, _) = send_raw_with_headers(
+        &app,
+        Method::POST,
+        "/api/login",
+        None,
+        Some("application/json"),
+        &[("x-forwarded-for", "1.1.1.1, 198.51.100.42")],
+        json!({ "username": "alice", "password": "AlicePassword1!" }).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, login_audits, _) = get_json(
+        &app,
+        "/api/console/audits?audit_type=login&keyword=alice",
+        Some(&admin_token),
+    )
+    .await;
+    let latest_ip = login_audits["data"][0]["ip"].as_str().unwrap_or("");
+    assert_eq!(
+        latest_ip, "198.51.100.42",
+        "must record right-most valid X-Forwarded-For IP"
+    );
+
+    // 7. CSV export neutralizes spreadsheet formula injection (=, +, -, @)
+    store
+        .record_audit(rustdeck::store::CreateAuditInput {
+            audit_type: "conn".to_string(),
+            device_id: "555666777".to_string(),
+            peer_id: "111222333".to_string(),
+            action: "new".to_string(),
+            note: "=CMD|' /C calc'!A0".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("insert formula audit");
+
+    let (st, _, csv_body) = send_raw_with_headers(
+        &app,
+        Method::GET,
+        "/api/console/audits/export?audit_type=conn",
+        Some(&admin_token),
+        None,
+        &[],
+        String::new(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        csv_body.contains("'=CMD|' /C calc'!A0"),
+        "CSV export must neutralize leading '=' formula: {csv_body}"
+    );
+}

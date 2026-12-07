@@ -1,13 +1,18 @@
 use clap::Parser;
 use rustdeck::{
     api::console::setup::SetupTokenGuard,
-    background, build_app_with_setup_token,
-    cli::{Cli, CliCommand, run_init_admin, run_migrate_data, run_reset_2fa, run_reset_password},
+    background, build_app_with_remote_manager,
+    cli::{
+        Cli, CliCommand, run_healthcheck, run_init_admin, run_migrate_data, run_reset_2fa,
+        run_reset_password,
+    },
     config::Config,
     env_loader, hbbs_proxy,
+    remote::RemoteSessionManager,
     store::Store,
 };
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
@@ -73,6 +78,9 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    // Install Ctrl+C / SIGTERM handler before blocking startup waits (such as waiting
+    // for the hbbs key file) so containers stop promptly on signal.
+    let signal_task = tokio::spawn(shutdown_signal(shutdown_tx.clone()));
 
     // Optional built-in hbbs TCP KeyExchange proxy (fixes `Failed to secure tcp: deadline has elapsed`
     // for logged-in 1.4.x/1.5.x+ RustDesk clients connecting to open-source hbbs).
@@ -145,9 +153,15 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    background::spawn_background_tasks(store.clone(), cfg.clone(), shutdown_rx);
+    let bg_handles = background::spawn_background_tasks(store.clone(), cfg.clone(), shutdown_rx);
 
-    let app = build_app_with_setup_token(store, cfg.clone(), setup_token.clone());
+    let remote_manager = Arc::new(RemoteSessionManager::new(cfg.web_remote_max_sessions));
+    let app = build_app_with_remote_manager(
+        store,
+        cfg.clone(),
+        setup_token.clone(),
+        remote_manager.clone(),
+    );
     let listener = TcpListener::bind(&cfg.addr).await?;
     let local_addr = listener.local_addr()?;
     info!("Listening on http://{local_addr}");
@@ -167,19 +181,29 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         println!();
     }
 
+    let mut server_shutdown_rx = shutdown_tx.subscribe();
     let serve_result = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(shutdown_tx.clone()))
+    .with_graceful_shutdown(async move {
+        let _ = server_shutdown_rx
+            .wait_for(|shutting_down| *shutting_down)
+            .await;
+    })
     .await;
 
     let _ = shutdown_tx.send(true);
+    signal_task.abort();
+    remote_manager.shutdown_all();
     if let Some((tcp_handle, udp_handle)) = proxy_handle {
         let _ = tokio::time::timeout(Duration::from_secs(3), tcp_handle).await;
         if let Some(udp_handle) = udp_handle {
             let _ = tokio::time::timeout(Duration::from_secs(3), udp_handle).await;
         }
+    }
+    for handle in bg_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
     serve_result?;
 
@@ -241,6 +265,9 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
             );
             let counts = run_migrate_data(&from, &to, clear_target).await?;
             println!("Database migration completed: {counts}");
+        }
+        CliCommand::Healthcheck { url, timeout_secs } => {
+            run_healthcheck(&cfg.addr, url.as_deref(), timeout_secs).await?;
         }
     }
     Ok(())

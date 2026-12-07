@@ -1,5 +1,6 @@
 use crate::error::{AppError, AppResult};
-use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use tokio::net::UdpSocket;
 
 /// Parses a MAC address in any of the following case-insensitive formats:
 /// - `AA:BB:CC:DD:EE:FF`
@@ -77,45 +78,29 @@ pub fn build_magic_packet(mac: [u8; 6]) -> [u8; 102] {
     packet
 }
 
-fn resolve_broadcast_target(broadcast_addr: &str) -> String {
+fn resolve_broadcast_target(broadcast_addr: &str) -> AppResult<SocketAddr> {
     let trimmed = broadcast_addr.trim();
     if trimmed.is_empty() {
-        return "255.255.255.255:9".to_string();
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 9));
     }
-    if trimmed.parse::<SocketAddr>().is_ok() {
-        return trimmed.to_string();
+    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
+        return Ok(addr);
     }
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return match ip {
-            IpAddr::V4(_) => format!("{trimmed}:9"),
-            IpAddr::V6(_) => format!("[{trimmed}]:9"),
-        };
+        return Ok(SocketAddr::new(ip, 9));
     }
-    if trimmed.contains(':') {
-        trimmed.to_string()
-    } else {
-        format!("{trimmed}:9")
-    }
+    Err(AppError::bad_request(format!(
+        "Invalid WOL broadcast address '{trimmed}': must be an IP address or IP:port"
+    )))
 }
 
-/// Sends a Wake-on-LAN Magic Packet via UDP broadcast and returns `(canonical_mac, target)`.
-pub fn send_wol(mac_str: &str, broadcast_addr: &str) -> AppResult<(String, String)> {
+/// Sends a Wake-on-LAN Magic Packet via async UDP broadcast and returns `(canonical_mac, target)`.
+pub async fn send_wol(mac_str: &str, broadcast_addr: &str) -> AppResult<(String, String)> {
     let mac = parse_mac_address(mac_str).map_err(AppError::bad_request)?;
     let canonical_mac = format_mac_address(mac);
-    let target = resolve_broadcast_target(broadcast_addr);
+    let target_addr = resolve_broadcast_target(broadcast_addr)?;
+    let target = target_addr.to_string();
     let packet = build_magic_packet(mac);
-
-    let target_addr = target
-        .to_socket_addrs()
-        .map_err(|e| {
-            AppError::bad_request(format!("Invalid WOL broadcast address '{target}': {e}"))
-        })?
-        .next()
-        .ok_or_else(|| {
-            AppError::bad_request(format!(
-                "Unable to resolve WOL broadcast address '{target}'"
-            ))
-        })?;
 
     let bind_addr = if target_addr.is_ipv6() {
         "[::]:0"
@@ -124,12 +109,14 @@ pub fn send_wol(mac_str: &str, broadcast_addr: &str) -> AppResult<(String, Strin
     };
 
     let socket = UdpSocket::bind(bind_addr)
+        .await
         .map_err(|e| AppError::internal(format!("Failed to bind UDP socket for WOL: {e}")))?;
     socket
         .set_broadcast(true)
         .map_err(|e| AppError::internal(format!("Failed to enable UDP broadcast for WOL: {e}")))?;
     socket
         .send_to(&packet, target_addr)
+        .await
         .map_err(|e| AppError::internal(format!("Failed to send WOL packet to {target}: {e}")))?;
 
     Ok((canonical_mac, target))
@@ -182,14 +169,32 @@ mod tests {
     }
 
     #[test]
-    fn resolve_broadcast_target_defaults_and_ports() {
-        assert_eq!(resolve_broadcast_target(""), "255.255.255.255:9");
-        assert_eq!(resolve_broadcast_target("  "), "255.255.255.255:9");
-        assert_eq!(resolve_broadcast_target("192.168.1.255"), "192.168.1.255:9");
+    fn resolve_broadcast_target_defaults_ports_and_rejects_hostnames() {
         assert_eq!(
-            resolve_broadcast_target("192.168.1.255:7"),
+            resolve_broadcast_target("").unwrap().to_string(),
+            "255.255.255.255:9"
+        );
+        assert_eq!(
+            resolve_broadcast_target("  ").unwrap().to_string(),
+            "255.255.255.255:9"
+        );
+        assert_eq!(
+            resolve_broadcast_target("192.168.1.255")
+                .unwrap()
+                .to_string(),
+            "192.168.1.255:9"
+        );
+        assert_eq!(
+            resolve_broadcast_target("192.168.1.255:7")
+                .unwrap()
+                .to_string(),
             "192.168.1.255:7"
         );
-        assert_eq!(resolve_broadcast_target("127.0.0.1:9"), "127.0.0.1:9");
+        assert_eq!(
+            resolve_broadcast_target("127.0.0.1:9").unwrap().to_string(),
+            "127.0.0.1:9"
+        );
+        assert!(resolve_broadcast_target("example.com:9").is_err());
+        assert!(resolve_broadcast_target("evil.internal").is_err());
     }
 }

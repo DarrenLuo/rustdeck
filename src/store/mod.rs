@@ -71,10 +71,13 @@ impl Store {
             .acquire_timeout(Duration::from_secs(15));
 
         if is_sqlite {
-            // Single shared connection for SQLite guarantees in-memory DB persistence
-            // and ensures per-connection PRAGMAs (foreign_keys, busy_timeout, WAL)
-            // apply consistently across all queries without lock contention.
-            opts.max_connections(1).min_connections(1);
+            // Single persistent connection for SQLite guarantees in-memory DB retention
+            // and ensures per-connection PRAGMAs (foreign_keys, busy_timeout, WAL) are
+            // never silently dropped by idle/max_lifetime connection recycling.
+            opts.max_connections(1)
+                .min_connections(1)
+                .idle_timeout(None)
+                .max_lifetime(None);
         } else {
             let max_c = max_conns.max(1);
             let min_c = min_conns.min(max_c);
@@ -113,10 +116,10 @@ impl Store {
         }
     }
 
-    fn lock_runtime(&self) -> AppResult<MutexGuard<'_, LiveRuntime>> {
+    fn lock_runtime(&self) -> MutexGuard<'_, LiveRuntime> {
         self.runtime
             .lock()
-            .map_err(|_| AppError::internal("Runtime mutex poisoned"))
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 }
 

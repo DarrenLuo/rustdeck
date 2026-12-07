@@ -652,6 +652,13 @@ fn negotiate_ciphers(
 pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<Vec<u8>>> {
+    read_frame_with_limit(reader, MAX_FRAME_LEN).await
+}
+
+pub(crate) async fn read_frame_with_limit<R: AsyncRead + Unpin>(
+    reader: &mut R,
+    max_len: usize,
+) -> io::Result<Option<Vec<u8>>> {
     let mut first = [0u8; 1];
     match reader.read_exact(&mut first).await {
         Ok(_) => {}
@@ -666,10 +673,10 @@ pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
         reader.read_exact(&mut hdr[1..head_len]).await?;
     }
     let payload_len = (u32::from_le_bytes(hdr) >> 2) as usize;
-    if payload_len > MAX_FRAME_LEN {
+    if payload_len > max_len {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("frame length {payload_len} exceeds cap {MAX_FRAME_LEN}"),
+            format!("frame length {payload_len} exceeds cap {max_len}"),
         ));
     }
 

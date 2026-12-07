@@ -11,6 +11,7 @@ use common::{
 use crypto_box::aead::Aead;
 use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use ed25519_dalek::{Signer, SigningKey};
+use rand::RngCore;
 use rustdeck::remote::wire::{PeerMessage, decode_peer_message, hash_peer_password};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
@@ -885,6 +886,258 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
     assert!(
         actions.contains(&"web_remote_close"),
         "expected web_remote_close in {actions:?}"
+    );
+
+    srv_task.abort();
+    hbbs_task.abort();
+    hbbr_task.abort();
+}
+
+#[tokio::test]
+async fn test_web_remote_personal_ab_cannot_bypass_rbac_and_disabled_device_blocked() {
+    let (app, _store) = setup_app_with_config(test_config()).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    for (u, p) in [("alice", "AlicePassword1!"), ("bob", "BobPassword1!")] {
+        let _ = expect_ok_json(
+            &app,
+            Method::POST,
+            "/api/console/users",
+            Some(&admin_token),
+            Some(json!({ "username": u, "password": p })),
+        )
+        .await;
+    }
+
+    // Bob binds device 300002
+    let (st, _, _) = login_like_flutter(
+        &app,
+        "bob",
+        "BobPassword1!",
+        Some("300002"),
+        Some("uuid-300002"),
+        Some("Bob-Private"),
+        Some("windows"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Alice binds device 300001
+    let (st, _, _) = login_like_flutter(
+        &app,
+        "alice",
+        "AlicePassword1!",
+        Some("300001"),
+        Some("uuid-300001"),
+        Some("Alice-Workstation"),
+        Some("windows"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let alice_token = login_as(&app, "alice", "AlicePassword1!").await;
+
+    // Alice manually adds Bob's managed device ID into her personal address book
+    let personal_ab = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/ab/personal",
+        Some(&alice_token),
+        Some(json!({})),
+    )
+    .await;
+    let alice_ab_guid = personal_ab["guid"].as_str().unwrap();
+
+    expect_ok_empty_json(
+        &app,
+        Method::POST,
+        &format!("/api/ab/peer/add/{alice_ab_guid}"),
+        Some(&alice_token),
+        Some(json!({
+            "id": "300002",
+            "hostname": "Spoofed-Bob"
+        })),
+    )
+    .await;
+
+    // Personal AB entry MUST NOT bypass fleet RBAC for Bob's managed device
+    let (st, _, raw) = post_json(
+        &app,
+        "/api/console/remote/ticket",
+        Some(&alice_token),
+        Some(json!({ "device_id": "300002" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "personal AB must not bypass fleet RBAC: {raw}"
+    );
+
+    // Admin disables Alice's own device (status = 0) -> Alice cannot start Web Remote on disabled device
+    let _ = expect_ok_json(
+        &app,
+        Method::PUT,
+        "/api/console/devices/300001",
+        Some(&admin_token),
+        Some(json!({ "status": 0 })),
+    )
+    .await;
+
+    let (st, _, raw) = post_json(
+        &app,
+        "/api/console/remote/ticket",
+        Some(&alice_token),
+        Some(json!({ "device_id": "300001" })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "disabled device must be blocked from Web Remote: {raw}"
+    );
+
+    // Mismatched WebSocket Origin header over a real TCP upgrade is rejected with 403 Forbidden
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let app_for_srv = app.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(srv_listener, app_for_srv).await;
+    });
+
+    let mut tcp = TcpStream::connect(srv_addr).await.unwrap();
+    let raw_req = "GET /api/console/remote/ws?ticket=nonexistent HTTP/1.1\r\n\
+Host: console.example.com\r\n\
+Origin: https://evil.attacker.test\r\n\
+Upgrade: websocket\r\n\
+Connection: Upgrade\r\n\
+Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+Sec-WebSocket-Version: 13\r\n\r\n";
+    tcp.write_all(raw_req.as_bytes()).await.unwrap();
+    let mut resp_buf = vec![0u8; 1024];
+    let n = tcp.read(&mut resp_buf).await.unwrap();
+    let resp_str = String::from_utf8_lossy(&resp_buf[..n]);
+    assert!(
+        resp_str.starts_with("HTTP/1.1 403"),
+        "cross-origin WebSocket upgrade must be rejected with 403, got: {resp_str}"
+    );
+    srv_task.abort();
+}
+
+#[tokio::test]
+async fn test_web_remote_e2ee_fails_closed_on_forged_peer_signature() {
+    let mut server_seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut server_seed);
+    let server_sk = SigningKey::from_bytes(&server_seed);
+    let server_pub_b64 = BASE64_STANDARD.encode(server_sk.verifying_key().as_bytes());
+
+    let mut peer_seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut peer_seed);
+    let peer_sk = SigningKey::from_bytes(&peer_seed);
+
+    let mut attacker_seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut attacker_seed);
+    let attacker_sk = SigningKey::from_bytes(&attacker_seed);
+
+    let signed_id_pk =
+        sign_attached_id_pk(&server_sk, "200099", peer_sk.verifying_key().as_bytes(), 0);
+
+    let hbbs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hbbs_addr = hbbs_listener.local_addr().unwrap();
+    let hbbr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hbbr_addr = hbbr_listener.local_addr().unwrap();
+    let hbbr_addr_str = hbbr_addr.to_string();
+
+    let hbbs_signed = signed_id_pk.clone();
+    let hbbs_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = hbbs_listener.accept().await {
+            let _ = read_hbb_frame(&mut sock).await;
+            let mut rr = Vec::new();
+            pb_str(2, "forged-uuid", &mut rr);
+            pb_str(4, &hbbr_addr_str, &mut rr);
+            pb_bytes(5, &hbbs_signed, &mut rr);
+            let mut rmsg = Vec::new();
+            pb_bytes(19, &rr, &mut rmsg); // RelayResponse = field 19
+            write_hbb_frame(&mut sock, &rmsg).await;
+        }
+    });
+
+    // Mock relay peer signs its SignedId with attacker_sk instead of peer_sk!
+    let hbbr_task = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = hbbr_listener.accept().await {
+            let _ = read_hbb_frame(&mut sock).await; // RequestRelay UUID registration
+            let fake_box_pk = [0x99u8; 32];
+            let forged_signed_id = sign_attached_id_pk(&attacker_sk, "200099", &fake_box_pk, 1);
+            let mut signed_id_body = Vec::new();
+            pb_bytes(1, &forged_signed_id, &mut signed_id_body);
+            let mut msg = Vec::new();
+            pb_bytes(3, &signed_id_body, &mut msg); // Message::SignedId = field 3
+            write_hbb_frame(&mut sock, &msg).await;
+            // Hold open briefly while bridge rejects
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    });
+
+    let mut cfg = test_config();
+    cfg.id_server = hbbs_addr.to_string();
+    cfg.hbbs_relay_upstream = hbbr_addr.to_string();
+    cfg.key = server_pub_b64;
+
+    let (app, _store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let app_for_srv = app.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(srv_listener, app_for_srv).await;
+    });
+
+    let ticket_resp = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&admin_token),
+        Some(json!({ "device_id": "200099" })),
+    )
+    .await;
+    let ticket = ticket_resp["ticket"].as_str().unwrap().to_string();
+
+    let ws_path = format!("/api/console/remote/ws?ticket={ticket}");
+    let mut ws = TestWsClient::connect(srv_addr, &ws_path)
+        .await
+        .expect("WS upgrade should succeed");
+    ws.send_text(
+        &json!({
+            "type": "hello",
+            "decoding": { "vp9": 1, "h264": 0, "h265": 0, "vp8": 0, "av1": 0, "prefer": 1 },
+            "quality": "balanced"
+        })
+        .to_string(),
+    )
+    .await;
+
+    // Must fail closed with an error JSON frame (never downgrade to unencrypted stream!)
+    let mut saw_e2ee_error = false;
+    for _ in 0..5 {
+        let val = tokio::time::timeout(Duration::from_secs(5), ws.recv_json())
+            .await
+            .expect("expected error frame");
+        if val["type"] == "error" {
+            let msg = val["message"].as_str().unwrap_or("").to_ascii_lowercase();
+            assert!(
+                msg.contains("verification")
+                    || msg.contains("signature")
+                    || msg.contains("downgrade"),
+                "expected E2EE verification error, got: {val}"
+            );
+            saw_e2ee_error = true;
+            break;
+        }
+    }
+    assert!(
+        saw_e2ee_error,
+        "bridge must fail closed on forged peer SignedId"
     );
 
     srv_task.abort();

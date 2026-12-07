@@ -527,17 +527,41 @@ export function mapBrowserMouseButton(button: number): number {
   }
 }
 
+export function isMacBrowser(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return /Mac|iPhone|iPad|iPod/i.test(navigator.platform || navigator.userAgent);
+}
+
+export function isModifierCode(code: string): boolean {
+  return (
+    code === "ShiftLeft" ||
+    code === "ShiftRight" ||
+    code === "ControlLeft" ||
+    code === "ControlRight" ||
+    code === "AltLeft" ||
+    code === "AltRight" ||
+    code === "MetaLeft" ||
+    code === "MetaRight"
+  );
+}
+
 export function extractEventModifiers(e: {
   ctrlKey: boolean;
   shiftKey: boolean;
   altKey: boolean;
   metaKey: boolean;
-  getModifierState?: (key: "CapsLock" | "NumLock") => boolean;
+  getModifierState?: (key: "CapsLock" | "NumLock" | "AltGraph") => boolean;
 }): number[] {
   const mods: number[] = [];
-  if (e.ctrlKey) mods.push(ControlKey.Control);
+  const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
+  // On Windows keyboards, AltGr sets both ctrlKey and altKey simultaneously; emit RAlt cleanly.
+  if (altGraph) {
+    mods.push(ControlKey.RAlt);
+  } else {
+    if (e.ctrlKey) mods.push(ControlKey.Control);
+    if (e.altKey) mods.push(ControlKey.Alt);
+  }
   if (e.shiftKey) mods.push(ControlKey.Shift);
-  if (e.altKey) mods.push(ControlKey.Alt);
   if (e.metaKey) mods.push(ControlKey.Meta);
   if (typeof e.getModifierState === "function") {
     if (e.getModifierState("CapsLock")) mods.push(ControlKey.CapsLock);
@@ -548,26 +572,36 @@ export function extractEventModifiers(e: {
 
 /**
  * Maps browser client pointer coordinates onto the remote virtual desktop space,
- * correctly accounting for letterboxed `object-contain` aspect ratio and multi-monitor
- * negative/positive display origins (`display.x`, `display.y`).
+ * using the decoded video aspect ratio for letterbox calculation and the logical
+ * display dimensions (`display.width`, `display.height`) + origin (`display.x`, `display.y`)
+ * for target coordinate scaling.
  */
 export function mapClientPointToRemote(
   clientX: number,
   clientY: number,
   surfaceRect: DOMRect,
-  remoteWidth: number,
-  remoteHeight: number,
+  videoWidth: number,
+  videoHeight: number,
   display?: RemoteDisplayInfo,
 ): { x: number; y: number } | null {
-  const rw = remoteWidth || display?.width || 0;
-  const rh = remoteHeight || display?.height || 0;
-  if (rw <= 0 || rh <= 0 || surfaceRect.width <= 0 || surfaceRect.height <= 0) {
+  const aspectW = videoWidth || display?.width || 0;
+  const aspectH = videoHeight || display?.height || 0;
+  const targetW = display && display.width > 0 ? display.width : aspectW;
+  const targetH = display && display.height > 0 ? display.height : aspectH;
+  if (
+    aspectW <= 0 ||
+    aspectH <= 0 ||
+    targetW <= 0 ||
+    targetH <= 0 ||
+    surfaceRect.width <= 0 ||
+    surfaceRect.height <= 0
+  ) {
     return null;
   }
 
   // Compute rendered video box inside the element (handles object-contain letterboxing)
   const elemRatio = surfaceRect.width / surfaceRect.height;
-  const videoRatio = rw / rh;
+  const videoRatio = aspectW / aspectH;
   let drawW = surfaceRect.width;
   let drawH = surfaceRect.height;
   let offsetX = 0;
@@ -592,8 +626,8 @@ export function mapClientPointToRemote(
   const originY = display?.y ?? 0;
 
   return {
-    x: originX + Math.round(clampedX * (rw - 1)),
-    y: originY + Math.round(clampedY * (rh - 1)),
+    x: originX + Math.round(clampedX * (targetW - 1)),
+    y: originY + Math.round(clampedY * (targetH - 1)),
   };
 }
 
@@ -620,21 +654,65 @@ export function buildMouseButtonCmd(
   };
 }
 
-export function buildMouseWheelCmd(deltaX: number, deltaY: number): MouseCmdPayload | null {
-  const stepY =
-    deltaY === 0
-      ? 0
-      : Math.max(-6, Math.min(6, Math.round(-deltaY / 100) || (deltaY > 0 ? -1 : 1)));
-  const stepX =
-    deltaX === 0
-      ? 0
-      : Math.max(-6, Math.min(6, Math.round(deltaX / 100) || (deltaX > 0 ? 1 : -1)));
+export interface WheelAccumulator {
+  x: number;
+  y: number;
+}
+
+const WHEEL_PX_PER_NOTCH = 100;
+
+export function buildMouseWheelCmd(
+  deltaX: number,
+  deltaY: number,
+  deltaMode = 0,
+  modifiers: number[] = [],
+  accum?: WheelAccumulator,
+): MouseCmdPayload | null {
+  // Normalize DOM_DELTA_LINE (1) and DOM_DELTA_PAGE (2) to pixel units
+  const unitScale = deltaMode === 1 ? 40 : deltaMode === 2 ? 400 : 1;
+  const pxX = deltaX * unitScale;
+  const pxY = deltaY * unitScale;
+
+  let stepX = 0;
+  let stepY = 0;
+
+  if (accum) {
+    // Reset fractional remainder if scroll direction reversed
+    if ((pxX > 0 && accum.x < 0) || (pxX < 0 && accum.x > 0)) accum.x = 0;
+    if ((pxY > 0 && accum.y < 0) || (pxY < 0 && accum.y > 0)) accum.y = 0;
+
+    accum.x += pxX;
+    accum.y += pxY;
+
+    // RustDesk wire protocol: positive y scrolls up, positive x scrolls left (negated DOM deltas)
+    const rawNotchesX = Math.trunc(-accum.x / WHEEL_PX_PER_NOTCH);
+    const rawNotchesY = Math.trunc(-accum.y / WHEEL_PX_PER_NOTCH);
+    if (rawNotchesX !== 0) {
+      accum.x += rawNotchesX * WHEEL_PX_PER_NOTCH;
+      stepX = Math.max(-6, Math.min(6, rawNotchesX));
+    }
+    if (rawNotchesY !== 0) {
+      accum.y += rawNotchesY * WHEEL_PX_PER_NOTCH;
+      stepY = Math.max(-6, Math.min(6, rawNotchesY));
+    }
+  } else {
+    stepY =
+      pxY === 0
+        ? 0
+        : Math.max(-6, Math.min(6, Math.round(-pxY / WHEEL_PX_PER_NOTCH) || (pxY > 0 ? -1 : 1)));
+    stepX =
+      pxX === 0
+        ? 0
+        : Math.max(-6, Math.min(6, Math.round(-pxX / WHEEL_PX_PER_NOTCH) || (pxX > 0 ? -1 : 1)));
+  }
+
   if (stepX === 0 && stepY === 0) return null;
   return {
     type: "mouse",
     mask: MOUSE_TYPE_WHEEL,
     x: stepX,
     y: stepY,
+    modifiers: modifiers.length > 0 ? modifiers : undefined,
   };
 }
 

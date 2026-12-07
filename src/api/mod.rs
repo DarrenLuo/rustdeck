@@ -24,7 +24,7 @@ use serde_json::json;
 use std::{
     borrow::Cow,
     collections::HashMap,
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -40,17 +40,58 @@ struct WebAssets;
 const LOGIN_MAX_FAILURES: usize = 5;
 const LOGIN_MAX_GLOBAL_USER_FAILURES: usize = 15;
 const LOGIN_WINDOW_SECS: u64 = 300;
-const LOGIN_TRACKER_PRUNE_THRESHOLD: usize = 4096;
+const RATE_LIMIT_PRUNE_THRESHOLD: usize = 4096;
+const RATE_LIMIT_MAX_KEYS: usize = 16_384;
+const RATE_LIMIT_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
 const UNAUTH_MAX_REQUESTS: usize = 120;
 const UNAUTH_WINDOW_SECS: u64 = 60;
-const UNAUTH_PRUNE_THRESHOLD: usize = 4096;
 
 #[derive(Debug, Default)]
 struct RateLimitState {
     ip_failures: HashMap<String, Vec<Instant>>,
     user_no_ip_failures: HashMap<String, Vec<Instant>>,
     global_user_failures: HashMap<String, Vec<Instant>>,
+    last_sweep: Option<Instant>,
+}
+
+/// Maintains bounded memory and amortized O(1) maintenance for sliding-window rate-limit maps.
+fn maintain_rate_map(
+    map: &mut HashMap<String, Vec<Instant>>,
+    incoming_key: &str,
+    now: Instant,
+    window: Duration,
+    last_sweep: &mut Option<Instant>,
+) {
+    let should_sweep = map.len() >= RATE_LIMIT_PRUNE_THRESHOLD
+        && last_sweep
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= RATE_LIMIT_SWEEP_INTERVAL);
+    let at_cap = !map.contains_key(incoming_key) && map.len() >= RATE_LIMIT_MAX_KEYS;
+
+    if should_sweep || at_cap {
+        map.retain(|_, list| {
+            list.retain(|ts| now.saturating_duration_since(*ts) < window);
+            !list.is_empty()
+        });
+        *last_sweep = Some(now);
+    }
+
+    if !map.contains_key(incoming_key) && map.len() >= RATE_LIMIT_MAX_KEYS {
+        // Evict the oldest ~10% (at least 1) entries so sustained distinct-IP floods
+        // stay strictly bounded without rescanning on every single request.
+        let evict_count = (RATE_LIMIT_MAX_KEYS / 10).max(1);
+        let mut by_recency: Vec<(Instant, String)> = map
+            .iter()
+            .map(|(k, v)| (v.last().copied().unwrap_or(now), k.clone()))
+            .collect();
+        if evict_count < by_recency.len() {
+            by_recency.select_nth_unstable_by_key(evict_count, |(ts, _)| *ts);
+            by_recency.truncate(evict_count);
+        }
+        for (_, key) in by_recency {
+            map.remove(&key);
+        }
+    }
 }
 
 /// Sliding-window login brute-force rate limiter.
@@ -109,13 +150,9 @@ impl LoginRateLimiter {
         key: String,
         now: Instant,
         window: Duration,
+        last_sweep: &mut Option<Instant>,
     ) {
-        if map.len() >= LOGIN_TRACKER_PRUNE_THRESHOLD {
-            map.retain(|_, list| {
-                Self::prune_entries(list, now, window);
-                !list.is_empty()
-            });
-        }
+        maintain_rate_map(map, &key, now, window, last_sweep);
         let entries = map.entry(key).or_default();
         Self::prune_entries(entries, now, window);
         entries.push(now);
@@ -184,13 +221,32 @@ impl LoginRateLimiter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
 
+        let state = &mut *guard;
         if !norm_ip.is_empty() {
-            Self::record_bucket(&mut guard.ip_failures, norm_ip, now, window);
+            Self::record_bucket(
+                &mut state.ip_failures,
+                norm_ip,
+                now,
+                window,
+                &mut state.last_sweep,
+            );
             if !norm_user.is_empty() {
-                Self::record_bucket(&mut guard.global_user_failures, norm_user, now, window);
+                Self::record_bucket(
+                    &mut state.global_user_failures,
+                    norm_user,
+                    now,
+                    window,
+                    &mut state.last_sweep,
+                );
             }
         } else if !norm_user.is_empty() {
-            Self::record_bucket(&mut guard.user_no_ip_failures, norm_user, now, window);
+            Self::record_bucket(
+                &mut state.user_no_ip_failures,
+                norm_user,
+                now,
+                window,
+                &mut state.last_sweep,
+            );
         }
     }
 
@@ -213,14 +269,20 @@ impl LoginRateLimiter {
     }
 }
 
+#[derive(Debug, Default)]
+struct UnauthRateState {
+    buckets: HashMap<String, Vec<Instant>>,
+    last_sweep: Option<Instant>,
+}
+
 /// Sliding-window rate limiter for unauthenticated RustDesk daemon endpoints
 /// (`/api/sysinfo`, `/api/heartbeat`, `/api/audit/*`).
 ///
-/// Allows up to 120 requests per 60 seconds per non-empty client IP and prunes
-/// stale entries once tracked IPs exceed 4096.
+/// Allows up to 120 requests per 60 seconds per non-empty client IP with bounded
+/// key capacity and time-throttled pruning.
 #[derive(Debug, Default)]
 pub struct UnauthRateLimiter {
-    inner: Mutex<HashMap<String, Vec<Instant>>>,
+    inner: Mutex<UnauthRateState>,
 }
 
 impl UnauthRateLimiter {
@@ -237,19 +299,21 @@ impl UnauthRateLimiter {
         let now = Instant::now();
         let window = Duration::from_secs(UNAUTH_WINDOW_SECS);
 
-        let mut map = self
+        let mut guard = self
             .inner
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let state = &mut *guard;
 
-        if map.len() >= UNAUTH_PRUNE_THRESHOLD {
-            map.retain(|_, list| {
-                list.retain(|ts| now.saturating_duration_since(*ts) < window);
-                !list.is_empty()
-            });
-        }
+        maintain_rate_map(
+            &mut state.buckets,
+            norm_ip,
+            now,
+            window,
+            &mut state.last_sweep,
+        );
 
-        let entries = map.entry(norm_ip.to_string()).or_default();
+        let entries = state.buckets.entry(norm_ip.to_string()).or_default();
         entries.retain(|ts| now.saturating_duration_since(*ts) < window);
 
         if entries.len() >= UNAUTH_MAX_REQUESTS {
@@ -333,11 +397,11 @@ impl FromRequestParts<AppState> for AuthSession {
     ) -> Result<Self, Self::Rejection> {
         let token = extract_bearer_token(&parts.headers)
             .ok_or_else(|| AppError::unauthorized("Unauthorized"))?;
-        let session = state
-            .store
-            .validate_token(token)
-            .await
-            .map_err(|_| AppError::unauthorized("Unauthorized"))?;
+        let session = match state.store.validate_token(token).await {
+            Ok(session) => session,
+            Err(AppError::Internal(msg)) => return Err(AppError::Internal(msg)),
+            Err(_) => return Err(AppError::unauthorized("Unauthorized")),
+        };
         Ok(AuthSession(session))
     }
 }
@@ -382,19 +446,19 @@ pub fn extract_bearer_token(headers: &HeaderMap) -> Option<&str> {
 }
 
 fn extract_header_ip(headers: &HeaderMap) -> Option<String> {
-    if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
-        && let Some(first) = val.split(',').next()
-    {
-        let trimmed = first.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+    if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+        // Use the right-most valid IP appended by the trusted reverse proxy so clients
+        // cannot spoof their source address by prepending fake X-Forwarded-For entries.
+        for candidate in val.split(',').rev() {
+            if let Ok(ip) = candidate.trim().parse::<IpAddr>() {
+                return Some(ip.to_string());
+            }
         }
     }
-    if let Some(val) = headers.get("x-real-ip").and_then(|v| v.to_str().ok()) {
-        let trimmed = val.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
-        }
+    if let Some(val) = headers.get("x-real-ip").and_then(|v| v.to_str().ok())
+        && let Ok(ip) = val.trim().parse::<IpAddr>()
+    {
+        return Some(ip.to_string());
     }
     None
 }
@@ -537,6 +601,7 @@ async fn healthz() -> impl IntoResponse {
 }
 
 async fn security_headers_middleware(request: Request, next: Next) -> Response {
+    let is_api = request.uri().path() == "/api" || request.uri().path().starts_with("/api/");
     let mut response = next.run(request).await;
     let headers = response.headers_mut();
     headers.insert(
@@ -552,6 +617,9 @@ async fn security_headers_middleware(request: Request, next: Next) -> Response {
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=()"),
     );
+    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    }
     response
 }
 
@@ -576,7 +644,11 @@ fn build_cors_layer(cors_origin: &str) -> CorsLayer {
         .collect();
 
     if origins.is_empty() {
-        base.allow_origin(Any)
+        tracing::error!(
+            cors_origin = %trimmed,
+            "No valid origins parsed from RUSTDESK_CORS_ORIGIN; failing closed (blocking cross-origin requests)"
+        );
+        base.allow_origin(AllowOrigin::list(Vec::<HeaderValue>::new()))
     } else {
         base.allow_origin(AllowOrigin::list(origins))
     }
@@ -630,6 +702,14 @@ pub fn router(state: AppState) -> Router {
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
         .layer(middleware::from_fn(security_headers_middleware))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<Body>| {
+                tracing::info_span!(
+                    "http_request",
+                    method = %req.method(),
+                    path = %req.uri().path(),
+                )
+            }),
+        )
         .with_state(state)
 }

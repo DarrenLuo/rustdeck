@@ -19,6 +19,8 @@ export const common = {
   "common.copied": "已复制",
   "common.copyFailed": "复制失败",
   "common.copySuccess": "已复制到剪贴板",
+  "common.show": "显示",
+  "common.hide": "隐藏",
   "common.loading": "正在加载...",
   "common.loadingConsole": "正在加载控制台...",
   "common.confirmAction": "确认操作",
@@ -241,4 +243,13 @@ export const common = {
   "firstRun.errPasswordLength": "初始管理员密码长度至少为 8 位",
   "firstRun.errPasswordMismatch": "两次输入的密码不一致",
   "firstRun.errFailed": "初始化失败，请检查 Setup Token 是否正确",
+
+  // Error Boundary & Command Palette extras
+  "errorBoundary.title": "页面渲染发生异常",
+  "errorBoundary.desc": "控制台界面遇到未捕获的运行时错误，您的后端服务不受影响。",
+  "errorBoundary.reload": "重新加载页面",
+  "cmd.webRemoteShort": "Web 远控",
+  "cmd.webRemoteDirectTitle": "Web 远控直连设备 {id}",
+  "cmd.webRemoteDirectSub": "在新标签页中打开浏览器远程桌面控制",
+  "cmd.hintWebRemote": "Shift+Enter 远控",
 } as const;

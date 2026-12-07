@@ -310,7 +310,7 @@ export function StrategyFormModal({
                   <div className="inline-flex shrink-0 rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
                     {(
                       [
-                        ["", t("strategies.triDefault"), "bg-slate-700 text-white"],
+                        ["", t("strategies.triDefault"), "bg-slate-700 text-slate-100"],
                         ["Y", t("strategies.triAllow"), "bg-emerald-600 text-white"],
                         ["N", t("strategies.triDeny"), "bg-rose-600 text-white"],
                       ] as const

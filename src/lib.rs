@@ -23,14 +23,25 @@ pub fn build_app_with_setup_token(
     config: config::Config,
     setup_token: Option<String>,
 ) -> Router {
-    let max_sessions = config.web_remote_max_sessions;
+    let remote_manager = Arc::new(remote::RemoteSessionManager::new(
+        config.web_remote_max_sessions,
+    ));
+    build_app_with_remote_manager(store, config, setup_token, remote_manager)
+}
+
+pub fn build_app_with_remote_manager(
+    store: store::Store,
+    config: config::Config,
+    setup_token: Option<String>,
+    remote_manager: Arc<remote::RemoteSessionManager>,
+) -> Router {
     let state = api::AppState {
         store,
         config,
         login_limiter: Arc::new(api::LoginRateLimiter::new()),
         unauth_limiter: Arc::new(api::UnauthRateLimiter::new()),
         setup_token: Arc::new(api::console::setup::SetupTokenGuard::new(setup_token)),
-        remote_manager: Arc::new(remote::RemoteSessionManager::new(max_sessions)),
+        remote_manager,
     };
     api::router(state)
 }

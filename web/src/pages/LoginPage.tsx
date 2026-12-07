@@ -273,7 +273,9 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
             title={t("login.copyApiTitle")}
           >
             <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-            <span className="truncate">API Server: {origin}</span>
+            <span className="truncate">
+              {t("dashboard.server.apiServer")}: {origin}
+            </span>
             <Copy className="h-3 w-3 shrink-0 text-slate-500" />
           </button>
         </div>

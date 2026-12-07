@@ -40,13 +40,18 @@ const CODEC_ID_TO_NAME: Record<number, string> = {
   5: "h265",
 };
 
+/** 4K@60-capable WebCodecs codec strings used for probing & fallback config. */
 const WEBCODECS_CONFIG_STRING: Record<number, string> = {
-  1: "vp09.00.10.08",
-  2: "avc1.42E01F", // Annex-B when `description` is omitted
+  1: "vp09.00.51.08",
+  2: "avc1.640033", // High Profile L5.1 fallback; overridden by SPS when present
   3: "vp8",
-  4: "av01.0.04M.08",
-  5: "hev1.1.6.L93.B0",
+  4: "av01.0.12M.08",
+  5: "hev1.1.6.L153.B0",
 };
+
+const MAX_CSS_CURSOR_DIM = 128;
+const MAX_CONSECUTIVE_WC_ERRORS = 6;
+const MSE_PERIODIC_PRUNE_MS = 12_000;
 
 function getMediaSourceCtor(): typeof MediaSource | undefined {
   if (typeof window === "undefined") return undefined;
@@ -54,6 +59,41 @@ function getMediaSourceCtor(): typeof MediaSource | undefined {
   const managed = (window as unknown as { ManagedMediaSource?: typeof MediaSource })
     .ManagedMediaSource;
   return managed;
+}
+
+/**
+ * Extracts exact `avc1.PPCCLL` codec string from an H.264 Annex-B bitstream by locating
+ * the SPS NAL unit (type 7) and reading `[profile_idc, constraint_flags, level_idc]`.
+ */
+function parseH264CodecFromAnnexB(data: Uint8Array): string | null {
+  const len = data.length;
+  let i = 0;
+  while (i + 4 < len) {
+    let startLen = 0;
+    if (data[i] === 0 && data[i + 1] === 0) {
+      if (data[i + 2] === 1) {
+        startLen = 3;
+      } else if (data[i + 2] === 0 && data[i + 3] === 1) {
+        startLen = 4;
+      }
+    }
+    if (startLen > 0) {
+      const nalIdx = i + startLen;
+      if (nalIdx + 3 < len) {
+        const nalType = data[nalIdx] & 0x1f;
+        if (nalType === 7) {
+          const p = data[nalIdx + 1].toString(16).padStart(2, "0").toUpperCase();
+          const c = data[nalIdx + 2].toString(16).padStart(2, "0").toUpperCase();
+          const l = data[nalIdx + 3].toString(16).padStart(2, "0").toUpperCase();
+          return `avc1.${p}${c}${l}`;
+        }
+      }
+      i = nalIdx + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return null;
 }
 
 /**
@@ -81,13 +121,15 @@ export async function probeBrowserDecoder(): Promise<DecoderProbeResult> {
       }
     };
 
-    const [vp9, h264, vp8, av1, h265] = await Promise.all([
+    const [vp9, h264High, h264Base, vp8, av1, h265] = await Promise.all([
       check(WEBCODECS_CONFIG_STRING[1]),
       check(WEBCODECS_CONFIG_STRING[2]),
+      check("avc1.42E01F"),
       check(WEBCODECS_CONFIG_STRING[3]),
       check(WEBCODECS_CONFIG_STRING[4]),
       check(WEBCODECS_CONFIG_STRING[5]),
     ]);
+    const h264 = h264High || h264Base;
 
     const supportedCodecs: string[] = [];
     if (vp9) supportedCodecs.push("vp9");
@@ -152,6 +194,7 @@ export async function probeBrowserDecoder(): Promise<DecoderProbeResult> {
 /**
  * Decodes a binary `0x02` CursorData packet from RustDeck into a cached CSS `url(...)` cursor.
  * Header layout: `[0x02, hotx(i16le), hoty(i16le), width(u16le), height(u16le), id(u64le), rgba...]`
+ * Automatically downscales cursors larger than 128×128 so browsers do not silently ignore them.
  */
 export function parseCursorBinaryPacket(buf: ArrayBuffer): ParsedCursorData | null {
   if (buf.byteLength < 17) return null;
@@ -165,27 +208,50 @@ export function parseCursorBinaryPacket(buf: ArrayBuffer): ParsedCursorData | nu
   const id = view.getBigUint64(9, true).toString();
 
   const expectedBytes = width * height * 4;
-  if (width === 0 || height === 0 || width > 256 || height > 256) return null;
+  if (width === 0 || height === 0 || width > 512 || height > 512) return null;
   if (buf.byteLength < 17 + expectedBytes) return null;
 
   const rgba = new Uint8ClampedArray(buf, 17, expectedBytes);
-  const off = document.createElement("canvas");
-  off.width = width;
-  off.height = height;
-  const ctx = off.getContext("2d");
-  if (!ctx) return null;
-  const img = new ImageData(new Uint8ClampedArray(rgba), width, height);
-  ctx.putImageData(img, 0, 0);
-  const dataUrl = off.toDataURL("image/png");
-  const clampedHotX = Math.max(0, Math.min(width - 1, hotx));
-  const clampedHotY = Math.max(0, Math.min(height - 1, hoty));
+  const srcCanvas = document.createElement("canvas");
+  srcCanvas.width = width;
+  srcCanvas.height = height;
+  const srcCtx = srcCanvas.getContext("2d");
+  if (!srcCtx) return null;
+  srcCtx.putImageData(new ImageData(new Uint8ClampedArray(rgba), width, height), 0, 0);
+
+  let finalW = width;
+  let finalH = height;
+  let finalHotX = hotx;
+  let finalHotY = hoty;
+  let outCanvas = srcCanvas;
+
+  if (width > MAX_CSS_CURSOR_DIM || height > MAX_CSS_CURSOR_DIM) {
+    const scale = Math.min(MAX_CSS_CURSOR_DIM / width, MAX_CSS_CURSOR_DIM / height);
+    finalW = Math.max(1, Math.round(width * scale));
+    finalH = Math.max(1, Math.round(height * scale));
+    finalHotX = Math.round(hotx * scale);
+    finalHotY = Math.round(hoty * scale);
+    const dst = document.createElement("canvas");
+    dst.width = finalW;
+    dst.height = finalH;
+    const dstCtx = dst.getContext("2d");
+    if (dstCtx) {
+      dstCtx.imageSmoothingEnabled = true;
+      dstCtx.drawImage(srcCanvas, 0, 0, finalW, finalH);
+      outCanvas = dst;
+    }
+  }
+
+  const dataUrl = outCanvas.toDataURL("image/png");
+  const clampedHotX = Math.max(0, Math.min(finalW - 1, finalHotX));
+  const clampedHotY = Math.max(0, Math.min(finalH - 1, finalHotY));
 
   return {
     id,
     hotx: clampedHotX,
     hoty: clampedHotY,
-    width,
-    height,
+    width: finalW,
+    height: finalH,
     cssCursor: `url(${dataUrl}) ${clampedHotX} ${clampedHotY}, auto`,
   };
 }
@@ -193,6 +259,7 @@ export function parseCursorBinaryPacket(buf: ArrayBuffer): ParsedCursorData | nu
 export interface VideoEngineCallbacks {
   onStats?: (stats: DecodedVideoStats) => void;
   onResolution?: (width: number, height: number) => void;
+  onFrameDecoded?: () => void;
   onRequestKeyframe?: () => void;
   onError?: (message: string) => void;
 }
@@ -212,6 +279,9 @@ export class RemoteVideoEngine {
   // WebCodecs state
   private wcDecoder: VideoDecoder | null = null;
   private wcCodecId = 0;
+  private wcCodecString = "";
+  private wcPreferSoftware = false;
+  private wcConsecutiveErrors = 0;
   private waitingForKey = true;
   private lastKeyframeReqAt = 0;
 
@@ -221,10 +291,13 @@ export class RemoteVideoEngine {
   private sourceBuffer: SourceBuffer | null = null;
   private mseCodec: WebmVideoCodec | null = null;
   private mseQueue: Uint8Array[] = [];
+  private mseInitAppended = false;
   private mseStartedAt = 0;
   private mseLastTsMs = 0;
   private mseSyncTimer: number | null = null;
+  private msePruneTimer: number | null = null;
   private msePrunePending = false;
+  private expectedDisplay = 0;
   private expectedWidth = 1920;
   private expectedHeight = 1080;
 
@@ -233,6 +306,7 @@ export class RemoteVideoEngine {
   private currentWidth = 0;
   private currentHeight = 0;
   private framesInWindow = 0;
+  private hasEmittedFrame = false;
   private fpsTimer: number | null = null;
   private destroyed = false;
 
@@ -260,13 +334,32 @@ export class RemoteVideoEngine {
   }
 
   attachVideo(video: HTMLVideoElement | null): void {
+    if (this.videoEl && this.videoEl !== video) {
+      this.videoEl.onresize = null;
+      this.videoEl.onloadeddata = null;
+    }
     this.videoEl = video;
     if (video) {
       video.onresize = () => {
+        if (this.destroyed || this.videoEl !== video) return;
+        if (video.videoWidth > 0 && video.videoHeight > 0) {
+          this.updateResolution(video.videoWidth, video.videoHeight);
+          this.markFrameDecoded();
+        }
+      };
+      video.onloadeddata = () => {
+        if (this.destroyed || this.videoEl !== video) return;
         if (video.videoWidth > 0 && video.videoHeight > 0) {
           this.updateResolution(video.videoWidth, video.videoHeight);
         }
+        this.markFrameDecoded();
       };
+    }
+  }
+
+  setExpectedDisplay(display: number): void {
+    if (display >= 0) {
+      this.expectedDisplay = display;
     }
   }
 
@@ -278,15 +371,29 @@ export class RemoteVideoEngine {
   }
 
   resetForDisplaySwitch(): void {
+    // Avoid redundant double-reset freeze when both local switch and peer echo fire back-to-back.
+    const alreadyReset =
+      this.waitingForKey &&
+      (this.mode === "webcodecs" ? this.wcDecoder === null : this.mediaSource === null);
     this.waitingForKey = true;
-    if (this.mode === "webcodecs" && this.wcDecoder && this.wcDecoder.state === "configured") {
-      try {
-        this.wcDecoder.reset();
-        this.wcCodecId = 0;
-      } catch {
-        this.closeWebCodecs();
-      }
+    this.hasEmittedFrame = false;
+    if (alreadyReset) return;
+
+    if (this.mode === "webcodecs") {
+      this.closeWebCodecs();
+    } else if (this.mode === "mse") {
+      this.closeMse();
     }
+  }
+
+  /** Called when the browser tab transitions back from hidden to visible. */
+  notifyTabVisible(): void {
+    if (this.destroyed) return;
+    if (this.mode === "mse") {
+      this.syncMseLiveEdge();
+    }
+    this.lastKeyframeReqAt = 0;
+    this.requestKeyframeThrottled();
   }
 
   /**
@@ -300,6 +407,11 @@ export class RemoteVideoEngine {
 
     const codecId = view.getUint8(1);
     const isKey = view.getUint8(2) !== 0;
+    const display = view.getUint8(3);
+    if (display !== this.expectedDisplay) {
+      return;
+    }
+
     const ptsLow = view.getUint32(4, true);
     const ptsHigh = view.getInt32(8, true);
     const ptsUs = Math.max(0, (ptsHigh * 0x100000000 + ptsLow) * 1000);
@@ -314,7 +426,16 @@ export class RemoteVideoEngine {
     }
   }
 
+  private markFrameDecoded(): void {
+    if (!this.hasEmittedFrame) {
+      this.hasEmittedFrame = true;
+      this.callbacks.onFrameDecoded?.();
+    }
+  }
+
   private requestKeyframeThrottled(): void {
+    if (this.destroyed) return;
+    if (typeof document !== "undefined" && document.hidden) return;
     const now = performance.now();
     if (now - this.lastKeyframeReqAt >= 1500) {
       this.lastKeyframeReqAt = now;
@@ -331,14 +452,32 @@ export class RemoteVideoEngine {
   }
 
   // ---------------------------------------------------------------------------
-  // Track 1: WebCodecs GPU Hardware Decoder
+  // Track 1: WebCodecs GPU Hardware Decoder (with automatic software fallback)
   // ---------------------------------------------------------------------------
 
-  private ensureWebCodecs(codecId: number): boolean {
-    const codecString = WEBCODECS_CONFIG_STRING[codecId];
+  private resolveWebCodecsString(codecId: number, isKey: boolean, payload: Uint8Array): string | null {
+    if (codecId === 2 && isKey) {
+      const parsed = parseH264CodecFromAnnexB(payload);
+      if (parsed) return parsed;
+    }
+    return WEBCODECS_CONFIG_STRING[codecId] ?? null;
+  }
+
+  private ensureWebCodecs(codecId: number, isKey: boolean, payload: Uint8Array): boolean {
+    const codecString = this.resolveWebCodecsString(codecId, isKey, payload);
     if (!codecString) return false;
 
-    if (this.wcDecoder && this.wcCodecId === codecId && this.wcDecoder.state === "configured") {
+    if (
+      this.wcDecoder &&
+      this.wcCodecId === codecId &&
+      this.wcCodecString === codecString &&
+      this.wcDecoder.state === "configured"
+    ) {
+      return true;
+    }
+
+    // Do not reconfigure mid-GOP on a delta frame unless no decoder exists yet
+    if (this.wcDecoder && this.wcCodecId === codecId && !isKey && this.wcDecoder.state === "configured") {
       return true;
     }
 
@@ -346,9 +485,13 @@ export class RemoteVideoEngine {
     this.waitingForKey = true;
 
     try {
+      let createdDecoder: VideoDecoder | null = null;
       const decoder = new VideoDecoder({
         output: (frame: VideoFrame) => {
           try {
+            if (this.destroyed || this.wcDecoder !== createdDecoder) {
+              return;
+            }
             const w = frame.displayWidth || frame.codedWidth;
             const h = frame.displayHeight || frame.codedHeight;
             if (this.canvas && this.ctx2d && w > 0 && h > 0) {
@@ -359,25 +502,43 @@ export class RemoteVideoEngine {
               this.ctx2d.drawImage(frame, 0, 0, w, h);
               this.updateResolution(w, h);
               this.framesInWindow += 1;
+              this.wcConsecutiveErrors = 0;
+              this.markFrameDecoded();
             }
           } finally {
             frame.close();
           }
         },
         error: () => {
+          if (this.destroyed || this.wcDecoder !== createdDecoder) return;
+          this.wcConsecutiveErrors += 1;
+          if (!this.wcPreferSoftware && this.wcConsecutiveErrors >= 2) {
+            this.wcPreferSoftware = true;
+          }
           this.waitingForKey = true;
           this.closeWebCodecs();
-          this.requestKeyframeThrottled();
+          if (this.wcConsecutiveErrors <= MAX_CONSECUTIVE_WC_ERRORS) {
+            this.requestKeyframeThrottled();
+          } else {
+            this.callbacks.onError?.("Video decoder encountered repeated errors");
+          }
         },
       });
+      createdDecoder = decoder;
       decoder.configure({
         codec: codecString,
         optimizeForLatency: true,
+        hardwareAcceleration: this.wcPreferSoftware ? "prefer-software" : "no-preference",
       });
       this.wcDecoder = decoder;
       this.wcCodecId = codecId;
+      this.wcCodecString = codecString;
       return true;
     } catch (err) {
+      if (!this.wcPreferSoftware) {
+        this.wcPreferSoftware = true;
+        return this.ensureWebCodecs(codecId, isKey, payload);
+      }
       this.callbacks.onError?.(
         err instanceof Error ? err.message : "Failed to initialize WebCodecs decoder",
       );
@@ -391,7 +552,7 @@ export class RemoteVideoEngine {
     ptsUs: number,
     payload: Uint8Array,
   ): void {
-    if (!this.ensureWebCodecs(codecId) || !this.wcDecoder) return;
+    if (!this.ensureWebCodecs(codecId, isKey, payload) || !this.wcDecoder) return;
 
     if (this.waitingForKey) {
       if (!isKey) {
@@ -424,15 +585,17 @@ export class RemoteVideoEngine {
 
   private closeWebCodecs(): void {
     if (this.wcDecoder) {
+      const prev = this.wcDecoder;
+      this.wcDecoder = null;
+      this.wcCodecId = 0;
+      this.wcCodecString = "";
       try {
-        if (this.wcDecoder.state !== "closed") {
-          this.wcDecoder.close();
+        if (prev.state !== "closed") {
+          prev.close();
         }
       } catch {
         // Ignore close errors
       }
-      this.wcDecoder = null;
-      this.wcCodecId = 0;
     }
   }
 
@@ -449,16 +612,20 @@ export class RemoteVideoEngine {
     this.mseCodec = codec;
     this.mseStartedAt = performance.now();
     this.mseLastTsMs = 0;
+    this.mseInitAppended = false;
     this.waitingForKey = true;
 
     const ms = new MS();
     this.mediaSource = ms;
     const url = URL.createObjectURL(ms);
     this.objectUrl = url;
-    video.src = url;
+
+    // Safari 17+ ManagedMediaSource requires disableRemotePlayback BEFORE assigning src
+    (video as HTMLVideoElement & { disableRemotePlayback?: boolean }).disableRemotePlayback = true;
     video.muted = true;
     video.playsInline = true;
     video.autoplay = true;
+    video.src = url;
 
     ms.addEventListener("sourceopen", () => {
       if (this.destroyed || this.mediaSource !== ms) return;
@@ -469,10 +636,12 @@ export class RemoteVideoEngine {
         sb.mode = "segments";
         this.sourceBuffer = sb;
         sb.addEventListener("updateend", () => {
+          if (this.destroyed || this.sourceBuffer !== sb) return;
           this.flushMseQueue();
           this.syncMseLiveEdge();
         });
         sb.addEventListener("error", () => {
+          if (this.destroyed || this.sourceBuffer !== sb) return;
           this.waitingForKey = true;
           this.requestKeyframeThrottled();
         });
@@ -495,6 +664,14 @@ export class RemoteVideoEngine {
     this.mseSyncTimer = window.setInterval(() => {
       this.syncMseLiveEdge();
     }, 250);
+
+    // Periodic pruning keeps RAM bounded even on long sessions with infrequent keyframes
+    this.msePruneTimer = window.setInterval(() => {
+      if (!this.destroyed) {
+        this.msePrunePending = true;
+        this.flushMseQueue();
+      }
+    }, MSE_PERIODIC_PRUNE_MS);
   }
 
   private decodeMse(codecId: number, isKey: boolean, payload: Uint8Array): void {
@@ -514,9 +691,13 @@ export class RemoteVideoEngine {
       this.waitingForKey = false;
     }
 
-    // Drop backlog on keyframe arrival to keep latency tight
+    // Drop backlog on keyframe arrival while preserving an un-appended WebM init segment at index 0
     if (isKey && this.mseQueue.length > 6) {
-      this.mseQueue = [];
+      if (!this.mseInitAppended && this.mseQueue.length > 0 && this.sourceBuffer !== null) {
+        this.mseQueue = [this.mseQueue[0]];
+      } else {
+        this.mseQueue = [];
+      }
     } else if (this.mseQueue.length > 24 && !isKey) {
       this.waitingForKey = true;
       this.requestKeyframeThrottled();
@@ -537,23 +718,30 @@ export class RemoteVideoEngine {
     this.flushMseQueue();
   }
 
+  private tryPruneMseBuffer(sb: SourceBuffer, keepTailSecs: number): boolean {
+    if (!this.videoEl || sb.buffered.length === 0) return false;
+    const start = sb.buffered.start(0);
+    const safeCut = this.videoEl.currentTime - keepTailSecs;
+    if (safeCut > start + 0.5) {
+      try {
+        sb.remove(start, safeCut);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
   private flushMseQueue(): void {
     const sb = this.sourceBuffer;
     const ms = this.mediaSource;
     if (!sb || !ms || ms.readyState !== "open" || sb.updating) return;
 
-    // Periodically trim old played buffer so long sessions keep RAM tiny
-    if (this.msePrunePending && this.videoEl && sb.buffered.length > 0) {
+    if (this.msePrunePending) {
       this.msePrunePending = false;
-      const start = sb.buffered.start(0);
-      const safeCut = this.videoEl.currentTime - 2.0;
-      if (safeCut > start + 1.0) {
-        try {
-          sb.remove(start, safeCut);
-          return;
-        } catch {
-          // Proceed with append if remove rejected
-        }
+      if (this.tryPruneMseBuffer(sb, 2.0)) {
+        return;
       }
     }
 
@@ -563,9 +751,24 @@ export class RemoteVideoEngine {
       const copy = new Uint8Array(next.byteLength);
       copy.set(next);
       sb.appendBuffer(copy);
-    } catch {
-      this.mseQueue = [];
+      if (!this.mseInitAppended) {
+        this.mseInitAppended = true;
+      }
+    } catch (err) {
+      const isQuota = err instanceof DOMException && err.name === "QuotaExceededError";
+      if (isQuota) {
+        // Put the segment back and aggressively trim buffer before retrying on updateend
+        this.mseQueue.unshift(next);
+        if (this.tryPruneMseBuffer(sb, 0.5)) {
+          return;
+        }
+      }
+      // Re-init cleanly if SourceBuffer entered an unrecoverable state
+      const codec = this.mseCodec;
       this.waitingForKey = true;
+      if (codec) {
+        this.initMse(codec);
+      }
       this.requestKeyframeThrottled();
     }
   }
@@ -573,17 +776,23 @@ export class RemoteVideoEngine {
   private syncMseLiveEdge(): void {
     const video = this.videoEl;
     if (!video || video.buffered.length === 0) return;
-    const liveEdge = video.buffered.end(video.buffered.length - 1);
+    const lastRangeIdx = video.buffered.length - 1;
+    const rangeStart = video.buffered.start(lastRangeIdx);
+    const liveEdge = video.buffered.end(lastRangeIdx);
     const lag = liveEdge - video.currentTime;
-    if (lag > 0.22) {
+    if (lag > 0.22 || video.currentTime < rangeStart) {
       try {
-        video.currentTime = Math.max(0, liveEdge - 0.03);
+        // Never seek before the start of the latest contiguous buffered range (prevents static-screen gap stalls)
+        video.currentTime = Math.max(rangeStart, liveEdge - 0.03);
       } catch {
         // Ignore seek errors while loading
       }
     }
     if (video.paused && video.readyState >= 2) {
       void video.play().catch(() => {});
+    }
+    if (video.readyState >= 2 && video.videoWidth > 0) {
+      this.markFrameDecoded();
     }
   }
 
@@ -592,7 +801,12 @@ export class RemoteVideoEngine {
       window.clearInterval(this.mseSyncTimer);
       this.mseSyncTimer = null;
     }
+    if (this.msePruneTimer !== null) {
+      window.clearInterval(this.msePruneTimer);
+      this.msePruneTimer = null;
+    }
     this.mseQueue = [];
+    this.mseInitAppended = false;
     this.sourceBuffer = null;
     if (this.mediaSource) {
       try {
@@ -621,7 +835,14 @@ export class RemoteVideoEngine {
       window.clearInterval(this.fpsTimer);
       this.fpsTimer = null;
     }
+    if (this.videoEl) {
+      this.videoEl.onresize = null;
+      this.videoEl.onloadeddata = null;
+    }
     this.closeWebCodecs();
     this.closeMse();
+    this.canvas = null;
+    this.ctx2d = null;
+    this.videoEl = null;
   }
 }

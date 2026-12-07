@@ -1,6 +1,6 @@
 use super::render_qr_svg;
 use crate::{
-    api::{AppState, AuthSession, parse_json_body},
+    api::{AppState, AuthSession, ClientIp, parse_json_body},
     error::{AppError, AppResult},
     store::TwoFaStatus,
 };
@@ -89,8 +89,18 @@ pub async fn two_fa_enable(
 pub async fn two_fa_disable(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
+    ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> AppResult<Json<Value>> {
+    if let Err(retry_after) = state
+        .login_limiter
+        .check_allowed(&client_ip, &session.user.username)
+    {
+        return Err(AppError::too_many_requests(format!(
+            "Too many attempts, please retry in {retry_after}s"
+        )));
+    }
+
     let req: TwoFaDisableRequest = parse_json_body(&body)?;
     if req.password.is_empty() {
         return Err(AppError::bad_request("Password is required"));
@@ -107,6 +117,9 @@ pub async fn two_fa_disable(
     {
         Ok(_) => {}
         Err(AppError::Unauthorized(_)) => {
+            state
+                .login_limiter
+                .record_failure(&client_ip, &session.user.username);
             return Err(AppError::bad_request("Wrong password"));
         }
         Err(err) => return Err(err),
@@ -117,9 +130,15 @@ pub async fn two_fa_disable(
         .verify_user_totp_or_recovery(session.user.id, code)
         .await?;
     if !valid {
+        state
+            .login_limiter
+            .record_failure(&client_ip, &session.user.username);
         return Err(AppError::bad_request("Invalid verification code"));
     }
 
+    state
+        .login_limiter
+        .record_success(&client_ip, &session.user.username);
     state.store.disable_totp(session.user.id).await?;
     Ok(Json(json!({ "ok": true })))
 }

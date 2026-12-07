@@ -16,6 +16,7 @@ use axum::{
     Json,
     body::Bytes,
     extract::{Query, State, WebSocketUpgrade},
+    http::{HeaderMap, header},
     response::IntoResponse,
 };
 use serde::Deserialize;
@@ -58,6 +59,15 @@ pub async fn create_ticket(
         return Err(AppError::bad_request("Device ID is required"));
     }
 
+    if !state
+        .remote_manager
+        .has_available_slot_for(session.user.id, session.user.is_admin)
+    {
+        return Err(AppError::too_many_requests(
+            "Maximum concurrent Web Remote Control sessions reached",
+        ));
+    }
+
     let access = state
         .store
         .resolve_web_remote_access(&session.user, &device_id)
@@ -95,8 +105,90 @@ pub async fn create_ticket(
     })))
 }
 
+fn extract_origin_host_port(origin: &str) -> Option<&str> {
+    let rest = origin
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| origin.trim().strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?.trim();
+    if authority.is_empty() {
+        None
+    } else {
+        Some(authority)
+    }
+}
+
+fn is_loopback_authority(authority: &str) -> bool {
+    let host = if let Some(rest) = authority.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or(authority)
+    };
+    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
+}
+
+fn validate_ws_origin(headers: &HeaderMap, cors_origin: &str, trust_proxy: bool) -> AppResult<()> {
+    let Some(origin) = headers
+        .get(header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(());
+    };
+
+    let configured = cors_origin.trim();
+    if !configured.is_empty() && configured != "*" {
+        let allowed = configured
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .any(|o| o.eq_ignore_ascii_case(origin));
+        if !allowed {
+            return Err(AppError::forbidden("WebSocket Origin is not allowed"));
+        }
+        return Ok(());
+    }
+
+    let Some(origin_auth) = extract_origin_host_port(origin) else {
+        return Err(AppError::forbidden("Invalid WebSocket Origin header"));
+    };
+
+    let expected_host = if trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+    .or_else(|| {
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
+    if let Some(host) = expected_host {
+        if origin_auth.eq_ignore_ascii_case(host)
+            || (is_loopback_authority(origin_auth) && is_loopback_authority(host))
+        {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "WebSocket Origin does not match server Host",
+        ));
+    }
+
+    Ok(())
+}
+
 pub async fn remote_ws(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(query): Query<WsQuery>,
     ws: WebSocketUpgrade,
 ) -> AppResult<impl IntoResponse> {
@@ -106,16 +198,21 @@ pub async fn remote_ws(
         ));
     }
 
+    validate_ws_origin(
+        &headers,
+        &state.config.cors_origin,
+        state.config.trust_proxy,
+    )?;
+
     let payload = state
         .remote_manager
         .consume_ticket(&query.ticket)
         .ok_or_else(|| AppError::unauthorized("Invalid or expired remote session ticket"))?;
 
-    let Some(permit) = state.remote_manager.try_acquire_slot() else {
-        return Err(AppError::too_many_requests(
-            "Maximum concurrent Web Remote Control sessions reached",
-        ));
-    };
+    let permit = state
+        .remote_manager
+        .try_acquire_slot_for(payload.user_id, payload.is_admin)
+        .map_err(AppError::too_many_requests)?;
 
     let hbbs_addr = state.config.effective_web_remote_hbbs();
     let relay_override = {
@@ -147,13 +244,14 @@ pub async fn remote_ws(
         .max_message_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            let (conn_id, kick_rx) = state.remote_manager.register_active(
+            let (session_guard, kick_rx) = state.remote_manager.register_active_guard(
                 payload.device_id.clone(),
                 payload.device_hostname.clone(),
                 payload.user_id,
                 payload.username.clone(),
                 payload.client_ip.clone(),
             );
+            let conn_id = session_guard.conn_id();
 
             // Audit session start + optional webhook alert
             let _ = state
@@ -178,7 +276,7 @@ pub async fn remote_ws(
 
             notify::dispatch_event(
                 state.store.clone(),
-                "conn_new",
+                notify::EVENT_CONN_INCOMING,
                 format!("Web Remote Control: {}", payload.device_id),
                 format!(
                     "User '{}' started a Web Remote session to '{}' ({}) from {}",
@@ -209,7 +307,7 @@ pub async fn remote_ws(
             };
 
             let result = run_web_remote_bridge(socket, params, kick_rx).await;
-            state.remote_manager.unregister_active(conn_id);
+            drop(session_guard);
 
             let (action, detail) = match &result {
                 Ok(outcome) => {

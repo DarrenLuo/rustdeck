@@ -62,6 +62,11 @@ export function connectUrl(id: string): string {
   return `rustdesk://connection/new/${encodeURIComponent(cleanDeviceId(id))}`;
 }
 
+export function isWebRemoteConn(conn: { conn_id: number; peer_id?: string }): boolean {
+  const peer = (conn.peer_id ?? "").trim().toLowerCase();
+  return conn.conn_id < 0 || peer === "web console" || peer === "web-console";
+}
+
 export function safeHexColor(hex: string | null | undefined, fallback = "#3b82f6"): string {
   const s = String(hex ?? "").trim();
   return /^#[0-9a-fA-F]{6}$/.test(s) ? s.toLowerCase() : fallback;

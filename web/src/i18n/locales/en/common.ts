@@ -21,6 +21,8 @@ export const common: Record<keyof typeof zhCommon, string> = {
   "common.copied": "Copied",
   "common.copyFailed": "Copy failed",
   "common.copySuccess": "Copied to clipboard",
+  "common.show": "Show",
+  "common.hide": "Hide",
   "common.loading": "Loading...",
   "common.loadingConsole": "Loading console...",
   "common.confirmAction": "Confirm Action",
@@ -243,4 +245,13 @@ export const common: Record<keyof typeof zhCommon, string> = {
   "firstRun.errPasswordLength": "Initial administrator password must be at least 8 characters",
   "firstRun.errPasswordMismatch": "Passwords do not match",
   "firstRun.errFailed": "Initialization failed. Please verify the Setup Token.",
+
+  // Error Boundary & Command Palette extras
+  "errorBoundary.title": "Something went wrong",
+  "errorBoundary.desc": "The console UI hit an unexpected runtime error. Your server continues running normally.",
+  "errorBoundary.reload": "Reload Page",
+  "cmd.webRemoteShort": "Web Remote",
+  "cmd.webRemoteDirectTitle": "Launch Web Remote for {id}",
+  "cmd.webRemoteDirectSub": "Open browser-based remote desktop in a new tab",
+  "cmd.hintWebRemote": "Shift+Enter Remote",
 };

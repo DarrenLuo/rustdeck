@@ -2,7 +2,7 @@
 
 # =============================================================================
 # RustDeck — Multi-Stage Production Dockerfile
-# Stage 1: Frontend Builder (React 19 + TypeScript + Vite + Tailwind CSS)
+# Stage 1: Frontend Builder (React 19 + TypeScript + Vite 8 + Tailwind CSS)
 # Builds the static SPA bundle into /web/dist for embedding via rust-embed.
 # =============================================================================
 FROM node:22-slim AS frontend
@@ -32,17 +32,16 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/target \
     cargo build --release --locked \
-    && strip /build/target/release/rustdeck \
     && cp /build/target/release/rustdeck /usr/local/bin/rustdeck \
-    && /usr/local/bin/rustdeck --help | grep -q "reset-password"
+    && /usr/local/bin/rustdeck --help | grep -q "healthcheck"
 
 # =============================================================================
-# Stage 3: Minimal Runtime
+# Stage 3: Minimal Runtime (no curl/shell tools needed — built-in healthcheck)
 # =============================================================================
 FROM debian:bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl \
+    && apt-get install -y --no-install-recommends ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir -p /app /data
 
@@ -57,6 +56,6 @@ EXPOSE 21114
 VOLUME ["/data"]
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:21114/healthz || exit 1
+    CMD ["/usr/local/bin/rustdeck", "healthcheck"]
 
 ENTRYPOINT ["/usr/local/bin/rustdeck"]

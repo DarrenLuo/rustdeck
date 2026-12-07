@@ -1,9 +1,13 @@
 use crate::error::{AppError, AppResult};
 use crate::store::{Store, WebhookConfig};
 use serde_json::{Value, json};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::sync::Semaphore;
 use tracing::{debug, warn};
+
+const MAX_WEBHOOK_ERROR_BODY_BYTES: usize = 4096;
+const MAX_CONCURRENT_WEBHOOK_DISPATCHES: usize = 32;
 
 pub const EVENT_CONN_INCOMING: &str = "conn_incoming";
 pub const EVENT_LOGIN_SUCCESS: &str = "login_success";
@@ -17,10 +21,16 @@ fn http_client() -> &'static reqwest::Client {
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
             .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::none())
             .user_agent("rustdeck")
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
     })
+}
+
+fn dispatch_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_DISPATCHES)))
 }
 
 fn now_unix_ts() -> i64 {
@@ -100,17 +110,29 @@ pub async fn send_single_webhook(
         req = req.header("X-Webhook-Secret", secret);
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| AppError::bad_request(format!("Webhook request failed: {e}")))?;
+    let mut resp = req.send().await.map_err(|e| {
+        // Strip URL from reqwest error so bot tokens embedded in webhook URLs never leak.
+        AppError::bad_request(format!("Webhook request failed: {}", e.without_url()))
+    })?;
 
     let status = resp.status();
     let code = status.as_u16();
     if status.is_success() {
         Ok(code)
     } else {
-        let body_text = resp.text().await.unwrap_or_default();
+        let mut buf = Vec::new();
+        while let Ok(Some(chunk)) = resp.chunk().await {
+            let remaining = MAX_WEBHOOK_ERROR_BODY_BYTES.saturating_sub(buf.len());
+            if remaining == 0 {
+                break;
+            }
+            let take = chunk.len().min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if buf.len() >= MAX_WEBHOOK_ERROR_BODY_BYTES {
+                break;
+            }
+        }
+        let body_text = String::from_utf8_lossy(&buf);
         let snippet: String = body_text.trim().chars().take(200).collect();
         if snippet.is_empty() {
             Err(AppError::bad_request(format!(
@@ -125,7 +147,7 @@ pub async fn send_single_webhook(
 }
 
 /// Asynchronously dispatches an event to all enabled Webhooks subscribed to `event`
-/// on a detached Tokio task so callers are never blocked by outbound HTTP latency.
+/// on a bounded detached Tokio task so callers are never blocked by outbound HTTP latency.
 pub fn dispatch_event(
     store: Store,
     event: &'static str,
@@ -133,7 +155,16 @@ pub fn dispatch_event(
     message: String,
     data: Value,
 ) {
+    let Ok(permit) = dispatch_semaphore().clone().try_acquire_owned() else {
+        warn!(
+            event,
+            "Skipping webhook dispatch: maximum concurrent webhook deliveries reached"
+        );
+        return;
+    };
+
     tokio::spawn(async move {
+        let _permit = permit;
         let webhooks = match store.list_enabled_webhooks_for_event(event).await {
             Ok(list) => list,
             Err(err) => {

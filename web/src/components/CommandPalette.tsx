@@ -7,11 +7,13 @@ import {
   KeyRound,
   Languages,
   Monitor,
+  MonitorPlay,
   Moon,
   Search,
   Sun,
   X,
 } from "lucide-react";
+import { openWebRemoteTab } from "../api/remote";
 import type { Device, User } from "../api/types";
 import { useI18n, type TranslationKey } from "../i18n";
 import {
@@ -28,6 +30,7 @@ interface CommandPaletteProps {
   onClose: () => void;
   user: User;
   devices: Device[];
+  webRemoteEnabled?: boolean;
   onNavigate: (page: NavPageId) => void;
   onJumpToDevice: (device: Device) => void;
   onOpenChangePassword: () => void;
@@ -100,6 +103,7 @@ export function CommandPalette({
   onClose,
   user,
   devices,
+  webRemoteEnabled = true,
   onNavigate,
   onJumpToDevice,
   onOpenChangePassword,
@@ -129,6 +133,20 @@ export function CommandPalette({
     const kw = query.trim().toLowerCase();
     const kwCompact = kw.replace(/\s+/g, "");
     const list: PaletteItem[] = [];
+
+    if (webRemoteEnabled && /^\d{9,10}$/.test(kwCompact)) {
+      list.push({
+        id: `remote-direct:${kwCompact}`,
+        group: "devices",
+        title: t("cmd.webRemoteDirectTitle", { id: formatRustDeskId(kwCompact) }),
+        subtitle: t("cmd.webRemoteDirectSub"),
+        icon: <MonitorPlay className="h-4 w-4 text-cyan-400" />,
+        onSelect: () => {
+          openWebRemoteTab(kwCompact);
+          onClose();
+        },
+      });
+    }
 
     for (const nav of NAV_ITEMS) {
       if (nav.adminOnly && !user.is_admin) continue;
@@ -274,6 +292,7 @@ export function CommandPalette({
     query,
     user.is_admin,
     devices,
+    webRemoteEnabled,
     mode,
     setMode,
     locale,
@@ -307,12 +326,18 @@ export function CommandPalette({
         );
       } else if (e.key === "Enter" && items[activeIndex]) {
         e.preventDefault();
-        items[activeIndex].onSelect();
+        const activeItem = items[activeIndex];
+        if (e.shiftKey && webRemoteEnabled && activeItem.device) {
+          openWebRemoteTab(activeItem.device.id);
+          onClose();
+        } else {
+          activeItem.onSelect();
+        }
       }
     };
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, items, activeIndex, onClose]);
+  }, [open, items, activeIndex, webRemoteEnabled, onClose]);
 
   useEffect(() => {
     itemRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
@@ -433,6 +458,21 @@ export function CommandPalette({
                           </div>
 
                           <div className="flex shrink-0 items-center gap-1.5">
+                            {item.device && webRemoteEnabled && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openWebRemoteTab(item.device!.id);
+                                  onClose();
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-2 py-1 text-[11px] font-medium text-cyan-300 transition hover:bg-cyan-500/20"
+                                title={t("remote.action.webControlTitle")}
+                              >
+                                <MonitorPlay className="h-3 w-3" />
+                                <span>{t("cmd.webRemoteShort")}</span>
+                              </button>
+                            )}
                             {item.device && (
                               <button
                                 type="button"
@@ -460,9 +500,10 @@ export function CommandPalette({
         </div>
 
         <div className="flex items-center justify-between border-t border-slate-800 bg-slate-950/60 px-4 py-2 text-[11px] text-slate-500">
-          <div className="flex items-center gap-3">
+          <div className="flex flex-wrap items-center gap-3">
             <span>{t("cmd.hintSelect")}</span>
             <span>{t("cmd.hintRun")}</span>
+            {webRemoteEnabled && <span>{t("cmd.hintWebRemote")}</span>}
             <span>{t("cmd.hintClose")}</span>
           </div>
           <span className="font-mono text-slate-400">RustDeck Command</span>

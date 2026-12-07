@@ -7,8 +7,20 @@ use sea_orm::{
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 const BCRYPT_COST: u32 = 10;
+
+fn dummy_bcrypt_hash() -> &'static str {
+    static DUMMY: OnceLock<String> = OnceLock::new();
+    DUMMY
+        .get_or_init(|| {
+            bcrypt::hash("rustdeck-dummy-timing-guard", BCRYPT_COST).unwrap_or_else(|_| {
+                "$2b$10$abcdefghijklmnopqrstuuABCDEFGHIJKLMNOPQRSTUVWXYZ01234".to_string()
+            })
+        })
+        .as_str()
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct User {
@@ -269,6 +281,12 @@ impl Store {
             .one(self.db())
             .await?
         else {
+            // Perform a dummy bcrypt verification to prevent username enumeration via timing.
+            let pw = password.to_string();
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = bcrypt::verify(&pw, dummy_bcrypt_hash());
+            })
+            .await;
             return Err(AppError::unauthorized("Wrong username or password"));
         };
 
@@ -381,6 +399,24 @@ impl Store {
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
         let status = input.status.unwrap_or(existing.status);
+        let next_is_admin = input.is_admin.unwrap_or(existing.is_admin != 0);
+        let was_active_admin = existing.is_admin != 0 && existing.status == 1;
+        let will_be_active_admin = next_is_admin && status == 1;
+
+        if was_active_admin && !will_be_active_admin {
+            let active_admins = user::Entity::find()
+                .filter(user::Column::IsAdmin.ne(0))
+                .filter(user::Column::Status.eq(1))
+                .count(&tx)
+                .await?;
+            if active_admins <= 1 {
+                return Err(AppError::bad_request(
+                    "Cannot demote or disable the last active administrator",
+                ));
+            }
+        }
+
+        let had_password_reset = new_hash.is_some();
         let mut active: user::ActiveModel = existing.into();
 
         if let Some(display_name) = input.display_name {
@@ -405,7 +441,7 @@ impl Store {
 
         let updated = active.update(&tx).await?;
 
-        if status != 1 {
+        if status != 1 || had_password_reset {
             token::Entity::delete_many()
                 .filter(token::Column::UserId.eq(id))
                 .exec(&tx)
@@ -417,10 +453,27 @@ impl Store {
     }
 
     pub async fn delete_user(&self, id: i64) -> AppResult<()> {
-        let res = user::Entity::delete_by_id(id).exec(self.db()).await?;
-        if res.rows_affected == 0 {
-            return Err(AppError::not_found("User not found"));
+        let tx = self.db().begin().await?;
+        let existing = user::Entity::find_by_id(id)
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("User not found"))?;
+
+        if existing.is_admin != 0 && existing.status == 1 {
+            let active_admins = user::Entity::find()
+                .filter(user::Column::IsAdmin.ne(0))
+                .filter(user::Column::Status.eq(1))
+                .count(&tx)
+                .await?;
+            if active_admins <= 1 {
+                return Err(AppError::bad_request(
+                    "Cannot delete the last active administrator",
+                ));
+            }
         }
+
+        user::Entity::delete_by_id(id).exec(&tx).await?;
+        tx.commit().await?;
         Ok(())
     }
 

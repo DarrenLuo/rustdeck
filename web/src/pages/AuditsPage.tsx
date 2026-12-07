@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -38,6 +38,10 @@ const FILTER_OPTIONS: Array<[AuditFilter, TranslationKey]> = [
 export function AuditsPage({ refreshTick }: AuditsPageProps) {
   const { t } = useI18n();
   const { showToast } = useToast();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const showToastRef = useRef(showToast);
+  showToastRef.current = showToast;
   const [audits, setAudits] = useState<AuditLog[]>([]);
   const [total, setTotal] = useState(0);
   const [page, setPage] = useState(1);
@@ -68,14 +72,14 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
       setAudits(res.data);
       setTotal(res.total);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("audits.loadFailed"),
+      showToastRef.current(
+        err instanceof Error ? err.message : tRef.current("audits.loadFailed"),
         "error",
       );
     } finally {
       setLoading(false);
     }
-  }, [page, pageSize, typeFilter, debouncedKeyword, showToast, t]);
+  }, [page, pageSize, typeFilter, debouncedKeyword]);
 
   useEffect(() => {
     void loadAudits();
@@ -228,15 +232,25 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                         {a.action && (
                           <ToneBadge
                             tone={
-                              a.action.includes("fail") || a.action.includes("limit")
-                                ? "rose"
-                                : a.action.includes("ok") || a.action === "new"
-                                  ? "emerald"
-                                  : "slate"
+                              a.action === "web_remote_start"
+                                ? "cyan"
+                                : a.action === "web_remote_error" ||
+                                    a.action.includes("fail") ||
+                                    a.action.includes("limit")
+                                  ? "rose"
+                                  : a.action.includes("ok") || a.action === "new"
+                                    ? "emerald"
+                                    : "slate"
                             }
                             className="font-mono"
                           >
-                            {a.action}
+                            {a.action === "web_remote_start"
+                              ? t("audits.action.webRemoteStart")
+                              : a.action === "web_remote_close"
+                                ? t("audits.action.webRemoteClose")
+                                : a.action === "web_remote_error"
+                                  ? t("audits.action.webRemoteError")
+                                  : a.action}
                           </ToneBadge>
                         )}
                       </div>
@@ -247,7 +261,9 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                       </div>
                       {a.peer_id && (
                         <div className="mt-0.5 text-slate-400">
-                          {t("audits.peerPrefix", { id: formatRustDeskId(a.peer_id) })}
+                          {a.peer_id === "web-console"
+                            ? t("audits.peerPrefix", { id: t("audits.peerWebConsole") })
+                            : t("audits.peerPrefix", { id: formatRustDeskId(a.peer_id) })}
                         </div>
                       )}
                     </td>
@@ -255,12 +271,23 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                       {a.ip || "-"}
                     </td>
                     <td className="max-w-xs truncate px-4 py-3 text-xs text-slate-400">
-                      {a.note ||
-                        (typeof a.info?.username === "string"
-                          ? t("audits.userPrefix", { name: a.info.username })
-                          : a.conn_id
-                            ? `conn #${a.conn_id}`
-                            : "-")}
+                      {(() => {
+                        if (a.note) return a.note;
+                        const parts: string[] = [];
+                        if (typeof a.info?.username === "string" && a.info.username) {
+                          parts.push(t("audits.userPrefix", { name: a.info.username }));
+                        }
+                        if (typeof a.info?.transport === "string" && a.info.transport) {
+                          parts.push(a.info.transport);
+                        }
+                        if (typeof a.info?.reason === "string" && a.info.reason) {
+                          parts.push(a.info.reason);
+                        } else if (typeof a.info?.error === "string" && a.info.error) {
+                          parts.push(a.info.error);
+                        }
+                        if (parts.length > 0) return parts.join(" · ");
+                        return a.conn_id > 0 ? `conn #${a.conn_id}` : "-";
+                      })()}
                     </td>
                     <td className="px-4 py-3 text-right">
                       <button

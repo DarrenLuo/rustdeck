@@ -240,13 +240,26 @@ pub async fn claim_device(
         .get_device_by_device_id(&device_id, timeout)
         .await?;
 
-    if !session.user.is_admin
-        && existing.user_id.is_some()
-        && existing.user_id != Some(session.user.id)
-    {
-        return Err(AppError::forbidden(
-            "Device is already bound to another user",
-        ));
+    if !session.user.is_admin {
+        if existing.status != 1 {
+            return Err(AppError::forbidden("Device is disabled"));
+        }
+        if existing.user_id.is_some() && existing.user_id != Some(session.user.id) {
+            return Err(AppError::forbidden(
+                "Device is already bound to another user",
+            ));
+        }
+        if let Some(group_id) = existing.device_group_id {
+            let accessible_groups = state
+                .store
+                .list_accessible_device_groups(&session.user)
+                .await?;
+            if !accessible_groups.iter().any(|g| g.id == group_id) {
+                return Err(AppError::forbidden(
+                    "You do not have permission to claim devices in this group",
+                ));
+            }
+        }
     }
 
     let updated = state
@@ -281,6 +294,17 @@ pub async fn add_device_to_ab(
         .store
         .get_device_by_device_id(&device_id, timeout)
         .await?;
+    if !session.user.is_admin {
+        let accessible = state
+            .store
+            .list_accessible_devices(&session.user, None, timeout)
+            .await?;
+        if !accessible.iter().any(|d| d.id == dev.id) {
+            return Err(AppError::forbidden(
+                "You do not have permission to access this device",
+            ));
+        }
+    }
     let req: AddDeviceToAbRequest = parse_optional_json_body(&body)?;
 
     let target_guid = match req
@@ -390,12 +414,20 @@ pub async fn disconnect_device_conn(
 
     if req.conn_id < 0 {
         if !session.user.is_admin {
-            let existing = state
-                .store
-                .get_device_by_device_id(&device_id, state.config.online_timeout())
-                .await
-                .ok();
-            let owns = existing.is_some_and(|d| d.user_id == Some(session.user.id));
+            let is_viewer =
+                state
+                    .remote_manager
+                    .is_session_viewer(&device_id, req.conn_id, session.user.id);
+            let owns = if is_viewer {
+                true
+            } else {
+                let existing = state
+                    .store
+                    .get_device_by_device_id(&device_id, state.config.online_timeout())
+                    .await
+                    .ok();
+                existing.is_some_and(|d| d.user_id == Some(session.user.id))
+            };
             if !owns {
                 return Err(AppError::forbidden(
                     "You do not have permission to disconnect sessions on this device",
@@ -444,7 +476,8 @@ pub async fn wake_device(
         ));
     }
 
-    let (mac, target) = crate::wol::send_wol(&existing.mac_address, &existing.wol_broadcast)?;
+    let (mac, target) =
+        crate::wol::send_wol(&existing.mac_address, &existing.wol_broadcast).await?;
     Ok(Json(json!({
         "ok": true,
         "mac_address": mac,

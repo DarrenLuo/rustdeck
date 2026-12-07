@@ -1,6 +1,6 @@
-use super::{Device, LoginDeviceUpsert, SysinfoUpsert, hydrate_devices};
+use super::{Device, HeartbeatOutcome, LoginDeviceUpsert, SysinfoUpsert, hydrate_devices};
 use crate::error::{AppError, AppResult};
-use crate::store::entities::{ab_peer, device};
+use crate::store::entities::{ab_peer, device, device_group_access};
 use crate::store::{Store, clean_device_id, non_empty_or, normalize_platform, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, Set,
@@ -36,6 +36,52 @@ impl Store {
             .await?;
 
         let saved = if let Some(ex) = existing {
+            let ex_uuid = ex.uuid.trim();
+            // Reject UUID spoofing attempts against already-bound devices.
+            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
+                tracing::warn!(
+                    device_id = %clean_id,
+                    user_id = input.user_id,
+                    "Ignored device login binding due to UUID mismatch"
+                );
+                return Ok(None);
+            }
+
+            // Prevent non-admin users from hijacking a device already bound to another user
+            // or assigned to a device group they do not have access to.
+            if !input.is_admin {
+                if let Some(owner_id) = ex.user_id
+                    && owner_id != input.user_id
+                {
+                    tracing::warn!(
+                        device_id = %clean_id,
+                        owner_id,
+                        requester_id = input.user_id,
+                        "Blocked non-admin device ownership takeover on login"
+                    );
+                    return Ok(None);
+                }
+                if ex.user_id.is_none()
+                    && let Some(gid) = ex.device_group_id
+                {
+                    let has_group = device_group_access::Entity::find()
+                        .filter(device_group_access::Column::UserId.eq(input.user_id))
+                        .filter(device_group_access::Column::GroupId.eq(gid))
+                        .one(&tx)
+                        .await?
+                        .is_some();
+                    if !has_group {
+                        tracing::warn!(
+                            device_id = %clean_id,
+                            group_id = gid,
+                            requester_id = input.user_id,
+                            "Blocked non-admin login claim on restricted group device"
+                        );
+                        return Ok(None);
+                    }
+                }
+            }
+
             let uuid = non_empty_or(in_uuid, &ex.uuid);
             // Preserve richer existing sysinfo metadata if already populated.
             let hostname = non_empty_or(&ex.hostname, in_hostname);
@@ -81,10 +127,12 @@ impl Store {
             active.insert(&tx).await?
         };
 
-        let mut list = hydrate_devices(&tx, vec![saved], now, DEFAULT_ONLINE_TIMEOUT).await?;
+        let list = hydrate_devices(&tx, vec![saved], now, DEFAULT_ONLINE_TIMEOUT).await?;
         tx.commit().await?;
 
-        let mut dev = list.remove(0);
+        let Some(mut dev) = list.into_iter().next() else {
+            return Ok(None);
+        };
         self.populate_active_conn_counts(
             std::slice::from_mut(&mut dev),
             now,
@@ -232,17 +280,18 @@ impl Store {
 
     /// Records a heartbeat for a device, optionally upserting a minimal row if unknown
     /// when `allow_unbound_register` is `true`.
-    /// Returns `true` when `hostname` or `os` is empty so the client uploads `/api/sysinfo`.
+    /// Returns `HeartbeatOutcome::Rejected` when the device is rejected (UUID mismatch or
+    /// unbound registration disabled) so callers do not mutate live runtime state or leak strategies.
     pub async fn record_heartbeat(
         &self,
         device_id: &str,
         uuid: &str,
         ip: &str,
         allow_unbound_register: bool,
-    ) -> AppResult<bool> {
+    ) -> AppResult<HeartbeatOutcome> {
         let clean_id = clean_device_id(device_id);
         if clean_id.is_empty() {
-            return Ok(false);
+            return Ok(HeartbeatOutcome::Rejected);
         }
 
         let now = now_ts();
@@ -262,7 +311,7 @@ impl Store {
                     device_id = %clean_id,
                     "Rejected heartbeat due to UUID mismatch"
                 );
-                return Ok(false);
+                return Ok(HeartbeatOutcome::Rejected);
             }
 
             let need = ex.hostname.trim().is_empty() || ex.os.trim().is_empty();
@@ -278,7 +327,7 @@ impl Store {
             need
         } else {
             if !allow_unbound_register {
-                return Ok(false);
+                return Ok(HeartbeatOutcome::Rejected);
             }
             let active = device::ActiveModel {
                 id: NotSet,
@@ -309,16 +358,17 @@ impl Store {
         };
 
         tx.commit().await?;
-        Ok(need_sysinfo)
+        Ok(HeartbeatOutcome::Accepted { need_sysinfo })
     }
 
     /// Touches a device on `/api/currentUser`, binding `user_id` only if the device
-    /// is currently unbound (or does not yet exist).
+    /// is currently unbound (and not in an unauthorized group) or does not yet exist.
     pub async fn touch_device_user_if_unbound(
         &self,
         device_id: &str,
         uuid: &str,
         user_id: i64,
+        is_admin: bool,
         ip: &str,
     ) -> AppResult<()> {
         let clean_id = clean_device_id(device_id);
@@ -337,7 +387,30 @@ impl Store {
             .await?;
 
         if let Some(ex) = existing {
-            let final_user_id = ex.user_id.or(Some(user_id));
+            let ex_uuid = ex.uuid.trim();
+            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
+                return Ok(());
+            }
+            let can_claim_unbound = if ex.user_id.is_some() {
+                false
+            } else if is_admin || ex.device_group_id.is_none() {
+                true
+            } else if let Some(gid) = ex.device_group_id {
+                device_group_access::Entity::find()
+                    .filter(device_group_access::Column::UserId.eq(user_id))
+                    .filter(device_group_access::Column::GroupId.eq(gid))
+                    .one(&tx)
+                    .await?
+                    .is_some()
+            } else {
+                false
+            };
+
+            let final_user_id = if can_claim_unbound {
+                Some(user_id)
+            } else {
+                ex.user_id
+            };
             let final_uuid = non_empty_or(in_uuid, &ex.uuid);
             let final_ip = non_empty_or(in_ip, &ex.ip);
 

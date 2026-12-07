@@ -5,18 +5,23 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
 use tracing::{info, warn};
 
 /// Spawns periodic background maintenance tasks bound to the server's graceful shutdown signal:
 /// 1. Hourly database cleanup of expired tokens, expired 2FA challenges, and old audit logs.
 /// 2. 30-second watcher monitoring `watch_offline` devices and dispatching offline/online Webhooks.
-pub fn spawn_background_tasks(store: Store, config: Config, mut shutdown: watch::Receiver<bool>) {
+pub fn spawn_background_tasks(
+    store: Store,
+    config: Config,
+    mut shutdown: watch::Receiver<bool>,
+) -> Vec<JoinHandle<()>> {
     // Task 1: Periodic cleanup every 1 hour (first tick 30s after startup).
     let cleanup_store = store.clone();
     let retention_days = config.audit_retention_days;
     let mut cleanup_shutdown = shutdown.clone();
-    tokio::spawn(async move {
+    let cleanup_handle = tokio::spawn(async move {
         let mut ticker = interval_at(
             Instant::now() + Duration::from_secs(30),
             Duration::from_secs(3600),
@@ -57,7 +62,7 @@ pub fn spawn_background_tasks(store: Store, config: Config, mut shutdown: watch:
 
     // Task 2: Watched device offline/online transition monitor every 30 seconds.
     let online_timeout = config.online_timeout();
-    tokio::spawn(async move {
+    let watcher_handle = tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut was_online: HashMap<String, bool> = HashMap::new();
@@ -138,4 +143,6 @@ pub fn spawn_background_tasks(store: Store, config: Config, mut shutdown: watch:
             }
         }
     });
+
+    vec![cleanup_handle, watcher_handle]
 }

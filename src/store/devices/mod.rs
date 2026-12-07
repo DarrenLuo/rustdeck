@@ -57,11 +57,18 @@ pub struct Device {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HeartbeatOutcome {
+    Rejected,
+    Accepted { need_sysinfo: bool },
+}
+
 #[derive(Debug, Default, Clone)]
 pub struct LoginDeviceUpsert {
     pub device_id: String,
     pub uuid: String,
     pub user_id: i64,
+    pub is_admin: bool,
     pub hostname: String,
     pub os: String,
     pub ip: String,
@@ -330,6 +337,14 @@ impl Store {
             .one(self.db())
             .await?;
 
+        // Disabled managed devices are always blocked from Web Remote Control.
+        if let Some(ref dev) = dev_opt
+            && dev.status != 1
+        {
+            return Ok(None);
+        }
+
+        let is_managed_device = dev_opt.is_some();
         let mut allowed = viewer.is_admin;
         if !allowed && let Some(ref dev) = dev_opt {
             if dev.user_id == Some(viewer.id) {
@@ -387,7 +402,14 @@ impl Store {
                 .await?;
 
             for peer in peers {
-                allowed = true;
+                let ab = ab_map.get(&peer.ab_guid);
+                let is_personal = ab.is_some_and(|a| a.is_personal != 0);
+                // Shared address books explicitly shared with the viewer authorize managed devices.
+                // A user's own personal address book NEVER bypasses fleet RBAC for a managed
+                // device owned by another user or placed in a restricted group.
+                if !is_personal || !is_managed_device {
+                    allowed = true;
+                }
                 if ab_hostname.is_empty() {
                     if !peer.alias.trim().is_empty() {
                         ab_hostname = peer.alias.trim().to_string();

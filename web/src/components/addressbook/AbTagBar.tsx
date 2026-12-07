@@ -275,7 +275,7 @@ export function AbTagBar({
                     onClick={() => setColor(hex)}
                     className={`h-6 w-6 rounded-full border-2 transition ${
                       color.toLowerCase() === hex
-                        ? "border-white scale-110"
+                        ? "border-slate-100 ring-2 ring-blue-500/60 scale-110"
                         : "border-transparent"
                     }`}
                     style={{ backgroundColor: hex }}

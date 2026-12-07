@@ -18,7 +18,9 @@ export const fleet: Record<keyof typeof zhFleet, string> = {
   "dashboard.copiedLabel": "Copied {label}",
   "dashboard.disconnect.title": "Force Disconnect Session",
   "dashboard.disconnect.confirmMessage": "Send a disconnect command to {device} ({id}) to terminate session #{connId}?",
+  "dashboard.disconnect.webConfirmMessage": "Immediately terminate {user}'s Web Remote session to {device} ({id})?",
   "dashboard.disconnect.sent": "Disconnect command queued; takes effect on next heartbeat (3–15s)",
+  "dashboard.disconnect.webSent": "Web Remote session terminated immediately",
   "dashboard.disconnect.failed": "Disconnect failed",
 
   // Dashboard active connections
@@ -28,6 +30,8 @@ export const fleet: Record<keyof typeof zhFleet, string> = {
   "dashboard.activeConns.subtitle": "Reported via live heartbeat; force-disconnect unauthorized sessions remotely",
   "dashboard.activeConns.empty": "No active remote sessions",
   "dashboard.activeConns.owner": "Owner: {name}",
+  "dashboard.activeConns.viewer": "Viewer: @{name}",
+  "dashboard.activeConns.webBadge": "Web Remote",
   "dashboard.activeConns.controller": "Controller: ",
   "dashboard.activeConns.duration": "Duration {duration}",
 
@@ -58,6 +62,7 @@ export const fleet: Record<keyof typeof zhFleet, string> = {
   "dashboard.server.idServer": "ID Server",
   "dashboard.server.notConfigured": "Not set",
   "dashboard.server.autoAddAb": "Auto-add to AB",
+  "dashboard.server.webRemote": "Web Remote Control",
   "dashboard.server.on": "On",
   "dashboard.server.off": "Off",
   "dashboard.server.onlineTimeout": "Heartbeat Timeout",
@@ -173,7 +178,9 @@ export const fleet: Record<keyof typeof zhFleet, string> = {
   "devices.conns.duration": "Duration {duration}",
   "devices.conns.disconnectTitle": "Force Disconnect",
   "devices.conns.disconnectMessage": "Disconnect remote session #{connId} on device {id}?",
+  "devices.conns.webDisconnectMessage": "Immediately terminate the Web Remote session to {id}?",
   "devices.conns.disconnectSent": "Force disconnect queued; takes effect on next heartbeat",
+  "devices.conns.webDisconnectSent": "Web Remote session terminated immediately",
   "devices.conns.actionFailed": "Action failed",
 
   // Groups page

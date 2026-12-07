@@ -160,10 +160,17 @@ pub async fn export_audits(
 }
 
 fn csv_escape(field: &str) -> String {
-    if field.contains([',', '"', '\r', '\n']) {
-        let mut out = String::with_capacity(field.len() + 2);
+    // Neutralize spreadsheet formula injection (CWE-1236) in Excel / LibreOffice Calc.
+    let safe = if field.starts_with(['=', '+', '-', '@', '\t', '\r']) {
+        std::borrow::Cow::Owned(format!("'{field}"))
+    } else {
+        std::borrow::Cow::Borrowed(field)
+    };
+
+    if safe.contains([',', '"', '\r', '\n']) {
+        let mut out = String::with_capacity(safe.len() + 2);
         out.push('"');
-        for ch in field.chars() {
+        for ch in safe.chars() {
             if ch == '"' {
                 out.push('"');
             }
@@ -172,7 +179,7 @@ fn csv_escape(field: &str) -> String {
         out.push('"');
         out
     } else {
-        field.to_string()
+        safe.into_owned()
     }
 }
 

@@ -88,6 +88,21 @@ pub async fn login(
 
     // Branch A: 2FA verification step (secret present)
     if !secret.is_empty() {
+        if let Err(retry_after) = state
+            .login_limiter
+            .check_allowed(&client_ip, &trimmed_username)
+        {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(json!({
+                    "error": "Too many failed login attempts, please try again later",
+                    "retry_after": retry_after,
+                })),
+            )
+                .into_response());
+        }
+
         let code = req
             .tfa_code
             .as_deref()
@@ -109,6 +124,9 @@ pub async fn login(
         let challenge = match state.store.get_tfa_challenge(&secret).await {
             Ok(c) => c,
             Err(AppError::Unauthorized(_)) | Err(AppError::NotFound(_)) => {
+                state
+                    .login_limiter
+                    .record_failure(&client_ip, &trimmed_username);
                 return Err(AppError::bad_request(
                     "Verification session expired, please login again",
                 ));
@@ -125,6 +143,21 @@ pub async fn login(
             }
             Err(err) => return Err(err),
         };
+
+        if let Err(retry_after) = state
+            .login_limiter
+            .check_allowed(&client_ip, &user.username)
+        {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, retry_after.to_string())],
+                Json(json!({
+                    "error": "Too many failed login attempts, please try again later",
+                    "retry_after": retry_after,
+                })),
+            )
+                .into_response());
+        }
 
         if user.status != 1 {
             return Err(AppError::forbidden("User account is disabled"));
@@ -169,6 +202,12 @@ pub async fn login(
 
         if !verified {
             let _ = state.store.increment_tfa_challenge_attempt(&secret).await;
+            state.login_limiter.record_failure(&eff_ip, &user.username);
+            if !client_ip.is_empty() && client_ip != eff_ip {
+                state
+                    .login_limiter
+                    .record_failure(&client_ip, &user.username);
+            }
             record_login_audit(
                 &state,
                 &eff_device_id,
@@ -183,7 +222,14 @@ pub async fn login(
             return Err(AppError::bad_request("Invalid verification code"));
         }
 
-        state.store.consume_tfa_challenge(&secret).await?;
+        if let Err(err) = state.store.consume_tfa_challenge(&secret).await {
+            return match err {
+                AppError::Unauthorized(_) => Err(AppError::bad_request(
+                    "Verification session expired, please login again",
+                )),
+                other => Err(other),
+            };
+        }
         state.login_limiter.record_success(&eff_ip, &user.username);
         if !client_ip.is_empty() && client_ip != eff_ip {
             state
@@ -358,6 +404,7 @@ async fn finish_login(
                 device_id: ctx.device_id.clone(),
                 uuid: ctx.device_uuid,
                 user_id: user.id,
+                is_admin: user.is_admin,
                 hostname: ctx.device_name.clone(),
                 os: ctx.device_os.clone(),
                 ip: ctx.ip.clone(),
@@ -470,7 +517,13 @@ pub async fn current_user(
         let uuid = req.uuid.unwrap_or_default();
         state
             .store
-            .touch_device_user_if_unbound(&device_id, &uuid, session.user.id, &client_ip)
+            .touch_device_user_if_unbound(
+                &device_id,
+                &uuid,
+                session.user.id,
+                session.user.is_admin,
+                &client_ip,
+            )
             .await?;
     }
 

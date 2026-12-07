@@ -10,6 +10,7 @@ pub mod wire;
 use crate::store::{ActiveConnection, now_ts};
 use rand::RngCore;
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,8 +18,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const TICKET_TTL: Duration = Duration::from_secs(30);
 const MAX_PENDING_TICKETS: usize = 1024;
+const MAX_PENDING_TICKETS_PER_USER: usize = 8;
+const MAX_SESSIONS_PER_NON_ADMIN: usize = 4;
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteTicketPayload {
     pub user_id: i64,
     pub username: String,
@@ -28,6 +31,43 @@ pub struct RemoteTicketPayload {
     pub device_hostname: String,
     pub saved_password: Option<String>,
     pub client_ip: String,
+}
+
+impl fmt::Debug for RemoteTicketPayload {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteTicketPayload")
+            .field("user_id", &self.user_id)
+            .field("username", &self.username)
+            .field("display_name", &self.display_name)
+            .field("is_admin", &self.is_admin)
+            .field("device_id", &self.device_id)
+            .field("device_hostname", &self.device_hostname)
+            .field(
+                "saved_password",
+                &self.saved_password.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("client_ip", &self.client_ip)
+            .finish()
+    }
+}
+
+/// RAII guard that automatically unregisters an active Web Remote session on drop
+/// (even if the WebSocket task is cancelled or panics).
+pub struct ActiveSessionGuard {
+    manager: Arc<RemoteSessionManager>,
+    conn_id: i32,
+}
+
+impl ActiveSessionGuard {
+    pub fn conn_id(&self) -> i32 {
+        self.conn_id
+    }
+}
+
+impl Drop for ActiveSessionGuard {
+    fn drop(&mut self) {
+        self.manager.unregister_active(self.conn_id);
+    }
 }
 
 struct StoredTicket {
@@ -77,10 +117,17 @@ impl RemoteSessionManager {
         let mut map = self
             .tickets
             .lock()
-            .map_err(|_| "Ticket store lock poisoned".to_string())?;
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.retain(|_, v| v.expires_at > now);
         if map.len() >= MAX_PENDING_TICKETS {
             return Err("Too many pending remote session tickets".to_string());
+        }
+        let user_pending = map
+            .values()
+            .filter(|v| v.payload.user_id == payload.user_id)
+            .count();
+        if user_pending >= MAX_PENDING_TICKETS_PER_USER {
+            return Err("Too many pending remote session tickets for this user".to_string());
         }
 
         let mut bytes = [0u8; 24];
@@ -103,16 +150,90 @@ impl RemoteSessionManager {
             return None;
         }
         let now = Instant::now();
-        let mut map = self.tickets.lock().ok()?;
+        let mut map = self
+            .tickets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.retain(|_, v| v.expires_at > now);
         map.remove(trimmed)
             .filter(|t| t.expires_at > now)
             .map(|t| t.payload)
     }
 
+    /// Returns whether both global capacity and per-user concurrency cap currently permit
+    /// starting a new session for `user_id`.
+    pub fn has_available_slot_for(&self, user_id: i64, is_admin: bool) -> bool {
+        if self.semaphore.available_permits() == 0 {
+            return false;
+        }
+        if is_admin {
+            return true;
+        }
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let user_count = active
+            .values()
+            .filter(|e| e.viewer_user_id == user_id)
+            .count();
+        user_count < MAX_SESSIONS_PER_NON_ADMIN.min(self.max_sessions)
+    }
+
     /// Acquires a concurrency slot for a new live Web Remote session.
     pub fn try_acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
         self.semaphore.clone().try_acquire_owned().ok()
+    }
+
+    /// Acquires a concurrency slot enforcing both global and per-user limits.
+    pub fn try_acquire_slot_for(
+        &self,
+        user_id: i64,
+        is_admin: bool,
+    ) -> Result<OwnedSemaphorePermit, &'static str> {
+        if !is_admin {
+            let active = self
+                .active
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let user_count = active
+                .values()
+                .filter(|e| e.viewer_user_id == user_id)
+                .count();
+            if user_count >= MAX_SESSIONS_PER_NON_ADMIN.min(self.max_sessions) {
+                return Err("Maximum concurrent Web Remote sessions per user reached");
+            }
+        }
+        self.semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| "Maximum concurrent Web Remote Control sessions reached")
+    }
+
+    /// Registers an active Web Remote session wrapped in an RAII [`ActiveSessionGuard`]
+    /// so cleanup always occurs on drop.
+    pub fn register_active_guard(
+        self: &Arc<Self>,
+        device_id: String,
+        device_hostname: String,
+        viewer_user_id: i64,
+        viewer_username: String,
+        viewer_ip: String,
+    ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
+        let (conn_id, kick_rx) = self.register_active(
+            device_id,
+            device_hostname,
+            viewer_user_id,
+            viewer_username,
+            viewer_ip,
+        );
+        (
+            ActiveSessionGuard {
+                manager: Arc::clone(self),
+                conn_id,
+            },
+            kick_rx,
+        )
     }
 
     /// Registers an active Web Remote session and returns its synthetic negative `conn_id`
@@ -131,40 +252,75 @@ impl RemoteSessionManager {
             conn_id = -1;
         }
         let (kick_tx, kick_rx) = watch::channel(false);
-        if let Ok(mut map) = self.active.lock() {
-            map.insert(
+        let mut map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.insert(
+            conn_id,
+            ActiveSessionEntry {
                 conn_id,
-                ActiveSessionEntry {
-                    conn_id,
-                    device_id,
-                    device_hostname,
-                    viewer_user_id,
-                    viewer_username,
-                    viewer_ip,
-                    started_at: now_ts(),
-                    kick_tx,
-                },
-            );
-        }
+                device_id,
+                device_hostname,
+                viewer_user_id,
+                viewer_username,
+                viewer_ip,
+                started_at: now_ts(),
+                kick_tx,
+            },
+        );
         (conn_id, kick_rx)
     }
 
     pub fn unregister_active(&self, conn_id: i32) {
-        if let Ok(mut map) = self.active.lock() {
-            map.remove(&conn_id);
-        }
+        let mut map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.remove(&conn_id);
+    }
+
+    /// Returns `true` if `user_id` is the viewer who initiated the active session `(device_id, conn_id)`.
+    pub fn is_session_viewer(&self, device_id: &str, conn_id: i32, user_id: i64) -> bool {
+        let map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.get(&conn_id)
+            .is_some_and(|entry| entry.device_id == device_id && entry.viewer_user_id == user_id)
     }
 
     /// Immediately kicks an active Web Remote session matching `(device_id, conn_id)`.
     pub fn kick_session(&self, device_id: &str, conn_id: i32) -> bool {
-        if let Ok(map) = self.active.lock()
-            && let Some(entry) = map.get(&conn_id)
+        let map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get(&conn_id)
             && entry.device_id == device_id
         {
             let _ = entry.kick_tx.send(true);
             return true;
         }
         false
+    }
+
+    /// Gracefully kicks all active Web Remote sessions and clears pending tickets on server shutdown.
+    pub fn shutdown_all(&self) {
+        {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tickets.clear();
+        }
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for entry in active.values() {
+            let _ = entry.kick_tx.send(true);
+        }
     }
 
     /// Lists active Web Remote sessions visible to the viewer (admins see all; regular users
