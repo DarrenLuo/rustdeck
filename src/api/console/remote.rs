@@ -300,10 +300,14 @@ pub async fn remote_ws(
 
             let params = BridgeSessionParams {
                 peer_id: payload.device_id.clone(),
+                viewer_user_id: payload.user_id,
                 viewer_username: payload.username.clone(),
                 viewer_display_name: payload.display_name.clone(),
+                client_ip: payload.client_ip.clone(),
+                conn_id,
                 saved_password: payload.saved_password.clone(),
                 network,
+                store: Some(state.store.clone()),
             };
 
             let result = run_web_remote_bridge(socket, params, kick_rx).await;

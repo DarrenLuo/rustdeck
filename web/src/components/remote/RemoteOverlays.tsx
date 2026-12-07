@@ -24,17 +24,23 @@ interface RemoteOverlaysProps {
   authMessage: string;
   authPassword: string;
   showPassword: boolean;
+  rememberPassword: boolean;
   auth2faCode: string;
   auth2faMessage: string;
   authSubmitting: boolean;
   endReason: string;
+  reconnectAttempt: number;
+  reconnectMaxAttempts: number;
+  reconnectSecondsLeft: number;
   onAuthPasswordChange: (val: string) => void;
   onToggleShowPassword: () => void;
+  onToggleRememberPassword: (val: boolean) => void;
   onPasswordSubmit: (e: FormEvent) => void;
   onRequestApproval: () => void;
   onAuth2faCodeChange: (val: string) => void;
   on2faSubmit: (e: FormEvent) => void;
   onReconnect: () => void;
+  onCancelReconnect: () => void;
   onDisconnect: () => void;
   onExitToConsole: () => void;
 }
@@ -49,17 +55,23 @@ export function RemoteOverlays({
   authMessage,
   authPassword,
   showPassword,
+  rememberPassword,
   auth2faCode,
   auth2faMessage,
   authSubmitting,
   endReason,
+  reconnectAttempt,
+  reconnectMaxAttempts,
+  reconnectSecondsLeft,
   onAuthPasswordChange,
   onToggleShowPassword,
+  onToggleRememberPassword,
   onPasswordSubmit,
   onRequestApproval,
   onAuth2faCodeChange,
   on2faSubmit,
   onReconnect,
+  onCancelReconnect,
   onDisconnect,
   onExitToConsole,
 }: RemoteOverlaysProps) {
@@ -175,6 +187,23 @@ export function RemoteOverlays({
                 </div>
               </div>
 
+              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs transition hover:border-slate-700">
+                <input
+                  type="checkbox"
+                  checked={rememberPassword}
+                  onChange={(e) => onToggleRememberPassword(e.target.checked)}
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-blue-500"
+                />
+                <span className="space-y-0.5">
+                  <span className="block font-medium text-slate-200">
+                    {t("remote.auth.rememberPassword")}
+                  </span>
+                  <span className="block text-[11px] leading-relaxed text-slate-400">
+                    {t("remote.auth.rememberPasswordHint")}
+                  </span>
+                </span>
+              </label>
+
               <button
                 type="submit"
                 disabled={!authPassword || authSubmitting}
@@ -237,6 +266,44 @@ export function RemoteOverlays({
                 <span>{t("remote.auth.2faSubmit")}</span>
               </button>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Exponential Backoff Auto-Reconnecting Overlay */}
+      {stage === "reconnecting" && (
+        <div className="absolute inset-0 flex items-center justify-center bg-slate-950/90 p-6 select-text">
+          <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/95 p-7 text-center shadow-2xl">
+            <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-400">
+              <Loader2 className="h-6 w-6 animate-spin" />
+            </div>
+            <h2 className="text-base font-semibold text-slate-100">
+              {t("remote.reconnect.title")}
+            </h2>
+            <p className="mt-2 text-xs leading-relaxed text-slate-400">
+              {t("remote.reconnect.desc", {
+                attempt: reconnectAttempt,
+                max: reconnectMaxAttempts,
+                seconds: reconnectSecondsLeft,
+              })}
+            </p>
+            <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+              <button
+                type="button"
+                onClick={onReconnect}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                <span>{t("remote.reconnect.now")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={onCancelReconnect}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
+              >
+                <span>{t("common.cancel")}</span>
+              </button>
+            </div>
           </div>
         </div>
       )}

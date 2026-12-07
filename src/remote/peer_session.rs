@@ -8,16 +8,21 @@ use crate::hbbs_proxy::{
     DirectionCipher, KX_SPLIT_INITIATOR, KX_SPLIT_RESPONDER, KX_VERSION_LATEST, derive_v1_subkey,
     read_frame, read_frame_with_limit, write_frame,
 };
+use crate::remote::file_channel::{
+    FileChannelConfig, FileChannelHandle, FileCmd, MAX_UPLOAD_CHUNK_BYTES,
+};
 use crate::remote::wire::{
     ClipboardPayload, OptionConfig, PeerInfo, PeerKeyEvent, PeerKeyUnion, PeerLoginOutcome,
     PeerLoginRequest, PeerMessage, PeerMisc, RendezvousResponse, SupportedDecoding,
-    decode_addr_mangle, decode_peer_message, decode_rendezvous_response, decompress_zstd_bounded,
-    encode_auth_2fa, encode_clipboard_text, encode_empty_message, encode_key_event,
-    encode_login_request, encode_misc_capture_displays_set, encode_misc_option,
-    encode_misc_refresh_video, encode_misc_switch_display, encode_mouse_event,
-    encode_public_key_msg, encode_punch_hole_request, encode_request_relay, encode_test_delay,
-    hash_peer_password, hash_prehashed_password, looks_like_zstd, verify_and_decode_id_pk,
+    compute_peer_prehash, decode_addr_mangle, decode_peer_message, decode_rendezvous_response,
+    decompress_zstd_bounded, encode_auth_2fa, encode_clipboard_text, encode_empty_message,
+    encode_key_event, encode_login_request, encode_misc_capture_displays_set, encode_misc_option,
+    encode_misc_refresh_video, encode_misc_switch_display, encode_misc_toggle_privacy_mode,
+    encode_mouse_event, encode_public_key_msg, encode_punch_hole_request, encode_request_relay,
+    encode_test_delay, hash_peer_password, hash_prehashed_password, looks_like_zstd,
+    verify_and_decode_id_pk,
 };
+use crate::store::Store;
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
@@ -51,7 +56,9 @@ const MAX_PEER_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_CURSOR_DECOMPRESSED: usize = 1024 * 1024;
 const MAX_CLIPBOARD_DECOMPRESSED: usize = 1024 * 1024;
 const WS_CTRL_QUEUE: usize = 64;
+const WS_FILE_QUEUE: usize = 16;
 const WS_VIDEO_QUEUE: usize = 48;
+const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
 const PEER_CTRL_QUEUE: usize = 128;
 const PEER_MOUSE_QUEUE: usize = 64;
 const DROP_KEYFRAME_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
@@ -66,22 +73,48 @@ pub struct RemoteNetworkTarget {
     pub server_pub_key: String,
 }
 
+/// Verified in-memory credential held strictly for the lifetime of an active desktop
+/// session so the on-demand File Transfer sibling channel can authenticate seamlessly.
+#[derive(Clone)]
+pub(crate) enum VerifiedCredential {
+    Prehash([u8; 32]),
+    Plaintext(String),
+    ClickToAccept,
+}
+
+impl fmt::Debug for VerifiedCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Prehash(_) => f.write_str("VerifiedCredential::Prehash([REDACTED])"),
+            Self::Plaintext(_) => f.write_str("VerifiedCredential::Plaintext([REDACTED])"),
+            Self::ClickToAccept => f.write_str("VerifiedCredential::ClickToAccept"),
+        }
+    }
+}
+
 /// Parameters for launching one Web Remote Control bridge session.
 #[derive(Clone)]
 pub struct BridgeSessionParams {
     pub peer_id: String,
+    pub viewer_user_id: i64,
     pub viewer_username: String,
     pub viewer_display_name: String,
+    pub client_ip: String,
+    pub conn_id: i32,
     pub saved_password: Option<String>,
     pub network: RemoteNetworkTarget,
+    pub store: Option<Store>,
 }
 
 impl fmt::Debug for BridgeSessionParams {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("BridgeSessionParams")
             .field("peer_id", &self.peer_id)
+            .field("viewer_user_id", &self.viewer_user_id)
             .field("viewer_username", &self.viewer_username)
             .field("viewer_display_name", &self.viewer_display_name)
+            .field("client_ip", &self.client_ip)
+            .field("conn_id", &self.conn_id)
             .field(
                 "saved_password",
                 &self.saved_password.as_ref().map(|_| "[REDACTED]"),
@@ -113,12 +146,16 @@ enum BrowserCmd {
         password: Option<String>,
         #[serde(default)]
         request_approval: bool,
+        #[serde(default)]
+        remember_password: bool,
     },
     Auth {
         #[serde(default)]
         password: Option<String>,
         #[serde(default)]
         request_approval: bool,
+        #[serde(default)]
+        remember_password: bool,
     },
     Auth2fa {
         code: String,
@@ -157,9 +194,64 @@ enum BrowserCmd {
     SetQuality {
         quality: String,
     },
+    SetAudio {
+        enabled: bool,
+    },
+    SetPrivacyMode {
+        enabled: bool,
+    },
     RefreshVideo {
         #[serde(default)]
         display: Option<i32>,
+    },
+    FileOpen {
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        include_hidden: bool,
+    },
+    FileClose,
+    FileReadDir {
+        path: String,
+        #[serde(default)]
+        include_hidden: bool,
+    },
+    FileCreateDir {
+        job_id: i32,
+        path: String,
+    },
+    FileRename {
+        job_id: i32,
+        path: String,
+        new_name: String,
+    },
+    FileRemoveFile {
+        job_id: i32,
+        path: String,
+    },
+    FileRemoveDir {
+        job_id: i32,
+        path: String,
+        #[serde(default)]
+        recursive: bool,
+    },
+    FileDownload {
+        job_id: i32,
+        path: String,
+    },
+    FileUploadStart {
+        job_id: i32,
+        dir_path: String,
+        file_name: String,
+        file_size: u64,
+        #[serde(default)]
+        modified_time: u64,
+    },
+    FileUploadFinish {
+        job_id: i32,
+    },
+    FileCancel {
+        job_id: i32,
     },
     Ping,
     Disconnect,
@@ -216,9 +308,75 @@ impl fmt::Debug for BrowserCmd {
                 .debug_struct("SetQuality")
                 .field("quality", quality)
                 .finish(),
+            Self::SetAudio { enabled } => f
+                .debug_struct("SetAudio")
+                .field("enabled", enabled)
+                .finish(),
+            Self::SetPrivacyMode { enabled } => f
+                .debug_struct("SetPrivacyMode")
+                .field("enabled", enabled)
+                .finish(),
             Self::RefreshVideo { display } => f
                 .debug_struct("RefreshVideo")
                 .field("display", display)
+                .finish(),
+            Self::FileOpen { path, .. } => f
+                .debug_struct("FileOpen")
+                .field("path", path)
+                .finish_non_exhaustive(),
+            Self::FileClose => f.write_str("FileClose"),
+            Self::FileReadDir { path, .. } => f
+                .debug_struct("FileReadDir")
+                .field("path", path)
+                .finish_non_exhaustive(),
+            Self::FileCreateDir { job_id, path } => f
+                .debug_struct("FileCreateDir")
+                .field("job_id", job_id)
+                .field("path", path)
+                .finish(),
+            Self::FileRename { job_id, path, .. } => f
+                .debug_struct("FileRename")
+                .field("job_id", job_id)
+                .field("path", path)
+                .finish_non_exhaustive(),
+            Self::FileRemoveFile { job_id, path } => f
+                .debug_struct("FileRemoveFile")
+                .field("job_id", job_id)
+                .field("path", path)
+                .finish(),
+            Self::FileRemoveDir {
+                job_id,
+                path,
+                recursive,
+            } => f
+                .debug_struct("FileRemoveDir")
+                .field("job_id", job_id)
+                .field("path", path)
+                .field("recursive", recursive)
+                .finish(),
+            Self::FileDownload { job_id, path } => f
+                .debug_struct("FileDownload")
+                .field("job_id", job_id)
+                .field("path", path)
+                .finish(),
+            Self::FileUploadStart {
+                job_id,
+                file_name,
+                file_size,
+                ..
+            } => f
+                .debug_struct("FileUploadStart")
+                .field("job_id", job_id)
+                .field("file_name", file_name)
+                .field("file_size", file_size)
+                .finish_non_exhaustive(),
+            Self::FileUploadFinish { job_id } => f
+                .debug_struct("FileUploadFinish")
+                .field("job_id", job_id)
+                .finish(),
+            Self::FileCancel { job_id } => f
+                .debug_struct("FileCancel")
+                .field("job_id", job_id)
                 .finish(),
             Self::Ping => f.write_str("Ping"),
             Self::Disconnect => f.write_str("Disconnect"),
@@ -296,13 +454,13 @@ fn parse_verifying_key(pub_b64: &str) -> Option<VerifyingKey> {
     VerifyingKey::from_bytes(&arr).ok()
 }
 
-struct PeerReader {
+pub(crate) struct PeerReader {
     read: OwnedReadHalf,
     cipher: Option<DirectionCipher>,
 }
 
 impl PeerReader {
-    async fn next_message(&mut self) -> Result<Option<PeerMessage>, String> {
+    pub(crate) async fn next_message(&mut self) -> Result<Option<PeerMessage>, String> {
         let Some(mut frame) = read_frame_with_limit(&mut self.read, MAX_PEER_FRAME_LEN)
             .await
             .map_err(|e| format!("peer read error: {e}"))?
@@ -319,13 +477,13 @@ impl PeerReader {
     }
 }
 
-struct PeerWriter {
+pub(crate) struct PeerWriter {
     write: OwnedWriteHalf,
     cipher: Option<DirectionCipher>,
 }
 
 impl PeerWriter {
-    async fn send_raw(&mut self, plaintext: &[u8]) -> Result<(), String> {
+    pub(crate) async fn send_raw(&mut self, plaintext: &[u8]) -> Result<(), String> {
         let payload = if let Some(ref mut cipher) = self.cipher {
             cipher.encrypt(plaintext)?
         } else {
@@ -527,10 +685,10 @@ async fn query_hbbs_punch_hole(
 /// Attempts fast LAN direct first (excluding unsafe loopback/multicast targets); if
 /// either TCP connect or E2EE handshake fails on LAN direct, transparently fails over
 /// to `hbbr` relay.
-async fn establish_and_handshake_peer(
+async fn establish_and_handshake_peer_inner(
     peer_id: &str,
     network: &RemoteNetworkTarget,
-    ws: &mut WebSocket,
+    mut ws: Option<&mut WebSocket>,
 ) -> Result<(PeerReader, PeerWriter, &'static str), String> {
     let hbbs_addr = ensure_host_port(&network.hbbs_addr, 21116);
     if hbbs_addr.is_empty() {
@@ -573,15 +731,17 @@ async fn establish_and_handshake_peer(
                     tokio::time::timeout(LAN_DIRECT_TIMEOUT, TcpStream::connect(lan_addr)).await
                 {
                     let _ = stream.set_nodelay(true);
-                    send_ws_json(
-                        ws,
-                        json!({
-                            "type": "status",
-                            "stage": "handshaking",
-                            "transport": "direct"
-                        }),
-                    )
-                    .await;
+                    if let Some(ref mut sock) = ws {
+                        send_ws_json(
+                            sock,
+                            json!({
+                                "type": "status",
+                                "stage": "handshaking",
+                                "transport": "direct"
+                            }),
+                        )
+                        .await;
+                    }
                     match handshake_peer_e2ee(stream, peer_id, &pk, &network.server_pub_key).await {
                         Ok((reader, writer)) => return Ok((reader, writer, "direct")),
                         Err(err) => {
@@ -598,15 +758,17 @@ async fn establish_and_handshake_peer(
 
             let (relay_stream, signed_pk) =
                 connect_via_hbbr(&hbbs_addr, peer_id, &relay_server, network, pk).await?;
-            send_ws_json(
-                ws,
-                json!({
-                    "type": "status",
-                    "stage": "handshaking",
-                    "transport": "relay"
-                }),
-            )
-            .await;
+            if let Some(ref mut sock) = ws {
+                send_ws_json(
+                    sock,
+                    json!({
+                        "type": "status",
+                        "stage": "handshaking",
+                        "transport": "relay"
+                    }),
+                )
+                .await;
+            }
             let (reader, writer) =
                 handshake_peer_e2ee(relay_stream, peer_id, &signed_pk, &network.server_pub_key)
                     .await?;
@@ -623,21 +785,38 @@ async fn establish_and_handshake_peer(
             }
             let relay_target = resolve_relay_target(network, &relay_server, "", &hbbs_addr)?;
             let stream = dial_hbbr(&relay_target, peer_id, &uuid, &network.server_pub_key).await?;
-            send_ws_json(
-                ws,
-                json!({
-                    "type": "status",
-                    "stage": "handshaking",
-                    "transport": "relay"
-                }),
-            )
-            .await;
+            if let Some(ref mut sock) = ws {
+                send_ws_json(
+                    sock,
+                    json!({
+                        "type": "status",
+                        "stage": "handshaking",
+                        "transport": "relay"
+                    }),
+                )
+                .await;
+            }
             let (reader, writer) =
                 handshake_peer_e2ee(stream, peer_id, &pk, &network.server_pub_key).await?;
             Ok((reader, writer, "relay"))
         }
         other => Err(format!("Unexpected hbbs response: {other:?}")),
     }
+}
+
+async fn establish_and_handshake_peer(
+    peer_id: &str,
+    network: &RemoteNetworkTarget,
+    ws: &mut WebSocket,
+) -> Result<(PeerReader, PeerWriter, &'static str), String> {
+    establish_and_handshake_peer_inner(peer_id, network, Some(ws)).await
+}
+
+pub(crate) async fn establish_and_handshake_peer_quiet(
+    peer_id: &str,
+    network: &RemoteNetworkTarget,
+) -> Result<(PeerReader, PeerWriter, &'static str), String> {
+    establish_and_handshake_peer_inner(peer_id, network, None).await
 }
 
 /// Completes the RustDesk peer-to-peer `SignedId` -> `PublicKey` NaCl handshake and
@@ -784,43 +963,51 @@ pub async fn run_web_remote_bridge(
     mut kick_rx: watch::Receiver<bool>,
 ) -> Result<SessionOutcome, String> {
     // 1. Wait for browser's `hello` capability message first (tells us WebCodecs vs HTTP fallback)
-    let (decoding, initial_quality, auto_use_saved, initial_password, initial_approval) =
-        match tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, recv_browser_cmd(&mut ws)).await {
-            Ok(Ok(Some(BrowserCmd::Hello {
-                decoding,
-                quality,
-                use_saved_password,
-                password,
-                request_approval,
-            }))) => (
-                decoding,
-                quality,
-                use_saved_password,
-                password,
-                request_approval,
-            ),
-            Ok(Ok(Some(BrowserCmd::Disconnect))) | Ok(Ok(None)) => {
-                return Ok(SessionOutcome {
-                    transport: "none".to_string(),
-                    peer_hostname: String::new(),
-                    close_reason: "Client closed before handshake".to_string(),
-                });
-            }
-            Ok(Ok(other)) => {
-                let err = format!("Expected initial 'hello' message, got {other:?}");
-                send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                return Err(err);
-            }
-            Ok(Err(e)) => {
-                send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
-                return Err(e);
-            }
-            Err(_) => {
-                let err = "Timed out waiting for browser hello message".to_string();
-                send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                return Err(err);
-            }
-        };
+    let (
+        decoding,
+        initial_quality,
+        auto_use_saved,
+        initial_password,
+        initial_approval,
+        initial_remember,
+    ) = match tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, recv_browser_cmd(&mut ws)).await {
+        Ok(Ok(Some(BrowserCmd::Hello {
+            decoding,
+            quality,
+            use_saved_password,
+            password,
+            request_approval,
+            remember_password,
+        }))) => (
+            decoding,
+            quality,
+            use_saved_password,
+            password,
+            request_approval,
+            remember_password,
+        ),
+        Ok(Ok(Some(BrowserCmd::Disconnect))) | Ok(Ok(None)) => {
+            return Ok(SessionOutcome {
+                transport: "none".to_string(),
+                peer_hostname: String::new(),
+                close_reason: "Client closed before handshake".to_string(),
+            });
+        }
+        Ok(Ok(other)) => {
+            let err = format!("Expected initial 'hello' message, got {other:?}");
+            send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
+            return Err(err);
+        }
+        Ok(Err(e)) => {
+            send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
+            return Err(e);
+        }
+        Err(_) => {
+            let err = "Timed out waiting for browser hello message".to_string();
+            send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
+            return Err(err);
+        }
+    };
 
     send_ws_json(&mut ws, json!({ "type": "status", "stage": "connecting" })).await;
 
@@ -877,7 +1064,8 @@ pub async fn run_web_remote_bridge(
     };
     let login_option = OptionConfig {
         image_quality: quality_to_proto(&initial_quality),
-        disable_audio: 2,     // Yes (v1 omits audio for lowest bandwidth/CPU)
+        privacy_mode: 0,
+        disable_audio: 2,     // Yes (muted by default; toggled on-demand via HUD)
         disable_clipboard: 1, // No (clipboard enabled)
         custom_fps: quality_to_fps(&initial_quality),
         supported_decoding: Some(decoding),
@@ -897,6 +1085,7 @@ pub async fn run_web_remote_bridge(
             version: "1.4.0".to_string(),
             session_id,
             option: login_option.clone(),
+            file_transfer: None,
         })
     };
 
@@ -906,13 +1095,22 @@ pub async fn run_web_remote_bridge(
         .is_some_and(|p| !p.trim().is_empty());
 
     // Queue of initial automatic password attempts when saved password is available:
-    // if saved password is a 44-char base64 of 32-byte prehash (synced by desktop client),
-    // try prehash first and fall back to plaintext hashing once.
-    let mut pending_auto_attempts: Vec<Vec<u8>> = Vec::new();
+    // if saved password is a 44-char base64 of 32-byte prehash (synced by desktop client or
+    // saved via Remember Password), try prehash first and fall back to plaintext hashing once.
+    let mut pending_auto_attempts: Vec<(Vec<u8>, VerifiedCredential)> = Vec::new();
+    let mut last_attempted_cred = VerifiedCredential::ClickToAccept;
+    let mut pending_manual_password: Option<String> = None;
+    let mut want_remember_password = false;
+
     if let Some(ref pw) = initial_password
         && !pw.is_empty()
     {
-        pending_auto_attempts.push(hash_peer_password(pw, &salt, &challenge));
+        pending_manual_password = Some(pw.clone());
+        want_remember_password = initial_remember;
+        pending_auto_attempts.push((
+            hash_peer_password(pw, &salt, &challenge),
+            VerifiedCredential::Plaintext(pw.clone()),
+        ));
     } else if auto_use_saved && let Some(ref saved) = params.saved_password {
         let trimmed = saved.trim();
         if !trimmed.is_empty() {
@@ -921,16 +1119,23 @@ pub async fn run_web_remote_bridge(
             {
                 let mut arr = [0u8; 32];
                 arr.copy_from_slice(&raw);
-                pending_auto_attempts.push(hash_prehashed_password(&arr, &challenge));
+                pending_auto_attempts.push((
+                    hash_prehashed_password(&arr, &challenge),
+                    VerifiedCredential::Prehash(arr),
+                ));
             }
-            pending_auto_attempts.push(hash_peer_password(trimmed, &salt, &challenge));
+            pending_auto_attempts.push((
+                hash_peer_password(trimmed, &salt, &challenge),
+                VerifiedCredential::Plaintext(trimmed.to_string()),
+            ));
         }
     } else if initial_approval {
-        pending_auto_attempts.push(Vec::new());
+        pending_auto_attempts.push((Vec::new(), VerifiedCredential::ClickToAccept));
     }
 
     if !pending_auto_attempts.is_empty() {
-        let attempt = pending_auto_attempts.remove(0);
+        let (attempt, cred) = pending_auto_attempts.remove(0);
+        last_attempted_cred = cred;
         let is_approval = attempt.is_empty();
         if let Err(err) = peer_writer.send_raw(&build_login(attempt)).await {
             send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
@@ -1011,11 +1216,29 @@ pub async fn run_web_remote_bridge(
                             close_reason: "Cancelled by user during authentication".to_string(),
                         });
                     }
-                    Ok(Some(BrowserCmd::Auth { password, request_approval })) => {
+                    Ok(Some(BrowserCmd::Auth {
+                        password,
+                        request_approval,
+                        remember_password,
+                    })) => {
                         let pw_bytes = if request_approval {
+                            pending_manual_password = None;
+                            want_remember_password = false;
+                            last_attempted_cred = VerifiedCredential::ClickToAccept;
                             Vec::new()
                         } else {
-                            hash_peer_password(password.as_deref().unwrap_or(""), &salt, &challenge)
+                            let pw = password.unwrap_or_default();
+                            let bytes = hash_peer_password(&pw, &salt, &challenge);
+                            if !pw.is_empty() {
+                                pending_manual_password = Some(pw.clone());
+                                want_remember_password = remember_password;
+                                last_attempted_cred = VerifiedCredential::Plaintext(pw);
+                            } else {
+                                pending_manual_password = None;
+                                want_remember_password = false;
+                                last_attempted_cred = VerifiedCredential::ClickToAccept;
+                            }
+                            bytes
                         };
                         if let Err(err) = peer_writer.send_raw(&build_login(pw_bytes)).await {
                             send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
@@ -1058,13 +1281,16 @@ pub async fn run_web_remote_bridge(
                         let lower = err.to_ascii_lowercase();
                         if lower.contains("wrong password") {
                             if !pending_auto_attempts.is_empty() {
-                                let next_attempt = pending_auto_attempts.remove(0);
+                                let (next_attempt, cred) = pending_auto_attempts.remove(0);
+                                last_attempted_cred = cred;
                                 if let Err(send_err) = peer_writer.send_raw(&build_login(next_attempt)).await {
                                     send_ws_json(&mut ws, json!({ "type": "error", "message": send_err })).await;
                                     return Err(send_err);
                                 }
                                 continue;
                             }
+                            pending_manual_password = None;
+                            want_remember_password = false;
                             send_ws_json(
                                 &mut ws,
                                 json!({
@@ -1128,6 +1354,46 @@ pub async fn run_web_remote_bridge(
     };
 
     let peer_hostname = peer_info.hostname.clone();
+    let peer_version = peer_info.version.clone();
+    let verified_cred = last_attempted_cred;
+
+    // Optional "Remember password": persist ONLY the 32-byte salted SHA-256 prehash
+    // `Base64(SHA256(password || salt))` into the viewer's personal address book (`ab_peers.hash`).
+    // Plaintext password is NEVER stored.
+    let mut password_saved = false;
+    if want_remember_password
+        && let Some(ref manual_pw) = pending_manual_password
+        && !manual_pw.is_empty()
+        && let Some(ref store) = params.store
+        && params.viewer_user_id > 0
+    {
+        let prehash = compute_peer_prehash(manual_pw, &salt);
+        let prehash_b64 = BASE64_STANDARD.encode(prehash);
+        match store
+            .save_personal_peer_prehash(
+                params.viewer_user_id,
+                &params.peer_id,
+                &prehash_b64,
+                &peer_info.hostname,
+                &peer_info.platform,
+                &peer_info.username,
+            )
+            .await
+        {
+            Ok(()) => {
+                password_saved = true;
+            }
+            Err(err) => {
+                warn!(
+                    peer_id = %params.peer_id,
+                    viewer = %params.viewer_username,
+                    error = %err,
+                    "Failed to persist peer prehash to personal address book"
+                );
+            }
+        }
+    }
+
     info!(
         peer_id = %params.peer_id,
         hostname = %peer_hostname,
@@ -1143,42 +1409,96 @@ pub async fn run_web_remote_bridge(
         json!({
             "type": "ready",
             "transport": transport,
-            "peer_info": peer_info
+            "peer_info": peer_info,
+            "password_saved": password_saved
         }),
     )
     .await;
 
-    // 6. Full-duplex streaming phase with split priority queues:
-    // - Control events (cursors, clipboard, display changes, pong, close) never compete with video bursts.
-    // - Key / click / QoS commands to peer never compete with high-frequency mouse-move events.
+    // 6. Full-duplex streaming phase with 3-lane outbound WebSocket scheduling:
+    // - Control events (cursors, clipboard, display/audio/file metadata, pong, close) strictly highest priority.
+    // - Reliable file download chunks (0x04, bounded 16 blocks) never dropped, share bandwidth fairly with video.
+    // - Video (0x01) & Opus audio (0x03) frames droppable under congestion so latency never drifts.
     let (mut ws_sink, mut ws_stream) = ws.split();
     let (ws_ctrl_tx, mut ws_ctrl_rx) = mpsc::channel::<WsMessage>(WS_CTRL_QUEUE);
+    let (ws_file_tx, mut ws_file_rx) = mpsc::channel::<WsMessage>(WS_FILE_QUEUE);
     let (ws_video_tx, mut ws_video_rx) = mpsc::channel::<WsMessage>(WS_VIDEO_QUEUE);
     let (peer_ctrl_tx, mut peer_ctrl_rx) = mpsc::channel::<Vec<u8>>(PEER_CTRL_QUEUE);
     let (peer_mouse_tx, mut peer_mouse_rx) = mpsc::channel::<Vec<u8>>(PEER_MOUSE_QUEUE);
 
-    // Task 1: drain outbound WebSocket frames to browser (control messages strictly prioritized)
+    // Task 1: drain outbound WebSocket frames to browser.
+    // Control messages ALWAYS take strict priority (ensuring audio_format, display_changed,
+    // and file_download_meta arrive ahead of media/chunk packets), while file chunks and
+    // video/audio frames alternate fairly under load so neither starves the other.
     let ws_writer_task = tokio::spawn(async move {
         let mut ctrl_open = true;
+        let mut file_open = true;
         let mut video_open = true;
-        while ctrl_open || video_open {
-            let next_msg = tokio::select! {
-                biased;
-                res = ws_ctrl_rx.recv(), if ctrl_open => {
-                    match res {
-                        Some(msg) => Some(msg),
-                        None => {
-                            ctrl_open = false;
-                            None
+        let mut prefer_file = true;
+        while ctrl_open || file_open || video_open {
+            let next_msg = if prefer_file {
+                tokio::select! {
+                    biased;
+                    res = ws_ctrl_rx.recv(), if ctrl_open => {
+                        match res {
+                            Some(msg) => Some(msg),
+                            None => {
+                                ctrl_open = false;
+                                None
+                            }
+                        }
+                    }
+                    res = ws_file_rx.recv(), if file_open => {
+                        prefer_file = false;
+                        match res {
+                            Some(msg) => Some(msg),
+                            None => {
+                                file_open = false;
+                                None
+                            }
+                        }
+                    }
+                    res = ws_video_rx.recv(), if video_open => {
+                        prefer_file = true;
+                        match res {
+                            Some(msg) => Some(msg),
+                            None => {
+                                video_open = false;
+                                None
+                            }
                         }
                     }
                 }
-                res = ws_video_rx.recv(), if video_open => {
-                    match res {
-                        Some(msg) => Some(msg),
-                        None => {
-                            video_open = false;
-                            None
+            } else {
+                tokio::select! {
+                    biased;
+                    res = ws_ctrl_rx.recv(), if ctrl_open => {
+                        match res {
+                            Some(msg) => Some(msg),
+                            None => {
+                                ctrl_open = false;
+                                None
+                            }
+                        }
+                    }
+                    res = ws_video_rx.recv(), if video_open => {
+                        prefer_file = true;
+                        match res {
+                            Some(msg) => Some(msg),
+                            None => {
+                                video_open = false;
+                                None
+                            }
+                        }
+                    }
+                    res = ws_file_rx.recv(), if file_open => {
+                        prefer_file = false;
+                        match res {
+                            Some(msg) => Some(msg),
+                            None => {
+                                file_open = false;
+                                None
+                            }
                         }
                     }
                 }
@@ -1301,6 +1621,15 @@ pub async fn run_web_remote_bridge(
                         }
                     }
                 }
+                Ok(Some(PeerMessage::AudioFrame(data))) => {
+                    if !data.is_empty() && data.len() <= MAX_AUDIO_FRAME_BYTES {
+                        let mut bin = Vec::with_capacity(1 + data.len());
+                        bin.push(0x03u8); // Opus AudioFrame packet type
+                        bin.extend_from_slice(&data);
+                        // Droppable under congestion so audio never builds multi-second lag
+                        let _ = ws_video_for_reader.try_send(WsMessage::Binary(bin.into()));
+                    }
+                }
                 Ok(Some(PeerMessage::CursorData {
                     id,
                     hotx,
@@ -1376,6 +1705,22 @@ pub async fn run_web_remote_bridge(
                         ))
                         .await;
                 }
+                Ok(Some(PeerMessage::Misc(PeerMisc::AudioFormat {
+                    sample_rate,
+                    channels,
+                }))) => {
+                    let _ = ws_ctrl_for_reader
+                        .send(WsMessage::Text(
+                            json!({
+                                "type": "audio_format",
+                                "sample_rate": sample_rate,
+                                "channels": channels
+                            })
+                            .to_string()
+                            .into(),
+                        ))
+                        .await;
+                }
                 Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason)))) => {
                     close_reason = if reason.is_empty() {
                         "Session closed by remote peer".to_string()
@@ -1445,6 +1790,8 @@ pub async fn run_web_remote_bridge(
 
     // Task 4: browser -> peer command loop (runs in current task alongside kick watch)
     let mut final_reason = "Disconnected".to_string();
+    let mut file_channel: Option<FileChannelHandle> = None;
+    let use_toggle_privacy_msg = peer_version_at_least(&peer_version, 1, 2, 4);
     tokio::pin!(peer_reader_task);
 
     loop {
@@ -1519,9 +1866,108 @@ pub async fn run_web_remote_bridge(
                                 };
                                 let _ = peer_ctrl_tx.send(encode_misc_option(&opt)).await;
                             }
+                            Ok(BrowserCmd::SetAudio { enabled }) => {
+                                let opt = OptionConfig {
+                                    disable_audio: if enabled { 1 } else { 2 }, // 1=No(enabled), 2=Yes(disabled)
+                                    ..Default::default()
+                                };
+                                let _ = peer_ctrl_tx.send(encode_misc_option(&opt)).await;
+                            }
+                            Ok(BrowserCmd::SetPrivacyMode { enabled }) => {
+                                let wire_msg = if use_toggle_privacy_msg {
+                                    encode_misc_toggle_privacy_mode(enabled, "")
+                                } else {
+                                    encode_misc_option(&OptionConfig {
+                                        privacy_mode: if enabled { 2 } else { 1 },
+                                        ..Default::default()
+                                    })
+                                };
+                                let _ = peer_ctrl_tx.send(wire_msg).await;
+                            }
                             Ok(BrowserCmd::RefreshVideo { display }) => {
                                 let valid_display = display.filter(|&d| d >= 0);
                                 let _ = peer_ctrl_tx.send(encode_misc_refresh_video(valid_display)).await;
+                            }
+                            Ok(BrowserCmd::FileOpen { path, include_hidden }) => {
+                                if file_channel.as_ref().is_some_and(|ch| ch.is_finished()) {
+                                    file_channel = None;
+                                }
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::ReadDir { path, include_hidden }).await;
+                                } else {
+                                    file_channel = Some(FileChannelHandle::spawn(
+                                        FileChannelConfig {
+                                            peer_id: params.peer_id.clone(),
+                                            viewer_username: params.viewer_username.clone(),
+                                            viewer_display_name: params.viewer_display_name.clone(),
+                                            client_ip: params.client_ip.clone(),
+                                            conn_id: params.conn_id,
+                                            network: params.network.clone(),
+                                            credential: verified_cred.clone(),
+                                            initial_path: path,
+                                            include_hidden,
+                                            store: params.store.clone(),
+                                        },
+                                        ws_ctrl_tx.clone(),
+                                        ws_file_tx.clone(),
+                                    ));
+                                }
+                            }
+                            Ok(BrowserCmd::FileClose) => {
+                                if let Some(ch) = file_channel.take() {
+                                    ch.close();
+                                }
+                            }
+                            Ok(BrowserCmd::FileReadDir { path, include_hidden }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::ReadDir { path, include_hidden }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileCreateDir { job_id, path }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::CreateDir { job_id, path }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileRename { job_id, path, new_name }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::Rename { job_id, path, new_name }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileRemoveFile { job_id, path }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::RemoveFile { job_id, path }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileRemoveDir { job_id, path, recursive }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::RemoveDir { job_id, path, recursive }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileDownload { job_id, path }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::Download { job_id, path }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileUploadStart { job_id, dir_path, file_name, file_size, modified_time }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::UploadStart {
+                                        job_id,
+                                        dir_path,
+                                        file_name,
+                                        file_size,
+                                        modified_time,
+                                    }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileUploadFinish { job_id }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::UploadFinish { job_id }).await;
+                                }
+                            }
+                            Ok(BrowserCmd::FileCancel { job_id }) => {
+                                if let Some(ref ch) = file_channel {
+                                    let _ = ch.send(FileCmd::Cancel { job_id }).await;
+                                }
                             }
                             Ok(BrowserCmd::Ping) => {
                                 let _ = peer_ctrl_tx.try_send(encode_test_delay(now_millis(), true));
@@ -1533,6 +1979,25 @@ pub async fn run_web_remote_bridge(
                             Ok(_) => {}
                             Err(err) => {
                                 debug!(error = %err, "Ignoring malformed browser remote command");
+                            }
+                        }
+                    }
+                    Some(Ok(WsMessage::Binary(bin))) => {
+                        // Packet 0x05: FileUploadChunk [0x05, job_id(i32le), blk_id(u32le), payload...]
+                        if bin.len() >= 9 && bin[0] == 0x05 {
+                            let payload = &bin[9..];
+                            if payload.len() <= MAX_UPLOAD_CHUNK_BYTES
+                                && let Some(ref ch) = file_channel
+                            {
+                                let job_id = i32::from_le_bytes([bin[1], bin[2], bin[3], bin[4]]);
+                                let blk_id = u32::from_le_bytes([bin[5], bin[6], bin[7], bin[8]]);
+                                let _ = ch
+                                    .send(FileCmd::UploadChunk {
+                                        job_id,
+                                        blk_id,
+                                        data: payload.to_vec(),
+                                    })
+                                    .await;
                             }
                         }
                     }
@@ -1553,9 +2018,13 @@ pub async fn run_web_remote_bridge(
         }
     }
 
+    if let Some(ch) = file_channel.take() {
+        ch.close();
+    }
     drop(peer_ctrl_tx);
     drop(peer_mouse_tx);
     drop(ws_ctrl_tx);
+    drop(ws_file_tx);
     drop(ws_video_tx);
     peer_reader_task.abort();
     peer_writer_task.abort();
@@ -1572,6 +2041,22 @@ pub async fn run_web_remote_bridge(
         peer_hostname,
         close_reason: final_reason,
     })
+}
+
+fn peer_version_at_least(version: &str, min_major: u32, min_minor: u32, min_patch: u32) -> bool {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let mut parts = trimmed
+        .split(['.', '-', '+'])
+        .filter_map(|p| p.parse::<u32>().ok());
+    let Some(major) = parts.next() else {
+        return true;
+    };
+    let minor = parts.next().unwrap_or(0);
+    let patch = parts.next().unwrap_or(0);
+    (major, minor, patch) >= (min_major, min_minor, min_patch)
 }
 
 fn forward_clipboard_to_browser(cb: &ClipboardPayload, ws_tx: &mpsc::Sender<WsMessage>) {

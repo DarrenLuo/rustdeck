@@ -13,6 +13,7 @@ import {
   buildRemoteWsUrl,
   createRemoteTicket,
   type RemoteDisplayInfo,
+  type RemoteFileEntry,
   type RemotePeerInfo,
   type RemoteQuality,
   type RemoteServerEvent,
@@ -20,13 +21,19 @@ import {
 } from "../api/remote";
 import { RemoteClipboardDrawer } from "../components/remote/RemoteClipboardDrawer";
 import {
+  RemoteFileDrawer,
+  type FileChannelState,
+} from "../components/remote/RemoteFileDrawer";
+import {
   RemoteHud,
   type RemoteScaleMode,
   type RemoteSessionStage,
 } from "../components/remote/RemoteHud";
+import { RemoteMobileBar } from "../components/remote/RemoteMobileBar";
 import { RemoteOverlays } from "../components/remote/RemoteOverlays";
 import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
+import { isWebCodecsAudioSupported, RemoteAudioPlayer } from "../remote/audio";
 import {
   parseCursorBinaryPacket,
   probeBrowserDecoder,
@@ -34,6 +41,15 @@ import {
   type DecodedVideoStats,
   type DecoderMode,
 } from "../remote/decoder";
+import {
+  buildFileUploadPacket,
+  FILE_UPLOAD_CHUNK_SIZE,
+  FILE_UPLOAD_WINDOW,
+  joinRemotePath,
+  parseFileDownloadPacket,
+  triggerBrowserBlobDownload,
+  type FileTransferTask,
+} from "../remote/fileTransfer";
 import {
   buildKeyEventCmd,
   buildMouseButtonCmd,
@@ -52,6 +68,7 @@ import {
   type RemoteShortcutId,
   type WheelAccumulator,
 } from "../remote/input";
+import { TouchpadController } from "../remote/touchpad";
 import { cleanDeviceId, copyToClipboard, formatRustDeskId } from "../utils/format";
 
 interface RemoteSessionPageProps {
@@ -62,6 +79,34 @@ interface RemoteSessionPageProps {
 type KeyboardLockNav = Navigator & {
   keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void };
 };
+
+const RECONNECT_DELAYS_SEC = [1, 2, 4, 8] as const;
+
+interface ActiveDownloadState {
+  name: string;
+  chunks: Uint8Array[];
+  totalBytes: number;
+  receivedBytes: number;
+}
+
+interface ActiveUploadState {
+  file: File;
+  name: string;
+  offset: number;
+  nextBlkId: number;
+  inFlight: number;
+  totalBytes: number;
+  ackedBytes: number;
+  finishedSent: boolean;
+  cancelled: boolean;
+}
+
+function detectCoarsePointer(): boolean {
+  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
+    return false;
+  }
+  return window.matchMedia("(pointer: coarse)").matches;
+}
 
 export default function RemoteSessionPage({
   deviceId,
@@ -79,6 +124,7 @@ export default function RemoteSessionPage({
 
   const normalizedId = useMemo(() => cleanDeviceId(deviceId), [deviceId]);
   const macClient = useMemo(() => isMacBrowser(), []);
+  const audioSupported = useMemo(() => isWebCodecsAudioSupported(), []);
 
   const [sessionNonce, setSessionNonce] = useState(0);
   const [stage, setStage] = useState<RemoteSessionStage>("probing");
@@ -97,12 +143,15 @@ export default function RemoteSessionPage({
   const [authMessage, setAuthMessage] = useState("");
   const [authPassword, setAuthPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
+  const [rememberPassword, setRememberPassword] = useState(false);
   const [auth2faCode, setAuth2faCode] = useState("");
   const [auth2faMessage, setAuth2faMessage] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
 
-  // End / Error state
+  // End / Error / Reconnect state
   const [endReason, setEndReason] = useState("");
+  const [reconnectAttempt, setReconnectAttempt] = useState(0);
+  const [reconnectSecondsLeft, setReconnectSecondsLeft] = useState(0);
 
   // Controls & HUD state
   const [quality, setQuality] = useState<RemoteQuality>("balanced");
@@ -125,6 +174,17 @@ export default function RemoteSessionPage({
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
   const [displayMenuOpen, setDisplayMenuOpen] = useState(false);
   const [clipboardOpen, setClipboardOpen] = useState(false);
+  const [filesOpen, setFilesOpen] = useState(false);
+  const [fileChannelState, setFileChannelState] = useState<FileChannelState>("idle");
+  const [fileChannelError, setFileChannelError] = useState("");
+  const [fileCurrentPath, setFileCurrentPath] = useState("");
+  const [fileEntries, setFileEntries] = useState<RemoteFileEntry[]>([]);
+  const [fileLoadingDir, setFileLoadingDir] = useState(false);
+  const [fileIncludeHidden, setFileIncludeHidden] = useState(false);
+  const [fileTransfers, setFileTransfers] = useState<FileTransferTask[]>([]);
+  const [audioEnabled, setAudioEnabled] = useState(false);
+  const [privacyModeOn, setPrivacyModeOn] = useState(false);
+  const [touchpadMode, setTouchpadMode] = useState<boolean>(() => detectCoarsePointer());
   const [remoteClipboard, setRemoteClipboard] = useState("");
   const [localClipboardDraft, setLocalClipboardDraft] = useState("");
   const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
@@ -133,6 +193,24 @@ export default function RemoteSessionPage({
   // Mutable refs for hot paths (zero React re-renders per frame/mouse move)
   const wsRef = useRef<WebSocket | null>(null);
   const engineRef = useRef<RemoteVideoEngine | null>(null);
+  const audioPlayerRef = useRef<RemoteAudioPlayer | null>(null);
+  const audioFormatRef = useRef<{ sampleRate: number; channels: number }>({
+    sampleRate: 48_000,
+    channels: 2,
+  });
+  const touchpadRef = useRef<TouchpadController>(new TouchpadController());
+  const nextFileJobIdRef = useRef(1);
+  const downloadBuffersRef = useRef<Map<number, ActiveDownloadState>>(new Map());
+  const uploadRuntimeRef = useRef<Map<number, ActiveUploadState>>(new Map());
+  const pendingFileRefreshJobsRef = useRef<Set<number>>(new Set());
+  const fileCurrentPathRef = useRef(fileCurrentPath);
+  const fileIncludeHiddenRef = useRef(fileIncludeHidden);
+  const wasReadyRef = useRef(false);
+  const intentionalDisconnectRef = useRef(false);
+  const reconnectAttemptRef = useRef(0);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const reconnectCountdownRef = useRef<number | null>(null);
+  const sessionPasswordRef = useRef<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
@@ -158,8 +236,10 @@ export default function RemoteSessionPage({
   peerInfoRef.current = peerInfo;
   videoSizeRef.current = videoSize;
   hudPinnedRef.current = hudPinned;
+  fileCurrentPathRef.current = fileCurrentPath;
+  fileIncludeHiddenRef.current = fileIncludeHidden;
   anyMenuOpenRef.current =
-    shortcutMenuOpen || qualityMenuOpen || displayMenuOpen || clipboardOpen;
+    shortcutMenuOpen || qualityMenuOpen || displayMenuOpen || clipboardOpen || filesOpen;
 
   const displayName =
     peerInfo?.hostname ||
@@ -245,6 +325,7 @@ export default function RemoteSessionPage({
     qualityMenuOpen,
     displayMenuOpen,
     clipboardOpen,
+    filesOpen,
     scheduleHudHide,
   ]);
 
@@ -283,16 +364,92 @@ export default function RemoteSessionPage({
     return () => document.removeEventListener("visibilitychange", onVisChange);
   }, []);
 
+  const clearReconnectTimers = useCallback(() => {
+    if (reconnectTimerRef.current !== null) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (reconnectCountdownRef.current !== null) {
+      window.clearInterval(reconnectCountdownRef.current);
+      reconnectCountdownRef.current = null;
+    }
+  }, []);
+
+  const pumpUpload = useCallback((jobId: number) => {
+    const rt = uploadRuntimeRef.current.get(jobId);
+    if (!rt || rt.cancelled || rt.finishedSent) return;
+    const ws = wsRef.current;
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    while (!rt.cancelled && !rt.finishedSent && rt.inFlight < FILE_UPLOAD_WINDOW) {
+      if (rt.offset >= rt.file.size) {
+        if (rt.inFlight === 0) {
+          rt.finishedSent = true;
+          ws.send(JSON.stringify({ type: "file_upload_finish", job_id: jobId }));
+        }
+        break;
+      }
+      const start = rt.offset;
+      const end = Math.min(rt.file.size, start + FILE_UPLOAD_CHUNK_SIZE);
+      const blkId = rt.nextBlkId++;
+      rt.offset = end;
+      rt.inFlight += 1;
+
+      const slice = rt.file.slice(start, end);
+      void slice
+        .arrayBuffer()
+        .then((buf) => {
+          const cur = uploadRuntimeRef.current.get(jobId);
+          const sock = wsRef.current;
+          if (!cur || cur.cancelled || !sock || sock.readyState !== WebSocket.OPEN) {
+            return;
+          }
+          sock.send(buildFileUploadPacket(jobId, blkId, buf));
+        })
+        .catch((err) => {
+          const cur = uploadRuntimeRef.current.get(jobId);
+          if (!cur) return;
+          cur.cancelled = true;
+          uploadRuntimeRef.current.delete(jobId);
+          sendWsJson({ type: "file_cancel", job_id: jobId });
+          setFileTransfers((prev) =>
+            prev.map((tr) =>
+              tr.jobId === jobId
+                ? {
+                    ...tr,
+                    status: "error",
+                    error: err instanceof Error ? err.message : "Failed to read local file",
+                  }
+                : tr,
+            ),
+          );
+        });
+    }
+  }, [sendWsJson]);
+
   // Main WebSocket + Decoder lifecycle (intentionally independent of `t` / `showToast`)
   useEffect(() => {
     let cancelled = false;
+    clearReconnectTimers();
 
     const cleanup = () => {
+      clearReconnectTimers();
       if (moveRafRef.current !== null) {
         cancelAnimationFrame(moveRafRef.current);
         moveRafRef.current = null;
       }
       pendingMoveRef.current = null;
+      touchpadRef.current.reset();
+      downloadBuffersRef.current.clear();
+      for (const rt of uploadRuntimeRef.current.values()) {
+        rt.cancelled = true;
+      }
+      uploadRuntimeRef.current.clear();
+      pendingFileRefreshJobsRef.current.clear();
+      if (audioPlayerRef.current) {
+        audioPlayerRef.current.destroy();
+        audioPlayerRef.current = null;
+      }
       if (wsRef.current) {
         const ws = wsRef.current;
         wsRef.current = null;
@@ -315,8 +472,39 @@ export default function RemoteSessionPage({
       }
     };
 
+    const scheduleAutoReconnect = (fallbackReason: string, fallbackStage: "closed" | "error") => {
+      if (
+        !wasReadyRef.current ||
+        intentionalDisconnectRef.current ||
+        reconnectAttemptRef.current >= RECONNECT_DELAYS_SEC.length
+      ) {
+        setEndReason(fallbackReason);
+        setStage(fallbackStage);
+        return;
+      }
+      const delaySec = RECONNECT_DELAYS_SEC[reconnectAttemptRef.current];
+      const nextAttempt = reconnectAttemptRef.current + 1;
+      reconnectAttemptRef.current = nextAttempt;
+      setReconnectAttempt(nextAttempt);
+      setReconnectSecondsLeft(delaySec);
+      setStage("reconnecting");
+
+      let remaining: number = delaySec;
+      reconnectCountdownRef.current = window.setInterval(() => {
+        remaining = Math.max(0, remaining - 1);
+        setReconnectSecondsLeft(remaining);
+      }, 1000);
+      reconnectTimerRef.current = window.setTimeout(() => {
+        clearReconnectTimers();
+        if (!cancelled && !intentionalDisconnectRef.current) {
+          setSessionNonce((n) => n + 1);
+        }
+      }, delaySec * 1000);
+    };
+
     const start = async () => {
       cleanup();
+      intentionalDisconnectRef.current = false;
       cursorCacheRef.current.clear();
       setActiveCursorCss("default");
       setPeerInfo(null);
@@ -325,6 +513,13 @@ export default function RemoteSessionPage({
       setHasVideoFrame(false);
       setVideoSize({ width: 0, height: 0 });
       setUacActive(false);
+      setAudioEnabled(false);
+      setPrivacyModeOn(false);
+      setFileChannelState("idle");
+      setFileChannelError("");
+      setFileEntries([]);
+      setFileLoadingDir(false);
+      setFileTransfers([]);
       setAuthMessage("");
       setAuth2faMessage("");
       setEndReason("");
@@ -358,10 +553,10 @@ export default function RemoteSessionPage({
         ticket = await createRemoteTicket(normalizedId);
       } catch (err) {
         if (cancelled) return;
-        setEndReason(
+        scheduleAutoReconnect(
           err instanceof Error ? err.message : tRef.current("remote.error.connectionLost"),
+          "error",
         );
-        setStage("error");
         return;
       }
       if (cancelled) return;
@@ -401,12 +596,14 @@ export default function RemoteSessionPage({
 
       ws.onopen = () => {
         if (cancelled) return;
+        const cachedPw = sessionPasswordRef.current;
         ws.send(
           JSON.stringify({
             type: "hello",
             decoding: probe.decoding,
             quality: qualityRef.current,
-            use_saved_password: ticket.has_saved_password,
+            use_saved_password: ticket.has_saved_password && !cachedPw,
+            ...(cachedPw ? { password: cachedPw } : {}),
           }),
         );
       };
@@ -429,6 +626,26 @@ export default function RemoteSessionPage({
               cache.set(parsed.id, parsed.cssCursor);
               setActiveCursorCss(parsed.cssCursor);
             }
+          } else if (kind === 0x03) {
+            audioPlayerRef.current?.feedOpusPacket(evt.data);
+          } else if (kind === 0x04) {
+            const parsed = parseFileDownloadPacket(evt.data);
+            if (parsed) {
+              const dl = downloadBuffersRef.current.get(parsed.jobId);
+              if (dl) {
+                dl.chunks.push(parsed.payload);
+                dl.receivedBytes += parsed.payload.byteLength;
+                const received = dl.receivedBytes;
+                const total = Math.max(dl.totalBytes, received);
+                setFileTransfers((prev) =>
+                  prev.map((tr) =>
+                    tr.jobId === parsed.jobId
+                      ? { ...tr, transferredBytes: received, totalBytes: total }
+                      : tr,
+                  ),
+                );
+              }
+            }
           }
           return;
         }
@@ -448,6 +665,9 @@ export default function RemoteSessionPage({
             break;
           case "auth_required":
             setAuthSubmitting(false);
+            if (msg.reason === "wrong_password") {
+              sessionPasswordRef.current = null;
+            }
             setAuthReason(msg.reason);
             setAuthMessage(msg.message ?? "");
             setStage("auth_required");
@@ -462,6 +682,9 @@ export default function RemoteSessionPage({
             setStage("auth_2fa_required");
             break;
           case "ready": {
+            wasReadyRef.current = true;
+            reconnectAttemptRef.current = 0;
+            setReconnectAttempt(0);
             setAuthSubmitting(false);
             setTransport(msg.transport);
             setPeerInfo(msg.peer_info);
@@ -474,6 +697,10 @@ export default function RemoteSessionPage({
               setVideoSize({ width: d.width, height: d.height });
             }
             setStage("ready");
+            if (msg.password_saved) {
+              setRememberPassword(false);
+              showToastRef.current(tRef.current("remote.auth.passwordSavedToast"), "success");
+            }
             break;
           }
           case "peer_info":
@@ -511,6 +738,13 @@ export default function RemoteSessionPage({
             }
             break;
           }
+          case "audio_format":
+            audioFormatRef.current = {
+              sampleRate: msg.sample_rate || 48_000,
+              channels: msg.channels || 2,
+            };
+            audioPlayerRef.current?.configureFormat(msg.sample_rate, msg.channels);
+            break;
           case "clipboard":
             setRemoteClipboard(msg.text);
             if (window.isSecureContext && navigator.clipboard?.writeText) {
@@ -522,6 +756,9 @@ export default function RemoteSessionPage({
             if (cached) setActiveCursorCss(cached);
             break;
           }
+          case "cursor_pos":
+            touchpadRef.current.syncCursor(msg.x, msg.y);
+            break;
           case "rtt":
             setRttMs(msg.rtt_ms);
             break;
@@ -530,9 +767,18 @@ export default function RemoteSessionPage({
             break;
           case "privacy_mode":
             if (msg.state === 4 || msg.state === 2) {
+              setPrivacyModeOn(true);
               showToastRef.current(tRef.current("remote.notice.privacyOn"), "info");
-            } else if (msg.state === 8 || msg.state === 9) {
+            } else if (msg.state === 8 || msg.state === 9 || msg.state === 1 || msg.state === 6) {
+              setPrivacyModeOn(false);
               showToastRef.current(tRef.current("remote.notice.privacyOff"), "info");
+            } else if (msg.state === 3 || msg.state === 5 || msg.state === 7) {
+              showToastRef.current(
+                tRef.current("remote.notice.privacyFailed", {
+                  details: msg.details || `code ${msg.state}`,
+                }),
+                "error",
+              );
             }
             break;
           case "notice":
@@ -543,30 +789,154 @@ export default function RemoteSessionPage({
               );
             }
             break;
+          case "file_status":
+            setFileChannelState(msg.state);
+            setFileChannelError(msg.message ?? "");
+            if (msg.state === "ready") {
+              setFileLoadingDir(true);
+            } else {
+              setFileLoadingDir(false);
+            }
+            break;
+          case "file_dir":
+            setFileLoadingDir(false);
+            setFileCurrentPath(msg.path);
+            setFileEntries(msg.entries);
+            break;
+          case "file_download_meta": {
+            const dl = downloadBuffersRef.current.get(msg.job_id);
+            if (dl && msg.file_size > 0) {
+              dl.totalBytes = msg.file_size;
+              setFileTransfers((prev) =>
+                prev.map((tr) =>
+                  tr.jobId === msg.job_id ? { ...tr, totalBytes: msg.file_size } : tr,
+                ),
+              );
+            }
+            break;
+          }
+          case "file_upload_ready":
+            pumpUpload(msg.job_id);
+            break;
+          case "file_upload_ack": {
+            const rt = uploadRuntimeRef.current.get(msg.job_id);
+            if (rt) {
+              rt.inFlight = Math.max(0, rt.inFlight - 1);
+              rt.ackedBytes = Math.min(rt.totalBytes, rt.ackedBytes + FILE_UPLOAD_CHUNK_SIZE);
+              const transferred = Math.min(rt.totalBytes, Math.max(rt.ackedBytes, rt.offset - rt.inFlight * FILE_UPLOAD_CHUNK_SIZE));
+              setFileTransfers((prev) =>
+                prev.map((tr) =>
+                  tr.jobId === msg.job_id ? { ...tr, transferredBytes: transferred } : tr,
+                ),
+              );
+              pumpUpload(msg.job_id);
+            }
+            break;
+          }
+          case "file_done": {
+            const dl = downloadBuffersRef.current.get(msg.job_id);
+            if (dl) {
+              downloadBuffersRef.current.delete(msg.job_id);
+              triggerBrowserBlobDownload(dl.chunks, dl.name);
+              setFileTransfers((prev) =>
+                prev.map((tr) =>
+                  tr.jobId === msg.job_id
+                    ? { ...tr, status: "done", transferredBytes: Math.max(tr.totalBytes, dl.receivedBytes) }
+                    : tr,
+                ),
+              );
+              showToastRef.current(
+                tRef.current("remote.files.downloadDoneToast", { name: dl.name }),
+                "success",
+              );
+            }
+            const up = uploadRuntimeRef.current.get(msg.job_id);
+            if (up) {
+              uploadRuntimeRef.current.delete(msg.job_id);
+              setFileTransfers((prev) =>
+                prev.map((tr) =>
+                  tr.jobId === msg.job_id
+                    ? { ...tr, status: "done", transferredBytes: tr.totalBytes }
+                    : tr,
+                ),
+              );
+              showToastRef.current(
+                tRef.current("remote.files.uploadDoneToast", { name: up.name }),
+                "success",
+              );
+              sendWsJson({
+                type: "file_read_dir",
+                path: fileCurrentPathRef.current,
+                include_hidden: fileIncludeHiddenRef.current,
+              });
+            }
+            if (pendingFileRefreshJobsRef.current.delete(msg.job_id)) {
+              setFileLoadingDir(true);
+              sendWsJson({
+                type: "file_read_dir",
+                path: fileCurrentPathRef.current,
+                include_hidden: fileIncludeHiddenRef.current,
+              });
+            }
+            break;
+          }
+          case "file_error": {
+            downloadBuffersRef.current.delete(msg.job_id);
+            const up = uploadRuntimeRef.current.get(msg.job_id);
+            if (up) {
+              up.cancelled = true;
+              uploadRuntimeRef.current.delete(msg.job_id);
+            }
+            pendingFileRefreshJobsRef.current.delete(msg.job_id);
+            setFileLoadingDir(false);
+            setFileTransfers((prev) =>
+              prev.map((tr) =>
+                tr.jobId === msg.job_id ? { ...tr, status: "error", error: msg.error } : tr,
+              ),
+            );
+            if (msg.error) {
+              showToastRef.current(msg.error, "error");
+            }
+            break;
+          }
           case "closed":
+            intentionalDisconnectRef.current = true;
             setEndReason(msg.reason || tRef.current("remote.closed.defaultReason"));
             setStage("closed");
             break;
-          case "error":
-            setEndReason(msg.message || tRef.current("remote.error.connectionLost"));
-            setStage("error");
+          case "error": {
+            const msgText = msg.message || tRef.current("remote.error.connectionLost");
+            // Auth / permission / config errors should not auto-reconnect in a loop
+            if (wasReadyRef.current && !intentionalDisconnectRef.current) {
+              scheduleAutoReconnect(msgText, "error");
+            } else {
+              setEndReason(msgText);
+              setStage("error");
+            }
             break;
+          }
         }
       };
 
       ws.onerror = () => {
         if (cancelled) return;
-        if (stageRef.current !== "closed" && stageRef.current !== "error") {
-          setEndReason(tRef.current("remote.error.connectionLost"));
-          setStage("error");
+        if (
+          stageRef.current !== "closed" &&
+          stageRef.current !== "error" &&
+          stageRef.current !== "reconnecting"
+        ) {
+          scheduleAutoReconnect(tRef.current("remote.error.connectionLost"), "error");
         }
       };
 
       ws.onclose = () => {
         if (cancelled) return;
-        if (stageRef.current !== "closed" && stageRef.current !== "error") {
-          setEndReason(tRef.current("remote.closed.defaultReason"));
-          setStage("closed");
+        if (
+          stageRef.current !== "closed" &&
+          stageRef.current !== "error" &&
+          stageRef.current !== "reconnecting"
+        ) {
+          scheduleAutoReconnect(tRef.current("remote.closed.defaultReason"), "closed");
         }
       };
     };
@@ -574,6 +944,7 @@ export default function RemoteSessionPage({
     void start();
 
     const onBeforeUnload = () => {
+      intentionalDisconnectRef.current = true;
       if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
         try {
           wsRef.current.send(JSON.stringify({ type: "disconnect" }));
@@ -590,7 +961,7 @@ export default function RemoteSessionPage({
       window.removeEventListener("beforeunload", onBeforeUnload);
       cleanup();
     };
-  }, [normalizedId, sessionNonce, sendWsJson]);
+  }, [normalizedId, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload]);
 
   const targetPlatform = useMemo(
     () => normalizeTargetPlatform(peerInfo?.platform || ticketInfo?.platform),
@@ -602,7 +973,7 @@ export default function RemoteSessionPage({
     if (stage !== "ready") return;
 
     const shouldSkipKeyCapture = (target: EventTarget | null): boolean => {
-      if (clipboardOpen) return true;
+      if (clipboardOpen || filesOpen) return true;
       if (!(target instanceof HTMLElement)) return false;
       if (target === imeInputRef.current) return false;
       const tag = target.tagName;
@@ -610,15 +981,16 @@ export default function RemoteSessionPage({
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      // Close open local HUD menus / clipboard drawer on Escape before forwarding to remote
+      // Close open local HUD menus / drawers on Escape before forwarding to remote
       if (e.key === "Escape") {
-        if (shortcutMenuOpen || qualityMenuOpen || displayMenuOpen || clipboardOpen) {
+        if (shortcutMenuOpen || qualityMenuOpen || displayMenuOpen || clipboardOpen || filesOpen) {
           e.preventDefault();
           e.stopPropagation();
           setShortcutMenuOpen(false);
           setQualityMenuOpen(false);
           setDisplayMenuOpen(false);
           setClipboardOpen(false);
+          setFilesOpen(false);
           return;
         }
       }
@@ -704,6 +1076,7 @@ export default function RemoteSessionPage({
   }, [
     stage,
     clipboardOpen,
+    filesOpen,
     shortcutMenuOpen,
     qualityMenuOpen,
     displayMenuOpen,
@@ -773,6 +1146,22 @@ export default function RemoteSessionPage({
 
   const handleSurfacePointerMove = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
+      if (touchpadMode && e.pointerType === "touch") {
+        if (stageRef.current !== "ready") return;
+        e.preventDefault();
+        const displays = peerInfoRef.current?.displays;
+        const disp = displays?.[currentDisplayRef.current] ?? displays?.[0];
+        touchpadRef.current.onPointerMove(
+          e.pointerId,
+          e.clientX,
+          e.clientY,
+          disp,
+          videoSizeRef.current.width,
+          videoSizeRef.current.height,
+          sendWsJson,
+        );
+        return;
+      }
       if (!e.isPrimary) return;
       if (e.clientY <= 18 && !hudVisible) {
         revealHud();
@@ -785,18 +1174,42 @@ export default function RemoteSessionPage({
         moveRafRef.current = requestAnimationFrame(flushPendingMouseMove);
       }
     },
-    [hudVisible, revealHud, resolvePointerCoords, flushPendingMouseMove],
+    [touchpadMode, hudVisible, revealHud, resolvePointerCoords, flushPendingMouseMove, sendWsJson],
   );
 
   const handleSurfacePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
-      if (!e.isPrimary || stageRef.current !== "ready") return;
+      if (stageRef.current !== "ready") return;
+      if (touchpadMode && e.pointerType === "touch") {
+        e.preventDefault();
+        setShortcutMenuOpen(false);
+        setQualityMenuOpen(false);
+        setDisplayMenuOpen(false);
+        try {
+          e.currentTarget.setPointerCapture(e.pointerId);
+        } catch {
+          // Ignore
+        }
+        const displays = peerInfoRef.current?.displays;
+        const disp = displays?.[currentDisplayRef.current] ?? displays?.[0];
+        touchpadRef.current.onPointerDown(
+          e.pointerId,
+          e.clientX,
+          e.clientY,
+          disp,
+          videoSizeRef.current.width,
+          videoSizeRef.current.height,
+          sendWsJson,
+        );
+        return;
+      }
+      if (!e.isPrimary) return;
       e.preventDefault();
       setShortcutMenuOpen(false);
       setQualityMenuOpen(false);
       setDisplayMenuOpen(false);
 
-      if (!clipboardOpen) {
+      if (!clipboardOpen && !filesOpen) {
         if (keyInputMode === "text") {
           imeInputRef.current?.focus({ preventScroll: true });
         } else if (document.activeElement instanceof HTMLElement) {
@@ -823,12 +1236,37 @@ export default function RemoteSessionPage({
       );
       if (cmd) sendWsJson(cmd);
     },
-    [clipboardOpen, keyInputMode, cancelPendingMouseMove, resolvePointerCoords, sendWsJson],
+    [
+      touchpadMode,
+      clipboardOpen,
+      filesOpen,
+      keyInputMode,
+      cancelPendingMouseMove,
+      resolvePointerCoords,
+      sendWsJson,
+    ],
   );
 
   const releasePointerButton = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
-      if (!e.isPrimary || stageRef.current !== "ready") return;
+      if (stageRef.current !== "ready") return;
+      if (touchpadMode && e.pointerType === "touch") {
+        e.preventDefault();
+        try {
+          if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+            e.currentTarget.releasePointerCapture(e.pointerId);
+          }
+        } catch {
+          // Ignore
+        }
+        touchpadRef.current.onPointerUpOrCancel(
+          e.pointerId,
+          e.type === "pointercancel",
+          sendWsJson,
+        );
+        return;
+      }
+      if (!e.isPrimary) return;
       e.preventDefault();
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -849,7 +1287,7 @@ export default function RemoteSessionPage({
       );
       if (cmd) sendWsJson(cmd);
     },
-    [cancelPendingMouseMove, resolvePointerCoords, sendWsJson],
+    [touchpadMode, cancelPendingMouseMove, resolvePointerCoords, sendWsJson],
   );
 
   // Auth form handlers
@@ -857,12 +1295,19 @@ export default function RemoteSessionPage({
     e.preventDefault();
     if (!authPassword || authSubmitting) return;
     setAuthSubmitting(true);
-    sendWsJson({ type: "auth", password: authPassword, request_approval: false });
+    sessionPasswordRef.current = authPassword;
+    sendWsJson({
+      type: "auth",
+      password: authPassword,
+      request_approval: false,
+      remember_password: rememberPassword,
+    });
   };
 
   const handleRequestApproval = () => {
     if (authSubmitting) return;
     setAuthSubmitting(true);
+    sessionPasswordRef.current = null;
     sendWsJson({ type: "auth", request_approval: true });
   };
 
@@ -949,6 +1394,11 @@ export default function RemoteSessionPage({
   };
 
   const handleDisconnect = () => {
+    intentionalDisconnectRef.current = true;
+    sessionPasswordRef.current = null;
+    clearReconnectTimers();
+    audioPlayerRef.current?.stop();
+    setAudioEnabled(false);
     sendWsJson({ type: "disconnect" });
     setEndReason(t("remote.closed.defaultReason"));
     setStage("closed");
@@ -957,6 +1407,227 @@ export default function RemoteSessionPage({
     } catch {
       // Ignore
     }
+  };
+
+  const handleManualReconnect = () => {
+    clearReconnectTimers();
+    intentionalDisconnectRef.current = false;
+    reconnectAttemptRef.current = 0;
+    setSessionNonce((n) => n + 1);
+  };
+
+  const handleCancelReconnect = () => {
+    clearReconnectTimers();
+    intentionalDisconnectRef.current = true;
+    sessionPasswordRef.current = null;
+    setEndReason(t("remote.closed.defaultReason"));
+    setStage("closed");
+  };
+
+  const handleToggleAudio = async () => {
+    if (!audioSupported) return;
+    if (audioEnabled) {
+      audioPlayerRef.current?.stop();
+      setAudioEnabled(false);
+      sendWsJson({ type: "set_audio", enabled: false });
+      return;
+    }
+    if (!audioPlayerRef.current) {
+      audioPlayerRef.current = new RemoteAudioPlayer((err) => {
+        showToastRef.current(err, "error");
+      });
+    }
+    const { sampleRate, channels } = audioFormatRef.current;
+    const started = await audioPlayerRef.current.start(sampleRate, channels);
+    if (!started) {
+      setAudioEnabled(false);
+      return;
+    }
+    setAudioEnabled(true);
+    sendWsJson({ type: "set_audio", enabled: true });
+  };
+
+  const handleTogglePrivacyMode = () => {
+    sendWsJson({ type: "set_privacy_mode", enabled: !privacyModeOn });
+  };
+
+  const handleToggleTouchpadMode = () => {
+    touchpadRef.current.reset(sendWsJson);
+    setTouchpadMode((v) => !v);
+  };
+
+  // File Transfer Drawer handlers
+  const handleToggleFiles = () => {
+    setFilesOpen((prev) => {
+      const next = !prev;
+      if (next) {
+        setClipboardOpen(false);
+        setShortcutMenuOpen(false);
+        setQualityMenuOpen(false);
+        setDisplayMenuOpen(false);
+        if (
+          fileChannelState === "idle" ||
+          fileChannelState === "closed" ||
+          fileChannelState === "error"
+        ) {
+          setFileChannelState("connecting");
+          setFileChannelError("");
+          sendWsJson({
+            type: "file_open",
+            path: fileCurrentPathRef.current,
+            include_hidden: fileIncludeHiddenRef.current,
+          });
+        }
+      } else {
+        const hasActive = fileTransfers.some((tr) => tr.status === "active");
+        if (!hasActive && fileChannelState !== "idle") {
+          sendWsJson({ type: "file_close" });
+          setFileChannelState("idle");
+        }
+      }
+      return next;
+    });
+  };
+
+  const handleRetryFileChannel = () => {
+    setFileChannelState("connecting");
+    setFileChannelError("");
+    sendWsJson({
+      type: "file_open",
+      path: fileCurrentPathRef.current,
+      include_hidden: fileIncludeHiddenRef.current,
+    });
+  };
+
+  const handleFileNavigate = (path: string) => {
+    setFileLoadingDir(true);
+    sendWsJson({
+      type: "file_read_dir",
+      path,
+      include_hidden: fileIncludeHiddenRef.current,
+    });
+  };
+
+  const handleFileRefresh = () => {
+    setFileLoadingDir(true);
+    sendWsJson({
+      type: "file_read_dir",
+      path: fileCurrentPathRef.current,
+      include_hidden: fileIncludeHiddenRef.current,
+    });
+  };
+
+  const handleFileToggleHidden = () => {
+    const next = !fileIncludeHidden;
+    setFileIncludeHidden(next);
+    setFileLoadingDir(true);
+    sendWsJson({
+      type: "file_read_dir",
+      path: fileCurrentPathRef.current,
+      include_hidden: next,
+    });
+  };
+
+  const handleFileCreateDir = (name: string) => {
+    const jobId = nextFileJobIdRef.current++;
+    pendingFileRefreshJobsRef.current.add(jobId);
+    const fullPath = joinRemotePath(fileCurrentPathRef.current, name);
+    sendWsJson({ type: "file_create_dir", job_id: jobId, path: fullPath });
+  };
+
+  const handleFileRename = (entry: RemoteFileEntry, newName: string) => {
+    const jobId = nextFileJobIdRef.current++;
+    pendingFileRefreshJobsRef.current.add(jobId);
+    const fullPath = joinRemotePath(fileCurrentPathRef.current, entry.name);
+    sendWsJson({ type: "file_rename", job_id: jobId, path: fullPath, new_name: newName });
+  };
+
+  const handleFileDelete = (entry: RemoteFileEntry) => {
+    const jobId = nextFileJobIdRef.current++;
+    pendingFileRefreshJobsRef.current.add(jobId);
+    const fullPath = joinRemotePath(fileCurrentPathRef.current, entry.name);
+    const isDir = entry.entry_type === 0 || entry.entry_type === 2 || entry.entry_type === 3;
+    if (isDir) {
+      sendWsJson({ type: "file_remove_dir", job_id: jobId, path: fullPath, recursive: true });
+    } else {
+      sendWsJson({ type: "file_remove_file", job_id: jobId, path: fullPath });
+    }
+  };
+
+  const handleFileDownload = (entry: RemoteFileEntry) => {
+    const jobId = nextFileJobIdRef.current++;
+    const fullPath = joinRemotePath(fileCurrentPathRef.current, entry.name);
+    downloadBuffersRef.current.set(jobId, {
+      name: entry.name,
+      chunks: [],
+      totalBytes: entry.size,
+      receivedBytes: 0,
+    });
+    setFileTransfers((prev) => [
+      {
+        jobId,
+        direction: "download",
+        name: entry.name,
+        remotePath: fullPath,
+        totalBytes: entry.size,
+        transferredBytes: 0,
+        status: "active",
+      },
+      ...prev.slice(0, 19),
+    ]);
+    sendWsJson({ type: "file_download", job_id: jobId, path: fullPath });
+  };
+
+  const handleFileUpload = (files: File[]) => {
+    const dirPath = fileCurrentPathRef.current;
+    if (!dirPath) return;
+    for (const file of files) {
+      const jobId = nextFileJobIdRef.current++;
+      uploadRuntimeRef.current.set(jobId, {
+        file,
+        name: file.name,
+        offset: 0,
+        nextBlkId: 0,
+        inFlight: 0,
+        totalBytes: file.size,
+        ackedBytes: 0,
+        finishedSent: false,
+        cancelled: false,
+      });
+      setFileTransfers((prev) => [
+        {
+          jobId,
+          direction: "upload",
+          name: file.name,
+          remotePath: joinRemotePath(dirPath, file.name),
+          totalBytes: file.size,
+          transferredBytes: 0,
+          status: "active",
+        },
+        ...prev.slice(0, 19),
+      ]);
+      sendWsJson({
+        type: "file_upload_start",
+        job_id: jobId,
+        dir_path: dirPath,
+        file_name: file.name,
+        file_size: file.size,
+        modified_time: Math.floor((file.lastModified || Date.now()) / 1000),
+      });
+    }
+  };
+
+  const handleCancelFileTransfer = (jobId: number) => {
+    downloadBuffersRef.current.delete(jobId);
+    const up = uploadRuntimeRef.current.get(jobId);
+    if (up) {
+      up.cancelled = true;
+      uploadRuntimeRef.current.delete(jobId);
+    }
+    sendWsJson({ type: "file_cancel", job_id: jobId });
+    setFileTransfers((prev) =>
+      prev.map((tr) => (tr.jobId === jobId ? { ...tr, status: "cancelled" } : tr)),
+    );
   };
 
   const handleCopyRemoteClipboard = async () => {
@@ -1002,8 +1673,11 @@ export default function RemoteSessionPage({
       ? "h-full w-full object-contain touch-none select-none"
       : "block max-w-none touch-none select-none";
 
-  const showImeBar = stage === "ready" && keyInputMode === "text" && !clipboardOpen;
+  const showImeBar =
+    stage === "ready" && keyInputMode === "text" && !clipboardOpen && !filesOpen && !touchpadMode;
   const showUacBanner = stage === "ready" && uacActive;
+  const showMobileBar = stage === "ready" && touchpadMode && !clipboardOpen && !filesOpen;
+  const hasActiveFileTransfer = fileTransfers.some((tr) => tr.status === "active");
 
   return (
     <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-950 text-slate-100 select-none">
@@ -1027,6 +1701,13 @@ export default function RemoteSessionPage({
         qualityMenuOpen={qualityMenuOpen}
         displayMenuOpen={displayMenuOpen}
         clipboardOpen={clipboardOpen}
+        filesOpen={filesOpen}
+        hasActiveFileTransfer={hasActiveFileTransfer}
+        audioSupported={audioSupported}
+        audioEnabled={audioEnabled}
+        privacySupported={Boolean(peerInfo?.privacy_mode_supported)}
+        privacyModeOn={privacyModeOn}
+        touchpadMode={touchpadMode}
         onRevealHud={revealHud}
         onHudMouseEnter={() => {
           if (hudHideTimerRef.current !== null) {
@@ -1057,7 +1738,16 @@ export default function RemoteSessionPage({
         }}
         onSendShortcut={handleSendShortcut}
         onRefreshVideo={handleRefreshVideo}
-        onToggleClipboard={() => setClipboardOpen((v) => !v)}
+        onToggleAudio={() => void handleToggleAudio()}
+        onToggleFiles={handleToggleFiles}
+        onTogglePrivacyMode={handleTogglePrivacyMode}
+        onToggleTouchpadMode={handleToggleTouchpadMode}
+        onToggleClipboard={() => {
+          setClipboardOpen((v) => {
+            if (!v) setFilesOpen(false);
+            return !v;
+          });
+        }}
         onToggleFullscreen={() => void handleToggleFullscreen()}
         onToggleHudPinned={() => setHudPinned((v) => !v)}
         onDisconnect={handleDisconnect}
@@ -1136,6 +1826,41 @@ export default function RemoteSessionPage({
         />
       )}
 
+      {/* Streaming File Transfer Drawer */}
+      {stage === "ready" && filesOpen && (
+        <RemoteFileDrawer
+          channelState={fileChannelState}
+          channelError={fileChannelError}
+          currentPath={fileCurrentPath}
+          entries={fileEntries}
+          loadingDir={fileLoadingDir}
+          includeHidden={fileIncludeHidden}
+          transfers={fileTransfers}
+          onRetryOpen={handleRetryFileChannel}
+          onNavigate={handleFileNavigate}
+          onRefresh={handleFileRefresh}
+          onToggleHidden={handleFileToggleHidden}
+          onCreateDir={handleFileCreateDir}
+          onRename={handleFileRename}
+          onDelete={handleFileDelete}
+          onDownload={handleFileDownload}
+          onUploadFiles={handleFileUpload}
+          onCancelTransfer={handleCancelFileTransfer}
+          onClearFinishedTransfers={() =>
+            setFileTransfers((prev) => prev.filter((tr) => tr.status === "active"))
+          }
+          onClose={handleToggleFiles}
+        />
+      )}
+
+      {/* Mobile / Tablet Quick-Key Bar (active in Touchpad Mode) */}
+      {showMobileBar && (
+        <RemoteMobileBar
+          onSendKeyCmd={sendWsJson}
+          onClose={handleToggleTouchpadMode}
+        />
+      )}
+
       {/* Video Render Surface + Overlays */}
       <main
         className={`relative flex flex-1 ${
@@ -1181,17 +1906,23 @@ export default function RemoteSessionPage({
           authMessage={authMessage}
           authPassword={authPassword}
           showPassword={showPassword}
+          rememberPassword={rememberPassword}
           auth2faCode={auth2faCode}
           auth2faMessage={auth2faMessage}
           authSubmitting={authSubmitting}
           endReason={endReason}
+          reconnectAttempt={reconnectAttempt}
+          reconnectMaxAttempts={RECONNECT_DELAYS_SEC.length}
+          reconnectSecondsLeft={reconnectSecondsLeft}
           onAuthPasswordChange={setAuthPassword}
           onToggleShowPassword={() => setShowPassword((v) => !v)}
+          onToggleRememberPassword={setRememberPassword}
           onPasswordSubmit={handlePasswordSubmit}
           onRequestApproval={handleRequestApproval}
           onAuth2faCodeChange={setAuth2faCode}
           on2faSubmit={handle2faSubmit}
-          onReconnect={() => setSessionNonce((n) => n + 1)}
+          onReconnect={handleManualReconnect}
+          onCancelReconnect={handleCancelReconnect}
           onDisconnect={handleDisconnect}
           onExitToConsole={onExitToConsole}
         />

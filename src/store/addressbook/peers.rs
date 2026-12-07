@@ -275,6 +275,82 @@ impl Store {
         Ok(())
     }
 
+    /// Saves ONLY the 32-byte salted SHA-256 prehash (`Base64(SHA256(password || salt))`)
+    /// for `peer_id` in `user_id`'s personal address book, explicitly clearing any legacy
+    /// plaintext `password` column on that row.
+    pub async fn save_personal_peer_prehash(
+        &self,
+        user_id: i64,
+        peer_id: &str,
+        prehash_b64: &str,
+        hostname: &str,
+        platform: &str,
+        username: &str,
+    ) -> AppResult<()> {
+        let clean_id = clean_device_id(peer_id);
+        let prehash = prehash_b64.trim();
+        if clean_id.is_empty() || prehash.is_empty() {
+            return Err(AppError::bad_request("Peer ID and prehash are required"));
+        }
+
+        let norm_platform = normalize_peer_platform(platform);
+        let clean_host = hostname.trim();
+        let clean_user = username.trim();
+        let now = now_ts();
+
+        let tx = self.db().begin().await?;
+        let ab = ensure_personal_ab_conn(&tx, user_id).await?;
+
+        let existing = ab_peer::Entity::find()
+            .filter(ab_peer::Column::AbGuid.eq(&ab.guid))
+            .filter(ab_peer::Column::PeerId.eq(&clean_id))
+            .one(&tx)
+            .await?;
+
+        if let Some(ex) = existing {
+            let host_empty = ex.hostname.trim().is_empty();
+            let plat_empty = ex.platform.trim().is_empty();
+            let user_empty = ex.username.trim().is_empty();
+            let mut active: ab_peer::ActiveModel = ex.into();
+            active.hash = Set(prehash.to_string());
+            active.password = Set(String::new());
+            if host_empty && !clean_host.is_empty() {
+                active.hostname = Set(clean_host.to_string());
+            }
+            if plat_empty && !norm_platform.is_empty() {
+                active.platform = Set(norm_platform);
+            }
+            if user_empty && !clean_user.is_empty() {
+                active.username = Set(clean_user.to_string());
+            }
+            active.updated_at = Set(now);
+            active.update(&tx).await?;
+        } else {
+            ab_peer::ActiveModel {
+                ab_guid: Set(ab.guid),
+                peer_id: Set(clean_id),
+                hash: Set(prehash.to_string()),
+                password: Set(String::new()),
+                username: Set(clean_user.to_string()),
+                hostname: Set(clean_host.to_string()),
+                platform: Set(norm_platform),
+                alias: Set(String::new()),
+                tags_json: Set("[]".to_string()),
+                note: Set(String::new()),
+                force_always_relay: Set(0),
+                rdp_port: Set(String::new()),
+                rdp_username: Set(String::new()),
+                created_at: Set(now),
+                updated_at: Set(now),
+            }
+            .insert(&tx)
+            .await?;
+        }
+
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Partially updates a peer in an address book — ONLY fields that are `Some(...)`
     /// in `input` are modified; omitted (`None`) fields remain untouched.
     pub async fn update_ab_peer(&self, ab_guid: &str, input: UpdateABPeerInput) -> AppResult<()> {

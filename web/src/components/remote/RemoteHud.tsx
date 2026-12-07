@@ -4,7 +4,10 @@ import {
   ChevronDown,
   Clipboard as ClipboardIcon,
   Command,
+  EyeOff,
+  FolderOpen,
   Gauge,
+  Hand,
   Keyboard,
   Maximize2,
   Minimize2,
@@ -14,6 +17,8 @@ import {
   PowerOff,
   RefreshCw,
   SlidersHorizontal,
+  Volume2,
+  VolumeX,
   Wifi,
 } from "lucide-react";
 import type { RemoteDisplayInfo, RemoteQuality } from "../../api/remote";
@@ -30,6 +35,7 @@ export type RemoteSessionStage =
   | "auth_waiting_accept"
   | "auth_2fa_required"
   | "ready"
+  | "reconnecting"
   | "closed"
   | "error";
 
@@ -55,6 +61,13 @@ interface RemoteHudProps {
   qualityMenuOpen: boolean;
   displayMenuOpen: boolean;
   clipboardOpen: boolean;
+  filesOpen: boolean;
+  hasActiveFileTransfer: boolean;
+  audioSupported: boolean;
+  audioEnabled: boolean;
+  privacySupported: boolean;
+  privacyModeOn: boolean;
+  touchpadMode: boolean;
   onRevealHud: () => void;
   onHudMouseEnter: () => void;
   onHudMouseLeave: () => void;
@@ -67,6 +80,10 @@ interface RemoteHudProps {
   onToggleShortcutMenu: () => void;
   onSendShortcut: (id: RemoteShortcutId) => void;
   onRefreshVideo: () => void;
+  onToggleAudio: () => void;
+  onToggleFiles: () => void;
+  onTogglePrivacyMode: () => void;
+  onToggleTouchpadMode: () => void;
   onToggleClipboard: () => void;
   onToggleFullscreen: () => void;
   onToggleHudPinned: () => void;
@@ -94,6 +111,13 @@ export function RemoteHud({
   qualityMenuOpen,
   displayMenuOpen,
   clipboardOpen,
+  filesOpen,
+  hasActiveFileTransfer,
+  audioSupported,
+  audioEnabled,
+  privacySupported,
+  privacyModeOn,
+  touchpadMode,
   onRevealHud,
   onHudMouseEnter,
   onHudMouseLeave,
@@ -106,6 +130,10 @@ export function RemoteHud({
   onToggleShortcutMenu,
   onSendShortcut,
   onRefreshVideo,
+  onToggleAudio,
+  onToggleFiles,
+  onTogglePrivacyMode,
+  onToggleTouchpadMode,
   onToggleClipboard,
   onToggleFullscreen,
   onToggleHudPinned,
@@ -399,6 +427,82 @@ export function RemoteHud({
           </div>
         )}
 
+        {/* Audio Passthrough Toggle (muted by default, 1-click on-demand) */}
+        {stage === "ready" && audioSupported && (
+          <button
+            type="button"
+            onClick={onToggleAudio}
+            aria-label={audioEnabled ? t("remote.hud.audioMute") : t("remote.hud.audioUnmute")}
+            aria-pressed={audioEnabled}
+            className={`shrink-0 rounded-lg border p-1.5 transition ${
+              audioEnabled
+                ? "border-emerald-500/50 bg-emerald-600/25 text-emerald-300"
+                : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+            }`}
+            title={audioEnabled ? t("remote.hud.audioMute") : t("remote.hud.audioUnmute")}
+          >
+            {audioEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+          </button>
+        )}
+
+        {/* File Manager Drawer Toggle */}
+        {stage === "ready" && (
+          <button
+            type="button"
+            onClick={onToggleFiles}
+            aria-label={t("remote.hud.files")}
+            aria-pressed={filesOpen}
+            className={`relative inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 transition ${
+              filesOpen
+                ? "border-amber-500/50 bg-amber-500/20 text-amber-200"
+                : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
+            }`}
+            title={t("remote.hud.files")}
+          >
+            <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+            <span className="hidden 2xl:inline">{t("remote.hud.files")}</span>
+            {hasActiveFileTransfer && (
+              <span className="absolute -top-0.5 -right-0.5 h-2 w-2 animate-pulse rounded-full bg-blue-400" />
+            )}
+          </button>
+        )}
+
+        {/* Privacy Mode Toggle (shown when peer supports privacy screen) */}
+        {stage === "ready" && privacySupported && (
+          <button
+            type="button"
+            onClick={onTogglePrivacyMode}
+            aria-label={privacyModeOn ? t("remote.hud.privacyOff") : t("remote.hud.privacyOn")}
+            aria-pressed={privacyModeOn}
+            className={`shrink-0 rounded-lg border p-1.5 transition ${
+              privacyModeOn
+                ? "border-violet-500/60 bg-violet-600/30 text-violet-200"
+                : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+            }`}
+            title={privacyModeOn ? t("remote.hud.privacyOff") : t("remote.hud.privacyOn")}
+          >
+            <EyeOff className="h-3.5 w-3.5" />
+          </button>
+        )}
+
+        {/* Touchpad / Mobile Control Bar Toggle */}
+        {stage === "ready" && (
+          <button
+            type="button"
+            onClick={onToggleTouchpadMode}
+            aria-label={touchpadMode ? t("remote.hud.touchpadOff") : t("remote.hud.touchpadOn")}
+            aria-pressed={touchpadMode}
+            className={`shrink-0 rounded-lg border p-1.5 transition ${
+              touchpadMode
+                ? "border-cyan-500/50 bg-cyan-600/25 text-cyan-200"
+                : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+            }`}
+            title={touchpadMode ? t("remote.hud.touchpadOff") : t("remote.hud.touchpadOn")}
+          >
+            <Hand className="h-3.5 w-3.5" />
+          </button>
+        )}
+
         {/* Clipboard Drawer Toggle */}
         {stage === "ready" && (
           <button
@@ -414,7 +518,7 @@ export function RemoteHud({
             title={t("remote.hud.clipboard")}
           >
             <ClipboardIcon className="h-3.5 w-3.5" />
-            <span className="hidden xl:inline">{t("remote.hud.clipboard")}</span>
+            <span className="hidden 2xl:inline">{t("remote.hud.clipboard")}</span>
           </button>
         )}
 

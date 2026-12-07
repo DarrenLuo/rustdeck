@@ -58,6 +58,15 @@ export interface SwitchDisplayPayload {
   cursor_embedded: boolean;
 }
 
+export interface RemoteFileEntry {
+  /** 0=Dir, 2=DirLink, 3=DirDrive, 4=File, 5=FileLink */
+  entry_type: number;
+  name: string;
+  is_hidden: boolean;
+  size: number;
+  modified_time: number;
+}
+
 export type RemoteServerEvent =
   | { type: "status"; stage: "connecting" | "handshaking"; transport?: "direct" | "relay" }
   | {
@@ -68,9 +77,15 @@ export type RemoteServerEvent =
     }
   | { type: "auth_waiting_accept" }
   | { type: "auth_2fa_required"; message?: string }
-  | { type: "ready"; transport: "direct" | "relay"; peer_info: RemotePeerInfo }
+  | {
+      type: "ready";
+      transport: "direct" | "relay";
+      peer_info: RemotePeerInfo;
+      password_saved?: boolean;
+    }
   | { type: "peer_info"; peer_info: RemotePeerInfo }
   | { type: "display_changed"; display: SwitchDisplayPayload }
+  | { type: "audio_format"; sample_rate: number; channels: number }
   | { type: "clipboard"; text: string }
   | { type: "cursor_id"; id: string }
   | { type: "cursor_pos"; x: number; y: number }
@@ -78,6 +93,24 @@ export type RemoteServerEvent =
   | { type: "uac"; active: boolean }
   | { type: "privacy_mode"; state: number; details: string }
   | { type: "notice"; msgtype: string; title: string; text: string }
+  | {
+      type: "file_status";
+      state: "connecting" | "ready" | "closed" | "error";
+      transport?: "direct" | "relay";
+      message?: string;
+    }
+  | { type: "file_dir"; id: number; path: string; entries: RemoteFileEntry[] }
+  | {
+      type: "file_download_meta";
+      job_id: number;
+      file_num: number;
+      file_size: number;
+      last_modified: number;
+    }
+  | { type: "file_upload_ready"; job_id: number }
+  | { type: "file_upload_ack"; job_id: number; blk_id: number }
+  | { type: "file_done"; job_id: number; file_num: number }
+  | { type: "file_error"; job_id: number; file_num: number; error: string }
   | { type: "closed"; reason: string }
   | { type: "error"; message: string };
 

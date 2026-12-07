@@ -284,6 +284,24 @@ impl TestWsClient {
         self.stream.flush().await.unwrap();
     }
 
+    async fn send_binary(&mut self, payload: &[u8]) {
+        let mask = [0x21u8, 0x43, 0x65, 0x87];
+        let mut frame = Vec::with_capacity(payload.len() + 10);
+        frame.push(0x82); // FIN + Binary
+        if payload.len() < 126 {
+            frame.push(0x80 | (payload.len() as u8));
+        } else {
+            frame.push(0x80 | 126);
+            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        }
+        frame.extend_from_slice(&mask);
+        for (i, &b) in payload.iter().enumerate() {
+            frame.push(b ^ mask[i & 3]);
+        }
+        self.stream.write_all(&frame).await.unwrap();
+        self.stream.flush().await.unwrap();
+    }
+
     async fn ensure_bytes(&mut self, needed: usize) {
         let mut tmp = [0u8; 2048];
         while self.buf.len() < needed {
@@ -888,6 +906,482 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         "expected web_remote_close in {actions:?}"
     );
 
+    srv_task.abort();
+    hbbs_task.abort();
+    hbbr_task.abort();
+}
+
+#[tokio::test]
+async fn test_web_remote_v05_audio_privacy_prehash_and_streaming_files() {
+    use rustdeck::remote::wire::{
+        PeerFileResponse, compute_peer_prehash, encode_file_response_block,
+        encode_file_response_done,
+    };
+
+    let mut server_seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut server_seed);
+    let server_sk = SigningKey::from_bytes(&server_seed);
+    let server_pub_b64 = BASE64_STANDARD.encode(server_sk.verifying_key().as_bytes());
+
+    let mut peer_seed = [0u8; 32];
+    rand::rng().fill_bytes(&mut peer_seed);
+    let peer_sk = SigningKey::from_bytes(&peer_seed);
+
+    let signed_id_pk =
+        sign_attached_id_pk(&server_sk, "200050", peer_sk.verifying_key().as_bytes(), 0);
+
+    let hbbs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hbbs_addr = hbbs_listener.local_addr().unwrap();
+    let hbbr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hbbr_addr = hbbr_listener.local_addr().unwrap();
+    let hbbr_addr_str = hbbr_addr.to_string();
+
+    // Multi-connection mock hbbs (handles both desktop session & lazy sibling FileTransfer session)
+    let hbbs_signed = signed_id_pk.clone();
+    let hbbs_hbbr_str = hbbr_addr_str.clone();
+    let hbbs_task = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = hbbs_listener.accept().await {
+            let signed = hbbs_signed.clone();
+            let relay = hbbs_hbbr_str.clone();
+            tokio::spawn(async move {
+                let _ = read_hbb_frame(&mut sock).await;
+                let mut rr = Vec::new();
+                pb_str(2, "v05-relay-uuid", &mut rr);
+                pb_str(4, &relay, &mut rr);
+                pb_bytes(5, &signed, &mut rr);
+                let mut rmsg = Vec::new();
+                pb_bytes(19, &rr, &mut rmsg);
+                write_hbb_frame(&mut sock, &rmsg).await;
+            });
+        }
+    });
+
+    let expected_pw = "MySecret99!";
+    let salt = "v05salt";
+    let challenge = "v05chal";
+    let expected_hash = hash_peer_password(expected_pw, salt, challenge);
+
+    let (file_checks_tx, file_checks_rx) = oneshot::channel::<(bool, Vec<u8>)>();
+
+    // Multi-connection mock hbbr peer:
+    // Conn #1 = Desktop session (manual auth + audio + privacy toggle)
+    // Conn #2 = Lazy sibling FileTransfer session (auto-auth + dir + download + upload)
+    let peer_sk_bytes = peer_sk.to_bytes();
+    let hbbr_task = tokio::spawn(async move {
+        let mut conn_idx = 0usize;
+        let mut file_checks_tx = Some(file_checks_tx);
+
+        while let Ok((mut sock, _)) = hbbr_listener.accept().await {
+            conn_idx += 1;
+            let is_file_conn = conn_idx >= 2;
+            let psk = SigningKey::from_bytes(&peer_sk_bytes);
+            let expected_hash = expected_hash.clone();
+            let file_tx = if is_file_conn {
+                file_checks_tx.take()
+            } else {
+                None
+            };
+
+            tokio::spawn(async move {
+                let _ = read_hbb_frame(&mut sock).await; // RequestRelay UUID
+
+                let mut box_sk_bytes = [0u8; 32];
+                rand::rng().fill_bytes(&mut box_sk_bytes);
+                let box_sk = BoxSecretKey::from(box_sk_bytes);
+                let box_pk = *box_sk.public_key().as_bytes();
+
+                let signed_id = sign_attached_id_pk(&psk, "200050", &box_pk, 1);
+                let mut si_body = Vec::new();
+                pb_bytes(1, &signed_id, &mut si_body);
+                let mut si_msg = Vec::new();
+                pb_bytes(3, &si_body, &mut si_msg);
+                write_hbb_frame(&mut sock, &si_msg).await;
+
+                let pk_frame = read_hbb_frame(&mut sock).await;
+                let (client_pk_vec, sealed_key, picked) = decode_public_key_msg(&pk_frame);
+                assert_eq!(picked, 1);
+                let client_pk: [u8; 32] = client_pk_vec.try_into().unwrap();
+                let salsa = SalsaBox::new(&BoxPublicKey::from(client_pk), &box_sk);
+                let shared_vec = salsa
+                    .decrypt(&[0u8; 24].into(), sealed_key.as_slice())
+                    .unwrap();
+                let shared: [u8; 32] = shared_vec.try_into().unwrap();
+                let recv_k = derive_v1_key(&shared, 1, 1, 1, &client_pk, &box_pk);
+                let send_k = derive_v1_key(&shared, 2, 1, 1, &client_pk, &box_pk);
+                let mut recv_c = TestStreamCipher::new(&recv_k);
+                let mut send_c = TestStreamCipher::new(&send_k);
+
+                // Send Hash { salt, challenge }
+                let mut hash_body = Vec::new();
+                pb_str(1, salt, &mut hash_body);
+                pb_str(2, challenge, &mut hash_body);
+                let mut hash_msg = Vec::new();
+                pb_bytes(9, &hash_body, &mut hash_msg);
+                write_hbb_frame(&mut sock, &send_c.encrypt(&hash_msg)).await;
+
+                // Read LoginRequest and verify password hash (+ file_transfer field on Conn #2)
+                let lr_plain = recv_c.decrypt(&read_hbb_frame(&mut sock).await);
+                assert!(
+                    lr_plain
+                        .windows(expected_hash.len())
+                        .any(|w| w == expected_hash.as_slice()),
+                    "peer should receive valid salted SHA-256 challenge response (is_file={is_file_conn})"
+                );
+
+                // Send LoginResponse::PeerInfo (with privacy_mode_supported = true, version = 1.4.0)
+                let mut disp = Vec::new();
+                pb_u64(3, 1920, &mut disp);
+                pb_u64(4, 1080, &mut disp);
+                let mut features = Vec::new();
+                pb_u64(1, 1, &mut features); // privacy_mode = true
+                let mut pi = Vec::new();
+                pb_str(1, "admin", &mut pi);
+                pb_str(2, "STUDIO-PC", &mut pi);
+                pb_str(3, "Windows", &mut pi);
+                pb_bytes(4, &disp, &mut pi);
+                pb_str(7, "1.4.0", &mut pi);
+                pb_bytes(9, &features, &mut pi);
+                let mut lr_out = Vec::new();
+                pb_bytes(2, &pi, &mut lr_out);
+                let mut lr_msg = Vec::new();
+                pb_bytes(8, &lr_out, &mut lr_msg);
+                write_hbb_frame(&mut sock, &send_c.encrypt(&lr_msg)).await;
+
+                if !is_file_conn {
+                    // Desktop session loop: react to SetAudio & TogglePrivacyMode
+                    for _ in 0..20 {
+                        let Ok(frame) = tokio::time::timeout(Duration::from_secs(5), async {
+                            read_hbb_frame(&mut sock).await
+                        })
+                        .await
+                        else {
+                            break;
+                        };
+                        let pt = recv_c.decrypt(&frame);
+                        // Check if this is Misc (field 19 = tag 0x9A 0x01)
+                        if pt.starts_with(&[0x9a, 0x01]) {
+                            // If TogglePrivacyMode (misc field 33 = tag 0x8A 0x02) -> send PrivacyModeState(4)
+                            if pt.windows(2).any(|w| w == [0x8a, 0x02]) {
+                                let mut bn = Vec::new();
+                                pb_u64(1, 4, &mut bn); // PrvOnSucceeded
+                                let mut misc = Vec::new();
+                                pb_bytes(13, &bn, &mut misc);
+                                let mut out = Vec::new();
+                                pb_bytes(19, &misc, &mut out);
+                                write_hbb_frame(&mut sock, &send_c.encrypt(&out)).await;
+                            } else if pt.windows(2).any(|w| w == [0x38, 0x01]) {
+                                // OptionMessage.disable_audio = 1 (No => audio enabled!)
+                                let mut af = Vec::new();
+                                pb_u64(1, 48_000, &mut af);
+                                pb_u64(2, 2, &mut af);
+                                let mut misc = Vec::new();
+                                pb_bytes(8, &af, &mut misc);
+                                let mut af_msg = Vec::new();
+                                pb_bytes(19, &misc, &mut af_msg);
+                                write_hbb_frame(&mut sock, &send_c.encrypt(&af_msg)).await;
+
+                                let mut audio_body = Vec::new();
+                                pb_bytes(1, &[0xFC, 0x11, 0x22, 0x33], &mut audio_body);
+                                let mut audio_msg = Vec::new();
+                                pb_bytes(11, &audio_body, &mut audio_msg);
+                                write_hbb_frame(&mut sock, &send_c.encrypt(&audio_msg)).await;
+                            }
+                        }
+                    }
+                } else {
+                    // Sibling FileTransfer peer: send initial directory listing
+                    let mut entry = Vec::new();
+                    pb_u64(1, 4, &mut entry); // FileType::File
+                    pb_str(2, "hello.txt", &mut entry);
+                    pb_u64(4, 11, &mut entry);
+                    let mut dir_body = Vec::new();
+                    pb_u64(1, 0, &mut dir_body);
+                    pb_str(2, "/tmp/demo", &mut dir_body);
+                    pb_bytes(3, &entry, &mut dir_body);
+                    let mut fr = Vec::new();
+                    pb_bytes(1, &dir_body, &mut fr);
+                    let mut dir_msg = Vec::new();
+                    pb_bytes(18, &fr, &mut dir_msg);
+                    write_hbb_frame(&mut sock, &send_c.encrypt(&dir_msg)).await;
+
+                    let mut saw_confirm = false;
+                    let mut uploaded_bytes = Vec::new();
+
+                    for _ in 0..16 {
+                        let Ok(frame) = tokio::time::timeout(Duration::from_secs(5), async {
+                            read_hbb_frame(&mut sock).await
+                        })
+                        .await
+                        else {
+                            break;
+                        };
+                        let pt = recv_c.decrypt(&frame);
+                        // FileAction = Message field 17 (tag 0x8A 0x01)
+                        if pt.starts_with(&[0x8a, 0x01]) {
+                            // Check action sub-field
+                            let mut pos = 2usize;
+                            let _len = pb_read_varint(&pt, &mut pos);
+                            let sub_tag = pb_read_varint(&pt, &mut pos);
+                            match sub_tag >> 3 {
+                                2 => {
+                                    // Send (download request) -> send Digest first (like official RustDesk >= 1.1.10)
+                                    let mut dig = Vec::new();
+                                    pb_u64(1, 1, &mut dig); // job_id = 1
+                                    pb_u64(4, 11, &mut dig); // file_size = 11
+                                    let mut fr = Vec::new();
+                                    pb_bytes(5, &dig, &mut fr);
+                                    let mut msg = Vec::new();
+                                    pb_bytes(18, &fr, &mut msg);
+                                    write_hbb_frame(&mut sock, &send_c.encrypt(&msg)).await;
+                                }
+                                9 => {
+                                    // SendConfirm received -> stream Block + Done!
+                                    saw_confirm = true;
+                                    let blk =
+                                        encode_file_response_block(1, 0, b"hello world", false, 0);
+                                    write_hbb_frame(&mut sock, &send_c.encrypt(&blk)).await;
+                                    let done = encode_file_response_done(1, 0);
+                                    write_hbb_frame(&mut sock, &send_c.encrypt(&done)).await;
+                                }
+                                3 => {
+                                    // Receive (upload start) -> wait for FileResponse::Block & Done
+                                }
+                                _ => {}
+                            }
+                        } else if let Ok(PeerMessage::FileResponse(fr)) = decode_peer_message(&pt) {
+                            match fr {
+                                PeerFileResponse::Block { data, .. } => {
+                                    uploaded_bytes.extend_from_slice(&data);
+                                }
+                                PeerFileResponse::Done { id, file_num } => {
+                                    let done = encode_file_response_done(id, file_num);
+                                    write_hbb_frame(&mut sock, &send_c.encrypt(&done)).await;
+                                    if let Some(tx) = file_tx {
+                                        let _ = tx.send((saw_confirm, uploaded_bytes));
+                                    }
+                                    break;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            });
+        }
+    });
+
+    let mut cfg = test_config();
+    cfg.id_server = hbbs_addr.to_string();
+    cfg.hbbs_relay_upstream = hbbr_addr.to_string();
+    cfg.key = server_pub_b64;
+
+    let (app, store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let app_for_srv = app.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(srv_listener, app_for_srv).await;
+    });
+
+    let ticket_resp = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&admin_token),
+        Some(json!({ "device_id": "200050" })),
+    )
+    .await;
+    let ticket = ticket_resp["ticket"].as_str().unwrap().to_string();
+
+    let mut ws =
+        TestWsClient::connect(srv_addr, &format!("/api/console/remote/ws?ticket={ticket}"))
+            .await
+            .expect("WS upgrade");
+
+    // 1. Hello without saved password -> prompts auth_required -> submit manual password + remember_password: true
+    ws.send_text(
+        &json!({
+            "type": "hello",
+            "decoding": { "vp9": 1, "h264": 1, "prefer": 1 },
+            "quality": "balanced",
+            "use_saved_password": false
+        })
+        .to_string(),
+    )
+    .await;
+
+    loop {
+        let ev = ws.recv_json().await;
+        if ev["type"] == "auth_required" {
+            break;
+        }
+    }
+
+    ws.send_text(
+        &json!({
+            "type": "auth",
+            "password": expected_pw,
+            "request_approval": false,
+            "remember_password": true
+        })
+        .to_string(),
+    )
+    .await;
+
+    let ready = ws.recv_json().await;
+    assert_eq!(ready["type"], "ready");
+    assert_eq!(ready["password_saved"], true);
+    assert_eq!(ready["peer_info"]["privacy_mode_supported"], true);
+
+    // Verify ONLY the 32-byte salted SHA-256 prehash was saved — ZERO plaintext password!
+    let admin_user = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let personal_ab = store.ensure_personal_ab(admin_user.id).await.unwrap();
+    let ab_peers = store.list_ab_peers(&personal_ab.guid).await.unwrap();
+    let saved_peer = ab_peers
+        .iter()
+        .find(|p| p.id == "200050")
+        .expect("peer should be saved in personal AB");
+    assert!(
+        saved_peer.password.is_empty(),
+        "plaintext password must NEVER be stored when remembering password"
+    );
+    let expected_prehash_b64 = BASE64_STANDARD.encode(compute_peer_prehash(expected_pw, salt));
+    assert_eq!(saved_peer.hash, expected_prehash_b64);
+
+    // 2. Enable Audio -> expect audio_format JSON + 0x03 Opus binary frame
+    ws.send_text(&json!({ "type": "set_audio", "enabled": true }).to_string())
+        .await;
+    let af = ws.recv_json().await;
+    assert_eq!(af["type"], "audio_format");
+    assert_eq!(af["sample_rate"], 48_000);
+    assert_eq!(af["channels"], 2);
+    let audio_bin = match ws.recv_frame().await {
+        TestWsFrame::Binary(b) => b,
+        _ => panic!("expected 0x03 binary audio frame"),
+    };
+    assert_eq!(audio_bin, vec![0x03, 0xFC, 0x11, 0x22, 0x33]);
+
+    // 3. Toggle Privacy Mode -> expect privacy_mode state=4
+    ws.send_text(&json!({ "type": "set_privacy_mode", "enabled": true }).to_string())
+        .await;
+    let prv = ws.recv_json().await;
+    assert_eq!(prv["type"], "privacy_mode");
+    assert_eq!(prv["state"], 4);
+
+    // 4. Open lazy File Transfer channel -> dir -> download (0x04) -> upload (0x05)
+    ws.send_text(&json!({ "type": "file_open", "path": "", "include_hidden": false }).to_string())
+        .await;
+    let mut saw_dir = false;
+    for _ in 0..6 {
+        let ev = ws.recv_json().await;
+        if ev["type"] == "file_dir" {
+            assert_eq!(ev["path"], "/tmp/demo");
+            assert_eq!(ev["entries"][0]["name"], "hello.txt");
+            saw_dir = true;
+            break;
+        }
+    }
+    assert!(saw_dir, "expected initial file_dir event");
+
+    // Download hello.txt
+    ws.send_text(
+        &json!({ "type": "file_download", "job_id": 1, "path": "/tmp/demo/hello.txt" }).to_string(),
+    )
+    .await;
+    let meta = ws.recv_json().await;
+    assert_eq!(meta["type"], "file_download_meta");
+    assert_eq!(meta["file_size"], 11);
+
+    let mut dl_bytes = Vec::new();
+    let mut dl_done = false;
+    for _ in 0..4 {
+        match ws.recv_frame().await {
+            TestWsFrame::Binary(bin) if bin[0] == 0x04 => {
+                assert_eq!(i32::from_le_bytes(bin[1..5].try_into().unwrap()), 1);
+                dl_bytes.extend_from_slice(&bin[9..]);
+            }
+            TestWsFrame::Text(txt) => {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                if v["type"] == "file_done" && v["job_id"] == 1 {
+                    dl_done = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    assert!(dl_done, "download should finish cleanly");
+    assert_eq!(dl_bytes, b"hello world");
+
+    // Upload up.bin via binary 0x05 chunk
+    ws.send_text(
+        &json!({
+            "type": "file_upload_start",
+            "job_id": 2,
+            "dir_path": "/tmp/demo",
+            "file_name": "up.bin",
+            "file_size": 6,
+            "modified_time": 1_700_000_000
+        })
+        .to_string(),
+    )
+    .await;
+    let ready_up = ws.recv_json().await;
+    assert_eq!(ready_up["type"], "file_upload_ready");
+    assert_eq!(ready_up["job_id"], 2);
+
+    let mut up_pkt = vec![0x05u8];
+    up_pkt.extend_from_slice(&2i32.to_le_bytes());
+    up_pkt.extend_from_slice(&0u32.to_le_bytes());
+    up_pkt.extend_from_slice(b"UPLOAD");
+    ws.send_binary(&up_pkt).await;
+
+    let ack = ws.recv_json().await;
+    assert_eq!(ack["type"], "file_upload_ack");
+    assert_eq!(ack["job_id"], 2);
+    assert_eq!(ack["blk_id"], 0);
+
+    ws.send_text(&json!({ "type": "file_upload_finish", "job_id": 2 }).to_string())
+        .await;
+    let up_done = ws.recv_json().await;
+    assert_eq!(up_done["type"], "file_done");
+    assert_eq!(up_done["job_id"], 2);
+
+    let (saw_confirm, uploaded_bytes) =
+        tokio::time::timeout(Duration::from_secs(5), file_checks_rx)
+            .await
+            .expect("peer should verify download confirm + upload bytes")
+            .unwrap();
+    assert!(saw_confirm, "bridge must auto-confirm FileTransferDigest");
+    assert_eq!(uploaded_bytes, b"UPLOAD");
+
+    // Allow async file audit tasks to commit and verify audit trail
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    let (_, audits, _) = get_json(
+        &app,
+        "/api/console/audits?type=file&device_id=200050",
+        Some(&admin_token),
+    )
+    .await;
+    let file_actions: Vec<&str> = audits["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["action"].as_str())
+        .collect();
+    assert!(
+        file_actions.contains(&"web_file_download"),
+        "expected web_file_download audit in {file_actions:?}"
+    );
+    assert!(
+        file_actions.contains(&"web_file_upload"),
+        "expected web_file_upload audit in {file_actions:?}"
+    );
+
+    ws.send_text(&json!({ "type": "disconnect" }).to_string())
+        .await;
     srv_task.abort();
     hbbs_task.abort();
     hbbr_task.abort();
