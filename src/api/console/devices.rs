@@ -418,17 +418,12 @@ pub async fn disconnect_device_conn(
                 state
                     .remote_manager
                     .is_session_viewer(&device_id, req.conn_id, session.user.id);
-            let owns = if is_viewer {
-                true
-            } else {
-                let existing = state
+            let can_manage = is_viewer
+                || state
                     .store
-                    .get_device_by_device_id(&device_id, state.config.online_timeout())
-                    .await
-                    .ok();
-                existing.is_some_and(|d| d.user_id == Some(session.user.id))
-            };
-            if !owns {
+                    .can_user_manage_device(&session.user, &device_id)
+                    .await?;
+            if !can_manage {
                 return Err(AppError::forbidden(
                     "You do not have permission to disconnect sessions on this device",
                 ));
@@ -438,12 +433,16 @@ pub async fn disconnect_device_conn(
         return Ok(Json(json!({ "ok": true })));
     }
 
-    let existing = state
+    let _existing = state
         .store
         .get_device_by_device_id(&device_id, state.config.online_timeout())
         .await?;
 
-    if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+    if !state
+        .store
+        .can_user_manage_device(&session.user, &device_id)
+        .await?
+    {
         return Err(AppError::forbidden(
             "You do not have permission to disconnect sessions on this device",
         ));
@@ -464,7 +463,11 @@ pub async fn wake_device(
         .get_device_by_device_id(&device_id, state.config.online_timeout())
         .await?;
 
-    if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+    if !state
+        .store
+        .can_user_manage_device(&session.user, &device_id)
+        .await?
+    {
         return Err(AppError::forbidden(
             "You do not have permission to wake this device",
         ));

@@ -102,6 +102,10 @@ pub struct BridgeSessionParams {
     pub client_ip: String,
     pub conn_id: i32,
     pub saved_password: Option<String>,
+    pub read_only: bool,
+    pub allow_file_transfer: bool,
+    pub watermark_text: Option<String>,
+    pub expires_at: Option<i64>,
     pub network: RemoteNetworkTarget,
     pub store: Option<Store>,
 }
@@ -119,6 +123,9 @@ impl fmt::Debug for BridgeSessionParams {
                 "saved_password",
                 &self.saved_password.as_ref().map(|_| "[REDACTED]"),
             )
+            .field("read_only", &self.read_only)
+            .field("allow_file_transfer", &self.allow_file_transfer)
+            .field("expires_at", &self.expires_at)
             .field("network", &self.network)
             .finish()
     }
@@ -1065,8 +1072,8 @@ pub async fn run_web_remote_bridge(
     let login_option = OptionConfig {
         image_quality: quality_to_proto(&initial_quality),
         privacy_mode: 0,
-        disable_audio: 2,     // Yes (muted by default; toggled on-demand via HUD)
-        disable_clipboard: 1, // No (clipboard enabled)
+        disable_audio: 2, // Yes (muted by default; toggled on-demand via HUD)
+        disable_clipboard: if params.read_only { 2 } else { 1 }, // View-only disables clipboard
         custom_fps: quality_to_fps(&initial_quality),
         supported_decoding: Some(decoding),
     };
@@ -1359,7 +1366,7 @@ pub async fn run_web_remote_bridge(
 
     // Optional "Remember password": persist ONLY the 32-byte salted SHA-256 prehash
     // `Base64(SHA256(password || salt))` into the viewer's personal address book (`ab_peers.hash`).
-    // Plaintext password is NEVER stored.
+    // Plaintext password is NEVER stored. Guest share sessions (`viewer_user_id == 0`) cannot save.
     let mut password_saved = false;
     if want_remember_password
         && let Some(ref manual_pw) = pending_manual_password
@@ -1404,13 +1411,18 @@ pub async fn run_web_remote_bridge(
         "Web Remote Control session ready"
     );
 
+    let eff_allow_ft = !params.read_only && params.allow_file_transfer;
     send_ws_json(
         &mut ws,
         json!({
             "type": "ready",
             "transport": transport,
             "peer_info": peer_info,
-            "password_saved": password_saved
+            "password_saved": password_saved,
+            "read_only": params.read_only,
+            "allow_file_transfer": eff_allow_ft,
+            "watermark": params.watermark_text,
+            "expires_at": params.expires_at
         }),
     )
     .await;
@@ -1788,14 +1800,32 @@ pub async fn run_web_remote_bridge(
         close_reason
     });
 
-    // Task 4: browser -> peer command loop (runs in current task alongside kick watch)
+    // Task 4: browser -> peer command loop (runs in current task alongside kick watch & expiry timer)
     let mut final_reason = "Disconnected".to_string();
     let mut file_channel: Option<FileChannelHandle> = None;
     let use_toggle_privacy_msg = peer_version_at_least(&peer_version, 1, 2, 4);
+    let session_expiry_instant = params.expires_at.map(|exp_ts| {
+        let now_s = crate::store::now_ts();
+        let remaining_secs = (exp_ts - now_s).max(0) as u64;
+        tokio::time::Instant::now() + Duration::from_secs(remaining_secs)
+    });
     tokio::pin!(peer_reader_task);
 
     loop {
         tokio::select! {
+            _ = async {
+                if let Some(deadline) = session_expiry_instant {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                final_reason = "Share link expired".to_string();
+                let _ = ws_ctrl_tx.send(WsMessage::Text(
+                    json!({ "type": "closed", "reason": final_reason }).to_string().into()
+                )).await;
+                break;
+            }
             _ = kick_rx.changed() => {
                 if *kick_rx.borrow() {
                     final_reason = "Disconnected by administrator".to_string();
@@ -1816,6 +1846,9 @@ pub async fn run_web_remote_bridge(
                     Some(Ok(WsMessage::Text(txt))) => {
                         match serde_json::from_str::<BrowserCmd>(&txt) {
                             Ok(BrowserCmd::Mouse { mask, x, y, modifiers }) => {
+                                if params.read_only {
+                                    continue;
+                                }
                                 let payload = encode_mouse_event(mask, x, y, &modifiers);
                                 if mask == 0 {
                                     // Pure pointer move goes on the droppable mouse lane
@@ -1826,6 +1859,9 @@ pub async fn run_web_remote_bridge(
                                 }
                             }
                             Ok(BrowserCmd::Key { down, press, control_key, chr, unicode, seq, modifiers, mode }) => {
+                                if params.read_only {
+                                    continue;
+                                }
                                 let union = if let Some(ck) = control_key {
                                     Some(PeerKeyUnion::ControlKey(ck))
                                 } else if let Some(c) = chr {
@@ -1846,6 +1882,9 @@ pub async fn run_web_remote_bridge(
                                 }
                             }
                             Ok(BrowserCmd::Clipboard { text }) => {
+                                if params.read_only {
+                                    continue;
+                                }
                                 if text.len() <= MAX_CLIPBOARD_DECOMPRESSED {
                                     let _ = peer_ctrl_tx.send(encode_clipboard_text(&text)).await;
                                 }
@@ -1874,6 +1913,9 @@ pub async fn run_web_remote_bridge(
                                 let _ = peer_ctrl_tx.send(encode_misc_option(&opt)).await;
                             }
                             Ok(BrowserCmd::SetPrivacyMode { enabled }) => {
+                                if params.read_only {
+                                    continue;
+                                }
                                 let wire_msg = if use_toggle_privacy_msg {
                                     encode_misc_toggle_privacy_mode(enabled, "")
                                 } else {
@@ -1889,6 +1931,18 @@ pub async fn run_web_remote_bridge(
                                 let _ = peer_ctrl_tx.send(encode_misc_refresh_video(valid_display)).await;
                             }
                             Ok(BrowserCmd::FileOpen { path, include_hidden }) => {
+                                if !eff_allow_ft {
+                                    let _ = ws_file_tx.send(WsMessage::Text(
+                                        json!({
+                                            "type": "file_status",
+                                            "state": "error",
+                                            "message": "File transfer is disabled for this session"
+                                        })
+                                        .to_string()
+                                        .into(),
+                                    )).await;
+                                    continue;
+                                }
                                 if file_channel.as_ref().is_some_and(|ch| ch.is_finished()) {
                                     file_channel = None;
                                 }
@@ -1983,6 +2037,9 @@ pub async fn run_web_remote_bridge(
                         }
                     }
                     Some(Ok(WsMessage::Binary(bin))) => {
+                        if !eff_allow_ft {
+                            continue;
+                        }
                         // Packet 0x05: FileUploadChunk [0x05, job_id(i32le), blk_id(u32le), payload...]
                         if bin.len() >= 9 && bin[0] == 0x05 {
                             let payload = &bin[9..];

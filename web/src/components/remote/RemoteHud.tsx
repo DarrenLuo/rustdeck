@@ -1,9 +1,12 @@
+import { useEffect, useState } from "react";
 import {
   ArrowLeft,
   Check,
   ChevronDown,
   Clipboard as ClipboardIcon,
+  Clock,
   Command,
+  Eye,
   EyeOff,
   FolderOpen,
   Gauge,
@@ -68,6 +71,10 @@ interface RemoteHudProps {
   privacySupported: boolean;
   privacyModeOn: boolean;
   touchpadMode: boolean;
+  readOnly?: boolean;
+  allowFileTransfer?: boolean;
+  expiresAt?: number | null;
+  isGuest?: boolean;
   onRevealHud: () => void;
   onHudMouseEnter: () => void;
   onHudMouseLeave: () => void;
@@ -118,6 +125,10 @@ export function RemoteHud({
   privacySupported,
   privacyModeOn,
   touchpadMode,
+  readOnly = false,
+  allowFileTransfer = true,
+  expiresAt = null,
+  isGuest = false,
   onRevealHud,
   onHudMouseEnter,
   onHudMouseLeave,
@@ -141,6 +152,26 @@ export function RemoteHud({
   onExitToConsole,
 }: RemoteHudProps) {
   const { t } = useI18n();
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+
+  useEffect(() => {
+    if (!expiresAt) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const id = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [expiresAt]);
+
+  const remainingSec = expiresAt ? Math.max(0, expiresAt - nowSec) : null;
+  const countdownText =
+    remainingSec !== null
+      ? remainingSec >= 3600
+        ? `${Math.floor(remainingSec / 3600)}h ${Math.floor((remainingSec % 3600) / 60)}m`
+        : `${String(Math.floor(remainingSec / 60)).padStart(2, "0")}:${String(
+            remainingSec % 60,
+          ).padStart(2, "0")}`
+      : null;
 
   return (
     <>
@@ -176,6 +207,28 @@ export function RemoteHud({
           <span className="max-w-[110px] truncate font-semibold text-slate-100">
             {displayName}
           </span>
+          {readOnly && (
+            <span
+              className="inline-flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-200"
+              title={t("remote.hud.readOnlyTip")}
+            >
+              <Eye className="h-3 w-3 shrink-0" />
+              <span>{t("remote.hud.readOnlyBadge")}</span>
+            </span>
+          )}
+          {countdownText !== null && (
+            <span
+              className={`inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                (remainingSec ?? 0) <= 300
+                  ? "border-rose-500/50 bg-rose-500/15 text-rose-200"
+                  : "border-slate-700 bg-slate-800/80 text-slate-300"
+              }`}
+              title={t("remote.hud.shareExpiresTip")}
+            >
+              <Clock className="h-3 w-3 shrink-0" />
+              <span>{countdownText}</span>
+            </span>
+          )}
         </div>
 
         {/* Compact Transport + Telemetry Pill */}
@@ -307,7 +360,7 @@ export function RemoteHud({
         )}
 
         {/* Keyboard Mode Toggle: Physical Keys (Map) vs Local IME (Text) */}
-        {stage === "ready" && (
+        {stage === "ready" && !readOnly && (
           <button
             type="button"
             onClick={onToggleKeyInputMode}
@@ -362,8 +415,19 @@ export function RemoteHud({
           </button>
         )}
 
-        {/* Shortcuts & Refresh Menu */}
-        {stage === "ready" && (
+        {/* Shortcuts & Refresh Menu (read-only shows standalone Refresh button) */}
+        {stage === "ready" && readOnly && (
+          <button
+            type="button"
+            onClick={onRefreshVideo}
+            aria-label={t("remote.hud.refreshVideo")}
+            className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-blue-300 transition hover:bg-slate-700"
+            title={t("remote.hud.refreshVideo")}
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {stage === "ready" && !readOnly && (
           <div className="relative shrink-0">
             <button
               type="button"
@@ -446,7 +510,7 @@ export function RemoteHud({
         )}
 
         {/* File Manager Drawer Toggle */}
-        {stage === "ready" && (
+        {stage === "ready" && !readOnly && allowFileTransfer && (
           <button
             type="button"
             onClick={onToggleFiles}
@@ -468,7 +532,7 @@ export function RemoteHud({
         )}
 
         {/* Privacy Mode Toggle (shown when peer supports privacy screen) */}
-        {stage === "ready" && privacySupported && (
+        {stage === "ready" && !readOnly && privacySupported && (
           <button
             type="button"
             onClick={onTogglePrivacyMode}
@@ -486,7 +550,7 @@ export function RemoteHud({
         )}
 
         {/* Touchpad / Mobile Control Bar Toggle */}
-        {stage === "ready" && (
+        {stage === "ready" && !readOnly && (
           <button
             type="button"
             onClick={onToggleTouchpadMode}
@@ -504,7 +568,7 @@ export function RemoteHud({
         )}
 
         {/* Clipboard Drawer Toggle */}
-        {stage === "ready" && (
+        {stage === "ready" && !readOnly && (
           <button
             type="button"
             onClick={onToggleClipboard}
@@ -574,7 +638,7 @@ export function RemoteHud({
             className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2 py-1 font-medium text-slate-200 transition hover:bg-slate-700"
           >
             <ArrowLeft className="h-3.5 w-3.5" />
-            <span>{t("remote.page.backConsole")}</span>
+            <span>{isGuest ? t("remote.share.backToShare") : t("remote.page.backConsole")}</span>
           </button>
         )}
       </header>

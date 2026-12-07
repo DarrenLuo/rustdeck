@@ -1,16 +1,18 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   ArrowLeft,
   Copy,
   Globe,
   KeyRound,
   Lock,
+  LogIn,
   ShieldCheck,
   User as UserIcon,
 } from "lucide-react";
 import { login, loginWith2fa } from "../api/auth";
 import { ApiError } from "../api/client";
-import type { User } from "../api/types";
+import { getWebOidcStartUrl, listPublicOidcProviders } from "../api/oidc";
+import type { OidcProviderPublic, User } from "../api/types";
 import { LanguageToggle } from "../components/LanguageToggle";
 import { RustDeckLogo } from "../components/RustDeckLogo";
 import { ThemeToggle } from "../components/ThemeProvider";
@@ -37,6 +39,21 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
   const [pending2fa, setPending2fa] = useState<PendingTwoFa | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState("");
+  const [oidcProviders, setOidcProviders] = useState<OidcProviderPublic[]>([]);
+
+  useEffect(() => {
+    let active = true;
+    void listPublicOidcProviders()
+      .then((list) => {
+        if (active) setOidcProviders(list);
+      })
+      .catch(() => {
+        // Ignore if OIDC providers are not configured
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const origin = window.location.origin;
 
@@ -194,6 +211,32 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                 <KeyRound className="h-4 w-4" />
                 <span>{submitting ? t("login.submitting") : t("login.submit")}</span>
               </button>
+
+              {oidcProviders.length > 0 && (
+                <div className="space-y-2.5 pt-2">
+                  <div className="flex items-center gap-3 text-xs text-slate-500">
+                    <div className="h-px flex-1 bg-slate-800" />
+                    <span>{t("login.ssoDivider")}</span>
+                    <div className="h-px flex-1 bg-slate-800" />
+                  </div>
+                  <div className="space-y-2">
+                    {oidcProviders.map((provider) => (
+                      <a
+                        key={provider.name}
+                        href={getWebOidcStartUrl(provider.name)}
+                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-800/80 hover:text-white"
+                      >
+                        <LogIn className="h-4 w-4 text-cyan-400" />
+                        <span>
+                          {t("login.ssoContinueWith", {
+                            name: provider.display_name,
+                          })}
+                        </span>
+                      </a>
+                    ))}
+                  </div>
+                </div>
+              )}
             </form>
           ) : (
             <form onSubmit={handleTwoFaSubmit} className="space-y-4">

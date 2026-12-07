@@ -21,6 +21,9 @@ pub struct WebRemoteAccess {
     pub hostname: String,
     pub platform: String,
     pub saved_password: Option<String>,
+    pub read_only: bool,
+    pub can_manage: bool,
+    pub watermark_enabled: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -346,18 +349,42 @@ impl Store {
 
         let is_managed_device = dev_opt.is_some();
         let mut allowed = viewer.is_admin;
-        if !allowed && let Some(ref dev) = dev_opt {
+        let mut can_control = viewer.is_admin;
+        let mut can_manage = viewer.is_admin;
+        let mut watermark_enabled = false;
+
+        if let Some(ref dev) = dev_opt {
             if dev.user_id == Some(viewer.id) {
                 allowed = true;
-            } else if let Some(gid) = dev.device_group_id {
-                let has_group = device_group_access::Entity::find()
-                    .filter(device_group_access::Column::UserId.eq(viewer.id))
-                    .filter(device_group_access::Column::GroupId.eq(gid))
-                    .one(self.db())
-                    .await?
-                    .is_some();
-                if has_group {
+                can_control = true;
+                can_manage = true;
+            }
+            if let Some(gid) = dev.device_group_id {
+                if let Some(grp) = device_group::Entity::find_by_id(gid).one(self.db()).await?
+                    && grp.watermark_enabled != 0
+                {
+                    watermark_enabled = true;
+                }
+                if !viewer.is_admin
+                    && let Some(access_row) = device_group_access::Entity::find()
+                        .filter(device_group_access::Column::UserId.eq(viewer.id))
+                        .filter(device_group_access::Column::GroupId.eq(gid))
+                        .one(self.db())
+                        .await?
+                {
                     allowed = true;
+                    match crate::store::groups::normalize_group_role(&access_row.role) {
+                        crate::store::groups::GROUP_ROLE_MANAGE => {
+                            can_control = true;
+                            can_manage = true;
+                        }
+                        crate::store::groups::GROUP_ROLE_CONTROL => {
+                            can_control = true;
+                        }
+                        _ => {
+                            // view_only: allowed = true, can_control stays false unless another grant permits control
+                        }
+                    }
                 }
             }
         }
@@ -409,6 +436,7 @@ impl Store {
                 // device owned by another user or placed in a restricted group.
                 if !is_personal || !is_managed_device {
                     allowed = true;
+                    can_control = true;
                 }
                 if ab_hostname.is_empty() {
                     if !peer.alias.trim().is_empty() {
@@ -470,6 +498,9 @@ impl Store {
             hostname,
             platform,
             saved_password: personal_pw.or(shared_pw),
+            read_only: !can_control,
+            can_manage,
+            watermark_enabled,
         }))
     }
 

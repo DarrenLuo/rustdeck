@@ -1638,3 +1638,318 @@ async fn test_web_remote_e2ee_fails_closed_on_forged_peer_signature() {
     hbbs_task.abort();
     hbbr_task.abort();
 }
+
+#[tokio::test]
+async fn test_web_remote_guest_share_read_only_watermark_and_live_revoke_kick() {
+    let hbbs_sk = SigningKey::from_bytes(&[0x41; 32]);
+    let hbbs_vk_b64 = BASE64_STANDARD.encode(hbbs_sk.verifying_key().as_bytes());
+    let peer_sign_sk = SigningKey::from_bytes(&[0x42; 32]);
+    let peer_sign_vk_bytes = peer_sign_sk.verifying_key().to_bytes();
+    let peer_box_sk = BoxSecretKey::from([0x43; 32]);
+    let peer_box_pk_bytes = *peer_box_sk.public_key().as_bytes();
+
+    // Mock hbbr + encrypted peer: records any forbidden control messages received before RefreshVideo
+    let hbbr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hbbr_addr = hbbr_listener.local_addr().unwrap();
+    let (audit_tx, audit_rx) = oneshot::channel::<(bool, bool)>(); // (saw_forbidden_input, saw_refresh)
+
+    let peer_sign_sk_clone = peer_sign_sk.clone();
+    let hbbr_task = tokio::spawn(async move {
+        let (mut stream, _) = hbbr_listener.accept().await.unwrap();
+        let _reg = read_hbb_frame(&mut stream).await;
+
+        let signed_peer_id_pk =
+            sign_attached_id_pk(&peer_sign_sk_clone, "200088", &peer_box_pk_bytes, 1);
+        let mut signed_id_body = Vec::new();
+        pb_bytes(1, &signed_peer_id_pk, &mut signed_id_body);
+        let mut signed_id_msg = Vec::new();
+        pb_bytes(3, &signed_id_body, &mut signed_id_msg);
+        write_hbb_frame(&mut stream, &signed_id_msg).await;
+
+        let pk_frame = read_hbb_frame(&mut stream).await;
+        let (browser_pk, sealed_sym, picked) = decode_public_key_msg(&pk_frame);
+        assert_eq!(picked, 1);
+        let browser_pk_arr: [u8; 32] = browser_pk.as_slice().try_into().unwrap();
+        let salsa = SalsaBox::new(&BoxPublicKey::from(browser_pk_arr), &peer_box_sk);
+        let shared_plain = salsa
+            .decrypt(&[0u8; 24].into(), sealed_sym.as_slice())
+            .expect("decrypt shared key");
+        let shared_arr: [u8; 32] = shared_plain.as_slice().try_into().unwrap();
+
+        let peer_recv_key =
+            derive_v1_key(&shared_arr, 0x01, 1, 1, &browser_pk_arr, &peer_box_pk_bytes);
+        let peer_send_key =
+            derive_v1_key(&shared_arr, 0x02, 1, 1, &browser_pk_arr, &peer_box_pk_bytes);
+        let mut peer_recv = TestStreamCipher::new(&peer_recv_key);
+        let mut peer_send = TestStreamCipher::new(&peer_send_key);
+
+        // Send Hash challenge
+        let mut hash_body = Vec::new();
+        pb_str(1, "ro_salt", &mut hash_body);
+        pb_str(2, "ro_chal", &mut hash_body);
+        let mut hash_msg = Vec::new();
+        pb_bytes(9, &hash_body, &mut hash_msg);
+        let ct = peer_send.encrypt(&hash_msg);
+        write_hbb_frame(&mut stream, &ct).await;
+
+        // Read LoginRequest (should auto-auth using creator's saved peer password)
+        let login_ct = read_hbb_frame(&mut stream).await;
+        let login_pt = peer_recv.decrypt(&login_ct);
+        let expected_pw = hash_peer_password("SharePeerPwd", "ro_salt", "ro_chal");
+        assert!(
+            login_pt
+                .windows(expected_pw.len())
+                .any(|w| w == expected_pw.as_slice()),
+            "Guest share with auto_auth=true must authenticate with creator's saved password"
+        );
+
+        // Send LoginResponse with PeerInfo
+        let mut d0 = Vec::new();
+        pb_u64(3, 1280, &mut d0);
+        pb_u64(4, 720, &mut d0);
+        pb_str(5, "Main", &mut d0);
+        pb_u64(6, 1, &mut d0);
+        let mut peer_info = Vec::new();
+        pb_str(1, "ops", &mut peer_info);
+        pb_str(2, "SHARE-HOST", &mut peer_info);
+        pb_str(3, "Linux", &mut peer_info);
+        pb_bytes(4, &d0, &mut peer_info);
+        pb_str(7, "1.4.0", &mut peer_info);
+        let mut login_resp = Vec::new();
+        pb_bytes(2, &peer_info, &mut login_resp);
+        let mut login_resp_msg = Vec::new();
+        pb_bytes(8, &login_resp, &mut login_resp_msg);
+        let ct = peer_send.encrypt(&login_resp_msg);
+        write_hbb_frame(&mut stream, &ct).await;
+
+        // Loop reading frames from bridge until we see Misc (field 19 -> RefreshVideo)
+        let mut saw_forbidden = false;
+        let mut saw_refresh = false;
+        while !saw_refresh {
+            let ct = read_hbb_frame(&mut stream).await;
+            let pt = peer_recv.decrypt(&ct);
+            let mut pos = 0usize;
+            let first_field = pb_read_varint(&pt, &mut pos) >> 3;
+            match first_field {
+                10 | 11 | 16 | 17 => {
+                    // MouseEvent (10), KeyEvent (11), Clipboard (16), FileAction (17) MUST be dropped in read-only mode!
+                    saw_forbidden = true;
+                }
+                19 => {
+                    // Misc (field 19) — RefreshVideo IS allowed in read-only mode
+                    saw_refresh = true;
+                }
+                _ => {}
+            }
+        }
+        let _ = audit_tx.send((saw_forbidden, saw_refresh));
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    // Mock hbbs
+    let hbbs_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hbbs_addr = hbbs_listener.local_addr().unwrap();
+    let signed_for_hbbs = sign_attached_id_pk(&hbbs_sk, "200088", &peer_sign_vk_bytes, 0);
+    let hbbr_addr_str = hbbr_addr.to_string();
+    let hbbs_task = tokio::spawn(async move {
+        let (mut s1, _) = hbbs_listener.accept().await.unwrap();
+        let _ = read_hbb_frame(&mut s1).await;
+        let mut phr = Vec::new();
+        pb_bytes(1, &[127, 0, 0, 1, 0, 0], &mut phr);
+        pb_bytes(2, &signed_for_hbbs, &mut phr);
+        pb_str(4, &hbbr_addr_str, &mut phr);
+        let mut rmsg1 = Vec::new();
+        pb_bytes(11, &phr, &mut rmsg1);
+        write_hbb_frame(&mut s1, &rmsg1).await;
+
+        let (mut s2, _) = hbbs_listener.accept().await.unwrap();
+        let _ = read_hbb_frame(&mut s2).await;
+        let mut rr = Vec::new();
+        pb_str(2, "share-relay-uuid", &mut rr);
+        pb_str(4, &hbbr_addr_str, &mut rr);
+        pb_bytes(5, &signed_for_hbbs, &mut rr);
+        let mut rmsg2 = Vec::new();
+        pb_bytes(19, &rr, &mut rmsg2);
+        write_hbb_frame(&mut s2, &rmsg2).await;
+    });
+
+    let mut cfg = test_config();
+    cfg.id_server = hbbs_addr.to_string();
+    cfg.hbbs_relay_upstream = hbbr_addr.to_string();
+    cfg.key = hbbs_vk_b64;
+    let (app, _store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // Register device & save password in admin's personal address book
+    let (st, _) = post_sysinfo(
+        &app,
+        Some("application/json"),
+        json!({ "id": "200088", "uuid": "uuid-200088", "hostname": "SHARE-HOST", "os": "Linux", "platform": "Linux" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ab_personal = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/ab/personal",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let ab_guid = ab_personal["guid"].as_str().unwrap();
+    expect_ok_empty_json(
+        &app,
+        Method::POST,
+        &format!("/api/ab/peer/add/{ab_guid}"),
+        Some(&admin_token),
+        Some(json!({ "id": "200088", "hostname": "SHARE-HOST", "password": "SharePeerPwd" })),
+    )
+    .await;
+
+    // Start live HTTP/WS server
+    let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_listener.local_addr().unwrap();
+    let app_for_srv = app.clone();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(srv_listener, app_for_srv).await;
+    });
+
+    // Admin creates a view-only guest share link with passcode & watermark & auto_auth
+    let created = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/200088/shares",
+        Some(&admin_token),
+        Some(json!({
+            "label": "Vendor Audit",
+            "permission": "view_only",
+            "allow_file_transfer": true, // must be forced false for view_only!
+            "auto_auth": true,
+            "watermark_enabled": true,
+            "passcode": "pass99",
+            "expires_in_secs": 600,
+            "max_uses": 1
+        })),
+    )
+    .await;
+    let share_id = created["share"]["id"].as_i64().unwrap();
+    let share_token = created["token"].as_str().unwrap().to_string();
+    assert_eq!(created["share"]["allow_file_transfer"], false);
+
+    // Guest redeems ticket WITHOUT console token
+    let guest_ticket = expect_ok_json(
+        &app,
+        Method::POST,
+        &format!("/api/public/share/{share_token}/ticket"),
+        None,
+        Some(json!({ "guest_name": "VendorBob", "passcode": "pass99" })),
+    )
+    .await;
+    assert_eq!(guest_ticket["read_only"], true);
+    assert_eq!(guest_ticket["allow_file_transfer"], false);
+    assert!(
+        guest_ticket["watermark"]
+            .as_str()
+            .unwrap_or("")
+            .contains("guest:VendorBob")
+    );
+    let ticket = guest_ticket["ticket"].as_str().unwrap().to_string();
+
+    // Connect guest WS
+    let ws_path = format!("/api/console/remote/ws?ticket={ticket}");
+    let mut ws = TestWsClient::connect(srv_addr, &ws_path)
+        .await
+        .expect("guest WS upgrade should succeed");
+    ws.send_text(
+        &json!({
+            "type": "hello",
+            "decoding": { "vp9": 1, "h264": 0, "h265": 0, "vp8": 0, "av1": 0, "prefer": 1 },
+            "quality": "balanced",
+            "use_saved_password": true
+        })
+        .to_string(),
+    )
+    .await;
+
+    // Wait for ready event and verify read_only + watermark metadata
+    let ready_ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ws.recv_json())
+            .await
+            .expect("expected ready event");
+        if ev["type"] == "ready" {
+            break ev;
+        }
+    };
+    assert_eq!(ready_ev["read_only"], true);
+    assert_eq!(ready_ev["allow_file_transfer"], false);
+    assert!(
+        ready_ev["watermark"]
+            .as_str()
+            .unwrap_or("")
+            .contains("guest:VendorBob")
+    );
+    assert!(ready_ev["expires_at"].as_i64().unwrap_or(0) > 0);
+
+    // Attempt forbidden control inputs (mouse, key, clipboard, file_open) followed by allowed refresh_video
+    ws.send_text(&json!({ "type": "mouse", "mask": 0, "x": 100, "y": 100 }).to_string())
+        .await;
+    ws.send_text(&json!({ "type": "key", "down": true, "chr": "a" }).to_string())
+        .await;
+    ws.send_text(&json!({ "type": "clipboard", "text": "forbidden" }).to_string())
+        .await;
+    ws.send_text(&json!({ "type": "file_open", "path": "" }).to_string())
+        .await;
+    ws.send_text(&json!({ "type": "refresh_video", "display": 0 }).to_string())
+        .await;
+
+    // file_open must immediately return file_status error on WS
+    let file_err = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ws.recv_json())
+            .await
+            .expect("expected file_status error");
+        if ev["type"] == "file_status" {
+            break ev;
+        }
+    };
+    assert_eq!(file_err["state"], "error");
+
+    // Verify mock peer saw refresh_video and ZERO forbidden mouse/key/clipboard packets!
+    let (saw_forbidden, saw_refresh) = tokio::time::timeout(Duration::from_secs(5), audit_rx)
+        .await
+        .expect("peer audit timeout")
+        .expect("peer audit channel");
+    assert!(
+        !saw_forbidden,
+        "read-only server enforcement MUST drop mouse/key/clipboard commands"
+    );
+    assert!(saw_refresh, "refresh_video should pass through");
+
+    // Admin revokes the share link -> must IMMEDIATELY kick the live guest WS!
+    let revoke_resp = expect_ok_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/console/shares/{share_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(revoke_resp["ok"], true);
+    assert_eq!(revoke_resp["kicked_sessions"], 1);
+
+    let closed_ev = loop {
+        let ev = tokio::time::timeout(Duration::from_secs(5), ws.recv_json())
+            .await
+            .expect("expected closed event after share revoke");
+        if ev["type"] == "closed" {
+            break ev;
+        }
+    };
+    assert!(
+        !closed_ev["reason"].as_str().unwrap_or("").is_empty(),
+        "closed event should carry a reason"
+    );
+
+    srv_task.abort();
+    hbbs_task.abort();
+    hbbr_task.abort();
+}

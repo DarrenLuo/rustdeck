@@ -1,0 +1,570 @@
+//! OIDC / OAuth2 HTTP endpoints for:
+//! - Web Console SSO (`GET /api/public/oidc/providers`, `GET /api/oidc/web/start/{name}`, `GET /api/oidc/callback`)
+//! - Official Native RustDesk Client SSO (`POST /api/oidc/auth`, `GET /api/oidc/auth-query`, `GET /api/oidc/callback`)
+//! - Admin Console OIDC Provider CRUD (`/api/console/oidc/providers`)
+
+use crate::{
+    api::{AppState, AuthSession, ClientIp, UserPayload, console::require_admin, parse_json_body},
+    error::{AppError, AppResult},
+    notify,
+    oidc::{NativeAuthComplete, OidcFlowKind, build_authorization_url, percent_encode},
+    store::{CreateAuditInput, LoginDeviceUpsert, UpsertOidcProviderInput, clean_device_id},
+};
+use axum::{
+    Json,
+    body::Bytes,
+    extract::{Path, Query, State},
+    http::{HeaderMap, StatusCode, header},
+    response::{Html, IntoResponse, Redirect, Response},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tracing::{info, warn};
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeOidcDeviceInfo {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    os: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct NativeOidcAuthRequest {
+    #[serde(default)]
+    op: String,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    uuid: String,
+    #[serde(default, rename = "deviceInfo")]
+    device_info: NativeOidcDeviceInfo,
+    #[serde(default, rename = "apiDomain")]
+    api_domain: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct NativeOidcQueryParams {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub uuid: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OidcCallbackParams {
+    #[serde(default)]
+    pub code: String,
+    #[serde(default)]
+    pub state: String,
+    #[serde(default)]
+    pub error: String,
+    #[serde(default)]
+    pub error_description: String,
+}
+
+fn resolve_public_base_url(
+    headers: &HeaderMap,
+    trust_proxy: bool,
+    api_domain_hint: Option<&str>,
+) -> String {
+    if let Some(hint) = api_domain_hint {
+        let trimmed = hint.trim().trim_end_matches('/');
+        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
+            return trimmed.to_string();
+        }
+    }
+
+    let proto = if trust_proxy {
+        headers
+            .get("x-forwarded-proto")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|s| *s == "https" || *s == "http")
+            .unwrap_or("http")
+    } else {
+        "http"
+    };
+
+    let host = if trust_proxy {
+        headers
+            .get("x-forwarded-host")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(',').next())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    }
+    .or_else(|| {
+        headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .unwrap_or("localhost:21114");
+
+    format!("{proto}://{host}")
+}
+
+fn escape_html(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
+fn render_native_callback_html(success: bool, title: &str, message: &str) -> Html<String> {
+    let accent = if success { "#10b981" } else { "#ef4444" };
+    let icon = if success { "✓" } else { "!" };
+    let safe_title = escape_html(title);
+    let safe_msg = escape_html(message);
+    Html(format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{safe_title} — RustDeck</title><style>body{{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#020617;color:#f1f5f9;font-family:system-ui,-apple-system,sans-serif;padding:24px}}.card{{max-width:420px;width:100%;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:32px;text-align:center;box-shadow:0 24px 48px rgba(0,0,0,.45)}}.badge{{width:52px;height:52px;border-radius:14px;background:{accent}22;color:{accent};display:inline-flex;align-items:center;justify-content:center;font-size:26px;font-weight:700;margin-bottom:16px}}h1{{font-size:18px;margin:0 0 10px}}p{{font-size:13px;color:#94a3b8;line-height:1.6;margin:0}}</style></head><body><div class=\"card\"><div class=\"badge\">{icon}</div><h1>{safe_title}</h1><p>{safe_msg}</p></div></body></html>"
+    ))
+}
+
+/// `GET /api/public/oidc/providers` — returns enabled SSO providers for the Web Console login screen.
+pub async fn public_providers(State(state): State<AppState>) -> AppResult<Json<Value>> {
+    let providers = state.store.list_enabled_oidc_public().await?;
+    Ok(Json(json!({ "data": providers })))
+}
+
+/// `GET /api/oidc/web/start/{name}` — initiates a PKCE OIDC flow for the Web Console and redirects to IdP.
+pub async fn web_start(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    Path(name): Path<String>,
+) -> AppResult<Response> {
+    if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(json!({ "error": "Too many requests", "retry_after": retry_after })),
+        )
+            .into_response());
+    }
+
+    let provider = state
+        .store
+        .get_oidc_provider_by_name(&name)
+        .await?
+        .filter(|p| p.enabled)
+        .ok_or_else(|| AppError::not_found("OIDC provider not found or disabled"))?;
+
+    let endpoints = state
+        .oidc_flows
+        .resolve_endpoints(&provider)
+        .await
+        .map_err(AppError::bad_request)?;
+
+    let base_url = resolve_public_base_url(&headers, state.config.trust_proxy, None);
+    let redirect_uri = format!("{base_url}/api/oidc/callback");
+
+    let (state_token, challenge) = state
+        .oidc_flows
+        .start_web_flow(provider.name.clone(), redirect_uri.clone())
+        .map_err(AppError::too_many_requests)?;
+
+    let auth_url = build_authorization_url(
+        &endpoints.auth_url,
+        &provider.client_id,
+        &redirect_uri,
+        &provider.scopes,
+        &state_token,
+        &challenge,
+    );
+    Ok(Redirect::temporary(&auth_url).into_response())
+}
+
+/// `POST /api/oidc/auth` — Official RustDesk desktop/mobile client OIDC initiation endpoint.
+pub async fn native_auth(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Response> {
+    if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(json!({ "error": "Too many requests", "retry_after": retry_after })),
+        )
+            .into_response());
+    }
+
+    let req: NativeOidcAuthRequest = parse_json_body(&body)?;
+    let op = req
+        .op
+        .trim()
+        .strip_prefix("oidc/")
+        .unwrap_or(req.op.trim())
+        .to_string();
+
+    let provider = state
+        .store
+        .get_oidc_provider_by_name(&op)
+        .await?
+        .filter(|p| p.enabled)
+        .ok_or_else(|| AppError::bad_request("OIDC provider not found or disabled"))?;
+
+    let endpoints = state
+        .oidc_flows
+        .resolve_endpoints(&provider)
+        .await
+        .map_err(AppError::bad_request)?;
+
+    let base_url = resolve_public_base_url(
+        &headers,
+        state.config.trust_proxy,
+        Some(req.api_domain.as_str()),
+    );
+    let redirect_uri = format!("{base_url}/api/oidc/callback");
+
+    let clean_id = clean_device_id(&req.id);
+    let (state_token, poll_code, challenge) = state
+        .oidc_flows
+        .start_native_flow(
+            provider.name.clone(),
+            redirect_uri.clone(),
+            clean_id,
+            req.uuid.trim().to_string(),
+            req.device_info.name,
+            req.device_info.os,
+            client_ip,
+        )
+        .map_err(AppError::too_many_requests)?;
+
+    let auth_url = build_authorization_url(
+        &endpoints.auth_url,
+        &provider.client_id,
+        &redirect_uri,
+        &provider.scopes,
+        &state_token,
+        &challenge,
+    );
+
+    Ok(Json(json!({
+        "code": poll_code,
+        "url": auth_url,
+    }))
+    .into_response())
+}
+
+/// `GET /api/oidc/callback` — Unified OAuth2/OIDC callback for both Web Console and Native clients.
+pub async fn callback(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Query(params): Query<OidcCallbackParams>,
+) -> Response {
+    let Some(flow) = state.oidc_flows.consume_state(&params.state) else {
+        return render_native_callback_html(
+            false,
+            "Authentication Expired",
+            "This SSO login session is invalid or expired. Please start signing in again.",
+        )
+        .into_response();
+    };
+
+    let is_web = matches!(flow.kind, OidcFlowKind::Web);
+    let fail_response = |err_msg: String| -> Response {
+        if let OidcFlowKind::Native { ref poll_code, .. } = flow.kind {
+            state
+                .oidc_flows
+                .complete_native_poll(poll_code, Err(err_msg.clone()));
+        }
+        if is_web {
+            let target = format!("/#oidc_error={}", percent_encode(&err_msg));
+            Redirect::temporary(&target).into_response()
+        } else {
+            render_native_callback_html(false, "Sign-In Failed", &err_msg).into_response()
+        }
+    };
+
+    if !params.error.trim().is_empty() {
+        let desc = if !params.error_description.trim().is_empty() {
+            params.error_description.trim().to_string()
+        } else {
+            params.error.trim().to_string()
+        };
+        return fail_response(format!("Identity provider returned error: {desc}"));
+    }
+
+    if params.code.trim().is_empty() {
+        return fail_response("Missing OAuth authorization code".to_string());
+    }
+
+    let provider = match state
+        .store
+        .get_oidc_provider_by_name(&flow.provider_name)
+        .await
+    {
+        Ok(Some(p)) if p.enabled => p,
+        Ok(_) => return fail_response("OIDC provider is disabled or removed".to_string()),
+        Err(e) => return fail_response(format!("Database error: {e}")),
+    };
+
+    let endpoints = match state.oidc_flows.resolve_endpoints(&provider).await {
+        Ok(ep) => ep,
+        Err(err) => return fail_response(err),
+    };
+
+    let identity = match state
+        .oidc_flows
+        .exchange_code_and_fetch_identity(
+            &provider,
+            &endpoints,
+            params.code.trim(),
+            &flow.code_verifier,
+            &flow.redirect_uri,
+        )
+        .await
+    {
+        Ok(id) => id,
+        Err(err) => {
+            warn!(provider = %provider.name, error = %err, "OIDC code exchange failed");
+            return fail_response(err);
+        }
+    };
+
+    let user = match state
+        .store
+        .resolve_or_provision_oidc_user(
+            &provider,
+            &identity.subject,
+            &identity.username,
+            &identity.display_name,
+            &identity.email,
+            &identity.groups,
+        )
+        .await
+    {
+        Ok(u) => u,
+        Err(err) => return fail_response(err.to_string()),
+    };
+
+    let (eff_device_id, eff_device_uuid, eff_device_name, eff_device_os, eff_ip) = match &flow.kind
+    {
+        OidcFlowKind::Web => (
+            String::new(),
+            String::new(),
+            "Web Console (SSO)".to_string(),
+            String::new(),
+            client_ip.clone(),
+        ),
+        OidcFlowKind::Native {
+            device_id,
+            device_uuid,
+            device_name,
+            device_os,
+            client_ip: init_ip,
+            ..
+        } => (
+            device_id.clone(),
+            device_uuid.clone(),
+            device_name.clone(),
+            device_os.clone(),
+            if !client_ip.is_empty() {
+                client_ip.clone()
+            } else {
+                init_ip.clone()
+            },
+        ),
+    };
+
+    let token = match state
+        .store
+        .create_token_with_meta(
+            user.id,
+            &eff_device_id,
+            &eff_device_uuid,
+            &eff_device_name,
+            &eff_device_os,
+            &eff_ip,
+            state.config.token_ttl_days(),
+        )
+        .await
+    {
+        Ok(t) => t,
+        Err(err) => return fail_response(format!("Failed to issue session token: {err}")),
+    };
+
+    if !eff_device_id.is_empty()
+        && let Ok(Some(dev)) = state
+            .store
+            .upsert_device_on_login(LoginDeviceUpsert {
+                device_id: eff_device_id.clone(),
+                uuid: eff_device_uuid,
+                user_id: user.id,
+                is_admin: user.is_admin,
+                hostname: eff_device_name.clone(),
+                os: eff_device_os.clone(),
+                ip: eff_ip.clone(),
+            })
+            .await
+        && state.config.auto_add_ab
+    {
+        let _ = state
+            .store
+            .ensure_device_in_personal_ab(user.id, &dev)
+            .await;
+    }
+
+    let _ = state
+        .store
+        .record_audit(CreateAuditInput {
+            audit_type: "login".to_string(),
+            device_id: eff_device_id.clone(),
+            peer_id: user.username.clone(),
+            conn_id: 0,
+            session_id: 0,
+            action: "oidc_login".to_string(),
+            ip: eff_ip.clone(),
+            info: json!({
+                "username": user.username,
+                "provider": provider.name,
+                "flow": if is_web { "web" } else { "native" },
+                "device_name": eff_device_name,
+                "device_os": eff_device_os,
+            }),
+            note: String::new(),
+            nonce: String::new(),
+        })
+        .await;
+
+    notify::dispatch_event(
+        state.store.clone(),
+        notify::EVENT_LOGIN_SUCCESS,
+        format!("SSO login: {}", user.username),
+        format!(
+            "User '{}' signed in via OIDC provider '{}' from {}",
+            user.username, provider.display_name, eff_ip
+        ),
+        json!({
+            "username": user.username,
+            "provider": provider.name,
+            "ip": eff_ip,
+        }),
+    );
+
+    info!(
+        username = %user.username,
+        provider = %provider.name,
+        flow = if is_web { "web" } else { "native" },
+        "OIDC authentication succeeded"
+    );
+
+    match flow.kind {
+        OidcFlowKind::Web => {
+            // Pass token strictly in URL fragment (#) so it never reaches server/proxy logs or Referer
+            let target = format!("/#oidc_token={}", percent_encode(&token));
+            Redirect::temporary(&target).into_response()
+        }
+        OidcFlowKind::Native { poll_code, .. } => {
+            let user_payload = UserPayload::from(user);
+            let user_val = json!({
+                "name": user_payload.name,
+                "display_name": user_payload.display_name,
+                "email": user_payload.email,
+                "note": user_payload.note,
+                "avatar": user_payload.avatar,
+                "status": user_payload.status,
+                "is_admin": user_payload.is_admin,
+                "info": {},
+                "third_auth_type": provider.name,
+            });
+            state.oidc_flows.complete_native_poll(
+                &poll_code,
+                Ok(NativeAuthComplete {
+                    access_token: token,
+                    token_type: "access_token".to_string(),
+                    user: user_val,
+                }),
+            );
+            render_native_callback_html(
+                true,
+                "Sign-In Complete",
+                "You are now signed in to RustDeck. You may close this browser tab and return to the RustDesk app.",
+            )
+            .into_response()
+        }
+    }
+}
+
+/// `GET /api/oidc/auth-query` — Official RustDesk native client OIDC polling endpoint.
+pub async fn native_auth_query(
+    State(state): State<AppState>,
+    ClientIp(client_ip): ClientIp,
+    Query(params): Query<NativeOidcQueryParams>,
+) -> AppResult<Response> {
+    if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+        return Ok((
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, retry_after.to_string())],
+            Json(json!({ "error": "Too many requests", "retry_after": retry_after })),
+        )
+            .into_response());
+    }
+
+    let clean_id = clean_device_id(&params.id);
+    match state
+        .oidc_flows
+        .poll_native(&params.code, &clean_id, params.uuid.trim())
+    {
+        Ok(Some(auth_body)) => Ok(Json(auth_body).into_response()),
+        Ok(None) => Ok(Json(json!({ "error": "No authed oidc is found" })).into_response()),
+        Err(msg) => Ok(Json(json!({ "error": msg })).into_response()),
+    }
+}
+
+// =============================================================================
+// Admin Console CRUD for OIDC Providers
+// =============================================================================
+
+pub async fn admin_list_providers(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+) -> AppResult<Json<Value>> {
+    require_admin(&session)?;
+    let list = state.store.list_oidc_providers().await?;
+    Ok(Json(json!({ "data": list })))
+}
+
+pub async fn admin_create_provider(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    require_admin(&session)?;
+    let req: UpsertOidcProviderInput = parse_json_body(&body)?;
+    let created = state.store.create_oidc_provider(req).await?;
+    Ok(Json(json!(created)))
+}
+
+pub async fn admin_update_provider(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<i64>,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    require_admin(&session)?;
+    let req: UpsertOidcProviderInput = parse_json_body(&body)?;
+    let updated = state.store.update_oidc_provider(id, req).await?;
+    Ok(Json(json!(updated)))
+}
+
+pub async fn admin_delete_provider(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<i64>,
+) -> AppResult<Json<Value>> {
+    require_admin(&session)?;
+    state.store.delete_oidc_provider(id).await?;
+    Ok(Json(json!({ "ok": true })))
+}

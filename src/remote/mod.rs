@@ -32,6 +32,11 @@ pub struct RemoteTicketPayload {
     pub device_hostname: String,
     pub saved_password: Option<String>,
     pub client_ip: String,
+    pub read_only: bool,
+    pub allow_file_transfer: bool,
+    pub watermark_text: Option<String>,
+    pub expires_at: Option<i64>,
+    pub share_id: Option<i64>,
 }
 
 impl fmt::Debug for RemoteTicketPayload {
@@ -48,6 +53,10 @@ impl fmt::Debug for RemoteTicketPayload {
                 &self.saved_password.as_ref().map(|_| "[REDACTED]"),
             )
             .field("client_ip", &self.client_ip)
+            .field("read_only", &self.read_only)
+            .field("allow_file_transfer", &self.allow_file_transfer)
+            .field("expires_at", &self.expires_at)
+            .field("share_id", &self.share_id)
             .finish()
     }
 }
@@ -83,6 +92,7 @@ struct ActiveSessionEntry {
     viewer_user_id: i64,
     viewer_username: String,
     viewer_ip: String,
+    share_id: Option<i64>,
     started_at: i64,
     kick_tx: watch::Sender<bool>,
 }
@@ -220,13 +230,15 @@ impl RemoteSessionManager {
         viewer_user_id: i64,
         viewer_username: String,
         viewer_ip: String,
+        share_id: Option<i64>,
     ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
-        let (conn_id, kick_rx) = self.register_active(
+        let (conn_id, kick_rx) = self.register_active_with_share(
             device_id,
             device_hostname,
             viewer_user_id,
             viewer_username,
             viewer_ip,
+            share_id,
         );
         (
             ActiveSessionGuard {
@@ -247,6 +259,25 @@ impl RemoteSessionManager {
         viewer_username: String,
         viewer_ip: String,
     ) -> (i32, watch::Receiver<bool>) {
+        self.register_active_with_share(
+            device_id,
+            device_hostname,
+            viewer_user_id,
+            viewer_username,
+            viewer_ip,
+            None,
+        )
+    }
+
+    pub fn register_active_with_share(
+        &self,
+        device_id: String,
+        device_hostname: String,
+        viewer_user_id: i64,
+        viewer_username: String,
+        viewer_ip: String,
+        share_id: Option<i64>,
+    ) -> (i32, watch::Receiver<bool>) {
         let mut conn_id = self.next_conn_id.fetch_sub(1, Ordering::Relaxed);
         if conn_id >= 0 {
             self.next_conn_id.store(-2, Ordering::Relaxed);
@@ -266,6 +297,7 @@ impl RemoteSessionManager {
                 viewer_user_id,
                 viewer_username,
                 viewer_ip,
+                share_id,
                 started_at: now_ts(),
                 kick_tx,
             },
@@ -304,6 +336,29 @@ impl RemoteSessionManager {
             return true;
         }
         false
+    }
+
+    /// Immediately kicks all active sessions and invalidates pending tickets belonging to `share_id`.
+    pub fn kick_sessions_by_share(&self, share_id: i64) -> usize {
+        {
+            let mut tickets = self
+                .tickets
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            tickets.retain(|_, v| v.payload.share_id != Some(share_id));
+        }
+        let map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut kicked = 0usize;
+        for entry in map.values() {
+            if entry.share_id == Some(share_id) {
+                let _ = entry.kick_tx.send(true);
+                kicked += 1;
+            }
+        }
+        kicked
     }
 
     /// Gracefully kicks all active Web Remote sessions and clears pending tickets on server shutdown.
@@ -347,7 +402,11 @@ impl RemoteSessionManager {
                 device_hostname: e.device_hostname.clone(),
                 user_name: e.viewer_username.clone(),
                 conn_id: e.conn_id,
-                peer_id: "Web Console".to_string(),
+                peer_id: if e.share_id.is_some() {
+                    "Guest Share".to_string()
+                } else {
+                    "Web Console".to_string()
+                },
                 peer_ip: e.viewer_ip.clone(),
                 started_at: e.started_at,
                 last_heartbeat_at: now,
@@ -370,6 +429,11 @@ mod tests {
             device_hostname: "workstation".to_string(),
             saved_password: Some("secret".to_string()),
             client_ip: "127.0.0.1".to_string(),
+            read_only: false,
+            allow_file_transfer: true,
+            watermark_text: None,
+            expires_at: None,
+            share_id: None,
         }
     }
 

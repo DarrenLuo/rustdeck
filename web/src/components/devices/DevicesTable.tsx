@@ -4,6 +4,7 @@ import {
   Copy,
   ExternalLink,
   FolderKanban,
+  Link2,
   Loader2,
   MonitorPlay,
   Pencil,
@@ -40,6 +41,7 @@ interface DevicesTableProps {
   onClaim: (dev: Device) => void;
   onWake: (dev: Device) => void;
   onOpenAb: (dev: Device) => void;
+  onOpenShare: (dev: Device) => void;
   onOpenEdit: (dev: Device) => void;
   onOpenConns: (dev: Device) => void;
   onDelete: (dev: Device) => void;
@@ -56,6 +58,7 @@ export function DevicesTable({
   onClaim,
   onWake,
   onOpenAb,
+  onOpenShare,
   onOpenEdit,
   onOpenConns,
   onDelete,
@@ -85,10 +88,17 @@ export function DevicesTable({
               devices.map((dev) => {
                 const canManage =
                   currentUser.is_admin || dev.user_id === currentUser.id;
+                const devGroup = dev.device_group_id
+                  ? groupMap.get(dev.device_group_id)
+                  : undefined;
+                const isGroupManager = Boolean(
+                  devGroup?.members?.some(
+                    (m) => m.user_id === currentUser.id && m.role === "manage",
+                  ),
+                );
+                const canOperate = canManage || isGroupManager;
                 const inheritedGroup =
-                  !dev.strategy_name && dev.device_group_id
-                    ? groupMap.get(dev.device_group_id)
-                    : undefined;
+                  !dev.strategy_name && devGroup ? devGroup : undefined;
                 const liveCount = Math.max(
                   dev.active_conn_count,
                   activeConns.filter((c) => c.device_id === dev.id).length,
@@ -254,7 +264,7 @@ export function DevicesTable({
                           <span>{t("devices.action.connect")}</span>
                         </a>
 
-                        {canManage && Boolean(dev.mac_address) && (
+                        {canOperate && Boolean(dev.mac_address) && (
                           <button
                             type="button"
                             disabled={wakingId === dev.id}
@@ -268,6 +278,17 @@ export function DevicesTable({
                               <Power className="h-3.5 w-3.5" />
                             )}
                             <span>{t("devices.action.wake")}</span>
+                          </button>
+                        )}
+
+                        {webRemoteEnabled && canOperate && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenShare(dev)}
+                            className="rounded-lg border border-violet-500/35 bg-violet-500/12 p-1.5 text-violet-300 transition hover:bg-violet-500/20"
+                            title={t("devices.share.actionTitle")}
+                          >
+                            <Link2 className="h-3.5 w-3.5" />
                           </button>
                         )}
 

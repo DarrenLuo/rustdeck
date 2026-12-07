@@ -457,6 +457,7 @@ pub async fn run_migrate_data(
                     name: Set(m.name),
                     note: Set(m.note),
                     strategy_id: Set(m.strategy_id),
+                    watermark_enabled: Set(m.watermark_enabled),
                     created_at: Set(m.created_at),
                 })
                 .collect(),
@@ -469,6 +470,7 @@ pub async fn run_migrate_data(
                 .map(|m| device_group_access::ActiveModel {
                     group_id: Set(m.group_id),
                     user_id: Set(m.user_id),
+                    role: Set(m.role),
                 })
                 .collect(),
         )

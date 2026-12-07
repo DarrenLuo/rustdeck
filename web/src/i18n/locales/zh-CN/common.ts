@@ -252,4 +252,6 @@ export const common = {
   "cmd.webRemoteDirectTitle": "Web 远控直连设备 {id}",
   "cmd.webRemoteDirectSub": "在新标签页中打开浏览器远程桌面控制",
   "cmd.hintWebRemote": "Shift+Enter 远控",
+  "login.ssoDivider": "或使用企业单点登录 (SSO)",
+  "login.ssoContinueWith": "使用 {name} 登录",
 } as const;

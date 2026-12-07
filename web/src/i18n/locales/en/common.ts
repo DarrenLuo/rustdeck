@@ -254,4 +254,6 @@ export const common: Record<keyof typeof zhCommon, string> = {
   "cmd.webRemoteDirectTitle": "Launch Web Remote for {id}",
   "cmd.webRemoteDirectSub": "Open browser-based remote desktop in a new tab",
   "cmd.hintWebRemote": "Shift+Enter Remote",
+  "login.ssoDivider": "or continue with SSO",
+  "login.ssoContinueWith": "Sign in with {name}",
 };

@@ -7,6 +7,7 @@ pub struct Model {
     pub group_id: i64,
     #[sea_orm(primary_key, auto_increment = false)]
     pub user_id: i64,
+    pub role: String,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

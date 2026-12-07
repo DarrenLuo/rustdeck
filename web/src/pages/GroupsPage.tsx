@@ -5,12 +5,19 @@ import {
   Pencil,
   Plus,
   Save,
+  Shield,
   SlidersHorizontal,
   Trash2,
   Users as UsersIcon,
 } from "lucide-react";
 import { createGroup, deleteGroup, updateGroup } from "../api/groups";
-import type { DeviceGroup, Strategy, User } from "../api/types";
+import type {
+  DeviceGroup,
+  DeviceGroupMember,
+  DeviceGroupRole,
+  Strategy,
+  User,
+} from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
 import { Modal } from "../components/Modal";
 import { ToneBadge } from "../components/StatusBadge";
@@ -42,7 +49,8 @@ export function GroupsPage({
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
   const [strategyId, setStrategyId] = useState("");
-  const [selectedUserIds, setSelectedUserIds] = useState<number[]>([]);
+  const [watermarkEnabled, setWatermarkEnabled] = useState(false);
+  const [memberRoles, setMemberRoles] = useState<Record<number, DeviceGroupRole>>({});
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -51,19 +59,41 @@ export function GroupsPage({
       setName(editing.name || "");
       setNote(editing.note || "");
       setStrategyId(editing.strategy_id != null ? String(editing.strategy_id) : "");
-      setSelectedUserIds(editing.user_ids ?? []);
+      setWatermarkEnabled(Boolean(editing.watermark_enabled));
+      const rolesMap: Record<number, DeviceGroupRole> = {};
+      if (editing.members && editing.members.length > 0) {
+        for (const m of editing.members) {
+          rolesMap[m.user_id] = m.role || "control";
+        }
+      } else {
+        for (const uid of editing.user_ids ?? []) {
+          rolesMap[uid] = "control";
+        }
+      }
+      setMemberRoles(rolesMap);
     } else {
       setName("");
       setNote("");
       setStrategyId("");
-      setSelectedUserIds([]);
+      setWatermarkEnabled(false);
+      setMemberRoles({});
     }
   }, [modalOpen, editing]);
 
   const toggleUser = (uid: number) => {
-    setSelectedUserIds((prev) =>
-      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
-    );
+    setMemberRoles((prev) => {
+      const next = { ...prev };
+      if (uid in next) {
+        delete next[uid];
+      } else {
+        next[uid] = "control";
+      }
+      return next;
+    });
+  };
+
+  const setUserRole = (uid: number, role: DeviceGroupRole) => {
+    setMemberRoles((prev) => ({ ...prev, [uid]: role }));
   };
 
   const handleSubmit = async (e: FormEvent) => {
@@ -75,11 +105,15 @@ export function GroupsPage({
     }
     setSubmitting(true);
     try {
+      const members: DeviceGroupMember[] = Object.entries(memberRoles).map(
+        ([uid, role]) => ({ user_id: Number(uid), role }),
+      );
       const payload = {
         name: trimmed,
         note: note.trim(),
-        user_ids: selectedUserIds,
+        members,
         strategy_id: strategyId === "" ? null : Number(strategyId),
+        watermark_enabled: watermarkEnabled,
       };
       if (editing) {
         await updateGroup(editing.id, payload);
@@ -206,25 +240,56 @@ export function GroupsPage({
                       </span>
                     </ToneBadge>
                   )}
+                  {g.watermark_enabled && (
+                    <ToneBadge tone="amber">
+                      <Shield className="h-3 w-3" />
+                      <span>{t("groups.watermarkBadge")}</span>
+                    </ToneBadge>
+                  )}
                 </div>
 
-                {g.user_ids.length > 0 && (
-                  <div className="flex flex-wrap gap-1 pt-1">
-                    {g.user_ids.slice(0, 6).map((uid) => (
-                      <span
-                        key={uid}
-                        className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
-                      >
-                        {userNameMap.get(uid) ?? `UID ${uid}`}
-                      </span>
-                    ))}
-                    {g.user_ids.length > 6 && (
-                      <span className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-500">
-                        +{g.user_ids.length - 6}
-                      </span>
-                    )}
-                  </div>
-                )}
+                {(() => {
+                  const list: DeviceGroupMember[] =
+                    g.members && g.members.length > 0
+                      ? g.members
+                      : g.user_ids.map((uid) => ({
+                          user_id: uid,
+                          role: "control" as const,
+                        }));
+                  if (list.length === 0) return null;
+                  return (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {list.slice(0, 6).map((m) => (
+                        <span
+                          key={m.user_id}
+                          className="inline-flex items-center gap-1 rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-300"
+                        >
+                          <span>{userNameMap.get(m.user_id) ?? `UID ${m.user_id}`}</span>
+                          <span
+                            className={`rounded px-1 py-0 text-[10px] font-medium ${
+                              m.role === "manage"
+                                ? "bg-violet-500/20 text-violet-300"
+                                : m.role === "view_only"
+                                  ? "bg-amber-500/20 text-amber-300"
+                                  : "bg-cyan-500/15 text-cyan-300"
+                            }`}
+                          >
+                            {m.role === "manage"
+                              ? t("groups.role.manageShort")
+                              : m.role === "view_only"
+                                ? t("groups.role.viewOnlyShort")
+                                : t("groups.role.controlShort")}
+                          </span>
+                        </span>
+                      ))}
+                      {list.length > 6 && (
+                        <span className="rounded-md bg-slate-950 px-2 py-0.5 text-[11px] text-slate-500">
+                          +{list.length - 6}
+                        </span>
+                      )}
+                    </div>
+                  );
+                })()}
               </div>
 
               {currentUser.is_admin && (
@@ -330,27 +395,64 @@ export function GroupsPage({
             </label>
           </div>
 
+          <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs transition hover:border-slate-700">
+            <input
+              type="checkbox"
+              checked={watermarkEnabled}
+              onChange={(e) => setWatermarkEnabled(e.target.checked)}
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-700 bg-slate-950 text-blue-600"
+            />
+            <span className="space-y-0.5">
+              <span className="block font-medium text-slate-200">
+                {t("groups.field.watermark")}
+              </span>
+              <span className="block text-[11px] leading-relaxed text-slate-400">
+                {t("groups.field.watermarkHint")}
+              </span>
+            </span>
+          </label>
+
           <div>
             <span className="mb-2 block text-xs font-medium text-slate-300">
               {t("groups.field.members")}
             </span>
-            <div className="max-h-52 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
+            <div className="max-h-56 space-y-1 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/60 p-2.5">
               {users.map((u) => {
-                const checked = selectedUserIds.includes(u.id);
+                const role = memberRoles[u.id];
+                const checked = role !== undefined;
                 return (
-                  <label
+                  <div
                     key={u.id}
-                    className="flex cursor-pointer items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-sm hover:bg-slate-900"
+                    className="flex items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-sm hover:bg-slate-900"
                   >
-                    <input
-                      type="checkbox"
-                      checked={checked}
-                      onChange={() => toggleUser(u.id)}
-                      className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
-                    />
-                    <span className="text-slate-200">{u.display_name || u.name}</span>
-                    <span className="font-mono text-xs text-slate-500">@{u.name}</span>
-                  </label>
+                    <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
+                      <input
+                        type="checkbox"
+                        checked={checked}
+                        onChange={() => toggleUser(u.id)}
+                        className="h-4 w-4 shrink-0 rounded border-slate-700 bg-slate-950 text-blue-600"
+                      />
+                      <span className="truncate text-slate-200">
+                        {u.display_name || u.name}
+                      </span>
+                      <span className="shrink-0 font-mono text-xs text-slate-500">
+                        @{u.name}
+                      </span>
+                    </label>
+                    {checked && (
+                      <select
+                        value={role}
+                        onChange={(e) =>
+                          setUserRole(u.id, e.target.value as DeviceGroupRole)
+                        }
+                        className="rounded-md border border-slate-700 bg-slate-950 px-2 py-1 text-xs text-slate-200 outline-none focus:border-blue-500"
+                      >
+                        <option value="view_only">{t("groups.role.viewOnly")}</option>
+                        <option value="control">{t("groups.role.control")}</option>
+                        <option value="manage">{t("groups.role.manage")}</option>
+                      </select>
+                    )}
+                  </div>
                 );
               })}
             </div>

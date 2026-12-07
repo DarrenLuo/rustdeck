@@ -121,15 +121,94 @@ export interface ActiveConnection {
   last_heartbeat_at: number;
 }
 
+export type DeviceGroupRole = "view_only" | "control" | "manage";
+
+export interface DeviceGroupMember {
+  user_id: number;
+  role: DeviceGroupRole;
+}
+
 export interface DeviceGroup {
   id: number;
   name: string;
   note: string;
   strategy_id: number | null;
   strategy_name: string;
+  watermark_enabled?: boolean;
   user_ids: number[];
+  members?: DeviceGroupMember[];
   device_count: number;
   created_at: number;
+}
+
+export type RemoteSharePermission = "view_only" | "control";
+
+export interface RemoteShare {
+  id: number;
+  token_prefix: string;
+  device_id: string;
+  device_hostname: string;
+  created_by_user_id: number;
+  created_by_username: string;
+  label: string;
+  permission: RemoteSharePermission;
+  allow_file_transfer: boolean;
+  auto_auth: boolean;
+  watermark_enabled: boolean;
+  requires_passcode: boolean;
+  max_uses: number;
+  used_count: number;
+  expires_at: number;
+  revoked: boolean;
+  active: boolean;
+  created_at: number;
+  last_used_at: number;
+}
+
+export interface CreatedRemoteShareResponse {
+  share: RemoteShare;
+  token: string;
+  share_path: string;
+}
+
+export interface PublicShareInfo {
+  share_id: number;
+  device_id: string;
+  device_hostname: string;
+  platform: string;
+  label: string;
+  permission: RemoteSharePermission;
+  allow_file_transfer: boolean;
+  watermark_enabled: boolean;
+  requires_passcode: boolean;
+  expires_at: number;
+  remaining_uses: number;
+  status: "active" | "revoked" | "expired" | "exhausted" | string;
+}
+
+export interface OidcProviderPublic {
+  name: string;
+  display_name: string;
+}
+
+export interface OidcProviderView {
+  id: number;
+  name: string;
+  display_name: string;
+  issuer: string;
+  client_id: string;
+  has_client_secret: boolean;
+  auth_url: string;
+  token_url: string;
+  userinfo_url: string;
+  scopes: string;
+  username_claim: string;
+  groups_claim: string;
+  admin_group: string;
+  auto_create_users: boolean;
+  enabled: boolean;
+  created_at: number;
+  updated_at: number;
 }
 
 export interface AddressBookShare {

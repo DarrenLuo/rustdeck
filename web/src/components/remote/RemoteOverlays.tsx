@@ -32,6 +32,7 @@ interface RemoteOverlaysProps {
   reconnectAttempt: number;
   reconnectMaxAttempts: number;
   reconnectSecondsLeft: number;
+  isGuest?: boolean;
   onAuthPasswordChange: (val: string) => void;
   onToggleShowPassword: () => void;
   onToggleRememberPassword: (val: boolean) => void;
@@ -63,6 +64,7 @@ export function RemoteOverlays({
   reconnectAttempt,
   reconnectMaxAttempts,
   reconnectSecondsLeft,
+  isGuest = false,
   onAuthPasswordChange,
   onToggleShowPassword,
   onToggleRememberPassword,
@@ -187,22 +189,24 @@ export function RemoteOverlays({
                 </div>
               </div>
 
-              <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs transition hover:border-slate-700">
-                <input
-                  type="checkbox"
-                  checked={rememberPassword}
-                  onChange={(e) => onToggleRememberPassword(e.target.checked)}
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-blue-500"
-                />
-                <span className="space-y-0.5">
-                  <span className="block font-medium text-slate-200">
-                    {t("remote.auth.rememberPassword")}
+              {!isGuest && (
+                <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs transition hover:border-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={rememberPassword}
+                    onChange={(e) => onToggleRememberPassword(e.target.checked)}
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-blue-500"
+                  />
+                  <span className="space-y-0.5">
+                    <span className="block font-medium text-slate-200">
+                      {t("remote.auth.rememberPassword")}
+                    </span>
+                    <span className="block text-[11px] leading-relaxed text-slate-400">
+                      {t("remote.auth.rememberPasswordHint")}
+                    </span>
                   </span>
-                  <span className="block text-[11px] leading-relaxed text-slate-400">
-                    {t("remote.auth.rememberPasswordHint")}
-                  </span>
-                </span>
-              </label>
+                </label>
+              )}
 
               <button
                 type="submit"
@@ -332,21 +336,25 @@ export function RemoteOverlays({
               {endReason || t("remote.closed.defaultReason")}
             </p>
             <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
-              <button
-                type="button"
-                onClick={onReconnect}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>{t("remote.page.reconnect")}</span>
-              </button>
+              {!isGuest && (
+                <button
+                  type="button"
+                  onClick={onReconnect}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-medium text-white transition hover:bg-blue-500"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>{t("remote.page.reconnect")}</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={onExitToConsole}
                 className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-medium text-slate-200 transition hover:bg-slate-700"
               >
                 <ArrowLeft className="h-3.5 w-3.5" />
-                <span>{t("remote.page.backConsole")}</span>
+                <span>
+                  {isGuest ? t("remote.share.backToShare") : t("remote.page.backConsole")}
+                </span>
               </button>
             </div>
           </div>

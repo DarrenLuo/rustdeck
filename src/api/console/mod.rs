@@ -7,6 +7,7 @@ pub mod overview;
 pub mod remote;
 pub mod security;
 pub mod setup;
+pub mod shares;
 pub mod strategies;
 pub mod users;
 pub mod webhooks;
@@ -64,9 +65,26 @@ pub fn router() -> Router<AppState> {
             "/api/console/change-password",
             post(overview::change_password),
         )
-        // Clean-room Web Remote Control
+        // Clean-room Web Remote Control & Guest Share Links
         .route("/api/console/remote/ticket", post(remote::create_ticket))
         .route("/api/console/remote/ws", get(remote::remote_ws))
+        .route("/api/console/shares", get(shares::list_shares))
+        .route(
+            "/api/console/devices/{id}/shares",
+            post(shares::create_share),
+        )
+        .route("/api/console/shares/{id}", delete(shares::revoke_share))
+        // Admin OIDC / OAuth2 SSO Providers
+        .route(
+            "/api/console/oidc/providers",
+            get(crate::api::oidc::admin_list_providers)
+                .post(crate::api::oidc::admin_create_provider),
+        )
+        .route(
+            "/api/console/oidc/providers/{id}",
+            put(crate::api::oidc::admin_update_provider)
+                .delete(crate::api::oidc::admin_delete_provider),
+        )
         // Console 2FA
         .route("/api/console/2fa/status", get(security::two_fa_status))
         .route("/api/console/2fa/setup", post(security::two_fa_setup))

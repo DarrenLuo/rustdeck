@@ -37,6 +37,7 @@ pub fn test_config() -> Config {
         hbbs_relay_upstream: String::new(),
         web_remote_enabled: true,
         web_remote_max_sessions: 32,
+        remote_watermark: false,
     }
 }
 

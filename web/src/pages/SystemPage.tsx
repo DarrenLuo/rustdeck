@@ -17,6 +17,7 @@ import type { WebhookConfig } from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
 import { ToneBadge } from "../components/StatusBadge";
 import { BackupAndCliSection } from "../components/system/BackupAndCliSection";
+import { OidcProvidersSection } from "../components/system/OidcProvidersSection";
 import {
   getEventLabel,
   getProviderMeta,
@@ -278,7 +279,10 @@ export function SystemPage({
         )}
       </section>
 
-      {/* Section B: Backup Export/Import + CLI Cheat Sheet */}
+      {/* Section B: OIDC / OAuth2 Enterprise SSO Providers */}
+      <OidcProvidersSection refreshTick={refreshTick} />
+
+      {/* Section C: Backup Export/Import + CLI Cheat Sheet */}
       <BackupAndCliSection onBackupImported={handleBackupImported} />
 
       <WebhookModal

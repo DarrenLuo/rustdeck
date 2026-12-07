@@ -15,6 +15,7 @@ import {
   AddToAbModal,
   DeviceConnsModal,
 } from "../components/devices/DeviceActionModals";
+import { DeviceShareModal } from "../components/devices/DeviceShareModal";
 import { DevicesTable } from "../components/devices/DevicesTable";
 import { EditDeviceModal } from "../components/devices/EditDeviceModal";
 import { useToast } from "../components/ToastProvider";
@@ -63,6 +64,7 @@ export function DevicesPage({
   const [addOpen, setAddOpen] = useState(false);
   const [editTarget, setEditTarget] = useState<Device | null>(null);
   const [abTarget, setAbTarget] = useState<Device | null>(null);
+  const [shareTarget, setShareTarget] = useState<Device | null>(null);
   const [connsTarget, setConnsTarget] = useState<Device | null>(null);
   const [wakingId, setWakingId] = useState<string | null>(null);
 
@@ -245,6 +247,7 @@ export function DevicesPage({
         onClaim={handleClaim}
         onWake={handleWake}
         onOpenAb={setAbTarget}
+        onOpenShare={setShareTarget}
         onOpenEdit={setEditTarget}
         onOpenConns={setConnsTarget}
         onDelete={handleDelete}
@@ -271,6 +274,10 @@ export function DevicesPage({
         device={abTarget}
         addressBooks={addressBooks}
         onClose={() => setAbTarget(null)}
+      />
+      <DeviceShareModal
+        device={shareTarget}
+        onClose={() => setShareTarget(null)}
       />
       <DeviceConnsModal
         device={connsTarget}

@@ -3,6 +3,7 @@ pub mod auth;
 pub mod console;
 pub mod device;
 pub mod group;
+pub mod oidc;
 
 use crate::{
     config::Config,
@@ -337,6 +338,7 @@ pub struct AppState {
     pub unauth_limiter: Arc<UnauthRateLimiter>,
     pub setup_token: Arc<console::setup::SetupTokenGuard>,
     pub remote_manager: Arc<crate::remote::RemoteSessionManager>,
+    pub oidc_flows: Arc<crate::oidc::OidcFlowManager>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -662,11 +664,25 @@ pub fn router(state: AppState) -> Router {
         // Embedded Web Console & Health
         .route("/", get(serve_index))
         .route("/healthz", get(healthz))
-        // RustDesk Auth
+        // RustDesk Auth & OIDC SSO (Web + Native RustDesk clients)
         .route("/api/login-options", get(auth::login_options))
         .route("/api/login", post(auth::login))
         .route("/api/currentUser", post(auth::current_user))
         .route("/api/logout", post(auth::logout))
+        .route("/api/public/oidc/providers", get(oidc::public_providers))
+        .route("/api/oidc/web/start/{name}", get(oidc::web_start))
+        .route("/api/oidc/auth", post(oidc::native_auth))
+        .route("/api/oidc/callback", get(oidc::callback))
+        .route("/api/oidc/auth-query", get(oidc::native_auth_query))
+        // Public Guest Share Links (rate-limited, no login cookie required)
+        .route(
+            "/api/public/share/{token}",
+            get(console::shares::public_share_info),
+        )
+        .route(
+            "/api/public/share/{token}/ticket",
+            post(console::shares::public_share_ticket),
+        )
         // RustDesk Daemon Sync & Audit (unauthenticated)
         .route("/api/sysinfo", post(device::sysinfo))
         .route("/api/sysinfo_ver", post(device::sysinfo_ver))

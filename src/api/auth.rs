@@ -64,8 +64,23 @@ struct LoginDeviceContext {
     login_type: String,
 }
 
-pub async fn login_options() -> Json<Vec<String>> {
-    Json(Vec::new())
+pub async fn login_options(State(state): State<AppState>) -> Json<Vec<String>> {
+    let providers = state
+        .store
+        .list_enabled_oidc_public()
+        .await
+        .unwrap_or_default();
+    if providers.is_empty() {
+        return Json(Vec::new());
+    }
+    let mut options = Vec::with_capacity(providers.len() + 1);
+    if let Ok(encoded) = serde_json::to_string(&providers) {
+        options.push(format!("common-oidc/{encoded}"));
+    }
+    for p in providers {
+        options.push(format!("oidc/{}", p.name));
+    }
+    Json(options)
 }
 
 pub async fn login(

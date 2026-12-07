@@ -6,6 +6,7 @@ pub mod env_loader;
 pub mod error;
 pub mod hbbs_proxy;
 pub mod notify;
+pub mod oidc;
 pub mod remote;
 pub mod store;
 pub mod totp;
@@ -42,6 +43,7 @@ pub fn build_app_with_remote_manager(
         unauth_limiter: Arc::new(api::UnauthRateLimiter::new()),
         setup_token: Arc::new(api::console::setup::SetupTokenGuard::new(setup_token)),
         remote_manager,
+        oidc_flows: Arc::new(oidc::OidcFlowManager::new()),
     };
     api::router(state)
 }

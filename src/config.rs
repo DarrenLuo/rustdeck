@@ -163,6 +163,15 @@ pub struct Config {
         default_value_t = 32
     )]
     pub web_remote_max_sessions: usize,
+
+    /// Force a semi-transparent session watermark overlay on all Web Remote sessions
+    #[arg(
+        long = "remote-watermark",
+        env = "RUSTDESK_REMOTE_WATERMARK",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub remote_watermark: bool,
 }
 
 impl Config {

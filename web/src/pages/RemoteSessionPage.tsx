@@ -31,6 +31,7 @@ import {
 } from "../components/remote/RemoteHud";
 import { RemoteMobileBar } from "../components/remote/RemoteMobileBar";
 import { RemoteOverlays } from "../components/remote/RemoteOverlays";
+import { RemoteWatermark } from "../components/remote/RemoteWatermark";
 import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import { isWebCodecsAudioSupported, RemoteAudioPlayer } from "../remote/audio";
@@ -73,6 +74,7 @@ import { cleanDeviceId, copyToClipboard, formatRustDeskId } from "../utils/forma
 
 interface RemoteSessionPageProps {
   deviceId: string;
+  guestTicket?: RemoteTicketResponse | null;
   onExitToConsole: () => void;
 }
 
@@ -110,10 +112,12 @@ function detectCoarsePointer(): boolean {
 
 export default function RemoteSessionPage({
   deviceId,
+  guestTicket = null,
   onExitToConsole,
 }: RemoteSessionPageProps) {
   const { t } = useI18n();
   const { showToast } = useToast();
+  const isGuest = Boolean(guestTicket);
 
   // Keep latest i18n/toast callbacks in refs so switching language in another tab
   // never tears down an active Web Remote session.
@@ -185,6 +189,16 @@ export default function RemoteSessionPage({
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [privacyModeOn, setPrivacyModeOn] = useState(false);
   const [touchpadMode, setTouchpadMode] = useState<boolean>(() => detectCoarsePointer());
+  const [readOnly, setReadOnly] = useState<boolean>(() => Boolean(guestTicket?.read_only));
+  const [allowFileTransfer, setAllowFileTransfer] = useState<boolean>(
+    () => guestTicket?.allow_file_transfer !== false && !guestTicket?.read_only,
+  );
+  const [watermarkText, setWatermarkText] = useState<string | null>(
+    () => guestTicket?.watermark ?? null,
+  );
+  const [expiresAt, setExpiresAt] = useState<number | null>(
+    () => guestTicket?.expires_at ?? null,
+  );
   const [remoteClipboard, setRemoteClipboard] = useState("");
   const [localClipboardDraft, setLocalClipboardDraft] = useState("");
   const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
@@ -228,6 +242,7 @@ export default function RemoteSessionPage({
   const peerInfoRef = useRef<RemotePeerInfo | null>(peerInfo);
   const videoSizeRef = useRef(videoSize);
   const hudPinnedRef = useRef(hudPinned);
+  const readOnlyRef = useRef(readOnly);
   const anyMenuOpenRef = useRef(false);
 
   stageRef.current = stage;
@@ -236,6 +251,7 @@ export default function RemoteSessionPage({
   peerInfoRef.current = peerInfo;
   videoSizeRef.current = videoSize;
   hudPinnedRef.current = hudPinned;
+  readOnlyRef.current = readOnly;
   fileCurrentPathRef.current = fileCurrentPath;
   fileIncludeHiddenRef.current = fileIncludeHidden;
   anyMenuOpenRef.current =
@@ -474,6 +490,7 @@ export default function RemoteSessionPage({
 
     const scheduleAutoReconnect = (fallbackReason: string, fallbackStage: "closed" | "error") => {
       if (
+        isGuest ||
         !wasReadyRef.current ||
         intentionalDisconnectRef.current ||
         reconnectAttemptRef.current >= RECONNECT_DELAYS_SEC.length
@@ -532,7 +549,7 @@ export default function RemoteSessionPage({
         return;
       }
 
-      if (!getStoredToken()) {
+      if (!guestTicket && !getStoredToken()) {
         setEndReason(tRef.current("remote.error.notLoggedIn"));
         setStage("error");
         return;
@@ -549,18 +566,27 @@ export default function RemoteSessionPage({
       }
 
       let ticket: RemoteTicketResponse;
-      try {
-        ticket = await createRemoteTicket(normalizedId);
-      } catch (err) {
-        if (cancelled) return;
-        scheduleAutoReconnect(
-          err instanceof Error ? err.message : tRef.current("remote.error.connectionLost"),
-          "error",
-        );
-        return;
+      if (guestTicket) {
+        ticket = guestTicket;
+      } else {
+        try {
+          ticket = await createRemoteTicket(normalizedId);
+        } catch (err) {
+          if (cancelled) return;
+          scheduleAutoReconnect(
+            err instanceof Error ? err.message : tRef.current("remote.error.connectionLost"),
+            "error",
+          );
+          return;
+        }
       }
       if (cancelled) return;
       setTicketInfo(ticket);
+      const initialRo = Boolean(ticket.read_only);
+      setReadOnly(initialRo);
+      setAllowFileTransfer(!initialRo && ticket.allow_file_transfer !== false);
+      setWatermarkText(ticket.watermark ?? null);
+      setExpiresAt(ticket.expires_at ?? null);
       setStage("connecting");
 
       const engine = new RemoteVideoEngine(probe.mode, {
@@ -688,6 +714,23 @@ export default function RemoteSessionPage({
             setAuthSubmitting(false);
             setTransport(msg.transport);
             setPeerInfo(msg.peer_info);
+            if (typeof msg.read_only === "boolean") {
+              setReadOnly(msg.read_only);
+              if (msg.read_only) {
+                setClipboardOpen(false);
+                setFilesOpen(false);
+                setTouchpadMode(false);
+              }
+            }
+            if (typeof msg.allow_file_transfer === "boolean") {
+              setAllowFileTransfer(msg.allow_file_transfer);
+            }
+            if (msg.watermark !== undefined) {
+              setWatermarkText(msg.watermark ?? null);
+            }
+            if (msg.expires_at !== undefined) {
+              setExpiresAt(msg.expires_at ?? null);
+            }
             const cur = msg.peer_info.current_display ?? 0;
             setCurrentDisplay(cur);
             engine.setExpectedDisplay(cur);
@@ -961,7 +1004,7 @@ export default function RemoteSessionPage({
       window.removeEventListener("beforeunload", onBeforeUnload);
       cleanup();
     };
-  }, [normalizedId, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload]);
+  }, [normalizedId, guestTicket, isGuest, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload]);
 
   const targetPlatform = useMemo(
     () => normalizeTargetPlatform(peerInfo?.platform || ticketInfo?.platform),
@@ -995,6 +1038,7 @@ export default function RemoteSessionPage({
         }
       }
 
+      if (readOnlyRef.current) return;
       if (shouldSkipKeyCapture(e.target)) return;
       if (
         keyInputMode === "text" &&
@@ -1020,6 +1064,7 @@ export default function RemoteSessionPage({
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
+      if (readOnlyRef.current) return;
       if (shouldSkipKeyCapture(e.target)) return;
       if (
         keyInputMode === "text" &&
@@ -1093,7 +1138,7 @@ export default function RemoteSessionPage({
     if (!el) return;
 
     const onWheel = (e: WheelEvent) => {
-      if (stageRef.current !== "ready") return;
+      if (stageRef.current !== "ready" || readOnlyRef.current) return;
       e.preventDefault();
       const cmd = buildMouseWheelCmd(
         e.deltaX,
@@ -1146,6 +1191,12 @@ export default function RemoteSessionPage({
 
   const handleSurfacePointerMove = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
+      if (readOnlyRef.current) {
+        if (e.isPrimary && e.clientY <= 18 && !hudVisible) {
+          revealHud();
+        }
+        return;
+      }
       if (touchpadMode && e.pointerType === "touch") {
         if (stageRef.current !== "ready") return;
         e.preventDefault();
@@ -1180,6 +1231,12 @@ export default function RemoteSessionPage({
   const handleSurfacePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
       if (stageRef.current !== "ready") return;
+      if (readOnlyRef.current) {
+        setShortcutMenuOpen(false);
+        setQualityMenuOpen(false);
+        setDisplayMenuOpen(false);
+        return;
+      }
       if (touchpadMode && e.pointerType === "touch") {
         e.preventDefault();
         setShortcutMenuOpen(false);
@@ -1249,7 +1306,7 @@ export default function RemoteSessionPage({
 
   const releasePointerButton = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
-      if (stageRef.current !== "ready") return;
+      if (stageRef.current !== "ready" || readOnlyRef.current) return;
       if (touchpadMode && e.pointerType === "touch") {
         e.preventDefault();
         try {
@@ -1300,7 +1357,7 @@ export default function RemoteSessionPage({
       type: "auth",
       password: authPassword,
       request_approval: false,
-      remember_password: rememberPassword,
+      remember_password: !isGuest && rememberPassword,
     });
   };
 
@@ -1458,6 +1515,7 @@ export default function RemoteSessionPage({
 
   // File Transfer Drawer handlers
   const handleToggleFiles = () => {
+    if (readOnly || !allowFileTransfer) return;
     setFilesOpen((prev) => {
       const next = !prev;
       if (next) {
@@ -1659,14 +1717,15 @@ export default function RemoteSessionPage({
   };
 
   const displays = peerInfo?.displays ?? [];
+  const effectiveCursor = readOnly ? "default" : activeCursorCss;
   const surfaceStyle =
     scaleMode === "actual" && videoSize.width > 0 && videoSize.height > 0
       ? {
           width: `${videoSize.width}px`,
           height: `${videoSize.height}px`,
-          cursor: activeCursorCss,
+          cursor: effectiveCursor,
         }
-      : { cursor: activeCursorCss };
+      : { cursor: effectiveCursor };
 
   const surfaceClass =
     scaleMode === "fit"
@@ -1674,9 +1733,15 @@ export default function RemoteSessionPage({
       : "block max-w-none touch-none select-none";
 
   const showImeBar =
-    stage === "ready" && keyInputMode === "text" && !clipboardOpen && !filesOpen && !touchpadMode;
+    stage === "ready" &&
+    !readOnly &&
+    keyInputMode === "text" &&
+    !clipboardOpen &&
+    !filesOpen &&
+    !touchpadMode;
   const showUacBanner = stage === "ready" && uacActive;
-  const showMobileBar = stage === "ready" && touchpadMode && !clipboardOpen && !filesOpen;
+  const showMobileBar =
+    stage === "ready" && !readOnly && touchpadMode && !clipboardOpen && !filesOpen;
   const hasActiveFileTransfer = fileTransfers.some((tr) => tr.status === "active");
 
   return (
@@ -1708,6 +1773,10 @@ export default function RemoteSessionPage({
         privacySupported={Boolean(peerInfo?.privacy_mode_supported)}
         privacyModeOn={privacyModeOn}
         touchpadMode={touchpadMode}
+        readOnly={readOnly}
+        allowFileTransfer={allowFileTransfer}
+        expiresAt={expiresAt}
+        isGuest={isGuest}
         onRevealHud={revealHud}
         onHudMouseEnter={() => {
           if (hudHideTimerRef.current !== null) {
@@ -1896,6 +1965,8 @@ export default function RemoteSessionPage({
           />
         )}
 
+        {stage === "ready" && <RemoteWatermark text={watermarkText} />}
+
         <RemoteOverlays
           stage={stage}
           displayName={displayName}
@@ -1914,6 +1985,7 @@ export default function RemoteSessionPage({
           reconnectAttempt={reconnectAttempt}
           reconnectMaxAttempts={RECONNECT_DELAYS_SEC.length}
           reconnectSecondsLeft={reconnectSecondsLeft}
+          isGuest={isGuest}
           onAuthPasswordChange={setAuthPassword}
           onToggleShowPassword={() => setShowPassword((v) => !v)}
           onToggleRememberPassword={setRememberPassword}

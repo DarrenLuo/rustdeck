@@ -1,11 +1,13 @@
 import { apiFetch } from "./client";
-import type { DeviceGroup } from "./types";
+import type { DeviceGroup, DeviceGroupMember } from "./types";
 
 export interface GroupUpsertPayload {
   name: string;
   note?: string;
   user_ids?: number[];
+  members?: DeviceGroupMember[];
   strategy_id?: number | null;
+  watermark_enabled?: boolean;
 }
 
 export async function listGroups(): Promise<DeviceGroup[]> {

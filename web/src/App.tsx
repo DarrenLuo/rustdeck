@@ -8,9 +8,20 @@ import { I18nProvider } from "./i18n";
 
 const ConsoleShell = lazy(() => import("./ConsoleShell"));
 const RemoteSessionPage = lazy(() => import("./pages/RemoteSessionPage"));
+const GuestSharePage = lazy(() => import("./pages/GuestSharePage"));
 
 function resolveRemoteDeviceId(pathname: string): string | null {
   const m = pathname.match(/^\/remote\/([^/]+)\/?$/);
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return m[1];
+  }
+}
+
+function resolveShareToken(pathname: string): string | null {
+  const m = pathname.match(/^\/share\/([^/]+)\/?$/);
   if (!m) return null;
   try {
     return decodeURIComponent(m[1]);
@@ -23,10 +34,14 @@ function RootRouter() {
   const [remoteDeviceId, setRemoteDeviceId] = useState<string | null>(() =>
     resolveRemoteDeviceId(window.location.pathname),
   );
+  const [shareToken, setShareToken] = useState<string | null>(() =>
+    resolveShareToken(window.location.pathname),
+  );
 
   useEffect(() => {
     const onPopState = () => {
       setRemoteDeviceId(resolveRemoteDeviceId(window.location.pathname));
+      setShareToken(resolveShareToken(window.location.pathname));
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -35,7 +50,22 @@ function RootRouter() {
   const exitRemoteToConsole = useCallback(() => {
     window.history.pushState(null, "", "/devices");
     setRemoteDeviceId(null);
+    setShareToken(null);
   }, []);
+
+  if (shareToken !== null) {
+    return (
+      <Suspense
+        fallback={
+          <div className="console-bg flex min-h-screen items-center justify-center text-slate-300">
+            <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
+          </div>
+        }
+      >
+        <GuestSharePage token={shareToken} />
+      </Suspense>
+    );
+  }
 
   if (remoteDeviceId !== null) {
     return (

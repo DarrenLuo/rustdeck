@@ -2,7 +2,7 @@ use super::require_admin;
 use crate::{
     api::{AppState, AuthSession, parse_json_body},
     error::{AppError, AppResult},
-    store::DeviceGroup,
+    store::{DeviceGroup, DeviceGroupMember, GROUP_ROLE_CONTROL},
 };
 use axum::{
     Json,
@@ -21,7 +21,26 @@ struct GroupUpsertRequest {
     #[serde(default)]
     user_ids: Option<Vec<i64>>,
     #[serde(default)]
+    members: Option<Vec<DeviceGroupMember>>,
+    #[serde(default)]
     strategy_id: Option<i64>,
+    #[serde(default)]
+    watermark_enabled: Option<bool>,
+}
+
+fn resolve_members(req: &GroupUpsertRequest) -> Vec<DeviceGroupMember> {
+    if let Some(ref members) = req.members {
+        return members.clone();
+    }
+    req.user_ids
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|&uid| DeviceGroupMember {
+            user_id: uid,
+            role: GROUP_ROLE_CONTROL.to_string(),
+        })
+        .collect()
 }
 
 pub async fn list_groups(
@@ -50,14 +69,15 @@ pub async fn create_group(
     if name.is_empty() {
         return Err(AppError::bad_request("Group name is required"));
     }
-    let user_ids = req.user_ids.unwrap_or_default();
+    let members = resolve_members(&req);
     let group = state
         .store
-        .create_device_group(
+        .create_device_group_with_members(
             name,
             req.note.as_deref().unwrap_or(""),
-            &user_ids,
+            &members,
             req.strategy_id,
+            req.watermark_enabled.unwrap_or(false),
         )
         .await?;
     Ok(Json(group))
@@ -75,15 +95,16 @@ pub async fn update_group(
     if name.is_empty() {
         return Err(AppError::bad_request("Group name is required"));
     }
-    let user_ids = req.user_ids.unwrap_or_default();
+    let members = resolve_members(&req);
     let group = state
         .store
-        .update_device_group(
+        .update_device_group_with_members(
             id,
             name,
             req.note.as_deref().unwrap_or(""),
-            &user_ids,
+            &members,
             req.strategy_id,
+            req.watermark_enabled,
         )
         .await?;
     Ok(Json(group))

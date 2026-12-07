@@ -1,0 +1,449 @@
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+    async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in table_statements() {
+            manager.create_table(table).await?;
+        }
+        for (table_name, col_name, stmt) in alter_statements() {
+            if !manager.has_column(table_name, col_name).await? {
+                manager.alter_table(stmt).await?;
+            }
+        }
+        for (table_name, index_name, stmt) in index_statements() {
+            if !manager.has_index(table_name, index_name).await? {
+                manager.create_index(stmt).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        for table in [
+            OidcUserLinks::Table.into_iden(),
+            OidcProviders::Table.into_iden(),
+            RemoteShares::Table.into_iden(),
+        ] {
+            manager
+                .drop_table(Table::drop().table(table).if_exists().to_owned())
+                .await?;
+        }
+        if manager
+            .has_column("device_groups", "watermark_enabled")
+            .await?
+        {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(DeviceGroups::Table)
+                        .drop_column(DeviceGroups::WatermarkEnabled)
+                        .to_owned(),
+                )
+                .await?;
+        }
+        if manager.has_column("device_group_access", "role").await? {
+            manager
+                .alter_table(
+                    Table::alter()
+                        .table(DeviceGroupAccess::Table)
+                        .drop_column(DeviceGroupAccess::Role)
+                        .to_owned(),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn table_statements() -> Vec<TableCreateStatement> {
+    vec![
+        Table::create()
+            .table(RemoteShares::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(RemoteShares::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::TokenHash)
+                    .string_len(64)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::TokenPrefix)
+                    .string_len(16)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::DeviceId)
+                    .string_len(64)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::CreatedByUserId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::Label)
+                    .string_len(191)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::Permission)
+                    .string_len(16)
+                    .not_null()
+                    .default("view_only"),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::AllowFileTransfer)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::AutoAuth)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::WatermarkEnabled)
+                    .integer()
+                    .not_null()
+                    .default(1),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::PasscodeHash)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::MaxUses)
+                    .integer()
+                    .not_null()
+                    .default(1),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::UsedCount)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::ExpiresAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::Revoked)
+                    .integer()
+                    .not_null()
+                    .default(0),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(RemoteShares::LastUsedAt)
+                    .big_integer()
+                    .not_null()
+                    .default(0),
+            )
+            .to_owned(),
+        Table::create()
+            .table(OidcProviders::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(OidcProviders::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::Name)
+                    .string_len(64)
+                    .not_null()
+                    .unique_key(),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::DisplayName)
+                    .string_len(128)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::Issuer)
+                    .string_len(512)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::ClientId)
+                    .string_len(255)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::ClientSecret)
+                    .string_len(512)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::AuthUrl)
+                    .string_len(512)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::TokenUrl)
+                    .string_len(512)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::UserinfoUrl)
+                    .string_len(512)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::Scopes)
+                    .string_len(255)
+                    .not_null()
+                    .default("openid profile email"),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::UsernameClaim)
+                    .string_len(64)
+                    .not_null()
+                    .default("preferred_username"),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::GroupsClaim)
+                    .string_len(64)
+                    .not_null()
+                    .default("groups"),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::AdminGroup)
+                    .string_len(128)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::AutoCreateUsers)
+                    .integer()
+                    .not_null()
+                    .default(1),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::Enabled)
+                    .integer()
+                    .not_null()
+                    .default(1),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(OidcProviders::UpdatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .to_owned(),
+        Table::create()
+            .table(OidcUserLinks::Table)
+            .if_not_exists()
+            .col(
+                ColumnDef::new(OidcUserLinks::Id)
+                    .big_integer()
+                    .not_null()
+                    .auto_increment()
+                    .primary_key(),
+            )
+            .col(
+                ColumnDef::new(OidcUserLinks::ProviderName)
+                    .string_len(64)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(OidcUserLinks::Subject)
+                    .string_len(191)
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(OidcUserLinks::UserId)
+                    .big_integer()
+                    .not_null(),
+            )
+            .col(
+                ColumnDef::new(OidcUserLinks::Email)
+                    .string_len(255)
+                    .not_null()
+                    .default(""),
+            )
+            .col(
+                ColumnDef::new(OidcUserLinks::CreatedAt)
+                    .big_integer()
+                    .not_null(),
+            )
+            .to_owned(),
+    ]
+}
+
+pub(crate) fn alter_statements() -> Vec<(&'static str, &'static str, TableAlterStatement)> {
+    vec![
+        (
+            "device_group_access",
+            "role",
+            Table::alter()
+                .table(DeviceGroupAccess::Table)
+                .add_column(
+                    ColumnDef::new(DeviceGroupAccess::Role)
+                        .string_len(16)
+                        .not_null()
+                        .default("control"),
+                )
+                .to_owned(),
+        ),
+        (
+            "device_groups",
+            "watermark_enabled",
+            Table::alter()
+                .table(DeviceGroups::Table)
+                .add_column(
+                    ColumnDef::new(DeviceGroups::WatermarkEnabled)
+                        .integer()
+                        .not_null()
+                        .default(0),
+                )
+                .to_owned(),
+        ),
+    ]
+}
+
+pub(crate) fn index_statements() -> Vec<(&'static str, &'static str, IndexCreateStatement)> {
+    vec![
+        (
+            "remote_shares",
+            "idx_remote_shares_device_id",
+            Index::create()
+                .name("idx_remote_shares_device_id")
+                .table(RemoteShares::Table)
+                .col(RemoteShares::DeviceId)
+                .to_owned(),
+        ),
+        (
+            "remote_shares",
+            "idx_remote_shares_expires_at",
+            Index::create()
+                .name("idx_remote_shares_expires_at")
+                .table(RemoteShares::Table)
+                .col(RemoteShares::ExpiresAt)
+                .to_owned(),
+        ),
+        (
+            "oidc_user_links",
+            "idx_oidc_user_links_provider_sub",
+            Index::create()
+                .name("idx_oidc_user_links_provider_sub")
+                .table(OidcUserLinks::Table)
+                .col(OidcUserLinks::ProviderName)
+                .col(OidcUserLinks::Subject)
+                .unique()
+                .to_owned(),
+        ),
+        (
+            "oidc_user_links",
+            "idx_oidc_user_links_user_id",
+            Index::create()
+                .name("idx_oidc_user_links_user_id")
+                .table(OidcUserLinks::Table)
+                .col(OidcUserLinks::UserId)
+                .to_owned(),
+        ),
+    ]
+}
+
+#[derive(DeriveIden)]
+enum RemoteShares {
+    Table,
+    Id,
+    TokenHash,
+    TokenPrefix,
+    DeviceId,
+    CreatedByUserId,
+    Label,
+    Permission,
+    AllowFileTransfer,
+    AutoAuth,
+    WatermarkEnabled,
+    PasscodeHash,
+    MaxUses,
+    UsedCount,
+    ExpiresAt,
+    Revoked,
+    CreatedAt,
+    LastUsedAt,
+}
+
+#[derive(DeriveIden)]
+enum OidcProviders {
+    Table,
+    Id,
+    Name,
+    DisplayName,
+    Issuer,
+    ClientId,
+    ClientSecret,
+    AuthUrl,
+    TokenUrl,
+    UserinfoUrl,
+    Scopes,
+    UsernameClaim,
+    GroupsClaim,
+    AdminGroup,
+    AutoCreateUsers,
+    Enabled,
+    CreatedAt,
+    UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum OidcUserLinks {
+    Table,
+    Id,
+    ProviderName,
+    Subject,
+    UserId,
+    Email,
+    CreatedAt,
+}
+
+#[derive(DeriveIden)]
+enum DeviceGroupAccess {
+    Table,
+    Role,
+}
+
+#[derive(DeriveIden)]
+enum DeviceGroups {
+    Table,
+    WatermarkEnabled,
+}

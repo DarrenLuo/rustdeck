@@ -575,6 +575,7 @@ impl Store {
                     name: Set(name.clone()),
                     note: Set(note),
                     strategy_id: Set(strategy_id),
+                    watermark_enabled: Set(0),
                     created_at: Set(now),
                 }
                 .insert(&tx)
@@ -593,6 +594,7 @@ impl Store {
                         device_group_access::ActiveModel {
                             group_id: Set(saved.id),
                             user_id: Set(uid),
+                            role: Set(crate::store::GROUP_ROLE_CONTROL.to_string()),
                         }
                         .insert(&tx)
                         .await?;

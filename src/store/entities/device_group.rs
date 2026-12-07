@@ -9,6 +9,7 @@ pub struct Model {
     pub name: String,
     pub note: String,
     pub strategy_id: Option<i64>,
+    pub watermark_enabled: i32,
     pub created_at: i64,
 }
 

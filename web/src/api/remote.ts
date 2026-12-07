@@ -1,4 +1,10 @@
 import { apiFetch } from "./client";
+import type {
+  CreatedRemoteShareResponse,
+  PublicShareInfo,
+  RemoteShare,
+  RemoteSharePermission,
+} from "./types";
 
 export type RemoteQuality = "low" | "balanced" | "best";
 
@@ -8,6 +14,10 @@ export interface RemoteTicketResponse {
   hostname: string;
   platform: string;
   has_saved_password: boolean;
+  read_only?: boolean;
+  allow_file_transfer?: boolean;
+  watermark?: string | null;
+  expires_at?: number | null;
   expires_in_secs: number;
 }
 
@@ -82,6 +92,10 @@ export type RemoteServerEvent =
       transport: "direct" | "relay";
       peer_info: RemotePeerInfo;
       password_saved?: boolean;
+      read_only?: boolean;
+      allow_file_transfer?: boolean;
+      watermark?: string | null;
+      expires_at?: number | null;
     }
   | { type: "peer_info"; peer_info: RemotePeerInfo }
   | { type: "display_changed"; display: SwitchDisplayPayload }
@@ -130,4 +144,65 @@ export function openWebRemoteTab(deviceId: string): void {
   const clean = deviceId.replace(/\s+/g, "");
   if (!clean) return;
   window.open(`/remote/${encodeURIComponent(clean)}`, "_blank", "noopener");
+}
+
+export interface CreateSharePayload {
+  label?: string;
+  permission: RemoteSharePermission;
+  allow_file_transfer?: boolean;
+  auto_auth?: boolean;
+  watermark_enabled?: boolean;
+  passcode?: string;
+  expires_in_secs: number;
+  max_uses: number;
+}
+
+export async function listDeviceShares(deviceId?: string): Promise<RemoteShare[]> {
+  const q = deviceId ? `?device_id=${encodeURIComponent(deviceId)}` : "";
+  const res = await apiFetch<{ data: RemoteShare[] }>(`/api/console/shares${q}`);
+  return res.data ?? [];
+}
+
+export async function createDeviceShare(
+  deviceId: string,
+  payload: CreateSharePayload,
+): Promise<CreatedRemoteShareResponse> {
+  return apiFetch<CreatedRemoteShareResponse>(
+    `/api/console/devices/${encodeURIComponent(deviceId)}/shares`,
+    {
+      method: "POST",
+      body: payload,
+    },
+  );
+}
+
+export async function revokeDeviceShare(
+  shareId: number,
+): Promise<{ ok: boolean; share: RemoteShare; kicked_sessions: number }> {
+  return apiFetch<{ ok: boolean; share: RemoteShare; kicked_sessions: number }>(
+    `/api/console/shares/${encodeURIComponent(shareId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export async function getPublicShareInfo(token: string): Promise<PublicShareInfo> {
+  return apiFetch<PublicShareInfo>(`/api/public/share/${encodeURIComponent(token)}`, {
+    skipAuth: true,
+    skipUnauthorizedEvent: true,
+  });
+}
+
+export async function createPublicShareTicket(
+  token: string,
+  payload: { guest_name?: string; passcode?: string },
+): Promise<RemoteTicketResponse> {
+  return apiFetch<RemoteTicketResponse>(
+    `/api/public/share/${encodeURIComponent(token)}/ticket`,
+    {
+      method: "POST",
+      body: payload,
+      skipAuth: true,
+      skipUnauthorizedEvent: true,
+    },
+  );
 }

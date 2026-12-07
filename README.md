@@ -47,7 +47,9 @@
 
 | 能力模块 | 核心特性 |
 | --- | --- |
-| **🖥️ 浏览器内置 Web 远程控制** | **100% Apache-2.0 独立净室实现**，复用 `21114` 端口，无需在被控电脑安装任何额外软件，直接互操作官方未修改桌面客户端（Windows / macOS / Linux）；后端纯 Rust 轻量加密桥接（**零视频/音频转码**，每路约 1–2 MB 内存 / <1% CPU，局域网直连优先、自动回退 `hbbr` 中继）；前端按需懒加载，**双轨硬件解码**（HTTPS / localhost 启用超低延迟 **WebCodecs GPU 硬解**，普通内网 HTTP 自动切换纯前端 **Live WebM MSE 硬解**）；支持 **按需流式文件传输**（目录浏览/上传/下载/重命名/删除，纯内存分块零落盘 + 文件审计）、**按需 Opus 音频透传**（默认静音一键开启）、**远端隐私屏切换**、**断线指数退避自动重连**、**仅存 32 字节预哈希的免密记忆（绝不存明文）**、**移动端/平板触控板模式与快捷按键条**、多显示器切换、画质调节、自适应 / 1:1 缩放、物理扫描码 & 本地 IME 输入、双向文本剪贴板、点击同意 / 2FA、严格 RBAC 与管理员实时强断。 |
+| **🖥️ 浏览器内置 Web 远程控制** | **100% Apache-2.0 独立净室实现**，复用 `21114` 端口，无需在被控电脑安装任何额外软件，直接互操作官方未修改桌面客户端（Windows / macOS / Linux）；后端纯 Rust 轻量加密桥接（**零视频/音频转码**，每路约 1–2 MB 内存 / <1% CPU，局域网直连优先、自动回退 `hbbr` 中继）；前端按需懒加载，**双轨硬件解码**（HTTPS / localhost 启用超低延迟 **WebCodecs GPU 硬解**，普通内网 HTTP 自动切换纯前端 **Live WebM MSE 硬解**）；支持 **按需流式文件传输**（零落盘 + 文件审计）、**按需 Opus 音频透传**、**远端隐私屏切换**、**断线指数退避自动重连**、**仅存 32 字节预哈希的免密记忆**、**移动端触控板模式与快捷按键条**、**服务端强制只读观看模式 & 防篡改动态水印**、**一次性/限时访客免登分享链接（`/share/:token`，支持访问口令、次数上限、到期自动断开与吊销即时踢断）**、多显示器切换、画质调节、物理扫描码 & 本地 IME 输入、双向文本剪贴板、点击同意 / 2FA 与管理员实时强断。 |
+| **🔑 OIDC / OAuth2 企业单点登录 (SSO)** | 零重启控制台可视化配置，支持标准 **OIDC Discovery**（Authentik、Keycloak、Authelia、Pocket ID、Casdoor、Azure AD、Google）与纯 OAuth2 手动端点（如 GitHub）；全流程 **PKCE (`S256`)** 保护、**JIT 自动建号**、**`admin_group` 管理员组权限动态同步**与 `(provider, sub)` 稳定绑定（用户名冲突绝不劫持未绑定的本地账号）；**同时支持 Web 控制台一键 SSO 与官方原生 RustDesk 桌面/移动端客户端 SSO 登录**。 |
+| **👥 细粒度群组角色与团队治理** | 设备群组支持为每名授权成员独立分配 **`view_only`（服务端强制只读观看）**、**`control`（标准远控）** 与 **`manage`（群组运维：含 WOL 唤醒、踢断会话与生成访客分享链接）** 三级细粒度角色；支持按群组或全局环境变量强制开启 Web 远控防泄密动态水印。 |
 | **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备；内置可选的纯 Rust **`hbbs` TCP `KeyExchange` 透明握手代理**（同时兼容 v0/v1 加密握手与匿名明文直通），彻底解决新版 1.4.x/1.5.x+ 客户端登录后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed` 的问题。 |
 | **📒 地址簿 v2/v1 与共享权限** | 完整实现现代地址簿 v2 协议并向后兼容老版 `/api/ab` 整包接口；支持登录自动收录个人地址簿（`RUSTDESK_AUTO_ADD_AB`）、别名、ARGB 配色标签、备注，以及多用户共享地址簿（**只读 / 读写 / 完全控制**）与设备群组跨用户授权。 |
 | **🛡️ TOTP 2FA、会话管理与防爆破** | 标准 RFC 6238 TOTP 双因素认证（支持原生客户端两步验证，签发 **8 组一次性恢复码**，控制台侧栏/顶栏/概览横幅多入口直达）；支持查看与一键踢出已登录终端会话；内置滑动窗口登录防爆破限流（单 IP 5 次/5 分钟、单账号 15 次/5 分钟）、未认证遥测防刷限流（120 次/分钟/IP）、设备 **UUID 防篡改校验**、安全响应头与可信反代开关。 |
@@ -74,15 +76,15 @@
 | 页面模块 | 路由 | 主要功能 |
 | --- | --- | --- |
 | **总览仪表盘** | `/` | 设备在线/总数统计、当前数据库引擎（`SQLite`/`PostgreSQL`/`MySQL`）与安全状态徽章、实时活跃远控连接与一键强断、最近设备快捷连接 |
-| **设备管理** | `/devices` | 在线状态、OS/CPU/内存/版本号、一键认领未绑定设备、归属与群组/策略绑定、MAC 配置与 **WOL 一键唤醒**、重点设备离线关注、活跃连接踢断 |
+| **设备管理** | `/devices` | 在线状态、OS/CPU/内存/版本号、一键认领未绑定设备、归属与群组/策略绑定、MAC 配置与 **WOL 一键唤醒**、重点设备离线关注、活跃连接踢断、**一次性/限时访客分享链接生成与吊销** |
 | **地址簿** | `/address-books` | 个人地址簿与共享地址簿（只读 / 读写 / 完全控制）、ARGB 彩色标签增删改与筛选、设备别名/备注/密码同步 |
-| **设备群组** | `/groups` | 跨成员设备访问授权、群组默认策略绑定（单设备策略优先于群组策略） |
+| **设备群组** | `/groups` | 跨成员细粒度角色授权（`view_only` / `control` / `manage`）、群组强制画布水印开关、群组默认策略绑定（单设备策略优先于群组策略） |
 | **策略模板** | `/strategies` | 22 项官方客户端安全与权限开关可视化配置（剪贴板/文件/终端/隐私模式/批准方式/自动断开/IP 与 ID 白名单），心跳自动增量下发 |
 | **安全与 2FA** | `/security` | TOTP 扫码绑定与关闭、8 组一次性恢复码下载、查看所有已登录终端会话并单个或批量踢出（管理员可切换查看全员会话） |
 | **用户管理** | `/users` | *(管理员)* 创建/编辑/停用账号、重置密码、角色管理、查看 2FA 状态与应急重置指定用户 2FA |
-| **通知与备份** | `/system` | *(管理员)* 6 渠道 Webhook 配置与测试发送、全量 JSON 配置导出与幂等恢复导入、CLI 运维命令一键复制速查 |
+| **系统与集成** | `/system` | *(管理员)* 6 渠道 Webhook 配置与测试发送、**OIDC / OAuth2 单点登录身份源管理**、全量 JSON 配置导出与幂等恢复导入、CLI 运维命令一键复制速查 |
 | **审计日志** | `/audits` | 服务端分页检索（支持登录/连接/文件/告警分类与关键词筛选）、JSON 详情查看、一键导出 UTF-8 BOM CSV |
-| **Web 远程控制** | `/remote/:id` | 独立沉浸式全屏远控视口（按需懒加载）：双轨浏览器硬件解码（WebCodecs / Live WebM MSE）、按需流式文件传输抽屉（零落盘）、Opus 音频透传开关、隐私屏切换、断线自动重连、移动端触控板模式与快捷按键条、单行自动隐藏 HUD、多显示器与画质缩放、物理键位/本地 IME 输入、双向剪贴板、仅存预哈希记住密码 / 点击同意 / 2FA |
+| **Web 远程控制** | `/remote/:id`、`/share/:token` | 独立沉浸式全屏远控与免登访客分享入口（按需懒加载）：双轨 GPU 解码（WebCodecs / Live WebM MSE）、按需流式文件传输、Opus 音频、隐私屏、断线重连、移动端触控板模式、服务端只读模式与防篡改动态水印、到期倒计时与吊销即时踢断 |
 | **客户端接入** | `/setup` | 交互式配置生成器，一键生成 Windows / macOS / Linux 配置串、`rustdesk--<config>.exe`、`--config` 命令与手机端 `config=` SVG 二维码 |
 
 ---
@@ -142,7 +144,8 @@ flowchart LR
 
 | 分类 | 方法与路径 | 说明 |
 | --- | --- | --- |
-| **认证与 2FA** | `GET /api/login-options` | 返回登录方式列表（返回 `[]`） |
+| **认证、2FA 与 SSO** | `GET /api/login-options` | 返回已启用的 OIDC 身份源（`common-oidc/[...]`、`oidc/<name>`），未配置时返回 `[]` |
+| | `POST /api/oidc/auth`、`GET /api/oidc/auth-query`、`GET /api/oidc/web/start/{name}`、`GET /api/oidc/callback` | 官方原生 RustDesk 客户端与 Web 控制台统一 PKCE (`S256`) OIDC / OAuth2 单点登录端点 |
 | | `POST /api/login` | 账号密码登录 + 防爆破限流；开启 2FA 时触发原生 `tfa_check` 两步验证（支持 TOTP 或恢复码），成功后签发 Bearer Token 并登记设备 |
 | | `POST /api/currentUser`、`POST /api/logout` | 获取当前登录用户信息并补全设备归属；注销当前会话并吊销 Token |
 | **遥测、策略与审计** | `POST /api/sysinfo`、`POST /api/sysinfo_ver` | 上报主机名、系统用户、OS、CPU、内存与版本号（支持 UUID 防篡改与陌生设备入库开关） |
@@ -553,7 +556,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ 完整环境变量参考表
 
-所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **24 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **25 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -580,6 +583,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_HBBS_PROXY_UDP` | `--hbbs-proxy-udp` | `false` | 开启代理时是否同步在同端口透明代理 UDP 注册/心跳（用于不改路由器端口映射直接接管 `21116/tcp+udp`；跨公网连接将平滑回退到自建 `hbbr` 中继或 WebRTC） |
 | `RUSTDESK_WEB_REMOTE_ENABLED` | `--web-remote-enabled` | `true` | 是否启用浏览器内置 Web 远程控制（`true` / `false`；复用 `21114` 端口，无需额外暴露端口） |
 | `RUSTDESK_WEB_REMOTE_MAX_SESSIONS` | `--web-remote-max-sessions` | `32` | 允许的最大并发 Web 远控会话数（最小 `1`，防止低配 NAS/VPS 资源过载） |
+| `RUSTDESK_REMOTE_WATERMARK` | `--remote-watermark` | `false` | 是否全局强制为所有 Web 远控会话叠加防篡改操作者/IP/时间戳水印（`true` / `false`；设为 `false` 时仍可按设备群组或分享链接单独启用） |
 | `RUSTDESK_HBBS_RELAY_UPSTREAM` | `--hbbs-relay-upstream` | `""` | 可选，Web 远控连入 `hbbr` 中继服务器的内网覆盖地址（如 `hbbr:21117` 或 `192.168.1.10:21117`）；解决容器内无 NAT 回环时无法直连公网中继域名的问题 |
 
 ### 日志与 Docker Compose 辅助环境变量

@@ -9,6 +9,29 @@ use sea_orm::{
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
+pub const GROUP_ROLE_VIEW_ONLY: &str = "view_only";
+pub const GROUP_ROLE_CONTROL: &str = "control";
+pub const GROUP_ROLE_MANAGE: &str = "manage";
+
+pub fn normalize_group_role(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "view_only" | "view" | "readonly" | "read_only" => GROUP_ROLE_VIEW_ONLY,
+        "manage" | "manager" | "admin" => GROUP_ROLE_MANAGE,
+        _ => GROUP_ROLE_CONTROL,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeviceGroupMember {
+    pub user_id: i64,
+    #[serde(default = "default_group_role")]
+    pub role: String,
+}
+
+fn default_group_role() -> String {
+    GROUP_ROLE_CONTROL.to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeviceGroup {
     pub id: i64,
@@ -17,6 +40,8 @@ pub struct DeviceGroup {
     pub strategy_id: Option<i64>,
     pub strategy_name: String,
     pub user_ids: Vec<i64>,
+    pub members: Vec<DeviceGroupMember>,
+    pub watermark_enabled: bool,
     pub device_count: i64,
     pub created_at: i64,
 }
@@ -54,12 +79,15 @@ async fn hydrate_groups<C: ConnectionTrait>(
         .order_by_asc(device_group_access::Column::UserId)
         .all(db)
         .await?;
-    let mut access_map: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut access_map: HashMap<i64, Vec<DeviceGroupMember>> = HashMap::new();
     for row in access_rows {
         access_map
             .entry(row.group_id)
             .or_default()
-            .push(row.user_id);
+            .push(DeviceGroupMember {
+                user_id: row.user_id,
+                role: normalize_group_role(&row.role).to_string(),
+            });
     }
 
     let group_devices = device::Entity::find()
@@ -81,7 +109,8 @@ async fn hydrate_groups<C: ConnectionTrait>(
                 .and_then(|sid| strategies_map.get(&sid))
                 .cloned()
                 .unwrap_or_default();
-            let user_ids = access_map.remove(&m.id).unwrap_or_default();
+            let members = access_map.remove(&m.id).unwrap_or_default();
+            let user_ids = members.iter().map(|mem| mem.user_id).collect();
             let device_count = device_counts.get(&m.id).copied().unwrap_or(0);
             DeviceGroup {
                 id: m.id,
@@ -90,6 +119,8 @@ async fn hydrate_groups<C: ConnectionTrait>(
                 strategy_id: m.strategy_id,
                 strategy_name,
                 user_ids,
+                members,
+                watermark_enabled: m.watermark_enabled != 0,
                 device_count,
                 created_at: m.created_at,
             }
@@ -111,22 +142,19 @@ async fn get_device_group_conn<C: ConnectionTrait>(
     Ok(list.remove(0))
 }
 
-async fn insert_group_access_users<C: ConnectionTrait>(
+async fn insert_group_access_members<C: ConnectionTrait>(
     db: &C,
     group_id: i64,
-    user_ids: &[i64],
+    members: &[DeviceGroupMember],
 ) -> AppResult<()> {
-    let unique_ids: Vec<i64> = {
-        let mut seen = HashSet::new();
-        user_ids
-            .iter()
-            .copied()
-            .filter(|uid| seen.insert(*uid))
-            .collect()
-    };
-    if unique_ids.is_empty() {
+    let mut role_by_uid: HashMap<i64, &'static str> = HashMap::new();
+    for m in members {
+        role_by_uid.insert(m.user_id, normalize_group_role(&m.role));
+    }
+    if role_by_uid.is_empty() {
         return Ok(());
     }
+    let unique_ids: Vec<i64> = role_by_uid.keys().copied().collect();
 
     let existing_users = user::Entity::find()
         .filter(user::Column::Id.is_in(unique_ids))
@@ -134,6 +162,10 @@ async fn insert_group_access_users<C: ConnectionTrait>(
         .await?;
 
     for u in existing_users {
+        let role = role_by_uid
+            .get(&u.id)
+            .copied()
+            .unwrap_or(GROUP_ROLE_CONTROL);
         let exists = device_group_access::Entity::find()
             .filter(device_group_access::Column::GroupId.eq(group_id))
             .filter(device_group_access::Column::UserId.eq(u.id))
@@ -144,6 +176,7 @@ async fn insert_group_access_users<C: ConnectionTrait>(
             device_group_access::ActiveModel {
                 group_id: Set(group_id),
                 user_id: Set(u.id),
+                role: Set(role.to_string()),
             }
             .insert(db)
             .await?;
@@ -160,6 +193,25 @@ impl Store {
         note: &str,
         user_ids: &[i64],
         strategy_id: Option<i64>,
+    ) -> AppResult<DeviceGroup> {
+        let members: Vec<DeviceGroupMember> = user_ids
+            .iter()
+            .map(|&uid| DeviceGroupMember {
+                user_id: uid,
+                role: GROUP_ROLE_CONTROL.to_string(),
+            })
+            .collect();
+        self.create_device_group_with_members(name, note, &members, strategy_id, false)
+            .await
+    }
+
+    pub async fn create_device_group_with_members(
+        &self,
+        name: &str,
+        note: &str,
+        members: &[DeviceGroupMember],
+        strategy_id: Option<i64>,
+        watermark_enabled: bool,
     ) -> AppResult<DeviceGroup> {
         let name = name.trim();
         if name.is_empty() {
@@ -189,12 +241,13 @@ impl Store {
             name: Set(name.to_string()),
             note: Set(note.to_string()),
             strategy_id: Set(strategy_id),
+            watermark_enabled: Set(i32::from(watermark_enabled)),
             created_at: Set(now),
         }
         .insert(&tx)
         .await?;
 
-        insert_group_access_users(&tx, created.id, user_ids).await?;
+        insert_group_access_members(&tx, created.id, members).await?;
         let group = get_device_group_conn(&tx, created.id).await?;
         tx.commit().await?;
         Ok(group)
@@ -207,6 +260,26 @@ impl Store {
         note: &str,
         user_ids: &[i64],
         strategy_id: Option<i64>,
+    ) -> AppResult<DeviceGroup> {
+        let members: Vec<DeviceGroupMember> = user_ids
+            .iter()
+            .map(|&uid| DeviceGroupMember {
+                user_id: uid,
+                role: GROUP_ROLE_CONTROL.to_string(),
+            })
+            .collect();
+        self.update_device_group_with_members(group_id, name, note, &members, strategy_id, None)
+            .await
+    }
+
+    pub async fn update_device_group_with_members(
+        &self,
+        group_id: i64,
+        name: &str,
+        note: &str,
+        members: &[DeviceGroupMember],
+        strategy_id: Option<i64>,
+        watermark_enabled: Option<bool>,
     ) -> AppResult<DeviceGroup> {
         let name = name.trim();
         if name.is_empty() {
@@ -241,13 +314,16 @@ impl Store {
         active.name = Set(name.to_string());
         active.note = Set(note.to_string());
         active.strategy_id = Set(strategy_id);
+        if let Some(wm) = watermark_enabled {
+            active.watermark_enabled = Set(i32::from(wm));
+        }
         active.update(&tx).await?;
 
         device_group_access::Entity::delete_many()
             .filter(device_group_access::Column::GroupId.eq(group_id))
             .exec(&tx)
             .await?;
-        insert_group_access_users(&tx, group_id, user_ids).await?;
+        insert_group_access_members(&tx, group_id, members).await?;
 
         let group = get_device_group_conn(&tx, group_id).await?;
         tx.commit().await?;

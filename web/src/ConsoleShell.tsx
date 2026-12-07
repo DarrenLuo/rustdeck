@@ -225,6 +225,25 @@ export default function ConsoleShell() {
     let active = true;
     const init = async () => {
       try {
+        // Handle Web OIDC callback token/error delivered strictly in URL fragment (#)
+        if (window.location.hash && window.location.hash.length > 1) {
+          const hashParams = new URLSearchParams(window.location.hash.slice(1));
+          const oidcToken = hashParams.get("oidc_token");
+          const oidcError = hashParams.get("oidc_error");
+          if (oidcToken || oidcError) {
+            window.history.replaceState(
+              null,
+              "",
+              `${window.location.pathname}${window.location.search}`,
+            );
+            if (oidcToken) {
+              setStoredToken(oidcToken);
+            } else if (oidcError) {
+              showToastRef.current(oidcError, "error");
+            }
+          }
+        }
+
         const token = getStoredToken();
         if (token) {
           await fetchAllData(true);

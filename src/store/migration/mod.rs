@@ -1,6 +1,7 @@
 pub mod legacy_sqlite;
 mod m20260101_000001_initial_schema;
 mod m20260102_000002_webhooks_and_wol;
+mod m20260103_000003_shares_oidc_and_roles;
 
 use sea_orm_migration::prelude::*;
 
@@ -12,6 +13,7 @@ impl MigratorTrait for Migrator {
         vec![
             Box::new(m20260101_000001_initial_schema::Migration),
             Box::new(m20260102_000002_webhooks_and_wol::Migration),
+            Box::new(m20260103_000003_shares_oidc_and_roles::Migration),
         ]
     }
 }
@@ -21,6 +23,10 @@ mod tests {
     use super::m20260101_000001_initial_schema::{index_statements, table_statements};
     use super::m20260102_000002_webhooks_and_wol::{
         device_alter_statements, table_statements as v2_table_statements,
+    };
+    use super::m20260103_000003_shares_oidc_and_roles::{
+        alter_statements as v3_alter_statements, index_statements as v3_index_statements,
+        table_statements as v3_table_statements,
     };
     use sea_orm_migration::prelude::{MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder};
     use std::collections::HashSet;
@@ -36,9 +42,17 @@ mod tests {
             "expected 1 v2 migration table (webhook_configs)"
         );
         tables.extend(v2_tables);
-        assert_eq!(tables.len(), 13, "expected 13 total schema tables");
+        let v3_tables = v3_table_statements();
+        assert_eq!(
+            v3_tables.len(),
+            3,
+            "expected 3 v3 migration tables (remote_shares, oidc_providers, oidc_user_links)"
+        );
+        tables.extend(v3_tables);
+        assert_eq!(tables.len(), 16, "expected 16 total schema tables");
 
-        let indexes = index_statements();
+        let mut indexes = index_statements();
+        indexes.extend(v3_index_statements().into_iter().map(|(_, _, s)| s));
         assert!(!indexes.is_empty(), "expected non-empty index list");
 
         // Track TEXT columns per table on MySQL so we can verify neither PRIMARY KEY,
@@ -115,9 +129,12 @@ mod tests {
             }
         }
 
-        // Verify v2 ALTER TABLE statements for devices WOL / offline-watch columns across all 3 dialects.
-        let alters = device_alter_statements();
-        assert_eq!(alters.len(), 3, "expected 3 device alter statements");
+        // Verify v2 + v3 ALTER TABLE statements across all 3 dialects.
+        let mut alters = device_alter_statements();
+        assert_eq!(alters.len(), 3, "expected 3 v2 device alter statements");
+        let v3_alters = v3_alter_statements();
+        assert_eq!(v3_alters.len(), 2, "expected 2 v3 alter statements");
+        alters.extend(v3_alters.into_iter().map(|(_, col, stmt)| (col, stmt)));
         for (col_name, stmt) in &alters {
             let sqlite_sql = stmt.to_string(SqliteQueryBuilder);
             let pg_sql = stmt.to_string(PostgresQueryBuilder);

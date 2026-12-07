@@ -81,6 +81,18 @@ pub async fn create_ticket(
         .as_deref()
         .is_some_and(|p| !p.trim().is_empty());
 
+    let watermark_text = if state.config.remote_watermark || access.watermark_enabled {
+        let ip_tag = if client_ip.is_empty() {
+            "web"
+        } else {
+            &client_ip
+        };
+        Some(format!("{} · {}", session.user.username, ip_tag))
+    } else {
+        None
+    };
+    let allow_file_transfer = !access.read_only;
+
     let ticket = state
         .remote_manager
         .issue_ticket(RemoteTicketPayload {
@@ -92,6 +104,11 @@ pub async fn create_ticket(
             device_hostname: access.hostname.clone(),
             saved_password: access.saved_password,
             client_ip,
+            read_only: access.read_only,
+            allow_file_transfer,
+            watermark_text: watermark_text.clone(),
+            expires_at: None,
+            share_id: None,
         })
         .map_err(AppError::too_many_requests)?;
 
@@ -101,6 +118,9 @@ pub async fn create_ticket(
         "hostname": access.hostname,
         "platform": access.platform,
         "has_saved_password": has_saved_password,
+        "read_only": access.read_only,
+        "allow_file_transfer": allow_file_transfer,
+        "watermark": watermark_text,
         "expires_in_secs": 30,
     })))
 }
@@ -250,8 +270,14 @@ pub async fn remote_ws(
                 payload.user_id,
                 payload.username.clone(),
                 payload.client_ip.clone(),
+                payload.share_id,
             );
             let conn_id = session_guard.conn_id();
+            let start_action = if payload.share_id.is_some() {
+                "web_share_start"
+            } else {
+                "web_remote_start"
+            };
 
             // Audit session start + optional webhook alert
             let _ = state
@@ -259,15 +285,21 @@ pub async fn remote_ws(
                 .record_audit(CreateAuditInput {
                     audit_type: "conn".to_string(),
                     device_id: payload.device_id.clone(),
-                    peer_id: "web-console".to_string(),
+                    peer_id: if payload.share_id.is_some() {
+                        "guest-share".to_string()
+                    } else {
+                        "web-console".to_string()
+                    },
                     conn_id: conn_id.into(),
                     session_id: 0,
-                    action: "web_remote_start".to_string(),
+                    action: start_action.to_string(),
                     ip: payload.client_ip.clone(),
                     info: json!({
-                        "source": "web_remote",
+                        "source": if payload.share_id.is_some() { "guest_share" } else { "web_remote" },
                         "username": payload.username,
                         "hostname": payload.device_hostname,
+                        "read_only": payload.read_only,
+                        "share_id": payload.share_id,
                     }),
                     note: String::new(),
                     nonce: String::new(),
@@ -306,6 +338,10 @@ pub async fn remote_ws(
                 client_ip: payload.client_ip.clone(),
                 conn_id,
                 saved_password: payload.saved_password.clone(),
+                read_only: payload.read_only,
+                allow_file_transfer: payload.allow_file_transfer,
+                watermark_text: payload.watermark_text.clone(),
+                expires_at: payload.expires_at,
                 network,
                 store: Some(state.store.clone()),
             };
@@ -323,13 +359,18 @@ pub async fn remote_ws(
                         "Web Remote Control session ended"
                     );
                     (
-                        "web_remote_close",
+                        if payload.share_id.is_some() {
+                            "web_share_close"
+                        } else {
+                            "web_remote_close"
+                        },
                         json!({
-                            "source": "web_remote",
+                            "source": if payload.share_id.is_some() { "guest_share" } else { "web_remote" },
                             "username": payload.username,
                             "transport": outcome.transport,
                             "hostname": outcome.peer_hostname,
                             "reason": outcome.close_reason,
+                            "share_id": payload.share_id,
                         }),
                     )
                 }
