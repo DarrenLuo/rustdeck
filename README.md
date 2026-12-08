@@ -4,6 +4,7 @@
 
 <br />
 
+[![GitHub Pages](https://img.shields.io/badge/Website-RustDeck%20Pages-F97316?style=flat-square&logo=githubpages&logoColor=white)](https://darrenluo.github.io/rustdeck/)
 [![CI](https://github.com/DarrenLuo/rustdeck/actions/workflows/ci.yml/badge.svg)](https://github.com/DarrenLuo/rustdeck/actions/workflows/ci.yml)
 [![Docker](https://github.com/DarrenLuo/rustdeck/actions/workflows/docker.yml/badge.svg)](https://github.com/DarrenLuo/rustdeck/actions/workflows/docker.yml)
 [![GitHub Release](https://img.shields.io/github/v/release/DarrenLuo/rustdeck?style=flat-square&color=0EA5E9)](https://github.com/DarrenLuo/rustdeck/releases)
