@@ -25,6 +25,7 @@ import type {
 import { useI18n } from "../../i18n";
 import {
   connectUrl,
+  formatControllerSummary,
   formatRelativeTime,
   formatRustDeskId,
   formatTime,
@@ -119,10 +120,24 @@ export function DevicesTable({
                 const canOperate = canManage || isGroupManager;
                 const inheritedGroup =
                   !dev.strategy_name && devGroup ? devGroup : undefined;
-                const liveCount = Math.max(
-                  dev.active_conn_count,
-                  activeConns.filter((c) => c.device_id === dev.id).length,
+                const devLiveConns = activeConns.filter((c) => c.device_id === dev.id);
+                const liveCount = Math.max(dev.active_conn_count, devLiveConns.length);
+                const controllerLabels = Array.from(
+                  new Set(
+                    devLiveConns
+                      .map((c) => formatControllerSummary(c, ""))
+                      .filter(Boolean),
+                  ),
                 );
+                const livePillText =
+                  controllerLabels.length === 1 && liveCount === 1
+                    ? t("devices.table.liveByOne", { who: controllerLabels[0] })
+                    : controllerLabels.length > 0
+                      ? t("devices.table.liveByMany", {
+                          count: liveCount,
+                          who: controllerLabels.slice(0, 2).join(", "),
+                        })
+                      : t("devices.table.liveManage", { count: liveCount });
 
                 return (
                   <tr
@@ -162,10 +177,11 @@ export function DevicesTable({
                         <button
                           type="button"
                           onClick={() => onOpenConns(dev)}
-                          className="mt-1.5 inline-flex items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/25"
+                          title={livePillText}
+                          className="mt-1.5 inline-flex max-w-[230px] items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/25"
                         >
-                          <span className="h-1.5 w-1.5 rounded-full bg-cyan-400 animate-live-dot" />
-                          <span>{t("devices.table.liveManage", { count: liveCount })}</span>
+                          <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400 animate-live-dot" />
+                          <span className="truncate">{livePillText}</span>
                         </button>
                       )}
                     </td>

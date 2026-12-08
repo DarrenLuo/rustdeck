@@ -62,9 +62,54 @@ export function connectUrl(id: string): string {
   return `rustdesk://connection/new/${encodeURIComponent(cleanDeviceId(id))}`;
 }
 
-export function isWebRemoteConn(conn: { conn_id: number; peer_id?: string }): boolean {
+export function isWebRemoteConn(conn: { conn_id: number; peer_id?: string; conn_type?: string }): boolean {
   const peer = (conn.peer_id ?? "").trim().toLowerCase();
-  return conn.conn_id < 0 || peer === "web console" || peer === "web-console";
+  const ctype = (conn.conn_type ?? "").trim().toLowerCase();
+  return (
+    conn.conn_id < 0 ||
+    peer === "web console" ||
+    peer === "web-console" ||
+    peer === "guest share" ||
+    peer === "guest-share" ||
+    ctype === "web_remote" ||
+    ctype === "guest_share"
+  );
+}
+
+export function isGuestShareConn(conn: { peer_id?: string; conn_type?: string }): boolean {
+  const peer = (conn.peer_id ?? "").trim().toLowerCase();
+  const ctype = (conn.conn_type ?? "").trim().toLowerCase();
+  return ctype === "guest_share" || peer === "guest share" || peer === "guest-share";
+}
+
+export function formatControllerSummary(
+  conn: {
+    conn_id: number;
+    peer_id?: string;
+    peer_name?: string;
+    peer_user_name?: string;
+    user_name?: string;
+    conn_type?: string;
+  },
+  unknownLabel: string,
+): string {
+  const webConn = isWebRemoteConn(conn);
+  const user = (conn.peer_user_name || (webConn ? conn.user_name : "") || "").trim();
+  const name = (conn.peer_name || "").trim();
+  const peerId = (conn.peer_id || "").trim();
+
+  if (webConn) {
+    if (user) return user.startsWith("guest:") ? user : `@${user}`;
+    if (name) return name;
+    return peerId || unknownLabel;
+  }
+
+  const parts: string[] = [];
+  if (user) parts.push(`@${user}`);
+  if (name && name.toLowerCase() !== user.toLowerCase()) parts.push(name);
+  if (parts.length > 0) return parts.join(" · ");
+  if (peerId) return formatRustDeskId(peerId);
+  return unknownLabel;
 }
 
 export function safeHexColor(hex: string | null | undefined, fallback = "#3b82f6"): string {

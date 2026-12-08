@@ -255,28 +255,35 @@ async fn record_audit_event(
     let raw: Value = parse_json_body(body)?;
 
     let device_id = clean_device_id(&value_to_string(raw.get("id")));
+    let (arr_peer_id, arr_peer_name) = extract_peer_tuple(raw.get("peer"));
     let peer_id_raw = first_non_empty(&[
         value_to_string(raw.get("peer_id")),
         value_to_string(raw.get("from_id")),
+        arr_peer_id,
         value_to_string(raw.get("peer")),
     ]);
-    let peer_id = clean_device_id(&peer_id_raw);
+    let mut peer_id = clean_device_id(&peer_id_raw);
+    let mut peer_name = first_non_empty(&[
+        arr_peer_name,
+        value_to_string(raw.get("peer_name")),
+        value_to_string(raw.get("from_name")),
+    ]);
     let conn_id = value_to_i64(raw.get("conn_id"));
     let session_id = value_to_i64(raw.get("session_id"));
+    let raw_action = value_to_string(raw.get("action"));
+    let conn_type = if audit_type == "conn" {
+        normalize_conn_type(raw.get("type"))
+    } else {
+        String::new()
+    };
     let action = first_non_empty(&[
-        value_to_string(raw.get("action")),
+        raw_action.clone(),
+        conn_type.clone(),
         value_to_string(raw.get("type")),
         value_to_string(raw.get("typ")),
     ]);
     let nonce = value_to_string(raw.get("nonce"));
     let note = value_to_string(raw.get("note"));
-
-    let payload_ip = value_to_string(raw.get("ip"));
-    let ip = if !payload_ip.is_empty() {
-        payload_ip
-    } else {
-        client_ip
-    };
 
     // Preserve full payload in `info`, expanding stringified nested `info` JSON if valid.
     let mut info = raw;
@@ -286,8 +293,152 @@ async fn record_audit_event(
     {
         obj.insert("info".to_string(), parsed);
     }
+    if peer_name.is_empty()
+        && let Some(n) = info
+            .get("info")
+            .and_then(|v| v.get("name"))
+            .and_then(|v| v.as_str())
+    {
+        peer_name = n.trim().to_string();
+    }
 
-    let should_notify_conn = audit_type == "conn" && !action.eq_ignore_ascii_case("close");
+    let payload_ip = value_to_string(info.get("ip"));
+    let mut ip = if !payload_ip.is_empty() {
+        payload_ip.clone()
+    } else {
+        client_ip.clone()
+    };
+
+    let mut controller_user = String::new();
+    let mut transport = String::new();
+    let mut read_only = false;
+
+    if audit_type == "conn" {
+        // Resolve signaling-issued `conn_audit_ref` if echoed by the controlled peer
+        let audit_ref = value_to_string(info.get("conn_audit_ref"));
+        if !audit_ref.is_empty()
+            && let Some(ref rz) = state.rendezvous
+            && let Some(ctx) = rz.lookup_conn_audit_ref(&audit_ref, &device_id).await
+        {
+            if let Some(u) = ctx.controller_username {
+                controller_user = u;
+            }
+            if payload_ip.is_empty() && !ctx.controller_ip.is_empty() {
+                ip = ctx.controller_ip;
+            }
+            transport = ctx.transport;
+            read_only = ctx.read_only;
+        }
+
+        // Fallback controller device lookup (gives hostname & owner account for known peers)
+        if !peer_id.is_empty()
+            && (controller_user.is_empty() || peer_name.is_empty())
+            && let Ok(ctrl_dev) = state
+                .store
+                .get_device_by_device_id(&peer_id, state.config.online_timeout())
+                .await
+        {
+            if controller_user.is_empty() && !ctrl_dev.user_name.is_empty() {
+                controller_user = ctrl_dev.user_name;
+            }
+            if peer_name.is_empty() && !ctrl_dev.hostname.is_empty() {
+                peer_name = ctrl_dev.hostname;
+            }
+        }
+
+        if let Ok(conn_id_i32) = i32::try_from(conn_id)
+            && conn_id_i32 > 0
+        {
+            if raw_action.eq_ignore_ascii_case("close") {
+                if let Some(prev) = state.store.clear_live_conn_meta(&device_id, conn_id_i32) {
+                    if peer_id.is_empty() {
+                        peer_id = prev.peer_id;
+                    }
+                    if peer_name.is_empty() {
+                        peer_name = prev.peer_name;
+                    }
+                    if controller_user.is_empty() {
+                        controller_user = prev.peer_user_name;
+                    }
+                    if payload_ip.is_empty() && !prev.peer_ip.is_empty() {
+                        ip = prev.peer_ip;
+                    }
+                    if transport.is_empty() {
+                        transport = prev.transport;
+                    }
+                    read_only |= prev.read_only;
+                }
+            } else {
+                // On the 2nd auth packet (no explicit `ip`), prefer the real controller IP saved
+                // from the 1st `"new"` packet instead of the controlled device's HTTP client IP.
+                let update_ip = if !payload_ip.is_empty() {
+                    payload_ip.clone()
+                } else if raw_action.eq_ignore_ascii_case("new") {
+                    ip.clone()
+                } else {
+                    String::new()
+                };
+                let merged = state.store.record_live_conn_meta(
+                    &device_id,
+                    conn_id_i32,
+                    crate::store::LiveConnMeta {
+                        peer_id: peer_id.clone(),
+                        peer_name: peer_name.clone(),
+                        peer_user_name: controller_user.clone(),
+                        peer_ip: update_ip,
+                        conn_type: conn_type.clone(),
+                        transport: transport.clone(),
+                        read_only,
+                        started_at: crate::store::now_ts(),
+                        updated_at: crate::store::now_ts(),
+                    },
+                );
+                if payload_ip.is_empty() && !merged.peer_ip.is_empty() {
+                    ip = merged.peer_ip;
+                }
+                if controller_user.is_empty() && !merged.peer_user_name.is_empty() {
+                    controller_user = merged.peer_user_name;
+                }
+                if peer_name.is_empty() && !merged.peer_name.is_empty() {
+                    peer_name = merged.peer_name;
+                }
+                if transport.is_empty() && !merged.transport.is_empty() {
+                    transport = merged.transport;
+                }
+                read_only |= merged.read_only;
+            }
+        }
+
+        // Persist enriched attribution fields inside audit `info` JSON for Audits UI & CSV export
+        if let Some(obj) = info.as_object_mut() {
+            if !peer_name.is_empty() {
+                obj.insert("peer_name".to_string(), json!(peer_name));
+            }
+            if !controller_user.is_empty() {
+                obj.insert("controller_user".to_string(), json!(controller_user));
+            }
+            if !conn_type.is_empty() {
+                obj.insert("conn_type".to_string(), json!(conn_type));
+            }
+            if !transport.is_empty() {
+                obj.insert("transport".to_string(), json!(transport));
+            }
+            if read_only {
+                obj.insert("read_only".to_string(), json!(true));
+            }
+        }
+    }
+
+    // Avoid firing a premature "unknown controller" webhook on official 2-step `"action": "new"`
+    // packets (which arrive before peer authentication and carry no `peer`); fire once on the
+    // authenticated 2nd packet (or immediately on legacy single-packet `"new"` with `peer_id`).
+    let is_preliminary_unauthed_new = audit_type == "conn"
+        && raw_action.eq_ignore_ascii_case("new")
+        && peer_id.is_empty()
+        && peer_name.is_empty();
+    let should_notify_conn = audit_type == "conn"
+        && !action.eq_ignore_ascii_case("close")
+        && !is_preliminary_unauthed_new;
     let notify_device_id = if should_notify_conn {
         device_id.clone()
     } else {
@@ -298,6 +449,16 @@ async fn record_audit_event(
     } else {
         String::new()
     };
+    let notify_peer_name = if should_notify_conn {
+        peer_name.clone()
+    } else {
+        String::new()
+    };
+    let notify_controller_user = if should_notify_conn {
+        controller_user.clone()
+    } else {
+        String::new()
+    };
     let notify_ip = if should_notify_conn {
         ip.clone()
     } else {
@@ -305,6 +466,11 @@ async fn record_audit_event(
     };
     let notify_action = if should_notify_conn {
         action.clone()
+    } else {
+        String::new()
+    };
+    let notify_transport = if should_notify_conn {
+        transport.clone()
     } else {
         String::new()
     };
@@ -331,11 +497,8 @@ async fn record_audit_event(
         } else {
             &notify_device_id
         };
-        let display_peer = if notify_peer_id.is_empty() {
-            "未知主控端"
-        } else {
-            &notify_peer_id
-        };
+        let display_peer =
+            format_controller_label(&notify_controller_user, &notify_peer_name, &notify_peer_id);
         let display_ip = if notify_ip.is_empty() {
             "unknown"
         } else {
@@ -349,8 +512,11 @@ async fn record_audit_event(
             json!({
                 "device_id": notify_device_id,
                 "peer_id": notify_peer_id,
+                "peer_name": notify_peer_name,
+                "controller_user": notify_controller_user,
                 "ip": notify_ip,
                 "action": notify_action,
+                "transport": notify_transport,
                 "conn_id": conn_id,
                 "guid": guid,
             }),
@@ -358,6 +524,65 @@ async fn record_audit_event(
     }
 
     Ok(Json(json!({ "guid": guid })).into_response())
+}
+
+fn extract_peer_tuple(val: Option<&Value>) -> (String, String) {
+    let Some(Value::Array(arr)) = val else {
+        return (String::new(), String::new());
+    };
+    let peer_id = arr
+        .first()
+        .map(|v| value_to_string(Some(v)))
+        .unwrap_or_default();
+    let peer_name = arr
+        .get(1)
+        .map(|v| value_to_string(Some(v)))
+        .unwrap_or_default();
+    (peer_id, peer_name)
+}
+
+fn normalize_conn_type(val: Option<&Value>) -> String {
+    match val {
+        Some(Value::Number(n)) => match n.as_i64() {
+            Some(0) => "remote".to_string(),
+            Some(1) => "file_transfer".to_string(),
+            Some(2) => "port_forward".to_string(),
+            Some(3) => "view_camera".to_string(),
+            Some(4) => "terminal".to_string(),
+            _ => String::new(),
+        },
+        Some(Value::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "remote" | "desktop" => "remote".to_string(),
+            "1" | "file" | "file_transfer" => "file_transfer".to_string(),
+            "2" | "tunnel" | "port_forward" => "port_forward".to_string(),
+            "3" | "camera" | "view_camera" => "view_camera".to_string(),
+            "4" | "terminal" => "terminal".to_string(),
+            _ => String::new(),
+        },
+        _ => String::new(),
+    }
+}
+
+fn format_controller_label(user: &str, name: &str, id: &str) -> String {
+    let mut parts = Vec::new();
+    if !user.is_empty() {
+        parts.push(user.to_string());
+    }
+    if !name.is_empty() && !name.eq_ignore_ascii_case(user) {
+        parts.push(name.to_string());
+    }
+    if !id.is_empty() {
+        if parts.is_empty() {
+            parts.push(id.to_string());
+        } else {
+            return format!("{} ({})", parts.join(" · "), id);
+        }
+    }
+    if parts.is_empty() {
+        "未知主控端".to_string()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 fn value_to_string(val: Option<&Value>) -> String {

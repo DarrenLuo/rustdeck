@@ -283,6 +283,7 @@ pub async fn remote_ws(
                 payload.username.clone(),
                 payload.client_ip.clone(),
                 payload.share_id,
+                payload.read_only,
             );
             let conn_id = session_guard.conn_id();
             let start_action = if payload.share_id.is_some() {

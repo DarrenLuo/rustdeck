@@ -232,7 +232,13 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                         {a.action && (
                           <ToneBadge
                             tone={
-                              a.action === "web_remote_start"
+                              a.action === "web_remote_start" ||
+                              a.action === "web_share_start" ||
+                              a.action === "remote" ||
+                              a.action === "file_transfer" ||
+                              a.action === "port_forward" ||
+                              a.action === "view_camera" ||
+                              a.action === "terminal"
                                 ? "cyan"
                                 : a.action === "web_remote_error" ||
                                     a.action.includes("fail") ||
@@ -244,13 +250,36 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                             }
                             className="font-mono"
                           >
-                            {a.action === "web_remote_start"
-                              ? t("audits.action.webRemoteStart")
-                              : a.action === "web_remote_close"
-                                ? t("audits.action.webRemoteClose")
-                                : a.action === "web_remote_error"
-                                  ? t("audits.action.webRemoteError")
-                                  : a.action}
+                            {(() => {
+                              switch (a.action) {
+                                case "web_remote_start":
+                                  return t("audits.action.webRemoteStart");
+                                case "web_remote_close":
+                                  return t("audits.action.webRemoteClose");
+                                case "web_remote_error":
+                                  return t("audits.action.webRemoteError");
+                                case "web_share_start":
+                                  return t("audits.action.webShareStart");
+                                case "web_share_close":
+                                  return t("audits.action.webShareClose");
+                                case "new":
+                                  return t("audits.action.new");
+                                case "close":
+                                  return t("audits.action.close");
+                                case "remote":
+                                  return t("audits.action.remote");
+                                case "file_transfer":
+                                  return t("audits.action.fileTransfer");
+                                case "port_forward":
+                                  return t("audits.action.portForward");
+                                case "view_camera":
+                                  return t("audits.action.viewCamera");
+                                case "terminal":
+                                  return t("audits.action.terminal");
+                                default:
+                                  return a.action;
+                              }
+                            })()}
                           </ToneBadge>
                         )}
                       </div>
@@ -259,13 +288,36 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                       <div className="text-slate-200">
                         {a.device_id ? formatRustDeskId(a.device_id) : "-"}
                       </div>
-                      {a.peer_id && (
-                        <div className="mt-0.5 text-slate-400">
-                          {a.peer_id === "web-console"
-                            ? t("audits.peerPrefix", { id: t("audits.peerWebConsole") })
-                            : t("audits.peerPrefix", { id: formatRustDeskId(a.peer_id) })}
-                        </div>
-                      )}
+                      {(() => {
+                        const peerName =
+                          typeof a.info?.peer_name === "string" ? a.info.peer_name.trim() : "";
+                        const ctrlUser =
+                          typeof a.info?.controller_user === "string"
+                            ? a.info.controller_user.trim()
+                            : "";
+                        const peerLabel =
+                          a.peer_id === "web-console"
+                            ? t("audits.peerWebConsole")
+                            : a.peer_id === "guest-share"
+                              ? t("audits.peerGuestShare")
+                              : a.peer_id
+                                ? formatRustDeskId(a.peer_id)
+                                : "";
+                        const identity = [
+                          ctrlUser ? `@${ctrlUser}` : "",
+                          peerName && peerName.toLowerCase() !== ctrlUser.toLowerCase()
+                            ? peerName
+                            : "",
+                          peerLabel,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ");
+                        return identity ? (
+                          <div className="mt-0.5 text-slate-400">
+                            {t("audits.peerPrefix", { id: identity })}
+                          </div>
+                        ) : null;
+                      })()}
                     </td>
                     <td className="px-4 py-3 font-mono text-xs text-slate-300">
                       {a.ip || "-"}
@@ -276,9 +328,17 @@ export function AuditsPage({ refreshTick }: AuditsPageProps) {
                         const parts: string[] = [];
                         if (typeof a.info?.username === "string" && a.info.username) {
                           parts.push(t("audits.userPrefix", { name: a.info.username }));
+                        } else if (
+                          typeof a.info?.controller_user === "string" &&
+                          a.info.controller_user
+                        ) {
+                          parts.push(t("audits.userPrefix", { name: a.info.controller_user }));
                         }
                         if (typeof a.info?.transport === "string" && a.info.transport) {
                           parts.push(a.info.transport);
+                        }
+                        if (a.info?.read_only === true) {
+                          parts.push(t("dashboard.activeConns.readOnlyBadge"));
                         }
                         if (typeof a.info?.reason === "string" && a.info.reason) {
                           parts.push(a.info.reason);

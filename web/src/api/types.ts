@@ -122,7 +122,12 @@ export interface ActiveConnection {
   user_name: string;
   conn_id: number;
   peer_id: string;
+  peer_name?: string;
+  peer_user_name?: string;
   peer_ip: string;
+  conn_type?: string;
+  transport?: string;
+  read_only?: boolean;
   started_at: number;
   last_heartbeat_at: number;
 }

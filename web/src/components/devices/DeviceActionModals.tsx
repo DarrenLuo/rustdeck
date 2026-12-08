@@ -3,11 +3,16 @@ import { BookPlus, PowerOff } from "lucide-react";
 import { addDeviceToAb, disconnectConn } from "../../api/devices";
 import type { ActiveConnection, AddressBook, Device } from "../../api/types";
 import { useI18n } from "../../i18n";
-import { formatDurationSince, formatRustDeskId, isWebRemoteConn } from "../../utils/format";
+import {
+  formatControllerSummary,
+  formatDurationSince,
+  formatRustDeskId,
+  isWebRemoteConn,
+} from "../../utils/format";
 import { useConfirm } from "../ConfirmDialog";
 import { Modal } from "../Modal";
-import { ToneBadge } from "../StatusBadge";
 import { useToast } from "../ToastProvider";
+import { ActiveConnBadges } from "./ActiveConnBadges";
 
 interface AddToAbModalProps {
   device: Device | null;
@@ -213,30 +218,29 @@ export function DeviceConnsModal({
         <div className="space-y-2.5">
           {deviceConns.map((conn) => {
             const webConn = isWebRemoteConn(conn);
+            const controllerLabel = formatControllerSummary(conn, t("common.unknown"));
+            const showPeerId =
+              !webConn &&
+              Boolean(conn.peer_id) &&
+              controllerLabel !== formatRustDeskId(conn.peer_id);
             return (
               <div
                 key={conn.conn_id}
                 className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5"
               >
-                <div className="space-y-1 text-xs">
+                <div className="space-y-1.5 text-xs">
                   <div className="flex flex-wrap items-center gap-2">
-                    <ToneBadge tone="cyan" className={webConn ? "" : "font-mono"}>
-                      {webConn ? t("dashboard.activeConns.webBadge") : `conn #${conn.conn_id}`}
-                    </ToneBadge>
-                    <span className="font-mono text-slate-200">
-                      {webConn
-                        ? conn.user_name
-                          ? t("dashboard.activeConns.viewer", { name: conn.user_name })
-                          : t("dashboard.activeConns.webBadge")
-                        : t("devices.conns.controller", {
-                            peer: conn.peer_id
-                              ? formatRustDeskId(conn.peer_id)
-                              : t("common.unknown"),
-                          })}
-                    </span>
+                    <span className="font-semibold text-cyan-200">{controllerLabel}</span>
+                    {showPeerId && (
+                      <code className="font-mono text-[11px] text-slate-400">
+                        ({formatRustDeskId(conn.peer_id)})
+                      </code>
+                    )}
+                    <ActiveConnBadges conn={conn} />
                   </div>
-                  <div className="flex items-center gap-3 text-slate-400">
-                    {conn.peer_ip && <span className="font-mono">{conn.peer_ip}</span>}
+                  <div className="flex flex-wrap items-center gap-3 text-slate-400">
+                    {conn.peer_ip && <span className="font-mono text-slate-300">{conn.peer_ip}</span>}
+                    {!webConn && <span className="font-mono text-slate-500">#{conn.conn_id}</span>}
                     <span>
                       {t("devices.conns.duration", {
                         duration: formatDurationSince(conn.started_at),

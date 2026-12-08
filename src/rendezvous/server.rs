@@ -71,6 +71,10 @@ const PENDING_CONTROLLER_TTL: Duration = Duration::from_secs(60);
 /// opening a cold-`RequestRelay` enumeration/amplification oracle.
 const PUNCH_GRANT_TTL: Duration = Duration::from_secs(60);
 const MAX_PUNCH_GRANTS: usize = 8192;
+/// Short-TTL signaling context referenced by `ControlledContext.conn_audit_ref` so the controlled
+/// peer's `POST /api/audit/conn` can accurately attribute the controller user, IP, and transport.
+const CONN_AUDIT_REF_TTL: Duration = Duration::from_secs(300);
+const MAX_CONN_AUDIT_REFS: usize = 8192;
 /// Per-IP RegisterPk sliding window limits & table cap.
 const IP_REG_PK_WINDOW: Duration = Duration::from_secs(60);
 const IP_REG_PK_LIMIT: u32 = 60;
@@ -180,6 +184,19 @@ struct PendingController {
     conn_id: u64,
 }
 
+/// Authoritative signaling context bound to a short-lived `conn_audit_ref` injected into
+/// `FetchLocalAddr` / `PunchHole` / `RequestRelay`, echoed back by the controlled peer in
+/// `POST /api/audit/conn` to accurately attribute the controller user, IP, transport, and mode.
+#[derive(Debug, Clone)]
+pub struct ConnAuditContext {
+    pub target_peer_id: String,
+    pub controller_username: Option<String>,
+    pub controller_ip: String,
+    pub transport: String,
+    pub read_only: bool,
+    pub created_at: Instant,
+}
+
 struct RendezvousCore {
     store: Store,
     signing_key: SigningKey,
@@ -189,6 +206,7 @@ struct RendezvousCore {
     peers: RwLock<HashMap<String, Arc<RwLock<PeerEntry>>>>,
     pending_controllers: Mutex<HashMap<SocketAddr, PendingController>>,
     punch_grants: Mutex<HashMap<(IpAddr, String), Instant>>,
+    conn_audit_refs: Mutex<HashMap<String, ConnAuditContext>>,
     ip_reg_limits: Mutex<HashMap<IpAddr, (u32, Instant)>>,
     relay_table: RwLock<RelayRoutingTable>,
     relay_refresh_lock: Mutex<()>,
@@ -247,6 +265,29 @@ impl RendezvousHandle {
     /// are pre-authorized when strict UUID enforcement is active.
     pub async fn attach_builtin_relay(&self, relay: BuiltinRelayHandle) {
         *self.core.builtin_relay.write().await = Some(relay);
+    }
+
+    /// Looks up a signaling-issued `conn_audit_ref` for `POST /api/audit/conn` attribution,
+    /// returning `None` if unknown, expired, or bound to a different target device.
+    pub async fn lookup_conn_audit_ref(
+        &self,
+        ref_id: &str,
+        expected_target_peer_id: &str,
+    ) -> Option<ConnAuditContext> {
+        let key = ref_id.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let guard = self.core.conn_audit_refs.lock().await;
+        guard.get(key).and_then(|ctx| {
+            if ctx.created_at.elapsed() <= CONN_AUDIT_REF_TTL
+                && ctx.target_peer_id == expected_target_peer_id
+            {
+                Some(ctx.clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// Serialized reload of managed `relay_nodes` and group relay bindings from the database.
@@ -331,6 +372,7 @@ pub async fn spawn_rendezvous_server(
         peers: RwLock::new(HashMap::new()),
         pending_controllers: Mutex::new(HashMap::new()),
         punch_grants: Mutex::new(HashMap::new()),
+        conn_audit_refs: Mutex::new(HashMap::new()),
         ip_reg_limits: Mutex::new(HashMap::new()),
         relay_table: RwLock::new(relay_table),
         relay_refresh_lock: Mutex::new(()),
@@ -423,6 +465,10 @@ async fn run_cleanup_loop(core: Arc<RendezvousCore>, mut shutdown_rx: watch::Rec
                 {
                     let mut grants = core.punch_grants.lock().await;
                     grants.retain(|_, ts| ts.elapsed() < PUNCH_GRANT_TTL);
+                }
+                {
+                    let mut refs = core.conn_audit_refs.lock().await;
+                    refs.retain(|_, ctx| ctx.created_at.elapsed() < CONN_AUDIT_REF_TTL);
                 }
                 {
                     let mut limits = core.ip_reg_limits.lock().await;
@@ -1258,7 +1304,7 @@ async fn handle_punch_hole_request(
     )
     .await;
 
-    let (target_group_id, control_permissions) = match decision {
+    let (target_group_id, control_permissions, controller_username) = match decision {
         AclDecision::KeyMismatch => {
             core.counters
                 .punch_key_mismatch
@@ -1284,8 +1330,9 @@ async fn handle_punch_hole_request(
         AclDecision::Allow {
             target_group_id,
             control_permissions,
+            controller_username,
             ..
-        } => (target_group_id, control_permissions),
+        } => (target_group_id, control_permissions, controller_username),
     };
 
     // Key & ACL passed — record short-TTL punch grant for subsequent RequestRelay fallback
@@ -1373,20 +1420,40 @@ async fn handle_punch_hole_request(
 
     if same_intranet && safe_offer.is_empty() && req.udp_port <= 0 {
         core.counters.punch_lan.fetch_add(1, Ordering::Relaxed);
+        let audit_ref = issue_conn_audit_ref(
+            core,
+            &req.id,
+            controller_username,
+            ctrl_addr.ip(),
+            "lan",
+            control_permissions.is_some(),
+        )
+        .await;
         let frame = encode_fetch_local_addr(&FetchLocalAddrMsg {
             socket_addr: mangled_ctrl,
             relay_server,
             socket_addr_v6: req.socket_addr_v6,
             control_permissions,
-            conn_audit_ref: None,
+            conn_audit_ref: Some(audit_ref),
         });
         send_to_peer(core, &peer_transport, frame).await;
     } else {
-        if effective_force_relay {
+        let transport_label = if effective_force_relay {
             core.counters.punch_relay.fetch_add(1, Ordering::Relaxed);
+            "relay"
         } else {
             core.counters.punch_ok.fetch_add(1, Ordering::Relaxed);
-        }
+            "p2p"
+        };
+        let audit_ref = issue_conn_audit_ref(
+            core,
+            &req.id,
+            controller_username,
+            ctrl_addr.ip(),
+            transport_label,
+            control_permissions.is_some(),
+        )
+        .await;
         let frame = encode_punch_hole(&PunchHoleMsg {
             socket_addr: mangled_ctrl,
             relay_server,
@@ -1396,7 +1463,7 @@ async fn handle_punch_hole_request(
             upnp_port: req.upnp_port,
             socket_addr_v6: req.socket_addr_v6,
             control_permissions,
-            conn_audit_ref: None,
+            conn_audit_ref: Some(audit_ref),
             webrtc_sdp_offer: safe_offer,
         });
         send_to_peer(core, &peer_transport, frame).await;
@@ -1571,7 +1638,8 @@ async fn handle_request_relay(
     )
     .await;
 
-    let (target_group_id, control_permissions, authenticated) = match decision {
+    let (target_group_id, control_permissions, authenticated, controller_username) = match decision
+    {
         AclDecision::KeyMismatch => {
             core.counters
                 .relay_acl_denied
@@ -1598,7 +1666,13 @@ async fn handle_request_relay(
             target_group_id,
             control_permissions,
             authenticated,
-        } => (target_group_id, control_permissions, authenticated),
+            controller_username,
+        } => (
+            target_group_id,
+            control_permissions,
+            authenticated,
+            controller_username,
+        ),
     };
 
     // Close cold-RequestRelay require_key bypass in Permissive mode: require either a matching
@@ -1716,6 +1790,16 @@ async fn handle_request_relay(
 
     let effective_secure = req.secure || core.policy.require_key || peer_has_pk;
 
+    let audit_ref = issue_conn_audit_ref(
+        core,
+        &req.id,
+        controller_username,
+        ctrl_addr.ip(),
+        "relay",
+        control_permissions.is_some(),
+    )
+    .await;
+
     core.counters.relay_ok.fetch_add(1, Ordering::Relaxed);
     // Strip untrusted client token / control_permissions / controlled_context before forwarding
     let forwarded = crate::rendezvous::wire::encode_request_relay_full(&RequestRelayMsg {
@@ -1728,7 +1812,7 @@ async fn handle_request_relay(
         conn_type: req.conn_type,
         token: String::new(),
         control_permissions,
-        conn_audit_ref: None,
+        conn_audit_ref: Some(audit_ref),
         switch_code: String::new(),
     });
     send_to_peer(core, &peer_transport, forwarded).await;
@@ -1881,6 +1965,43 @@ async fn handle_ice_candidate(
             let _ = tx.try_send(frame);
         }
     }
+}
+
+async fn issue_conn_audit_ref(
+    core: &RendezvousCore,
+    target_peer_id: &str,
+    controller_username: Option<String>,
+    controller_ip: IpAddr,
+    transport: &str,
+    read_only: bool,
+) -> String {
+    let mut raw = [0u8; 16];
+    rand::rng().fill_bytes(&mut raw);
+    let ref_id = format!("rdk_{}", hex::encode(raw));
+    let mut refs = core.conn_audit_refs.lock().await;
+    if refs.len() >= MAX_CONN_AUDIT_REFS {
+        refs.retain(|_, ctx| ctx.created_at.elapsed() < CONN_AUDIT_REF_TTL);
+    }
+    if refs.len() >= MAX_CONN_AUDIT_REFS
+        && let Some(oldest) = refs
+            .iter()
+            .min_by_key(|(_, ctx)| ctx.created_at)
+            .map(|(k, _)| k.clone())
+    {
+        refs.remove(&oldest);
+    }
+    refs.insert(
+        ref_id.clone(),
+        ConnAuditContext {
+            target_peer_id: target_peer_id.to_string(),
+            controller_username,
+            controller_ip: unmap_ipv4(controller_ip).to_string(),
+            transport: transport.to_string(),
+            read_only,
+            created_at: Instant::now(),
+        },
+    );
+    ref_id
 }
 
 async fn build_signed_peer_pk(core: &RendezvousCore, version: &str, peer_id: &str) -> Vec<u8> {

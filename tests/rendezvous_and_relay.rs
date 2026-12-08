@@ -1818,3 +1818,258 @@ async fn test_p0_security_and_protocol_hardening_regressions() {
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), auth_relay_task).await;
 }
+
+// =============================================================================
+// Test 6: End-to-End "Who Controls Whom" Attribution
+//   - Built-in Rendezvous injects `conn_audit_ref` into PunchHole
+//   - Controlled peer sends official 2-packet POST /api/audit/conn:
+//       (1) {"action":"new","ip":"203.0.113.55","conn_audit_ref":...}
+//       (2) {"peer":["111222333","MacBook-Pro"],"type":0}
+//   - Heartbeat reports `conns: [42]`
+//   - Active Connections API returns full merged attribution (peer_id, peer_name,
+//     peer_user_name, peer_ip, conn_type, transport, read_only)
+//   - Audits API records peer_id & enriched info; `"action":"close"` clears live meta
+// =============================================================================
+
+#[tokio::test]
+async fn test_two_packet_native_audit_and_conn_audit_ref_attribution() {
+    let store = Store::open(":memory:").await.unwrap();
+    store
+        .ensure_seed_admin("admin", "admin123456", "Administrator")
+        .await
+        .unwrap();
+    let alice = store
+        .create_user("alice", "AlicePass123!", "Alice", "", "", false)
+        .await
+        .unwrap();
+    let ro_group = store
+        .create_device_group_with_members(
+            "ViewOnlyOps",
+            "",
+            &[DeviceGroupMember {
+                user_id: alice.id,
+                role: GROUP_ROLE_VIEW_ONLY.to_string(),
+            }],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    store
+        .create_manual_device(
+            "888999000",
+            "Win11-Server",
+            "Windows",
+            "",
+            None,
+            Some(ro_group.id),
+            Duration::from_secs(90),
+        )
+        .await
+        .unwrap();
+    let alice_tok = store
+        .create_token(alice.id, "111222333", "uuid-mac", 7)
+        .await
+        .unwrap();
+
+    let sk = generate_compliant_signing_key();
+    let pub_key = public_key_base64(&sk);
+    let (udp, tcp, nat, rz_addr, _) = bind_ephemeral_rendezvous_sockets().await;
+    let (shut_tx, shut_rx) = watch::channel(false);
+
+    let policy = SignalingPolicy {
+        acl_mode: RendezvousAclMode::Strict,
+        require_key: true,
+        expected_public_key: pub_key.clone(),
+        lan_cidrs: vec![],
+        always_relay: false,
+        ip_allowlist: vec![],
+        ip_denylist: vec![],
+        default_relay_host: "relay.example.com:21117".to_string(),
+        internal_web_token: generate_internal_web_token(),
+    };
+
+    let (rz_handle, rz_tasks) = spawn_rendezvous_server(
+        store.clone(),
+        sk,
+        policy,
+        Duration::from_secs(90),
+        udp,
+        tcp,
+        nat,
+        shut_rx,
+    )
+    .await
+    .unwrap();
+
+    // Register controlled peer 888999000 via UDP
+    let target_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut ubuf = [0u8; 2048];
+    target_udp
+        .send_to(
+            &encode_register_pk("888999000", b"uuid-win11", &[0x88u8; 32]),
+            rz_addr,
+        )
+        .await
+        .unwrap();
+    let _ = target_udp.recv_from(&mut ubuf).await.unwrap();
+
+    // Alice initiates PunchHoleRequest (force_relay=true so PunchHole carries transport="relay")
+    let mut ctrl = TcpStream::connect(rz_addr).await.unwrap();
+    write_rd_frame(
+        &mut ctrl,
+        &encode_punch_hole_request_full(&PunchHoleRequestMsg {
+            id: "888999000".to_string(),
+            licence_key: pub_key,
+            token: alice_tok,
+            force_relay: true,
+            ..Default::default()
+        }),
+    )
+    .await;
+
+    let (n, _) = tokio::time::timeout(Duration::from_secs(3), target_udp.recv_from(&mut ubuf))
+        .await
+        .unwrap()
+        .unwrap();
+    let RendezvousMsg::PunchHole(ph) = decode_rendezvous_message(&ubuf[..n]).unwrap() else {
+        panic!("expected PunchHole at target");
+    };
+    let audit_ref = ph
+        .conn_audit_ref
+        .expect("built-in Rendezvous must inject conn_audit_ref");
+    assert!(audit_ref.starts_with("rdk_"));
+
+    let mut cfg = test_config();
+    cfg.rendezvous_enabled = true;
+    let app = build_app_with_services(
+        store.clone(),
+        cfg,
+        None,
+        Arc::new(RemoteSessionManager::new(32)),
+        Some(rz_handle),
+        None,
+    );
+    let admin_tok = login_as(&app, "admin", "admin123456").await;
+
+    // Controlled peer sends official Packet #1 ("action": "new" with real controller IP + conn_audit_ref)
+    let (st1, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some(json!({
+            "id": "888999000",
+            "uuid": "uuid-win11",
+            "conn_id": 42,
+            "session_id": 0,
+            "ip": "203.0.113.55",
+            "action": "new",
+            "conn_audit_ref": audit_ref,
+        })),
+    )
+    .await;
+    assert_eq!(st1, StatusCode::OK);
+
+    // Controlled peer sends official Packet #2 (auth success: "peer": [id, name], "type": 0, no ip)
+    let (st2, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some(json!({
+            "id": "888999000",
+            "uuid": "uuid-win11",
+            "conn_id": 42,
+            "session_id": 999,
+            "peer": ["111222333", "MacBook-Pro"],
+            "type": 0,
+        })),
+    )
+    .await;
+    assert_eq!(st2, StatusCode::OK);
+
+    // Controlled peer reports active conn_id=42 in heartbeat
+    let (st_hb, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/heartbeat",
+        None,
+        Some(json!({
+            "id": "888999000",
+            "uuid": "uuid-win11",
+            "conns": [42],
+        })),
+    )
+    .await;
+    assert_eq!(st_hb, StatusCode::OK);
+
+    // Active Connections API returns complete merged "who controls whom" details
+    let (st_ac, ac_body, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/console/devices/active-conns",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_ac, StatusCode::OK);
+    let conns = ac_body["data"].as_array().unwrap();
+    assert_eq!(conns.len(), 1);
+    let c = &conns[0];
+    assert_eq!(c["device_id"], "888999000");
+    assert_eq!(c["device_hostname"], "Win11-Server");
+    assert_eq!(c["conn_id"], 42);
+    assert_eq!(c["peer_id"], "111222333");
+    assert_eq!(c["peer_name"], "MacBook-Pro");
+    assert_eq!(c["peer_user_name"], "alice");
+    assert_eq!(c["peer_ip"], "203.0.113.55");
+    assert_eq!(c["conn_type"], "remote");
+    assert_eq!(c["transport"], "relay");
+    assert_eq!(c["read_only"], true);
+
+    // Audits log also captured peer_id, peer_name, controller_user, real controller IP
+    let (st_au, au_body, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/console/audits?audit_type=conn",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_au, StatusCode::OK);
+    let auth_row = au_body["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["action"] == "remote")
+        .expect("normalized 'remote' conn audit row");
+    assert_eq!(auth_row["peer_id"], "111222333");
+    assert_eq!(auth_row["ip"], "203.0.113.55");
+    assert_eq!(auth_row["info"]["peer_name"], "MacBook-Pro");
+    assert_eq!(auth_row["info"]["controller_user"], "alice");
+    assert_eq!(auth_row["info"]["transport"], "relay");
+    assert_eq!(auth_row["info"]["read_only"], true);
+
+    // Close audit clears cached live meta & records enriched close row
+    let (st_cl, _, _) = send_json(
+        &app,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some(json!({
+            "id": "888999000",
+            "uuid": "uuid-win11",
+            "conn_id": 42,
+            "action": "close",
+        })),
+    )
+    .await;
+    assert_eq!(st_cl, StatusCode::OK);
+    assert!(store.get_live_conn_meta("888999000", 42).is_none());
+
+    let _ = shut_tx.send(true);
+    for t in rz_tasks {
+        let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
+    }
+}

@@ -93,6 +93,7 @@ struct ActiveSessionEntry {
     viewer_username: String,
     viewer_ip: String,
     share_id: Option<i64>,
+    read_only: bool,
     started_at: i64,
     kick_tx: watch::Sender<bool>,
 }
@@ -237,6 +238,7 @@ impl RemoteSessionManager {
 
     /// Registers an active Web Remote session wrapped in an RAII [`ActiveSessionGuard`]
     /// so cleanup always occurs on drop.
+    #[allow(clippy::too_many_arguments)]
     pub fn register_active_guard(
         self: &Arc<Self>,
         device_id: String,
@@ -245,6 +247,7 @@ impl RemoteSessionManager {
         viewer_username: String,
         viewer_ip: String,
         share_id: Option<i64>,
+        read_only: bool,
     ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
         let (conn_id, kick_rx) = self.register_active_with_share(
             device_id,
@@ -253,6 +256,7 @@ impl RemoteSessionManager {
             viewer_username,
             viewer_ip,
             share_id,
+            read_only,
         );
         (
             ActiveSessionGuard {
@@ -280,9 +284,11 @@ impl RemoteSessionManager {
             viewer_username,
             viewer_ip,
             None,
+            false,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_active_with_share(
         &self,
         device_id: String,
@@ -291,6 +297,7 @@ impl RemoteSessionManager {
         viewer_username: String,
         viewer_ip: String,
         share_id: Option<i64>,
+        read_only: bool,
     ) -> (i32, watch::Receiver<bool>) {
         let mut conn_id = self.next_conn_id.fetch_sub(1, Ordering::Relaxed);
         self.total_started.fetch_add(1, Ordering::Relaxed);
@@ -313,6 +320,7 @@ impl RemoteSessionManager {
                 viewer_username,
                 viewer_ip,
                 share_id,
+                read_only,
                 started_at: now_ts(),
                 kick_tx,
             },
@@ -412,19 +420,35 @@ impl RemoteSessionManager {
                     || e.viewer_user_id == viewer_user_id
                     || accessible_device_ids.contains(&e.device_id)
             })
-            .map(|e| ActiveConnection {
-                device_id: e.device_id.clone(),
-                device_hostname: e.device_hostname.clone(),
-                user_name: e.viewer_username.clone(),
-                conn_id: e.conn_id,
-                peer_id: if e.share_id.is_some() {
-                    "Guest Share".to_string()
-                } else {
-                    "Web Console".to_string()
-                },
-                peer_ip: e.viewer_ip.clone(),
-                started_at: e.started_at,
-                last_heartbeat_at: now,
+            .map(|e| {
+                let is_share = e.share_id.is_some();
+                ActiveConnection {
+                    device_id: e.device_id.clone(),
+                    device_hostname: e.device_hostname.clone(),
+                    user_name: e.viewer_username.clone(),
+                    conn_id: e.conn_id,
+                    peer_id: if is_share {
+                        "Guest Share".to_string()
+                    } else {
+                        "Web Console".to_string()
+                    },
+                    peer_name: if is_share {
+                        e.viewer_username.clone()
+                    } else {
+                        "Web Console".to_string()
+                    },
+                    peer_user_name: e.viewer_username.clone(),
+                    peer_ip: e.viewer_ip.clone(),
+                    conn_type: if is_share {
+                        "guest_share".to_string()
+                    } else {
+                        "web_remote".to_string()
+                    },
+                    transport: "web_remote".to_string(),
+                    read_only: e.read_only,
+                    started_at: e.started_at,
+                    last_heartbeat_at: now,
+                }
             })
             .collect()
     }

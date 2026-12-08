@@ -19,6 +19,7 @@ import { disconnectConn } from "../api/devices";
 import { openWebRemoteTab } from "../api/remote";
 import type { ActiveConnection, Device, OverviewResponse } from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
+import { ActiveConnBadges } from "../components/devices/ActiveConnBadges";
 import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
 import type { NavPageId } from "../components/SidebarLayout";
 import { OnlineDot, PlatformBadge, ToneBadge } from "../components/StatusBadge";
@@ -27,6 +28,7 @@ import { useI18n } from "../i18n";
 import {
   connectUrl,
   copyToClipboard,
+  formatControllerSummary,
   formatDurationSince,
   formatRelativeTime,
   formatRustDeskId,
@@ -270,43 +272,44 @@ export function DashboardPage({
           <div className="divide-y divide-slate-800/70">
             {activeConns.map((conn) => {
               const webConn = isWebRemoteConn(conn);
+              const controllerSummary = formatControllerSummary(conn, t("common.unknown"));
+              const showPeerId = !webConn && Boolean(conn.peer_id);
               return (
                 <div
                   key={`${conn.device_id}-${conn.conn_id}`}
                   className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                 >
-                  <div className="min-w-0 space-y-0.5">
+                  <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-2 py-0.5 text-xs font-semibold text-cyan-200">
+                        <span>{controllerSummary}</span>
+                        {showPeerId &&
+                          controllerSummary !== formatRustDeskId(conn.peer_id) && (
+                            <code className="font-mono text-[11px] font-normal text-cyan-300/80">
+                              ({formatRustDeskId(conn.peer_id)})
+                            </code>
+                          )}
+                      </span>
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
                       <span className="font-medium text-slate-100">
                         {conn.device_hostname || t("common.unnamedDevice")}
                       </span>
                       <span className="font-mono text-xs text-blue-300">
                         {formatRustDeskId(conn.device_id)}
                       </span>
-                      <ToneBadge tone="cyan" className={webConn ? "" : "font-mono"}>
-                        {webConn ? t("dashboard.activeConns.webBadge") : `conn #${conn.conn_id}`}
-                      </ToneBadge>
-                      {conn.user_name && (
-                        <ToneBadge tone="slate">
-                          {webConn
-                            ? t("dashboard.activeConns.viewer", { name: conn.user_name })
-                            : t("dashboard.activeConns.owner", { name: conn.user_name })}
-                        </ToneBadge>
-                      )}
+                      <ActiveConnBadges conn={conn} />
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                      <span>
-                        {t("dashboard.activeConns.controller")}
-                        <code className="font-mono text-slate-200">
-                          {webConn
-                            ? t("dashboard.activeConns.webBadge")
-                            : conn.peer_id
-                              ? formatRustDeskId(conn.peer_id)
-                              : t("common.unknown")}
-                        </code>
-                      </span>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
                       {conn.peer_ip && (
-                        <span className="font-mono text-slate-400">{conn.peer_ip}</span>
+                        <span className="font-mono text-slate-300">{conn.peer_ip}</span>
+                      )}
+                      {!webConn && conn.user_name && (
+                        <span>
+                          {t("dashboard.activeConns.owner", { name: conn.user_name })}
+                        </span>
+                      )}
+                      {!webConn && (
+                        <span className="font-mono text-slate-500">#{conn.conn_id}</span>
                       )}
                       <span>
                         {t("dashboard.activeConns.duration", {
@@ -318,7 +321,7 @@ export function DashboardPage({
                   <button
                     type="button"
                     onClick={() => handleDisconnect(conn)}
-                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
                   >
                     <PowerOff className="h-3.5 w-3.5" />
                     <span>{t("devices.action.forceDisconnect")}</span>

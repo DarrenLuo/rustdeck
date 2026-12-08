@@ -290,6 +290,7 @@ pub enum AclDecision {
         target_group_id: Option<i64>,
         control_permissions: Option<u64>,
         authenticated: bool,
+        controller_username: Option<String>,
     },
     KeyMismatch,
     Deny(String),
@@ -342,6 +343,7 @@ pub async fn evaluate_signaling_acl(
             target_group_id,
             control_permissions: None,
             authenticated: true,
+            controller_username: None,
         };
     }
 
@@ -390,6 +392,7 @@ pub async fn evaluate_signaling_acl(
                 target_group_id,
                 control_permissions,
                 authenticated: authed_user.is_some(),
+                controller_username: authed_user.map(|u| u.username),
             }
         }
         RendezvousAclMode::Authenticated => {
@@ -416,6 +419,7 @@ pub async fn evaluate_signaling_acl(
                 target_group_id,
                 control_permissions,
                 authenticated: true,
+                controller_username: Some(user.username),
             }
         }
         RendezvousAclMode::Strict => {
@@ -429,6 +433,7 @@ pub async fn evaluate_signaling_acl(
                     target_group_id,
                     control_permissions: None,
                     authenticated: true,
+                    controller_username: Some(user.username),
                 };
             }
             // In strict mode, non-admins may only connect to devices registered in RustDeck
@@ -449,6 +454,7 @@ pub async fn evaluate_signaling_acl(
                         target_group_id,
                         control_permissions,
                         authenticated: true,
+                        controller_username: Some(user.username),
                     }
                 }
                 Ok(None) => AclDecision::Deny(

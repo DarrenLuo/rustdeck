@@ -10,6 +10,8 @@ use std::time::Duration;
 
 const MAX_CONNS_PER_DEVICE: usize = 64;
 const MAX_TRACKED_LIVE_DEVICES: usize = 4096;
+const MAX_LIVE_CONN_META: usize = 8192;
+const LIVE_CONN_META_TTL_SECS: i64 = 86_400;
 const MAX_PENDING_DISCONNECT_DEVICES: usize = 4096;
 const MAX_PENDING_DISCONNECTS_PER_DEVICE: usize = 64;
 const LIVE_STALE_EVICT_SECS: i64 = 300;
@@ -22,6 +24,19 @@ pub(super) struct LiveDeviceConns {
 }
 
 #[derive(Debug, Clone, Default)]
+pub struct LiveConnMeta {
+    pub peer_id: String,
+    pub peer_name: String,
+    pub peer_user_name: String,
+    pub peer_ip: String,
+    pub conn_type: String,
+    pub transport: String,
+    pub read_only: bool,
+    pub started_at: i64,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Default)]
 pub(super) struct PendingDisconnects {
     pub(super) conn_ids: Vec<i32>,
     pub(super) updated_at: i64,
@@ -30,6 +45,7 @@ pub(super) struct PendingDisconnects {
 #[derive(Debug, Default)]
 pub(super) struct LiveRuntime {
     pub(super) active_conns: HashMap<String, LiveDeviceConns>,
+    pub(super) conn_meta: HashMap<(String, i32), LiveConnMeta>,
     pub(super) pending_disconnects: HashMap<String, PendingDisconnects>,
 }
 
@@ -40,7 +56,12 @@ pub struct ActiveConnection {
     pub user_name: String,
     pub conn_id: i32,
     pub peer_id: String,
+    pub peer_name: String,
+    pub peer_user_name: String,
     pub peer_ip: String,
+    pub conn_type: String,
+    pub transport: String,
+    pub read_only: bool,
     pub started_at: i64,
     pub last_heartbeat_at: i64,
 }
@@ -82,6 +103,97 @@ impl Store {
         let mut rt = self.lock_runtime();
         rt.active_conns.remove(clean_id);
         rt.pending_disconnects.remove(clean_id);
+        rt.conn_meta.retain(|(dev_id, _), _| dev_id != clean_id);
+    }
+
+    /// Merges live controller attribution metadata for `(device_id, conn_id)` (combining
+    /// the controlled peer's `"new"` audit packet with the subsequent authenticated `"peer"` packet)
+    /// and returns the merged snapshot.
+    pub fn record_live_conn_meta(
+        &self,
+        device_id: &str,
+        conn_id: i32,
+        update: LiveConnMeta,
+    ) -> LiveConnMeta {
+        let clean_id = clean_device_id(device_id);
+        if clean_id.is_empty() || conn_id <= 0 {
+            return update;
+        }
+        let now = now_ts();
+        let mut rt = self.lock_runtime();
+        let key = (clean_id, conn_id);
+        if !rt.conn_meta.contains_key(&key) && rt.conn_meta.len() >= MAX_LIVE_CONN_META {
+            rt.conn_meta
+                .retain(|_, m| now.saturating_sub(m.updated_at) <= LIVE_CONN_META_TTL_SECS);
+            if rt.conn_meta.len() >= MAX_LIVE_CONN_META
+                && let Some(oldest) = rt
+                    .conn_meta
+                    .iter()
+                    .min_by_key(|(_, m)| m.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                rt.conn_meta.remove(&oldest);
+            }
+        }
+        let entry = rt.conn_meta.entry(key).or_insert_with(|| LiveConnMeta {
+            started_at: if update.started_at > 0 {
+                update.started_at
+            } else {
+                now
+            },
+            updated_at: now,
+            ..Default::default()
+        });
+        if !update.peer_id.is_empty() {
+            entry.peer_id = update.peer_id;
+        }
+        if !update.peer_name.is_empty() {
+            entry.peer_name = update.peer_name;
+        }
+        if !update.peer_user_name.is_empty() {
+            entry.peer_user_name = update.peer_user_name;
+        }
+        if !update.peer_ip.is_empty() {
+            entry.peer_ip = update.peer_ip;
+        }
+        if !update.conn_type.is_empty() {
+            entry.conn_type = update.conn_type;
+        }
+        if !update.transport.is_empty() {
+            entry.transport = update.transport;
+        }
+        if update.read_only {
+            entry.read_only = true;
+        }
+        if entry.started_at <= 0 {
+            entry.started_at = if update.started_at > 0 {
+                update.started_at
+            } else {
+                now
+            };
+        }
+        entry.updated_at = now;
+        entry.clone()
+    }
+
+    /// Reads the current in-memory metadata snapshot for `(device_id, conn_id)`.
+    pub fn get_live_conn_meta(&self, device_id: &str, conn_id: i32) -> Option<LiveConnMeta> {
+        let clean_id = clean_device_id(device_id);
+        if clean_id.is_empty() || conn_id <= 0 {
+            return None;
+        }
+        let rt = self.lock_runtime();
+        rt.conn_meta.get(&(clean_id, conn_id)).cloned()
+    }
+
+    /// Removes cached live connection metadata when the peer reports `"action": "close"`.
+    pub fn clear_live_conn_meta(&self, device_id: &str, conn_id: i32) -> Option<LiveConnMeta> {
+        let clean_id = clean_device_id(device_id);
+        if clean_id.is_empty() || conn_id <= 0 {
+            return None;
+        }
+        let mut rt = self.lock_runtime();
+        rt.conn_meta.remove(&(clean_id, conn_id))
     }
 
     /// Updates in-memory live active connection IDs reported by a device heartbeat.
@@ -191,14 +303,26 @@ impl Store {
         let timeout_secs = online_timeout.as_secs() as i64;
 
         // Snapshot and drop the runtime mutex guard before any `.await`.
-        let snapshot: Vec<(String, Vec<i32>, i64)> = {
+        let (snapshot, mut live_meta_map) = {
             let mut rt = self.lock_runtime();
             rt.active_conns
                 .retain(|_, entry| now.saturating_sub(entry.updated_at) <= timeout_secs);
-            rt.active_conns
+            rt.conn_meta
+                .retain(|_, m| now.saturating_sub(m.updated_at) <= LIVE_CONN_META_TTL_SECS);
+            let snap: Vec<(String, Vec<i32>, i64)> = rt
+                .active_conns
                 .iter()
                 .map(|(dev_id, entry)| (dev_id.clone(), entry.conn_ids.clone(), entry.updated_at))
-                .collect()
+                .collect();
+            let mut meta: HashMap<(String, i32), LiveConnMeta> = HashMap::new();
+            for (dev_id, cids, _) in &snap {
+                for &cid in cids {
+                    if let Some(m) = rt.conn_meta.get(&(dev_id.clone(), cid)) {
+                        meta.insert((dev_id.clone(), cid), m.clone());
+                    }
+                }
+            }
+            (snap, meta)
         };
 
         if snapshot.is_empty() {
@@ -270,7 +394,8 @@ impl Store {
             device_meta.insert(d.device_id, (d.hostname, username));
         }
 
-        // Batch-fetch matching connection audit logs in ONE query (eliminates N+1 DB lookups).
+        // Batch-fetch matching connection audit logs in ONE query to recover metadata across
+        // restarts or merge 2-packet native audits ("new" + auth "peer") per (device_id, conn_id).
         let visible_device_ids: Vec<String> = snapshot
             .iter()
             .filter(|(dev_id, _, _)| viewer.is_admin || device_meta.contains_key(dev_id))
@@ -284,7 +409,8 @@ impl Store {
             .into_iter()
             .collect();
 
-        let mut audit_lookup: HashMap<(String, i64), (String, String, i64)> = HashMap::new();
+        let mut audit_lookup: HashMap<(String, i64), LiveConnMeta> = HashMap::new();
+        let mut audit_closed_boundary: HashSet<(String, i64)> = HashSet::new();
         if !visible_device_ids.is_empty() && !all_conn_ids.is_empty() {
             let audit_rows = audit_log::Entity::find()
                 .filter(audit_log::Column::AuditType.eq("conn"))
@@ -294,11 +420,80 @@ impl Store {
                 .all(self.db())
                 .await?;
             for row in audit_rows {
-                audit_lookup.entry((row.device_id, row.conn_id)).or_insert((
-                    row.peer_id,
-                    row.ip,
-                    row.created_at,
-                ));
+                let key = (row.device_id, row.conn_id);
+                if audit_closed_boundary.contains(&key) {
+                    continue;
+                }
+                if row.action.eq_ignore_ascii_case("close") {
+                    // Stop walking older rows for this (device_id, conn_id) once we hit a prior close
+                    audit_closed_boundary.insert(key);
+                    continue;
+                }
+                let parsed_info: serde_json::Value =
+                    serde_json::from_str(&row.info_json).unwrap_or(serde_json::Value::Null);
+                let (info_peer_id, info_peer_name) = extract_peer_from_audit_info(&parsed_info);
+                let info_user = parsed_info
+                    .get("controller_user")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let info_conn_type = parsed_info
+                    .get("conn_type")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let info_transport = parsed_info
+                    .get("transport")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                let info_read_only = parsed_info
+                    .get("read_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let entry = audit_lookup.entry(key).or_default();
+                if entry.peer_id.is_empty() {
+                    if !row.peer_id.is_empty() {
+                        entry.peer_id = row.peer_id;
+                    } else if !info_peer_id.is_empty() {
+                        entry.peer_id = info_peer_id;
+                    }
+                }
+                if entry.peer_name.is_empty() && !info_peer_name.is_empty() {
+                    entry.peer_name = info_peer_name;
+                }
+                if entry.peer_user_name.is_empty() && !info_user.is_empty() {
+                    entry.peer_user_name = info_user;
+                }
+                // Prefer the explicit controller IP from the "new" packet over fallback HTTP client IP
+                if !row.ip.is_empty()
+                    && (entry.peer_ip.is_empty() || row.action.eq_ignore_ascii_case("new"))
+                {
+                    entry.peer_ip = row.ip;
+                }
+                if entry.conn_type.is_empty() {
+                    if !info_conn_type.is_empty() {
+                        entry.conn_type = info_conn_type;
+                    } else if matches!(
+                        row.action.as_str(),
+                        "remote" | "file_transfer" | "port_forward" | "view_camera" | "terminal"
+                    ) {
+                        entry.conn_type = row.action.clone();
+                    }
+                }
+                if entry.transport.is_empty() && !info_transport.is_empty() {
+                    entry.transport = info_transport;
+                }
+                if info_read_only {
+                    entry.read_only = true;
+                }
+                if entry.started_at <= 0 || row.created_at < entry.started_at {
+                    entry.started_at = row.created_at;
+                }
             }
         }
 
@@ -311,21 +506,109 @@ impl Store {
             };
 
             for conn_id in conn_ids {
-                let (peer_id, peer_ip, started_at) = audit_lookup
-                    .get(&(device_id.clone(), i64::from(conn_id)))
-                    .cloned()
-                    .unwrap_or_else(|| (String::new(), String::new(), last_heartbeat_at));
+                let mut merged = live_meta_map
+                    .remove(&(device_id.clone(), conn_id))
+                    .unwrap_or_default();
+                if let Some(db_meta) = audit_lookup.get(&(device_id.clone(), i64::from(conn_id))) {
+                    if merged.peer_id.is_empty() {
+                        merged.peer_id = db_meta.peer_id.clone();
+                    }
+                    if merged.peer_name.is_empty() {
+                        merged.peer_name = db_meta.peer_name.clone();
+                    }
+                    if merged.peer_user_name.is_empty() {
+                        merged.peer_user_name = db_meta.peer_user_name.clone();
+                    }
+                    if merged.peer_ip.is_empty() {
+                        merged.peer_ip = db_meta.peer_ip.clone();
+                    }
+                    if merged.conn_type.is_empty() {
+                        merged.conn_type = db_meta.conn_type.clone();
+                    }
+                    if merged.transport.is_empty() {
+                        merged.transport = db_meta.transport.clone();
+                    }
+                    merged.read_only |= db_meta.read_only;
+                    if merged.started_at <= 0 {
+                        merged.started_at = db_meta.started_at;
+                    }
+                }
+                let started_at = if merged.started_at > 0 {
+                    merged.started_at
+                } else {
+                    last_heartbeat_at
+                };
 
                 active.push(ActiveConnection {
                     device_id: device_id.clone(),
                     device_hostname: device_hostname.clone(),
                     user_name: user_name.clone(),
                     conn_id,
-                    peer_id,
-                    peer_ip,
+                    peer_id: merged.peer_id,
+                    peer_name: merged.peer_name,
+                    peer_user_name: merged.peer_user_name,
+                    peer_ip: merged.peer_ip,
+                    conn_type: merged.conn_type,
+                    transport: merged.transport,
+                    read_only: merged.read_only,
                     started_at,
                     last_heartbeat_at,
                 });
+            }
+        }
+
+        // Enrich controller peer_name and peer_user_name from managed `devices` inventory in 1 batch
+        let peer_ids: Vec<String> = active
+            .iter()
+            .filter(|c| {
+                !c.peer_id.is_empty() && (c.peer_name.is_empty() || c.peer_user_name.is_empty())
+            })
+            .map(|c| c.peer_id.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        if !peer_ids.is_empty() {
+            let peer_devices = device::Entity::find()
+                .filter(device::Column::DeviceId.is_in(peer_ids))
+                .all(self.db())
+                .await?;
+            let peer_user_ids: Vec<i64> = peer_devices
+                .iter()
+                .filter_map(|d| d.user_id)
+                .collect::<HashSet<_>>()
+                .into_iter()
+                .collect();
+            let peer_users_map: HashMap<i64, String> = if peer_user_ids.is_empty() {
+                HashMap::new()
+            } else {
+                user::Entity::find()
+                    .filter(user::Column::Id.is_in(peer_user_ids))
+                    .all(self.db())
+                    .await?
+                    .into_iter()
+                    .map(|u| (u.id, u.username))
+                    .collect()
+            };
+            let peer_lookup: HashMap<String, (String, String)> = peer_devices
+                .into_iter()
+                .map(|d| {
+                    let owner = d
+                        .user_id
+                        .and_then(|uid| peer_users_map.get(&uid))
+                        .cloned()
+                        .unwrap_or_default();
+                    (d.device_id, (d.hostname, owner))
+                })
+                .collect();
+            for conn in &mut active {
+                if let Some((hostname, owner)) = peer_lookup.get(&conn.peer_id) {
+                    if conn.peer_name.is_empty() && !hostname.is_empty() {
+                        conn.peer_name = hostname.clone();
+                    }
+                    if conn.peer_user_name.is_empty() && !owner.is_empty() {
+                        conn.peer_user_name = owner.clone();
+                    }
+                }
             }
         }
 
@@ -337,4 +620,23 @@ impl Store {
         });
         Ok(active)
     }
+}
+
+fn extract_peer_from_audit_info(info: &serde_json::Value) -> (String, String) {
+    let mut peer_id = String::new();
+    let mut peer_name = String::new();
+    if let Some(arr) = info.get("peer").and_then(|v| v.as_array()) {
+        if let Some(id_val) = arr.first() {
+            peer_id = clean_device_id(id_val.as_str().unwrap_or(""));
+        }
+        if let Some(name_val) = arr.get(1) {
+            peer_name = name_val.as_str().unwrap_or("").trim().to_string();
+        }
+    }
+    if peer_name.is_empty()
+        && let Some(s) = info.get("peer_name").and_then(|v| v.as_str())
+    {
+        peer_name = s.trim().to_string();
+    }
+    (peer_id, peer_name)
 }
