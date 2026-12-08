@@ -26,6 +26,18 @@ struct GroupUpsertRequest {
     strategy_id: Option<i64>,
     #[serde(default)]
     watermark_enabled: Option<bool>,
+    /// `None` = omitted (keep existing on update), `Some(None)` = clear, `Some(Some(id))` = bind.
+    #[serde(default, deserialize_with = "deserialize_optional_nullable_i64")]
+    relay_node_id: Option<Option<i64>>,
+}
+
+fn deserialize_optional_nullable_i64<'de, D>(
+    deserializer: D,
+) -> Result<Option<Option<i64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<i64>::deserialize(deserializer)?))
 }
 
 fn resolve_members(req: &GroupUpsertRequest) -> Vec<DeviceGroupMember> {
@@ -72,14 +84,18 @@ pub async fn create_group(
     let members = resolve_members(&req);
     let group = state
         .store
-        .create_device_group_with_members(
+        .create_device_group_full(
             name,
             req.note.as_deref().unwrap_or(""),
             &members,
             req.strategy_id,
             req.watermark_enabled.unwrap_or(false),
+            req.relay_node_id.flatten(),
         )
         .await?;
+    if let Some(ref rz) = state.rendezvous {
+        rz.refresh_relay_table().await;
+    }
     Ok(Json(group))
 }
 
@@ -98,15 +114,19 @@ pub async fn update_group(
     let members = resolve_members(&req);
     let group = state
         .store
-        .update_device_group_with_members(
+        .update_device_group_full(
             id,
             name,
             req.note.as_deref().unwrap_or(""),
             &members,
             req.strategy_id,
             req.watermark_enabled,
+            req.relay_node_id,
         )
         .await?;
+    if let Some(ref rz) = state.rendezvous {
+        rz.refresh_relay_table().await;
+    }
     Ok(Json(group))
 }
 
@@ -117,5 +137,8 @@ pub async fn delete_group(
 ) -> AppResult<Json<Value>> {
     require_admin(&session)?;
     state.store.delete_device_group(id).await?;
+    if let Some(ref rz) = state.rendezvous {
+        rz.refresh_relay_table().await;
+    }
     Ok(Json(json!({ "ok": true })))
 }

@@ -304,4 +304,15 @@ export const fleet: Record<keyof typeof zhFleet, string> = {
   "devices.batch.successToast": "Batch action completed: {ok} succeeded",
   "devices.batch.partialToast": "Batch action completed: {ok} succeeded, {failed} skipped/failed",
   "devices.batch.failedToast": "Batch operation failed",
+
+  // Built-in Signaling & Relay Badges + Group Relay Pin
+  "dashboard.server.signalingBuiltin": "Built-in Signaling ({mode})",
+  "dashboard.server.signalingBuiltinTip": "RustDeck built-in clean-room Rendezvous engine active (21115/21116, KeyExchange v0/v1, WAN P2P & signaling ACL)",
+  "dashboard.server.signalingProxy": "hbbs Handshake Proxy",
+  "dashboard.server.signalingProxyTip": "hbbs KeyExchange transparent proxy active, forwarding to external open-source hbbs",
+  "dashboard.server.relayBuiltin": "Built-in Relay: Active",
+  "dashboard.server.relayBuiltinTip": "RustDeck built-in lightweight Relay engine (21117/tcp) active with live byte metrics and stream kick",
+  "groups.field.relay": "Preferred hbbr Relay Node",
+  "groups.field.relayAuto": "Auto (CIDR / Weighted Pool)",
+  "groups.relayBadge": "Relay: {name}",
 };

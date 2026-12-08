@@ -28,6 +28,10 @@ const CLI_SNIPPETS: Array<{ titleKey: TranslationKey; cmd: string }> = [
     cmd: "rustdeck --db data/rustdesk.db reset-2fa --user admin",
   },
   {
+    titleKey: "system.cli.encryptSecrets",
+    cmd: "RUSTDESK_MASTER_KEY=<64-hex-key> rustdeck --db data/rustdesk.db encrypt-secrets",
+  },
+  {
     titleKey: "system.cli.migrateData",
     cmd: "rustdeck migrate-data --from sqlite://data/rustdesk.db --to postgres://user:pass@127.0.0.1:5432/rustdesk",
   },
@@ -90,6 +94,7 @@ export function BackupAndCliSection({
     }
 
     const strategiesCount = Array.isArray(parsed.strategies) ? parsed.strategies.length : 0;
+    const relaysCount = Array.isArray(parsed.relay_nodes) ? parsed.relay_nodes.length : 0;
     const groupsCount = Array.isArray(parsed.device_groups) ? parsed.device_groups.length : 0;
     const devicesCount = Array.isArray(parsed.devices) ? parsed.devices.length : 0;
     const abList = Array.isArray(parsed.address_books) ? parsed.address_books : [];
@@ -110,6 +115,7 @@ export function BackupAndCliSection({
         t("system.backup.confirmFile", { name: file.name }),
         t("system.backup.confirmIntro"),
         t("system.backup.confirmStrategies", { count: strategiesCount }),
+        t("system.backup.confirmRelays", { count: relaysCount }),
         t("system.backup.confirmGroups", { count: groupsCount }),
         t("system.backup.confirmDevices", { count: devicesCount }),
         t("system.backup.confirmAddressBooks", {
@@ -130,6 +136,7 @@ export function BackupAndCliSection({
       showToast(
         t("system.backup.imported", {
           strategies: c.strategies,
+          relays: c.relay_nodes ?? 0,
           groups: c.device_groups,
           devices: c.devices,
           addressBooks: c.address_books,

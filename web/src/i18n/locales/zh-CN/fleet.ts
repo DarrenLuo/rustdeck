@@ -302,4 +302,15 @@ export const fleet = {
   "devices.batch.successToast": "批量操作完成：成功 {ok} 台",
   "devices.batch.partialToast": "批量操作完成：成功 {ok} 台，跳过/失败 {failed} 台",
   "devices.batch.failedToast": "批量操作失败",
+
+  // Built-in Signaling & Relay Badges + Group Relay Pin
+  "dashboard.server.signalingBuiltin": "内置信令 ({mode})",
+  "dashboard.server.signalingBuiltinTip": "RustDeck 内置净室信令引擎运行中（21115/21116，支持 KeyExchange v0/v1、跨公网 P2P 与信令级 ACL）",
+  "dashboard.server.signalingProxy": "hbbs 握手代理",
+  "dashboard.server.signalingProxyTip": "已启用 hbbs KeyExchange 透明握手代理，转发至外部开源 hbbs",
+  "dashboard.server.relayBuiltin": "内置中继: 运行中",
+  "dashboard.server.relayBuiltinTip": "RustDeck 内置轻量中继引擎（21117/tcp）运行中，支持流量计数与实时强踢",
+  "groups.field.relay": "首选 hbbr 中继节点",
+  "groups.field.relayAuto": "自动按 CIDR / 权重调度",
+  "groups.relayBadge": "中继: {name}",
 } as const;

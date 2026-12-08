@@ -235,28 +235,40 @@ pub async fn remote_ws(
         .map_err(AppError::too_many_requests)?;
 
     let hbbs_addr = state.config.effective_web_remote_hbbs();
-    let relay_override = {
-        let r = state.config.hbbs_relay_upstream.trim();
-        if r.is_empty() {
-            None
-        } else {
-            Some(r.to_string())
-        }
-    };
+    let relay_override = state.config.effective_web_remote_relay_override();
     let default_relay = {
-        let r = state.config.relay_server.trim();
-        if r.is_empty() {
-            None
-        } else {
-            Some(r.to_string())
-        }
+        let r = state.config.effective_default_relay_host();
+        if r.is_empty() { None } else { Some(r) }
     };
+    let builtin_relay_local = state.config.effective_builtin_relay_local_target();
+    let builtin_relay_public = state
+        .builtin_relay
+        .as_ref()
+        .map(|rl| rl.public_host().to_string())
+        .filter(|h| !h.is_empty());
+    let (internal_token, internal_rendezvous_addr) = match state.rendezvous.as_ref() {
+        Some(rz) => (
+            Some(rz.internal_web_token().to_string()),
+            Some(rz.listen_addr()),
+        ),
+        None => (None, None),
+    };
+    let server_pub_key = state
+        .rendezvous
+        .as_ref()
+        .map(|rz| rz.public_key().to_string())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| state.config.key.trim().to_string());
 
     let network = RemoteNetworkTarget {
         hbbs_addr,
         relay_override,
         default_relay,
-        server_pub_key: state.config.key.trim().to_string(),
+        builtin_relay_local,
+        builtin_relay_public,
+        server_pub_key,
+        internal_token,
+        internal_rendezvous_addr,
     };
 
     Ok(ws
@@ -397,7 +409,11 @@ pub async fn remote_ws(
                 .record_audit(CreateAuditInput {
                     audit_type: "conn".to_string(),
                     device_id: payload.device_id,
-                    peer_id: "web-console".to_string(),
+                    peer_id: if payload.share_id.is_some() {
+                        "guest-share".to_string()
+                    } else {
+                        "web-console".to_string()
+                    },
                     conn_id: conn_id.into(),
                     session_id: 0,
                     action: action.to_string(),

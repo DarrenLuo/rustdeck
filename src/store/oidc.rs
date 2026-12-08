@@ -462,21 +462,31 @@ impl Store {
             .one(self.db())
             .await?
         {
-            let mut u = self.get_user_by_id(link.user_id).await?;
-            if u.status != 1 {
-                return Err(AppError::forbidden("User account is disabled"));
+            match self.get_user_by_id(link.user_id).await {
+                Ok(mut u) => {
+                    if u.status != 1 {
+                        return Err(AppError::forbidden("User account is disabled"));
+                    }
+                    if !provider.admin_group.trim().is_empty()
+                        && u.is_admin != admin_by_group
+                        && let Some(model) = user::Entity::find_by_id(u.id).one(self.db()).await?
+                    {
+                        let mut active: user::ActiveModel = model.into();
+                        active.is_admin = Set(i32::from(admin_by_group));
+                        active.updated_at = Set(now_ts());
+                        active.update(self.db()).await?;
+                        u.is_admin = admin_by_group;
+                    }
+                    return Ok(u);
+                }
+                Err(AppError::NotFound(_)) => {
+                    // Self-heal stale link left by an older deleted user before JIT reprovisioning
+                    let _ = oidc_user_link::Entity::delete_by_id(link.id)
+                        .exec(self.db())
+                        .await;
+                }
+                Err(err) => return Err(err),
             }
-            if !provider.admin_group.trim().is_empty()
-                && u.is_admin != admin_by_group
-                && let Some(model) = user::Entity::find_by_id(u.id).one(self.db()).await?
-            {
-                let mut active: user::ActiveModel = model.into();
-                active.is_admin = Set(i32::from(admin_by_group));
-                active.updated_at = Set(now_ts());
-                active.update(self.db()).await?;
-                u.is_admin = admin_by_group;
-            }
-            return Ok(u);
         }
 
         if !provider.auto_create_users {

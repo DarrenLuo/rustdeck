@@ -87,7 +87,8 @@ export const NAV_ITEMS: NavItem[] = [
     labelKey: "nav.system",
     icon: BellRing,
     adminOnly: true,
-    keywords: "system webhook backup cli alerts 通知 备份 告警",
+    keywords:
+      "system signaling relay hbbr hbbs oidc sso webhook backup cli alerts 系统 集成 信令 中继 单点登录 通知 备份 告警",
   },
   {
     id: "setup",

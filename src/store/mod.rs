@@ -8,6 +8,7 @@ pub mod live_conns;
 pub mod migration;
 pub mod oidc;
 pub mod pat;
+pub mod relays;
 pub mod sessions;
 pub mod shares;
 pub mod strategies;
@@ -24,6 +25,7 @@ pub use groups::*;
 pub use live_conns::*;
 pub use oidc::*;
 pub use pat::*;
+pub use relays::*;
 pub use sessions::*;
 pub use shares::*;
 pub use strategies::*;
@@ -100,6 +102,10 @@ impl Store {
             db.execute_unprepared("PRAGMA busy_timeout = 5000;").await?;
             if !is_memory {
                 db.execute_unprepared("PRAGMA journal_mode = WAL;").await?;
+                db.execute_unprepared("PRAGMA synchronous = NORMAL;")
+                    .await?;
+                db.execute_unprepared("PRAGMA temp_store = MEMORY;").await?;
+                db.execute_unprepared("PRAGMA cache_size = -16000;").await?;
             }
             migration::legacy_sqlite::upgrade_if_needed(&db).await?;
             db.execute_unprepared("PRAGMA foreign_keys = ON;").await?;

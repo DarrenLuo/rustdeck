@@ -43,6 +43,9 @@ pub async fn import_backup(
     require_admin(&session)?;
     let snapshot: BackupSnapshot = parse_json_body(&body)?;
     let report = state.store.import_backup(snapshot, session.user.id).await?;
+    if let Some(ref rz) = state.rendezvous {
+        rz.refresh_relay_table().await;
+    }
     Ok(Json(json!({
         "ok": true,
         "imported": report,

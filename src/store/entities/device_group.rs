@@ -10,6 +10,7 @@ pub struct Model {
     pub note: String,
     pub strategy_id: Option<i64>,
     pub watermark_enabled: i32,
+    pub relay_node_id: Option<i64>,
     pub created_at: i64,
 }
 
@@ -23,6 +24,14 @@ pub enum Relation {
         on_delete = "SetNull"
     )]
     Strategy,
+    #[sea_orm(
+        belongs_to = "super::relay_node::Entity",
+        from = "Column::RelayNodeId",
+        to = "super::relay_node::Column::Id",
+        on_update = "NoAction",
+        on_delete = "SetNull"
+    )]
+    RelayNode,
     #[sea_orm(has_many = "super::device_group_access::Entity")]
     DeviceGroupAccess,
     #[sea_orm(has_many = "super::device::Entity")]
@@ -32,6 +41,12 @@ pub enum Relation {
 impl Related<super::strategy::Entity> for Entity {
     fn to() -> RelationDef {
         Relation::Strategy.def()
+    }
+}
+
+impl Related<super::relay_node::Entity> for Entity {
+    fn to() -> RelationDef {
+        Relation::RelayNode.def()
     }
 }
 

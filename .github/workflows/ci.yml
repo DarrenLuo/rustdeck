@@ -34,11 +34,7 @@ jobs:
         working-directory: web
         run: npm ci
 
-      - name: TypeScript typecheck
-        working-directory: web
-        run: npm run typecheck
-
-      - name: Build production SPA
+      - name: Typecheck & build production SPA
         working-directory: web
         run: npm run build
 
@@ -92,12 +88,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      - name: Validate docker-compose.yml profiles
+      - name: Validate docker-compose.yml & builtin overlay profiles
         run: |
           docker compose config -q
           docker compose --profile full config -q
           docker compose --profile postgres config -q
           docker compose --profile mysql config -q
+          docker compose -f docker-compose.yml -f docker-compose.builtin.yml config -q
+          docker compose --env-file .env.example -f docker-compose.yml -f docker-compose.builtin.yml config > /tmp/builtin-rendered.yml
+          grep -Eq 'RUSTDESK_RENDEZVOUS_ENABLED:[[:space:]]*"?true"?' /tmp/builtin-rendered.yml
+          grep -Eq 'RUSTDESK_BUILTIN_RELAY_ENABLED:[[:space:]]*"?true"?' /tmp/builtin-rendered.yml
+          grep -Eq 'RUSTDESK_RENDEZVOUS_KEY_FILE:[[:space:]]*"?/data/id_ed25519"?' /tmp/builtin-rendered.yml
+          docker compose --env-file .env.example -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres config -q
+          docker compose --env-file .env.example -f docker-compose.yml -f docker-compose.builtin.yml --profile mysql config -q
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v4
@@ -112,17 +115,30 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-      - name: Smoke test container (/healthz & embedded SPA)
+      - name: Smoke test container (non-root, /healthz, embedded SPA & built-in signaling/relay)
         run: |
-          docker run -d --name rustdeck-smoke -p 127.0.0.1:21114:21114 rustdeck:ci
+          docker run -d --name rustdeck-smoke \
+            -e RUSTDESK_RENDEZVOUS_ENABLED=true \
+            -e RUSTDESK_BUILTIN_RELAY_ENABLED=true \
+            -p 127.0.0.1:21114:21114 \
+            -p 127.0.0.1:21115:21115 \
+            -p 127.0.0.1:21116:21116 \
+            -p 127.0.0.1:21117:21117 \
+            rustdeck:ci
           trap 'docker logs rustdeck-smoke || true; docker rm -f rustdeck-smoke || true' EXIT
           for i in $(seq 1 30); do
             if curl -fsS http://127.0.0.1:21114/healthz | grep -q '"status":"ok"'; then
               echo "Health check passed!"
+              test "$(docker exec rustdeck-smoke id -u)" = "10001"
+              echo "Non-root UID 10001 check passed!"
               docker exec rustdeck-smoke /usr/local/bin/rustdeck healthcheck
               echo "Built-in CLI healthcheck passed!"
               curl -fsS http://127.0.0.1:21114/ | grep -q 'id="root"'
               echo "Embedded SPA check passed!"
+              docker exec rustdeck-smoke test -s /data/id_ed25519.pub
+              echo "Persistent /data/id_ed25519.pub keypair check passed!"
+              python3 -c 'import socket; [socket.create_connection(("127.0.0.1", p), timeout=3).close() for p in (21115, 21116, 21117)]'
+              echo "Built-in signaling (21115/21116) & relay (21117) TCP listeners verified!"
               exit 0
             fi
             sleep 1

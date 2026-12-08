@@ -371,7 +371,11 @@ pub fn decode_addr_mangle(bytes: &[u8]) -> Option<SocketAddr> {
         let mut ip_bytes = [0u8; 16];
         ip_bytes.copy_from_slice(&bytes[..16]);
         let port = u16::from_le_bytes([bytes[16], bytes[17]]);
-        return Some(SocketAddr::new(IpAddr::V6(Ipv6Addr::from(ip_bytes)), port));
+        let v6 = Ipv6Addr::from(ip_bytes);
+        if let Some(v4) = v6.to_ipv4_mapped() {
+            return Some(SocketAddr::V4(SocketAddrV4::new(v4, port)));
+        }
+        return Some(SocketAddr::new(IpAddr::V6(v6), port));
     }
     let mut padded = [0u8; 16];
     padded[..bytes.len()].copy_from_slice(bytes);
@@ -419,12 +423,23 @@ pub fn encode_punch_hole_request(
     version: &str,
     force_relay: bool,
 ) -> Vec<u8> {
-    let mut body = Vec::with_capacity(peer_id.len() + licence_key.len() + 32);
+    encode_punch_hole_request_with_token(peer_id, licence_key, version, force_relay, "")
+}
+
+pub fn encode_punch_hole_request_with_token(
+    peer_id: &str,
+    licence_key: &str,
+    version: &str,
+    force_relay: bool,
+    token: &str,
+) -> Vec<u8> {
+    let mut body = Vec::with_capacity(peer_id.len() + licence_key.len() + token.len() + 32);
     encode_string_field(1, peer_id, &mut body);
     // NatType::SYMMETRIC = 2 (Web bridge operates via LAN direct or hbbr relay)
     encode_varint_field(2, 2, &mut body);
     encode_string_field(3, licence_key, &mut body);
     // ConnType::DEFAULT_CONN = 0 (omitted in proto3)
+    encode_string_field(5, token, &mut body);
     encode_string_field(6, version, &mut body);
     if force_relay {
         encode_bool_field(8, true, &mut body);
@@ -441,7 +456,19 @@ pub fn encode_request_relay(
     licence_key: &str,
     secure: bool,
 ) -> Vec<u8> {
-    let mut body = Vec::with_capacity(peer_id.len() + uuid.len() + relay_server.len() + 48);
+    encode_request_relay_with_token(peer_id, uuid, relay_server, licence_key, secure, "")
+}
+
+pub fn encode_request_relay_with_token(
+    peer_id: &str,
+    uuid: &str,
+    relay_server: &str,
+    licence_key: &str,
+    secure: bool,
+    token: &str,
+) -> Vec<u8> {
+    let mut body =
+        Vec::with_capacity(peer_id.len() + uuid.len() + relay_server.len() + token.len() + 48);
     encode_string_field(1, peer_id, &mut body);
     encode_string_field(2, uuid, &mut body);
     encode_string_field(4, relay_server, &mut body);
@@ -449,6 +476,7 @@ pub fn encode_request_relay(
         encode_bool_field(5, true, &mut body);
     }
     encode_string_field(6, licence_key, &mut body);
+    encode_string_field(8, token, &mut body);
     let mut msg = Vec::with_capacity(body.len() + 4);
     encode_bytes_field(18, &body, &mut msg);
     msg

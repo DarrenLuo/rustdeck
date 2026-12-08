@@ -3,6 +3,7 @@ mod m20260101_000001_initial_schema;
 mod m20260102_000002_webhooks_and_wol;
 mod m20260103_000003_shares_oidc_and_roles;
 mod m20260104_000004_pat_and_device_events;
+mod m20260105_000005_rendezvous_and_relays;
 
 use sea_orm_migration::prelude::*;
 
@@ -16,6 +17,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260102_000002_webhooks_and_wol::Migration),
             Box::new(m20260103_000003_shares_oidc_and_roles::Migration),
             Box::new(m20260104_000004_pat_and_device_events::Migration),
+            Box::new(m20260105_000005_rendezvous_and_relays::Migration),
         ]
     }
 }
@@ -32,6 +34,10 @@ mod tests {
     };
     use super::m20260104_000004_pat_and_device_events::{
         index_statements as v4_index_statements, table_statements as v4_table_statements,
+    };
+    use super::m20260105_000005_rendezvous_and_relays::{
+        alter_statements as v5_alter_statements, index_statements as v5_index_statements,
+        table_statements as v5_table_statements,
     };
     use sea_orm_migration::prelude::{MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder};
     use std::collections::HashSet;
@@ -61,11 +67,19 @@ mod tests {
             "expected 2 v4 migration tables (api_tokens, device_status_events)"
         );
         tables.extend(v4_tables);
-        assert_eq!(tables.len(), 18, "expected 18 total schema tables");
+        let v5_tables = v5_table_statements();
+        assert_eq!(
+            v5_tables.len(),
+            2,
+            "expected 2 v5 migration tables (rendezvous_peers, relay_nodes)"
+        );
+        tables.extend(v5_tables);
+        assert_eq!(tables.len(), 20, "expected 20 total schema tables");
 
-        let mut indexes = index_statements();
+        let mut indexes: Vec<_> = index_statements().into_iter().map(|(_, _, s)| s).collect();
         indexes.extend(v3_index_statements().into_iter().map(|(_, _, s)| s));
         indexes.extend(v4_index_statements().into_iter().map(|(_, _, s)| s));
+        indexes.extend(v5_index_statements().into_iter().map(|(_, _, s)| s));
         assert!(!indexes.is_empty(), "expected non-empty index list");
 
         // Track TEXT columns per table on MySQL so we can verify neither PRIMARY KEY,
@@ -148,6 +162,9 @@ mod tests {
         let v3_alters = v3_alter_statements();
         assert_eq!(v3_alters.len(), 2, "expected 2 v3 alter statements");
         alters.extend(v3_alters.into_iter().map(|(_, col, stmt)| (col, stmt)));
+        let v5_alters = v5_alter_statements();
+        assert_eq!(v5_alters.len(), 1, "expected 1 v5 alter statement");
+        alters.extend(v5_alters.into_iter().map(|(_, col, stmt)| (col, stmt)));
         for (col_name, stmt) in &alters {
             let sqlite_sql = stmt.to_string(SqliteQueryBuilder);
             let pg_sql = stmt.to_string(PostgresQueryBuilder);

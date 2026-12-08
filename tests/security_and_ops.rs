@@ -1838,3 +1838,310 @@ async fn test_security_hardening_regressions() {
         "CSV export must neutralize leading '=' formula: {csv_body}"
     );
 }
+
+#[tokio::test]
+async fn test_backup_preserves_group_roles_watermarks_and_clears_relay() {
+    use rustdeck::store::{
+        DeviceGroupMember, GROUP_ROLE_MANAGE, GROUP_ROLE_VIEW_ONLY, RelayNodeInput,
+    };
+
+    let (app_a, store_a) = setup_app_with_config(test_config()).await;
+    let token_a = login_as(&app_a, "admin", "admin123456").await;
+
+    let alice = store_a
+        .create_user("alice", "AlicePass123!", "Alice", "", "", false)
+        .await
+        .unwrap();
+    let ops = store_a
+        .create_user("ops", "OpsPass123!", "Ops", "", "", false)
+        .await
+        .unwrap();
+    let relay = store_a
+        .create_relay_node(RelayNodeInput {
+            name: "EU Relay".to_string(),
+            host: "eu.relay.example:21117".to_string(),
+            region: "eu".to_string(),
+            cidr_rules: "".to_string(),
+            weight: 100,
+            enabled: true,
+            is_default: true,
+            notes: "".to_string(),
+        })
+        .await
+        .unwrap();
+
+    let grp = store_a
+        .create_device_group_full(
+            "HighSecGroup",
+            "Watermarked group",
+            &[
+                DeviceGroupMember {
+                    user_id: alice.id,
+                    role: GROUP_ROLE_VIEW_ONLY.to_string(),
+                },
+                DeviceGroupMember {
+                    user_id: ops.id,
+                    role: GROUP_ROLE_MANAGE.to_string(),
+                },
+            ],
+            None,
+            true,
+            Some(relay.id),
+        )
+        .await
+        .unwrap();
+    assert!(grp.watermark_enabled);
+
+    let mut snap = store_a.export_backup().await.unwrap();
+    assert_eq!(snap.device_groups.len(), 1);
+    assert!(snap.device_groups[0].watermark_enabled);
+    assert_eq!(
+        snap.device_groups[0].relay_node_name.as_deref(),
+        Some("EU Relay")
+    );
+    assert_eq!(snap.device_groups[0].members.len(), 2);
+
+    // Restore into fresh Store B having matching usernames -> must preserve view_only/manage roles & watermark!
+    let (_app_b, store_b) = setup_app_with_config(test_config()).await;
+    let admin_b = store_b
+        .get_user_by_username("admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let alice_b = store_b
+        .create_user("alice", "AlicePass123!", "Alice", "", "", false)
+        .await
+        .unwrap();
+    let ops_b = store_b
+        .create_user("ops", "OpsPass123!", "Ops", "", "", false)
+        .await
+        .unwrap();
+
+    let counts = store_b
+        .import_backup(snap.clone(), admin_b.id)
+        .await
+        .unwrap();
+    assert_eq!(counts.relay_nodes, 1);
+    assert_eq!(counts.device_groups, 1);
+
+    let groups_b = store_b.list_device_groups().await.unwrap();
+    let g_b = groups_b
+        .iter()
+        .find(|g| g.name == "HighSecGroup")
+        .expect("restored HighSecGroup");
+    assert!(
+        g_b.watermark_enabled,
+        "watermark_enabled must survive backup/restore"
+    );
+    assert_eq!(g_b.relay_node_name, "EU Relay");
+    let alice_role = g_b
+        .members
+        .iter()
+        .find(|m| m.user_id == alice_b.id)
+        .map(|m| m.role.as_str());
+    let ops_role = g_b
+        .members
+        .iter()
+        .find(|m| m.user_id == ops_b.id)
+        .map(|m| m.role.as_str());
+    assert_eq!(
+        alice_role,
+        Some(GROUP_ROLE_VIEW_ONLY),
+        "view_only member MUST NOT be silently upgraded to control on restore"
+    );
+    assert_eq!(ops_role, Some(GROUP_ROLE_MANAGE));
+
+    // Re-importing with relay_node_name = None clears the existing group's relay binding
+    snap.device_groups[0].relay_node_name = None;
+    store_b.import_backup(snap, admin_b.id).await.unwrap();
+    let g_b2 = store_b.get_device_group(g_b.id).await.unwrap();
+    assert_eq!(
+        g_b2.relay_node_id, None,
+        "backup import with relay_node_name=None must clear relay_node_id"
+    );
+    let _ = token_a;
+}
+
+#[tokio::test]
+async fn test_cli_migrate_data_copies_all_20_tables() {
+    use rustdeck::store::{CreateRemoteShareInput, RelayNodeInput, UpsertOidcProviderInput};
+
+    let tmp_dir = std::env::temp_dir();
+    let nonce = format!(
+        "20tbl-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let db_a_path = tmp_dir.join(format!("rustdeck-mig20-a-{nonce}.db"));
+    let db_b_path = tmp_dir.join(format!("rustdeck-mig20-b-{nonce}.db"));
+    let _cleanup_a = TempSqliteCleanup(db_a_path.clone());
+    let _cleanup_b = TempSqliteCleanup(db_b_path.clone());
+    let url_a = sqlite_url_for(&db_a_path);
+    let url_b = sqlite_url_for(&db_b_path);
+
+    let store_a = Store::open(&url_a).await.unwrap();
+    let admin = store_a
+        .init_initial_admin("admin", "AdminPass123!", "Admin")
+        .await
+        .unwrap();
+
+    // Populate the 7 previously-missing tables:
+    // 1) relay_nodes + device_group.relay_node_id
+    let relay = store_a
+        .create_relay_node(RelayNodeInput {
+            name: "Tokyo-Relay".to_string(),
+            host: "tyo.relay.example:21117".to_string(),
+            region: "ap-northeast".to_string(),
+            cidr_rules: "10.0.0.0/8".to_string(),
+            weight: 150,
+            enabled: true,
+            is_default: true,
+            notes: "primary".to_string(),
+        })
+        .await
+        .unwrap();
+    let grp = store_a
+        .create_device_group_full("EdgeGroup", "", &[], None, true, Some(relay.id))
+        .await
+        .unwrap();
+    store_a
+        .create_manual_device(
+            "314159265",
+            "edge-01",
+            "Linux",
+            "",
+            Some(admin.id),
+            Some(grp.id),
+            Duration::from_secs(90),
+        )
+        .await
+        .unwrap();
+
+    // 2) remote_shares
+    let _share = store_a
+        .create_remote_share(
+            &admin,
+            CreateRemoteShareInput {
+                device_id: "314159265".to_string(),
+                label: "Audit Share".to_string(),
+                permission: "view_only".to_string(),
+                allow_file_transfer: false,
+                auto_auth: false,
+                watermark_enabled: true,
+                passcode: None,
+                expires_in_secs: 3600,
+                max_uses: 2,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 3) oidc_providers + oidc_user_links
+    store_a
+        .create_oidc_provider(UpsertOidcProviderInput {
+            name: "sso-mig".to_string(),
+            display_name: "SSO Mig".to_string(),
+            issuer: "https://idp.example.com".to_string(),
+            client_id: "cid".to_string(),
+            client_secret: Some("csec".to_string()),
+            auth_url: "".to_string(),
+            token_url: "".to_string(),
+            userinfo_url: "".to_string(),
+            scopes: "openid profile email".to_string(),
+            username_claim: "preferred_username".to_string(),
+            groups_claim: "groups".to_string(),
+            admin_group: "admins".to_string(),
+            auto_create_users: true,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let provider_rec = store_a
+        .get_oidc_provider_by_name("sso-mig")
+        .await
+        .unwrap()
+        .unwrap();
+    let _oidc_user = store_a
+        .resolve_or_provision_oidc_user(
+            &provider_rec,
+            "sub-mig-001",
+            "oidc.migrated",
+            "OIDC User",
+            "oidc@example.com",
+            &[],
+        )
+        .await
+        .unwrap();
+
+    // 4) api_tokens (PAT)
+    let _pat = store_a
+        .create_api_token(
+            &admin,
+            "Migrated PAT",
+            &["devices:read".to_string()],
+            Some(30),
+        )
+        .await
+        .unwrap();
+
+    // 5) device_status_events
+    store_a
+        .record_device_status_event("314159265", true, "198.51.100.7")
+        .await
+        .unwrap();
+
+    // 6) rendezvous_peers
+    store_a
+        .upsert_rendezvous_peer("314159265", b"uuid-314", &[0x99u8; 32], "198.51.100.7")
+        .await
+        .unwrap();
+
+    drop(store_a);
+
+    // Run migrate-data
+    let counts = run_migrate_data(&url_a, &url_b, true)
+        .await
+        .expect("20-table migrate-data should succeed");
+    assert_eq!(counts.relay_nodes, 1);
+    assert_eq!(counts.device_groups, 1);
+    assert_eq!(counts.remote_shares, 1);
+    assert_eq!(counts.oidc_providers, 1);
+    assert_eq!(counts.oidc_user_links, 1);
+    assert_eq!(counts.api_tokens, 1);
+    assert_eq!(counts.device_status_events, 1);
+    assert_eq!(counts.rendezvous_peers, 1);
+
+    // Verify migrated DB B contains all rows & foreign key links intact
+    let store_b = Store::open(&url_b).await.unwrap();
+    let relays_b = store_b.list_relay_nodes().await.unwrap();
+    assert_eq!(relays_b.len(), 1);
+    assert_eq!(relays_b[0].name, "Tokyo-Relay");
+    let groups_b = store_b.list_device_groups().await.unwrap();
+    assert_eq!(groups_b[0].relay_node_id, Some(relays_b[0].id));
+    assert!(groups_b[0].watermark_enabled);
+    let peer_b = store_b
+        .get_rendezvous_peer("314159265")
+        .await
+        .unwrap()
+        .expect("migrated rendezvous peer");
+    assert_eq!(peer_b.pk, vec![0x99u8; 32]);
+    let shares_b = store_b
+        .list_remote_shares(&admin, Some("314159265"))
+        .await
+        .unwrap();
+    assert_eq!(shares_b.len(), 1);
+    let providers_b = store_b.list_oidc_providers().await.unwrap();
+    assert_eq!(providers_b.len(), 1);
+    let pats_b = store_b.list_api_tokens(admin.id).await.unwrap();
+    assert_eq!(pats_b.len(), 1);
+    let tl_b = store_b
+        .get_device_timeline("314159265", 1, Duration::from_secs(90))
+        .await
+        .unwrap();
+    assert_eq!(tl_b.events.len(), 1);
+
+    drop(store_b);
+}

@@ -51,33 +51,42 @@ pub(crate) const KX_SPLIT_RESPONDER: u8 = 2;
 /// Protobuf field number for `RendezvousMessage.key_exchange`.
 const FIELD_RENDEZVOUS_KEY_EXCHANGE: u32 = 25;
 
-/// Safety cap for a single framed rendezvous packet (4 MiB).
-const MAX_FRAME_LEN: usize = 4 * 1024 * 1024;
+/// Safety cap for a single framed rendezvous packet (128 KiB — fits 5,000-ID OnlineRequest & SDP).
+const MAX_FRAME_LEN: usize = 128 * 1024;
 /// Initial buffer preallocation cap to resist oversized-header memory abuse.
 const INITIAL_FRAME_CAP: usize = 64 * 1024;
 
 /// Maximum time to wait for a client's first frame after sending `KeyExchange`.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum time allowed for a single framed TCP write before terminating slow-read peers.
+pub(crate) const FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+/// Idle timeout for proxied encrypted/plaintext sessions.
+const PROXY_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Maximum time to establish a TCP connection to upstream `hbbs`.
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Drain grace period after one direction hits EOF.
 const HALF_CLOSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum concurrent proxied TCP connections.
 const MAX_CONCURRENT_CONNS: usize = 2048;
-/// Maximum concurrent UDP client sessions tracked by the optional UDP proxy.
-const MAX_UDP_SESSIONS: usize = 4096;
+/// Maximum concurrent UDP client sessions tracked by the optional UDP proxy (FD-safe under ulimit -n 1024).
+const MAX_UDP_SESSIONS: usize = 512;
+/// Maximum concurrent UDP forwarding sessions per source IP.
+const MAX_UDP_SESSIONS_PER_IP: usize = 32;
 /// Idle timeout for per-client UDP forwarding sockets (seconds).
-const UDP_SESSION_IDLE_SECS: u64 = 180;
+const UDP_SESSION_IDLE_SECS: u64 = 120;
 /// Sweep interval for pruning expired UDP forwarding sessions.
 const UDP_CLEANUP_INTERVAL: Duration = Duration::from_secs(30);
-/// Maximum UDP datagram buffer size.
-const UDP_MAX_DATAGRAM: usize = 65_535;
+/// Upstream DNS cache refresh interval for the UDP proxy.
+const UDP_DNS_REFRESH_SECS: u64 = 60;
+/// Maximum UDP datagram buffer size for rendezvous signaling messages.
+const UDP_MAX_DATAGRAM: usize = 8192;
 
-/// Resolves a user-supplied key path: if it points to a directory (e.g. a mounted
-/// `/hbbs` volume), automatically appends `id_ed25519`.
+/// Resolves a user-supplied key path: if it points to an existing directory or ends with
+/// a path separator (`/` or `\`), automatically appends `id_ed25519`.
 pub fn resolve_key_file_path(path: &str) -> PathBuf {
-    let p = Path::new(path.trim());
-    if p.is_dir() {
+    let trimmed = path.trim();
+    let p = Path::new(trimmed);
+    if trimmed.ends_with('/') || trimmed.ends_with('\\') || p.is_dir() {
         p.join("id_ed25519")
     } else {
         p.to_path_buf()
@@ -227,9 +236,10 @@ pub async fn run_proxy(
 
         let upstream = upstream_addr.clone();
         let sk = signing_key.clone();
+        let shut = shutdown_rx.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            if let Err(err) = handle_connection(stream, &upstream, &sk).await {
+            if let Err(err) = handle_connection(stream, &upstream, &sk, shut).await {
                 debug!(peer = %peer_addr, error = %err, "hbbs proxy connection ended");
             }
         });
@@ -256,6 +266,7 @@ pub async fn run_udp_proxy(
     let client_socket = Arc::new(client_socket);
     let started = tokio::time::Instant::now();
     let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
+    let mut cached_upstream: Option<(SocketAddr, u64)> = None;
     let mut cleanup_tick = tokio::time::interval(UDP_CLEANUP_INTERVAL);
     cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut recv_buf = vec![0u8; UDP_MAX_DATAGRAM];
@@ -281,6 +292,9 @@ pub async fn run_udp_proxy(
                         continue;
                     }
                 };
+                if len == 0 {
+                    continue;
+                }
 
                 let now_secs = started.elapsed().as_secs();
                 let upstream_sock = if let Some(session) = sessions.get(&peer_addr)
@@ -289,6 +303,10 @@ pub async fn run_udp_proxy(
                     session.last_active_secs.store(now_secs, Ordering::Relaxed);
                     session.upstream.clone()
                 } else {
+                    // Reject non-Rendezvous garbage before allocating any ephemeral socket FD
+                    if crate::rendezvous::wire::decode_rendezvous_message(&recv_buf[..len]).is_err() {
+                        continue;
+                    }
                     if let Some(old) = sessions.remove(&peer_addr) {
                         old.reader_task.abort();
                     }
@@ -303,19 +321,41 @@ pub async fn run_udp_proxy(
                         );
                         continue;
                     }
+                    let per_ip_count = sessions
+                        .keys()
+                        .filter(|a| a.ip() == peer_addr.ip())
+                        .count();
+                    if per_ip_count >= MAX_UDP_SESSIONS_PER_IP {
+                        continue;
+                    }
 
-                    let resolved = match tokio::net::lookup_host(&upstream_addr).await {
-                        Ok(mut addrs) => match addrs.next() {
-                            Some(addr) => addr,
-                            None => {
-                                warn!(upstream = %upstream_addr, "hbbs UDP proxy could not resolve upstream address");
+                    let resolved = match cached_upstream {
+                        Some((addr, ts)) if now_secs.saturating_sub(ts) < UDP_DNS_REFRESH_SECS => addr,
+                        _ => match tokio::time::timeout(
+                            Duration::from_secs(3),
+                            tokio::net::lookup_host(&upstream_addr),
+                        )
+                        .await
+                        {
+                            Ok(Ok(mut addrs)) => match addrs.next() {
+                                Some(addr) => {
+                                    cached_upstream = Some((addr, now_secs));
+                                    addr
+                                }
+                                None => {
+                                    warn!(upstream = %upstream_addr, "hbbs UDP proxy could not resolve upstream address");
+                                    continue;
+                                }
+                            },
+                            Ok(Err(err)) => {
+                                warn!(upstream = %upstream_addr, error = %err, "hbbs UDP proxy DNS lookup failed");
+                                continue;
+                            }
+                            Err(_) => {
+                                warn!(upstream = %upstream_addr, "hbbs UDP proxy DNS lookup timed out");
                                 continue;
                             }
                         },
-                        Err(err) => {
-                            warn!(upstream = %upstream_addr, error = %err, "hbbs UDP proxy DNS lookup failed");
-                            continue;
-                        }
                     };
 
                     let bind_addr = if resolved.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
@@ -379,17 +419,34 @@ pub async fn run_udp_proxy(
     }
 }
 
-/// Handles a single accepted client connection on the proxy port.
-async fn handle_connection(
-    mut client: TcpStream,
-    upstream_addr: &str,
-    signing_key: &SigningKey,
-) -> Result<(), String> {
-    let _ = client.set_nodelay(true);
+/// Outcome of running a proactive server-side `KeyExchange` (v0/v1) handshake on an accepted TCP stream.
+pub(crate) enum NegotiatedStream {
+    /// Client completed `KeyExchange`; all subsequent frames on this connection are encrypted.
+    Encrypted {
+        send_cipher: DirectionCipher,
+        recv_cipher: DirectionCipher,
+        frame_reader: FrameReader,
+    },
+    /// Client skipped `KeyExchange` and sent a plaintext `RendezvousMessage` directly.
+    Plaintext {
+        first_frame: Vec<u8>,
+        frame_reader: FrameReader,
+    },
+    /// Client closed the socket cleanly before sending a frame.
+    Closed,
+}
 
-    // 1. Generate ephemeral X25519 keypair and advertise KeyExchange (v1 + signed params).
-    // Bit 255 of the advertised public key signals signed parameters to v1+ clients,
-    // while Curve25519 ignores bit 255 so legacy v0 clients seamlessly accept the same key.
+/// Initiates RustDesk's v0/v1 `KeyExchange` on `client` and waits up to `HANDSHAKE_TIMEOUT`
+/// for either the client's `KeyExchange` response or a plaintext `RendezvousMessage`.
+///
+/// Uses a buffered `FrameReader` so single-shot fire-and-forget peer replies (which may close
+/// with trailing `TCP RST` due to unread server `KeyExchange` bytes) are drained cleanly in
+/// one `read()` syscall without losing pipelined bytes or frame data.
+pub(crate) async fn accept_key_exchange_or_plaintext(
+    client: &mut TcpStream,
+    signing_key: &SigningKey,
+    max_frame_len: usize,
+) -> Result<NegotiatedStream, String> {
     let mut eph_sk_bytes = [0u8; 32];
     rand::rng().fill_bytes(&mut eph_sk_bytes);
     let eph_sk = BoxSecretKey::from(eph_sk_bytes);
@@ -398,39 +455,100 @@ async fn handle_connection(
 
     let server_kx_frame =
         build_server_key_exchange_frame(signing_key, &advertised_pk, KX_VERSION_LATEST);
-    write_frame(&mut client, &server_kx_frame)
+    write_frame_with_timeout(client, &server_kx_frame, FRAME_WRITE_TIMEOUT)
         .await
         .map_err(|e| format!("failed to send server KeyExchange: {e}"))?;
 
-    // 2. Read the client's first framed message with a handshake timeout.
-    let first_frame = match tokio::time::timeout(HANDSHAKE_TIMEOUT, read_frame(&mut client)).await {
-        Ok(Ok(Some(frame))) => frame,
-        Ok(Ok(None)) => return Ok(()),
-        Ok(Err(err)) => return Err(format!("failed to read initial client frame: {err}")),
-        Err(_) => return Err("timed out waiting for initial client frame".to_string()),
-    };
+    let mut frame_reader = FrameReader::new(max_frame_len);
+    let first_frame =
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, frame_reader.next_frame(client)).await {
+            Ok(Ok(Some(frame))) => frame,
+            Ok(Ok(None)) => return Ok(NegotiatedStream::Closed),
+            Ok(Err(err)) => return Err(format!("failed to read initial client frame: {err}")),
+            Err(_) => return Err("timed out waiting for initial client frame".to_string()),
+        };
 
-    // 3. Inspect whether the client answered our KeyExchange or sent a plaintext request.
     match parse_client_rendezvous_key_exchange(&first_frame) {
         Some(Ok(client_kx)) => {
             let (send_cipher, recv_cipher) =
                 negotiate_ciphers(&eph_sk, &advertised_pk, KX_VERSION_LATEST, &client_kx)?;
-            let upstream = connect_upstream(upstream_addr).await?;
-            pump_encrypted(client, upstream, send_cipher, recv_cipher).await
+            Ok(NegotiatedStream::Encrypted {
+                send_cipher,
+                recv_cipher,
+                frame_reader,
+            })
         }
         Some(Err(err)) => Err(format!("invalid client KeyExchange payload: {err}")),
-        None => {
+        None => Ok(NegotiatedStream::Plaintext {
+            first_frame,
+            frame_reader,
+        }),
+    }
+}
+
+async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
+    let _ = rx.wait_for(|&v| v).await;
+}
+
+/// Handles a single accepted client connection on the proxy port.
+async fn handle_connection(
+    mut client: TcpStream,
+    upstream_addr: &str,
+    signing_key: &SigningKey,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<(), String> {
+    let _ = client.set_nodelay(true);
+
+    match accept_key_exchange_or_plaintext(&mut client, signing_key, MAX_FRAME_LEN).await? {
+        NegotiatedStream::Closed => Ok(()),
+        NegotiatedStream::Encrypted {
+            send_cipher,
+            recv_cipher,
+            frame_reader,
+        } => {
+            let upstream = connect_upstream(upstream_addr).await?;
+            pump_encrypted(
+                client,
+                upstream,
+                send_cipher,
+                recv_cipher,
+                frame_reader,
+                shutdown_rx,
+            )
+            .await
+        }
+        NegotiatedStream::Plaintext {
+            first_frame,
+            mut frame_reader,
+        } => {
             // Anonymous / unlogged-in client skipped secure_tcp and sent a plaintext
             // RendezvousMessage directly (it will ignore our KeyExchange frame via
             // get_next_nonkeyexchange_msg). Forward verbatim to upstream hbbs.
             let mut upstream = connect_upstream(upstream_addr).await?;
-            write_frame(&mut upstream, &first_frame)
+            write_frame_with_timeout(&mut upstream, &first_frame, FRAME_WRITE_TIMEOUT)
                 .await
                 .map_err(|e| format!("failed to forward initial plaintext frame: {e}"))?;
-            tokio::io::copy_bidirectional(&mut client, &mut upstream)
-                .await
-                .map_err(|e| format!("plaintext passthrough error: {e}"))?;
-            Ok(())
+            // Flush any bytes already buffered in `frame_reader` before raw bidirectional copy
+            let leftover = frame_reader.take_buffered_bytes();
+            if !leftover.is_empty() {
+                tokio::time::timeout(FRAME_WRITE_TIMEOUT, upstream.write_all(&leftover))
+                    .await
+                    .map_err(|_| "timed out forwarding buffered plaintext bytes".to_string())?
+                    .map_err(|e| format!("failed to forward buffered plaintext bytes: {e}"))?;
+            }
+            tokio::select! {
+                res = tokio::time::timeout(
+                    PROXY_IDLE_TIMEOUT,
+                    tokio::io::copy_bidirectional(&mut client, &mut upstream),
+                ) => {
+                    match res {
+                        Ok(Ok(_)) => Ok(()),
+                        Ok(Err(e)) => Err(format!("plaintext passthrough error: {e}")),
+                        Err(_) => Ok(()),
+                    }
+                }
+                _ = wait_watch_true(&mut shutdown_rx) => Ok(()),
+            }
         }
     }
 }
@@ -450,17 +568,27 @@ async fn pump_encrypted(
     upstream: TcpStream,
     mut send_cipher: DirectionCipher,
     mut recv_cipher: DirectionCipher,
+    mut client_frames: FrameReader,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
     let (mut client_read, mut client_write) = client.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
+    let mut upstream_frames = FrameReader::new(MAX_FRAME_LEN);
 
     let c2u = async move {
-        while let Some(enc_frame) = read_frame(&mut client_read)
+        loop {
+            let next = tokio::time::timeout(
+                PROXY_IDLE_TIMEOUT,
+                client_frames.next_frame(&mut client_read),
+            )
             .await
-            .map_err(|e| format!("client read error: {e}"))?
-        {
+            .map_err(|_| "client idle timeout".to_string())?
+            .map_err(|e| format!("client read error: {e}"))?;
+            let Some(enc_frame) = next else {
+                break;
+            };
             let plain = recv_cipher.decrypt(&enc_frame)?;
-            write_frame(&mut upstream_write, &plain)
+            write_frame_with_timeout(&mut upstream_write, &plain, FRAME_WRITE_TIMEOUT)
                 .await
                 .map_err(|e| format!("upstream write error: {e}"))?;
         }
@@ -469,12 +597,19 @@ async fn pump_encrypted(
     };
 
     let u2c = async move {
-        while let Some(plain_frame) = read_frame(&mut upstream_read)
+        loop {
+            let next = tokio::time::timeout(
+                PROXY_IDLE_TIMEOUT,
+                upstream_frames.next_frame(&mut upstream_read),
+            )
             .await
-            .map_err(|e| format!("upstream read error: {e}"))?
-        {
+            .map_err(|_| "upstream idle timeout".to_string())?
+            .map_err(|e| format!("upstream read error: {e}"))?;
+            let Some(plain_frame) = next else {
+                break;
+            };
             let enc = send_cipher.encrypt(&plain_frame)?;
-            write_frame(&mut client_write, &enc)
+            write_frame_with_timeout(&mut client_write, &enc, FRAME_WRITE_TIMEOUT)
                 .await
                 .map_err(|e| format!("client write error: {e}"))?;
         }
@@ -497,6 +632,7 @@ async fn pump_encrypted(
             let _ = tokio::time::timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut c2u).await;
             Ok(())
         }
+        _ = wait_watch_true(&mut shutdown_rx) => Ok(()),
     }
 }
 
@@ -528,6 +664,10 @@ impl DirectionCipher {
     }
 
     pub(crate) fn encrypt(&mut self, plaintext: &[u8]) -> Result<Vec<u8>, String> {
+        // Wire parity with hbb_common: empty heartbeat frames bypass encryption and sequence bump.
+        if plaintext.is_empty() {
+            return Ok(Vec::new());
+        }
         let nonce = self.next_nonce()?;
         self.cipher
             .encrypt(&nonce.into(), plaintext)
@@ -649,6 +789,95 @@ fn negotiate_ciphers(
 // RustDesk variable-length frame codec (1..4 byte LE header, low 2 bits = len-1)
 // =============================================================================
 
+/// Cancel-safe buffered RustDesk frame reader.
+///
+/// Safe to use directly inside `tokio::select!`: bytes are only appended to `buf`
+/// after `AsyncReadExt::read` completes, so dropping `next_frame` never loses partial
+/// headers or desynchronizes encrypted stream nonces. Single-read buffering also drains
+/// fire-and-forget peer replies before a trailing `TCP RST` can discard them.
+pub(crate) struct FrameReader {
+    buf: Vec<u8>,
+    max_len: usize,
+}
+
+impl FrameReader {
+    pub(crate) fn new(max_len: usize) -> Self {
+        Self {
+            buf: Vec::new(),
+            max_len,
+        }
+    }
+
+    pub(crate) fn take_buffered_bytes(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    pub(crate) async fn next_frame<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let mut tmp = [0u8; 8192];
+        loop {
+            if let Some(frame) = self.try_extract_frame()? {
+                return Ok(Some(frame));
+            }
+            match reader.read(&mut tmp).await {
+                Ok(0) => {
+                    if self.buf.is_empty() {
+                        return Ok(None);
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "truncated frame payload",
+                    ));
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    if self.buf.len() > self.max_len.saturating_add(4 + 16_384) {
+                        // Validate header immediately so oversized frames fail fast
+                        if let Some(frame) = self.try_extract_frame()? {
+                            return Ok(Some(frame));
+                        }
+                    }
+                }
+                Err(err) if err.kind() == io::ErrorKind::ConnectionReset && self.buf.is_empty() => {
+                    return Ok(None);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    fn try_extract_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+        if self.buf.is_empty() {
+            return Ok(None);
+        }
+        let head_len = ((self.buf[0] & 0x03) + 1) as usize;
+        if self.buf.len() < head_len {
+            return Ok(None);
+        }
+        let mut hdr = [0u8; 4];
+        hdr[..head_len].copy_from_slice(&self.buf[..head_len]);
+        let payload_len = (u32::from_le_bytes(hdr) >> 2) as usize;
+        if payload_len > self.max_len {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("frame length {payload_len} exceeds cap {}", self.max_len),
+            ));
+        }
+        let total = head_len + payload_len;
+        if self.buf.len() < total {
+            return Ok(None);
+        }
+        let payload = self.buf[head_len..total].to_vec();
+        self.buf.drain(..total);
+        if self.buf.is_empty() && self.buf.capacity() > INITIAL_FRAME_CAP {
+            self.buf = Vec::new();
+        }
+        Ok(Some(payload))
+    }
+}
+
 pub(crate) async fn read_frame<R: AsyncRead + Unpin>(
     reader: &mut R,
 ) -> io::Result<Option<Vec<u8>>> {
@@ -723,9 +952,26 @@ pub(crate) async fn write_frame<W: AsyncWrite + Unpin>(
         ));
     };
 
-    writer.write_all(&hdr[..hdr_len]).await?;
-    writer.write_all(payload).await?;
+    // Combine header + payload into a single write syscall so TCP_NODELAY does not split frames.
+    let mut combined = Vec::with_capacity(hdr_len + len);
+    combined.extend_from_slice(&hdr[..hdr_len]);
+    combined.extend_from_slice(payload);
+    writer.write_all(&combined).await?;
     writer.flush().await
+}
+
+pub(crate) async fn write_frame_with_timeout<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    match tokio::time::timeout(timeout, write_frame(writer, payload)).await {
+        Ok(res) => res,
+        Err(_) => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "frame write timed out",
+        )),
+    }
 }
 
 // =============================================================================
@@ -795,7 +1041,8 @@ fn skip_wire_field(wire_type: u8, data: &[u8], pos: &mut usize) -> Result<(), St
             Ok(())
         }
         2 => {
-            let len = decode_varint(data, pos)? as usize;
+            let len = usize::try_from(decode_varint(data, pos)?)
+                .map_err(|_| "protobuf length overflow".to_string())?;
             if data.len().saturating_sub(*pos) < len {
                 return Err("truncated length-delimited protobuf field".to_string());
             }
@@ -853,14 +1100,19 @@ fn parse_client_rendezvous_key_exchange(frame: &[u8]) -> Option<Result<ClientKey
 
     while pos < frame.len() {
         let tag = decode_varint(frame, &mut pos).ok()?;
-        let field_num = (tag >> 3) as u32;
+        let field_num = u32::try_from(tag >> 3).ok()?;
+        if field_num == 0 {
+            return None;
+        }
         let wire_type = (tag & 0x07) as u8;
         if field_num == FIELD_RENDEZVOUS_KEY_EXCHANGE {
             if wire_type != 2 {
                 return Some(Err("KeyExchange field has wrong wire type".to_string()));
             }
-            let len = match decode_varint(frame, &mut pos) {
-                Ok(n) => n as usize,
+            let len = match decode_varint(frame, &mut pos)
+                .and_then(|n| usize::try_from(n).map_err(|_| "KeyExchange length overflow".into()))
+            {
+                Ok(n) => n,
                 Err(e) => return Some(Err(e)),
             };
             if frame.len().saturating_sub(pos) < len {
@@ -884,11 +1136,19 @@ fn parse_key_exchange_body(data: &[u8]) -> Result<ClientKeyExchange, String> {
 
     while pos < data.len() {
         let tag = decode_varint(data, &mut pos)?;
-        let field_num = (tag >> 3) as u32;
+        let field_num =
+            u32::try_from(tag >> 3).map_err(|_| "KeyExchange field number overflow".to_string())?;
+        if field_num == 0 {
+            return Err("invalid protobuf field number 0 in KeyExchange".to_string());
+        }
         let wire_type = (tag & 0x07) as u8;
         match (field_num, wire_type) {
             (1, 2) => {
-                let len = decode_varint(data, &mut pos)? as usize;
+                if keys.len() >= 2 {
+                    return Err("too many keys in client KeyExchange".to_string());
+                }
+                let len = usize::try_from(decode_varint(data, &mut pos)?)
+                    .map_err(|_| "key length overflow in KeyExchange".to_string())?;
                 if data.len().saturating_sub(pos) < len {
                     return Err("truncated key entry in KeyExchange".to_string());
                 }
@@ -1243,25 +1503,39 @@ mod tests {
             shutdown_rx,
         ));
 
-        // Two distinct simulated RustDesk clients
+        // Two distinct simulated RustDesk clients + one garbage scanner
         let client_a = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let client_b = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let scanner = UdpSocket::bind("127.0.0.1:0").await.unwrap();
 
-        client_a.send_to(b"peer-A", proxy_addr).await.unwrap();
-        client_b.send_to(b"peer-B", proxy_addr).await.unwrap();
+        // Non-Rendezvous garbage datagram must be dropped before opening an upstream FD
+        scanner
+            .send_to(b"not-a-protobuf", proxy_addr)
+            .await
+            .unwrap();
+
+        let msg_a = crate::rendezvous::wire::encode_register_peer("111222333", 0);
+        let msg_b = crate::rendezvous::wire::encode_register_peer("444555666", 0);
+        client_a.send_to(&msg_a, proxy_addr).await.unwrap();
+        client_b.send_to(&msg_b, proxy_addr).await.unwrap();
 
         let mut buf = [0u8; 256];
-        for (client, expected_suffix) in [(&client_a, "peer-A"), (&client_b, "peer-B")] {
+        for (client, expected_payload) in [(&client_a, &msg_a), (&client_b, &msg_b)] {
+            let mut expected_ack = b"ACK:".to_vec();
+            expected_ack.extend_from_slice(expected_payload);
+            let mut expected_push = b"PUSH:".to_vec();
+            expected_push.extend_from_slice(expected_payload);
+
             let n1 = tokio::time::timeout(Duration::from_secs(3), client.recv(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(&buf[..n1], format!("ACK:{expected_suffix}").as_bytes());
+            assert_eq!(&buf[..n1], expected_ack.as_slice());
             let n2 = tokio::time::timeout(Duration::from_secs(3), client.recv(&mut buf))
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(&buf[..n2], format!("PUSH:{expected_suffix}").as_bytes());
+            assert_eq!(&buf[..n2], expected_push.as_slice());
         }
 
         mock_task.await.unwrap();

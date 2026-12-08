@@ -39,11 +39,25 @@ function loadDraft(defaults: SetupDraft): SetupDraft {
     const raw = localStorage.getItem(SETUP_DRAFT_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SetupDraft>;
+    // Never let an empty saved draft string permanently mask non-empty server defaults
+    // (e.g. an auto-derived Ed25519 key after enabling built-in Rendezvous).
     return {
-      host: typeof parsed.host === "string" ? parsed.host : defaults.host,
-      relay: typeof parsed.relay === "string" ? parsed.relay : defaults.relay,
-      api: typeof parsed.api === "string" && parsed.api ? parsed.api : defaults.api,
-      key: typeof parsed.key === "string" ? parsed.key : defaults.key,
+      host:
+        typeof parsed.host === "string" && parsed.host.trim()
+          ? parsed.host
+          : defaults.host,
+      relay:
+        typeof parsed.relay === "string" && parsed.relay.trim()
+          ? parsed.relay
+          : defaults.relay,
+      api:
+        typeof parsed.api === "string" && parsed.api.trim()
+          ? parsed.api
+          : defaults.api,
+      key:
+        typeof parsed.key === "string" && parsed.key.trim()
+          ? parsed.key
+          : defaults.key,
     };
   } catch {
     return defaults;
@@ -72,15 +86,34 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
   const reqSeqRef = useRef(0);
+  const abortRef = useRef<AbortController | null>(null);
   const hydratedRef = useRef(Boolean(serverInfo));
 
   useEffect(() => {
-    if (!serverInfo || hydratedRef.current) return;
-    hydratedRef.current = true;
-    if (!localStorage.getItem(SETUP_DRAFT_KEY)) {
-      setForm(serverDefaults());
+    if (!serverInfo) return;
+    const defs = serverDefaults();
+    if (!hydratedRef.current) {
+      hydratedRef.current = true;
+      setForm(loadDraft(defs));
+      return;
     }
+    // Backfill newly-available server defaults into untouched empty fields
+    setForm((prev) => {
+      const nextHost = prev.host.trim() ? prev.host : defs.host;
+      const nextRelay = prev.relay.trim() ? prev.relay : defs.relay;
+      const nextKey = prev.key.trim() ? prev.key : defs.key;
+      if (nextHost === prev.host && nextRelay === prev.relay && nextKey === prev.key) {
+        return prev;
+      }
+      return { ...prev, host: nextHost, relay: nextRelay, key: nextKey };
+    });
   }, [serverInfo, serverDefaults]);
+
+  useEffect(() => {
+    return () => {
+      abortRef.current?.abort();
+    };
+  }, []);
 
   const persistForm = (next: SetupDraft) => {
     setForm(next);
@@ -103,18 +136,24 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
       }
       setLoading(true);
       setError("");
+      abortRef.current?.abort();
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
       try {
-        const res = await generateClientConfig({
-          host,
-          relay: draft.relay.trim(),
-          api: draft.api.trim(),
-          key: draft.key.trim(),
-        });
+        const res = await generateClientConfig(
+          {
+            host,
+            relay: draft.relay.trim(),
+            api: draft.api.trim(),
+            key: draft.key.trim(),
+          },
+          ctrl.signal,
+        );
         if (seq !== reqSeqRef.current) return;
         setConfig(res);
         if (notify) showToast(t("setup.generatedToast"), "success");
       } catch (err) {
-        if (seq !== reqSeqRef.current) return;
+        if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
         const msg =
           err instanceof Error ? err.message : t("setup.generateFailed");
         setConfig(null);
@@ -182,6 +221,16 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {serverInfo?.rendezvous_enabled && (
+              <ToneBadge tone="cyan">
+                {t("setup.builtinSignalingBadge")}
+              </ToneBadge>
+            )}
+            {serverInfo?.builtin_relay_enabled && (
+              <ToneBadge tone="violet">
+                {t("setup.builtinRelayBadge")}
+              </ToneBadge>
+            )}
             <ToneBadge tone={serverInfo?.auto_add_ab ? "emerald" : "slate"}>
               {serverInfo?.auto_add_ab
                 ? t("setup.autoAddAbOn")
@@ -199,7 +248,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label className="text-xs font-medium text-slate-300">
+                <label
+                  htmlFor="setup-id-server"
+                  className="text-xs font-medium text-slate-300"
+                >
                   {t("setup.idServerLabel")}{" "}
                   <span className="text-rose-400">*</span>
                 </label>
@@ -213,6 +265,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 </button>
               </div>
               <input
+                id="setup-id-server"
                 type="text"
                 value={form.host}
                 onChange={(e) => persistForm({ ...form, host: e.target.value })}
@@ -222,10 +275,14 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
+              <label
+                htmlFor="setup-relay-server"
+                className="mb-1.5 block text-xs font-medium text-slate-300"
+              >
                 {t("setup.relayServerLabel")}
               </label>
               <input
+                id="setup-relay-server"
                 type="text"
                 value={form.relay}
                 onChange={(e) => persistForm({ ...form, relay: e.target.value })}
@@ -236,7 +293,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
 
             <div>
               <div className="mb-1.5 flex items-center justify-between gap-2">
-                <label className="text-xs font-medium text-slate-300">
+                <label
+                  htmlFor="setup-api-server"
+                  className="text-xs font-medium text-slate-300"
+                >
                   {t("setup.apiServerLabel")}
                 </label>
                 <button
@@ -251,6 +311,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 </button>
               </div>
               <input
+                id="setup-api-server"
                 type="url"
                 value={form.api}
                 onChange={(e) => persistForm({ ...form, api: e.target.value })}
@@ -260,10 +321,28 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </div>
 
             <div>
-              <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                {t("setup.keyLabel")}
-              </label>
+              <div className="mb-1.5 flex items-center justify-between gap-2">
+                <label
+                  htmlFor="setup-pub-key"
+                  className="text-xs font-medium text-slate-300"
+                >
+                  {t("setup.keyLabel")}
+                </label>
+                {form.key.trim() && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      handleCopy(form.key.trim(), t("setup.keyCopyLabel"))
+                    }
+                    className="inline-flex items-center gap-1 text-[11px] text-cyan-400 hover:text-cyan-300"
+                  >
+                    <Copy className="h-3 w-3" />
+                    <span>{t("setup.copyKeyBtn")}</span>
+                  </button>
+                )}
+              </div>
               <input
+                id="setup-pub-key"
                 type="text"
                 value={form.key}
                 onChange={(e) => persistForm({ ...form, key: e.target.value })}

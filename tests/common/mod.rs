@@ -41,6 +41,19 @@ pub fn test_config() -> Config {
         master_key: String::new(),
         metrics_token: String::new(),
         metrics_public: false,
+        rendezvous_enabled: false,
+        rendezvous_addr: "127.0.0.1:21116".to_string(),
+        rendezvous_nat_port: 0,
+        rendezvous_key_file: String::new(),
+        rendezvous_require_key: true,
+        rendezvous_acl_mode: "permissive".to_string(),
+        rendezvous_lan_cidrs: String::new(),
+        rendezvous_always_relay: false,
+        rendezvous_ip_allowlist: String::new(),
+        rendezvous_ip_denylist: String::new(),
+        builtin_relay_enabled: false,
+        builtin_relay_addr: "127.0.0.1:21117".to_string(),
+        builtin_relay_public_host: String::new(),
     }
 }
 

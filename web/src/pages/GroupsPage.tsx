@@ -1,6 +1,7 @@
 import { useEffect, useState, type FormEvent } from "react";
 import {
   FolderKanban,
+  Globe,
   Monitor,
   Pencil,
   Plus,
@@ -11,10 +12,12 @@ import {
   Users as UsersIcon,
 } from "lucide-react";
 import { createGroup, deleteGroup, updateGroup } from "../api/groups";
+import { listRelayNodes } from "../api/system";
 import type {
   DeviceGroup,
   DeviceGroupMember,
   DeviceGroupRole,
+  RelayNode,
   Strategy,
   User,
 } from "../api/types";
@@ -49,9 +52,31 @@ export function GroupsPage({
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
   const [strategyId, setStrategyId] = useState("");
+  const [relayNodeId, setRelayNodeId] = useState("");
+  const [relayNodes, setRelayNodes] = useState<RelayNode[]>([]);
   const [watermarkEnabled, setWatermarkEnabled] = useState(false);
   const [memberRoles, setMemberRoles] = useState<Record<number, DeviceGroupRole>>({});
   const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!currentUser.is_admin || !modalOpen) return;
+    let active = true;
+    void listRelayNodes()
+      .then((list) => {
+        if (active) setRelayNodes(list);
+      })
+      .catch((err) => {
+        if (active) {
+          showToast(
+            err instanceof Error ? err.message : t("system.relays.loadFailed"),
+            "error",
+          );
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [currentUser.is_admin, modalOpen, showToast, t]);
 
   useEffect(() => {
     if (!modalOpen) return;
@@ -59,6 +84,7 @@ export function GroupsPage({
       setName(editing.name || "");
       setNote(editing.note || "");
       setStrategyId(editing.strategy_id != null ? String(editing.strategy_id) : "");
+      setRelayNodeId(editing.relay_node_id != null ? String(editing.relay_node_id) : "");
       setWatermarkEnabled(Boolean(editing.watermark_enabled));
       const rolesMap: Record<number, DeviceGroupRole> = {};
       if (editing.members && editing.members.length > 0) {
@@ -75,6 +101,7 @@ export function GroupsPage({
       setName("");
       setNote("");
       setStrategyId("");
+      setRelayNodeId("");
       setWatermarkEnabled(false);
       setMemberRoles({});
     }
@@ -113,6 +140,7 @@ export function GroupsPage({
         note: note.trim(),
         members,
         strategy_id: strategyId === "" ? null : Number(strategyId),
+        relay_node_id: relayNodeId === "" ? null : Number(relayNodeId),
         watermark_enabled: watermarkEnabled,
       };
       if (editing) {
@@ -240,6 +268,14 @@ export function GroupsPage({
                       </span>
                     </ToneBadge>
                   )}
+                  {currentUser.is_admin && g.relay_node_name && (
+                    <ToneBadge tone="cyan">
+                      <Globe className="h-3 w-3" />
+                      <span>
+                        {t("groups.relayBadge", { name: g.relay_node_name })}
+                      </span>
+                    </ToneBadge>
+                  )}
                   {g.watermark_enabled && (
                     <ToneBadge tone="amber">
                       <Shield className="h-3 w-3" />
@@ -322,7 +358,13 @@ export function GroupsPage({
 
       <Modal
         open={modalOpen}
-        onClose={() => setModalOpen(false)}
+        onClose={() => {
+          if (!submitting) {
+            setModalOpen(false);
+            setEditing(null);
+          }
+        }}
+        closeOnBackdrop={!submitting}
         title={
           editing
             ? t("groups.modal.editTitle", { name: editing.name })
@@ -333,8 +375,14 @@ export function GroupsPage({
           <>
             <button
               type="button"
-              onClick={() => setModalOpen(false)}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+              disabled={submitting}
+              onClick={() => {
+                if (!submitting) {
+                  setModalOpen(false);
+                  setEditing(null);
+                }
+              }}
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
               {t("common.cancel")}
             </button>
@@ -394,6 +442,33 @@ export function GroupsPage({
               </select>
             </label>
           </div>
+
+          {(relayNodes.length > 0 || relayNodeId !== "") && (
+            <label className="block">
+              <span className="mb-1 block text-xs font-medium text-slate-300">
+                {t("groups.field.relay")}
+              </span>
+              <select
+                value={relayNodeId}
+                onChange={(e) => setRelayNodeId(e.target.value)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+              >
+                <option value="">{t("groups.field.relayAuto")}</option>
+                {relayNodes.map((r) => {
+                  const statusSuffix = !r.enabled
+                    ? ` [${t("system.relays.badgeDisabled")}]`
+                    : r.last_checked_at != null && !r.healthy
+                      ? ` [${t("system.relays.badgeUnhealthy")}]`
+                      : "";
+                  return (
+                    <option key={r.id} value={r.id}>
+                      {r.name} ({r.host}){statusSuffix}
+                    </option>
+                  );
+                })}
+              </select>
+            </label>
+          )}
 
           <label className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2.5 text-xs transition hover:border-slate-700">
             <input

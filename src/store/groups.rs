@@ -1,10 +1,12 @@
 use crate::error::{AppError, AppResult};
-use crate::store::entities::{device, device_group, device_group_access, strategy, user};
+use crate::store::entities::{
+    device, device_group, device_group_access, relay_node, strategy, user,
+};
 use crate::store::users::User;
 use crate::store::{Store, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, Set, TransactionTrait,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -39,6 +41,8 @@ pub struct DeviceGroup {
     pub note: String,
     pub strategy_id: Option<i64>,
     pub strategy_name: String,
+    pub relay_node_id: Option<i64>,
+    pub relay_node_name: String,
     pub user_ids: Vec<i64>,
     pub members: Vec<DeviceGroupMember>,
     pub watermark_enabled: bool,
@@ -61,6 +65,12 @@ async fn hydrate_groups<C: ConnectionTrait>(
         .collect::<HashSet<_>>()
         .into_iter()
         .collect();
+    let relay_ids: Vec<i64> = models
+        .iter()
+        .filter_map(|m| m.relay_node_id)
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
 
     let strategies_map: HashMap<i64, String> = if strategy_ids.is_empty() {
         HashMap::new()
@@ -71,6 +81,18 @@ async fn hydrate_groups<C: ConnectionTrait>(
             .await?
             .into_iter()
             .map(|s| (s.id, s.name))
+            .collect()
+    };
+
+    let relays_map: HashMap<i64, String> = if relay_ids.is_empty() {
+        HashMap::new()
+    } else {
+        relay_node::Entity::find()
+            .filter(relay_node::Column::Id.is_in(relay_ids))
+            .all(db)
+            .await?
+            .into_iter()
+            .map(|r| (r.id, r.name))
             .collect()
     };
 
@@ -90,15 +112,17 @@ async fn hydrate_groups<C: ConnectionTrait>(
             });
     }
 
-    let group_devices = device::Entity::find()
+    // Lightweight single-column projection (avoid hydrating 22 columns per device just to count)
+    let group_device_ids: Vec<Option<i64>> = device::Entity::find()
+        .select_only()
+        .column(device::Column::DeviceGroupId)
         .filter(device::Column::DeviceGroupId.is_in(group_ids))
+        .into_tuple()
         .all(db)
         .await?;
     let mut device_counts: HashMap<i64, i64> = HashMap::new();
-    for dev in group_devices {
-        if let Some(gid) = dev.device_group_id {
-            *device_counts.entry(gid).or_insert(0) += 1;
-        }
+    for gid in group_device_ids.into_iter().flatten() {
+        *device_counts.entry(gid).or_insert(0) += 1;
     }
 
     let groups = models
@@ -107,6 +131,11 @@ async fn hydrate_groups<C: ConnectionTrait>(
             let strategy_name = m
                 .strategy_id
                 .and_then(|sid| strategies_map.get(&sid))
+                .cloned()
+                .unwrap_or_default();
+            let relay_node_name = m
+                .relay_node_id
+                .and_then(|rid| relays_map.get(&rid))
                 .cloned()
                 .unwrap_or_default();
             let members = access_map.remove(&m.id).unwrap_or_default();
@@ -118,6 +147,8 @@ async fn hydrate_groups<C: ConnectionTrait>(
                 note: m.note,
                 strategy_id: m.strategy_id,
                 strategy_name,
+                relay_node_id: m.relay_node_id,
+                relay_node_name,
                 user_ids,
                 members,
                 watermark_enabled: m.watermark_enabled != 0,
@@ -213,6 +244,19 @@ impl Store {
         strategy_id: Option<i64>,
         watermark_enabled: bool,
     ) -> AppResult<DeviceGroup> {
+        self.create_device_group_full(name, note, members, strategy_id, watermark_enabled, None)
+            .await
+    }
+
+    pub async fn create_device_group_full(
+        &self,
+        name: &str,
+        note: &str,
+        members: &[DeviceGroupMember],
+        strategy_id: Option<i64>,
+        watermark_enabled: bool,
+        relay_node_id: Option<i64>,
+    ) -> AppResult<DeviceGroup> {
         let name = name.trim();
         if name.is_empty() {
             return Err(AppError::bad_request("Device group name is required"));
@@ -235,6 +279,14 @@ impl Store {
         {
             return Err(AppError::bad_request("Assigned strategy does not exist"));
         }
+        if let Some(rid) = relay_node_id
+            && relay_node::Entity::find_by_id(rid)
+                .one(&tx)
+                .await?
+                .is_none()
+        {
+            return Err(AppError::bad_request("Assigned relay node does not exist"));
+        }
 
         let created = device_group::ActiveModel {
             id: NotSet,
@@ -242,6 +294,7 @@ impl Store {
             note: Set(note.to_string()),
             strategy_id: Set(strategy_id),
             watermark_enabled: Set(i32::from(watermark_enabled)),
+            relay_node_id: Set(relay_node_id),
             created_at: Set(now),
         }
         .insert(&tx)
@@ -281,6 +334,29 @@ impl Store {
         strategy_id: Option<i64>,
         watermark_enabled: Option<bool>,
     ) -> AppResult<DeviceGroup> {
+        self.update_device_group_full(
+            group_id,
+            name,
+            note,
+            members,
+            strategy_id,
+            watermark_enabled,
+            None,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn update_device_group_full(
+        &self,
+        group_id: i64,
+        name: &str,
+        note: &str,
+        members: &[DeviceGroupMember],
+        strategy_id: Option<i64>,
+        watermark_enabled: Option<bool>,
+        relay_node_id: Option<Option<i64>>,
+    ) -> AppResult<DeviceGroup> {
         let name = name.trim();
         if name.is_empty() {
             return Err(AppError::bad_request("Device group name is required"));
@@ -293,6 +369,14 @@ impl Store {
             && strategy::Entity::find_by_id(sid).one(&tx).await?.is_none()
         {
             return Err(AppError::bad_request("Assigned strategy does not exist"));
+        }
+        if let Some(Some(rid)) = relay_node_id
+            && relay_node::Entity::find_by_id(rid)
+                .one(&tx)
+                .await?
+                .is_none()
+        {
+            return Err(AppError::bad_request("Assigned relay node does not exist"));
         }
 
         let existing = device_group::Entity::find_by_id(group_id)
@@ -316,6 +400,9 @@ impl Store {
         active.strategy_id = Set(strategy_id);
         if let Some(wm) = watermark_enabled {
             active.watermark_enabled = Set(i32::from(wm));
+        }
+        if let Some(rid_opt) = relay_node_id {
+            active.relay_node_id = Set(rid_opt);
         }
         active.update(&tx).await?;
 

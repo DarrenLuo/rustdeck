@@ -15,9 +15,9 @@
 
 [简体中文](./README.md) · **English**
 
-**Open-source, lightweight, single-binary RustDesk self-hosted control plane & API server**
+**Open-source, lightweight, single-binary RustDesk full-stack self-hosted control plane, built-in clean-room signaling/relay & API server**
 
-Native compatibility with RustDesk desktop & mobile login protocols · Embedded zero-dependency modern Web Console · Out-of-the-box SQLite / PostgreSQL / MySQL support
+Native compatibility with RustDesk desktop & mobile login/signaling/relay protocols · Embedded zero-dependency modern Web Console & browser Web Remote · Out-of-the-box SQLite / PostgreSQL / MySQL support
 
 [Features](#features) · [Web Console](#web-console) · [Architecture](#architecture) · [Quick Start](#quick-start) · [Client Setup](#client-setup) · [Webhooks & WOL](#webhooks-wol) · [Multi-Database](#multi-db) · [CLI Ops](#cli-ops) · [Env Vars](#env-vars)
 
@@ -30,7 +30,7 @@ Native compatibility with RustDesk desktop & mobile login protocols · Embedded 
 >
 > **RustDeck** is an independent third-party open-source project released under the **[Apache License 2.0](./LICENSE)**. It is not affiliated with, associated with, sponsored by, or endorsed by the official RustDesk team or **Purslane Tech Pte. Ltd.**
 >
-> **RustDesk** is a registered trademark of **Purslane Tech Pte. Ltd.** This project interoperates strictly via publicly observable client HTTP protocol interfaces. All backend services, frontend UI, database models, and visual assets are written independently from scratch — **zero source code or proprietary commercial components were copied or derived from the official AGPL-3.0 repository**.
+> **RustDesk** is a registered trademark of **Purslane Tech Pte. Ltd.** This project interoperates strictly via publicly observable client HTTP and wire protocol interfaces. All backend services, built-in signaling/relay engines, Web Remote engine, frontend UI, database models, and visual assets are written independently from scratch — **zero source code or proprietary commercial components were copied or derived from the official AGPL-3.0 repository**.
 
 ---
 
@@ -47,6 +47,8 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 
 | Module | Highlights |
 | --- | --- |
+| **📡 Built-In Clean-Room Signaling Engine & Zero-Trust ACL** | **100% clean-room Apache-2.0 implementation** (opt-in via `RUSTDESK_RENDEZVOUS_ENABLED=true`, replacing external `hbbs` inside a single binary): natively serves **`21116/tcp+udp` & `21115/tcp`**, v0/v1 **`KeyExchange`** encrypted handshakes + anonymous plaintext passthrough, UDP & persistent TCP registration with `UUID_MISMATCH` protection, **true-source-IP cross-WAN IPv4 TCP & verified anti-reflection UDP hole-punching**, LAN `LocalAddr`, IPv6, bidirectional WebRTC SDP/ICE, 3-port NAT detection, and `21115` online green-dot bitmaps; enforces **`permissive` / `authenticated` / `strict`** signaling-level zero-trust ACLs (hard-blocks disabled devices, IP allowlist/denylist, RBAC validation, and **injects server-authoritative 2-bit `ControlPermissions` read-only masks directly into unmodified official desktop clients for signed-in `view_only` group members across all ACL modes**); point `RUSTDESK_RENDEZVOUS_KEY_FILE` at an existing `hbbs` `id_ed25519` key for **zero-reconfiguration migration**. |
+| **🌐 Multi-`hbbr` Relay Pool, Smart Routing & Built-In Relay** | Manage multiple external `hbbr` relay nodes from the Web Console (with 30-second background TCP health/RTT prober & on-demand manual probes), supporting **Split-Horizon CIDR routing**, **per-device-group preferred relay pinning**, and deterministic weighted sticky selection (preserving `REPORTED_RELAYS` consistency); also includes an optional lightweight clean-room built-in relay engine (`RUSTDESK_BUILTIN_RELAY_ENABLED=true` on `21117/tcp` for single-container all-in-one deployment) with key validation, 30-second UUID pairing, raw bidirectional TCP forwarding, Prometheus byte/stream metrics, and live admin stream kick. |
 | **🖥️ Built-In Browser Web Remote Control** | **100% clean-room Apache-2.0 implementation** reusing port `21114`, interoperating directly with unmodified official RustDesk desktop clients (Windows / macOS / Linux) with zero extra software on remote PCs; lightweight pure-Rust backend bridge (**zero video/audio transcoding**, ~1–2 MB RAM / <1% CPU per session, LAN direct first with automatic `hbbr` relay fallback); lazy-loaded frontend chunk with **dual-track hardware decoding** (ultra-low-latency **WebCodecs GPU** over HTTPS / localhost, automatic **Live WebM MSE GPU** over plain HTTP LAN); includes **on-demand streaming File Transfer** (zero server disk staging & file audits), **on-demand Opus audio passthrough**, **remote Privacy Mode toggle**, **exponential-backoff auto-reconnect**, **prehash-only Remember Password**, **Mobile/Tablet Touchpad Mode & quick-key strip**, **server-enforced Read-Only mode & tamper-resistant dynamic session watermark**, **one-time / time-limited Guest Share Links (`/share/:token`, with optional passcode, max-use limits, expiry auto-disconnect & instant live revoke kick)**, multi-monitor switching, quality presets, physical scancode & local IME input, bidirectional text clipboard, click-to-accept / 2FA, and live admin kick. |
 | **🔑 OIDC / OAuth2 Enterprise SSO** | Zero-restart Admin UI supporting standard **OIDC Discovery** (Authentik, Keycloak, Authelia, Pocket ID, Casdoor, Azure AD, Google) and manual OAuth2 endpoints (e.g. GitHub); **PKCE (`S256`)** enforcement, **JIT user provisioning**, dynamic **`admin_group` role synchronization**, and stable `(provider, sub)` identity binding (username collisions never hijack unlinked local accounts); works seamlessly for **both the Web Console AND official native RustDesk desktop/mobile clients**. |
 | **👥 Fine-Grained Group Roles & Team Governance** | Assign per-member device group roles: **`view_only` (server-enforced read-only viewing)**, **`control` (full remote control)**, and **`manage` (group ops: WOL wake, session kick & guest share link creation)**; enforce dynamic anti-leak session watermarks per device group or globally via env var. |
@@ -57,7 +59,7 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **🎛️ Policy Delivery (22 Options) & Live Session Kick** | Built-in **22-option** client policy templates delivered incrementally over heartbeats via `modified_at`, bindable per device or per device group (device-level overrides group-level) with automatic filtering of client-protected keys; heartbeats report live remote connections (`conns`) in real time so admins/owners can inspect sessions and issue one-click `disconnect` commands. |
 | **🔔 6-Channel Real-Time Webhooks** | Supports **Generic JSON (`generic`)**, **Bark**, **Telegram**, **Feishu (Lark)**, **DingTalk**, and **WeCom** across 5 event types (incoming remote connection, user login, brute-force rate limit, watched device offline, and device back online), with one-click test notifications in the console. |
 | **⚡ Wake-on-LAN (WOL) & Offline Watch** | Pure-Rust 102-byte standard UDP Magic Packet sender with automatic MAC normalization and customizable directed broadcast addresses to wake sleeping or powered-off hosts directly from the device list; enable **Offline Watch** on critical machines for 30-second background health polling and status-change alerts. |
-| **📦 JSON Backup/Restore & CSV Audit Export** | Admins can export and import full JSON configuration snapshots (policies, groups, devices & WOL settings, address books/tags, webhooks—**never password hashes or tokens**; imports use idempotent transactional upsert); audit logs capture logins, remote connections, file transfers, and security alarms with database-level pagination, filtering, and **UTF-8 BOM CSV** export (opens cleanly in Excel without garbled characters). |
+| **📦 JSON Backup/Restore & CSV Audit Export** | Admins can export and import full JSON configuration snapshots (relay pool nodes, policies, groups with member roles & watermark flags, devices & WOL settings, address books/tags, webhooks—**never user password hashes, TOTP secrets, or tokens**; exported JSON contains decrypted address-book passwords & webhook secrets and should be stored encrypted; imports use idempotent transactional upsert); audit logs capture logins, remote connections, file transfers, and security alarms with database-level pagination, filtering, and **UTF-8 BOM CSV** export (opens cleanly in Excel without garbled characters). |
 | **📲 Multi-Platform Setup Wizard & Mobile QR Import** | Built-in interactive **Client Setup** wizard instantly generates Windows / macOS / Linux one-click config strings, zero-config `rustdesk--<config>.exe` installer filenames, and `--config` CLI commands, alongside server-rendered offline high-contrast **`config=` SVG QR codes** for Android / iOS scanning. |
 | **🎨 Modern Offline Web Console Experience** | Compile-time embedded React 19 SPA via `rust-embed` (zero CDN dependencies, instant loading on air-gapped networks); includes a **Multilingual Web Console (`简体中文 / English` with browser auto-detection & extensible typed i18n)**, zero-flash **Light / Dark / System** three-state theming, and a **`Ctrl+K` / `⌘K` global Command Palette** (jump between pages, search devices, or copy IDs). |
 | **🗄️ Multi-Database & Single-Binary / Multi-Arch Docker** | Async SeaORM storage layer with zero-config embedded **SQLite (WAL)** by default and native **PostgreSQL** & **MySQL / MariaDB** support; automatic schema creation and cross-dialect migrations on startup, lossless auto-upgrade for legacy SQLite databases, built-in `migrate-data` cross-DB migration CLI, plus prebuilt single binaries and multi-arch (`amd64`/`arm64`) Docker images on GHCR. |
@@ -79,11 +81,11 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **Dashboard** | `/` | Online/total device stats, active database engine (`SQLite`/`PostgreSQL`/`MySQL`) & security badges, live remote connections with one-click force disconnect, quick links to recent devices |
 | **Devices** | `/devices` | Online status, OS/CPU/RAM/version, one-click claim for unbound devices, owner/group/policy assignment, MAC config & **one-click WOL wake**, offline watch toggle, live connection kick, guest share links, **multi-select fleet batch ops & device uptime timelines** |
 | **Address Books** | `/address-books` | Personal & shared address books (Read-Only / Read-Write / Full Control), ARGB color tag CRUD & filtering, device alias/note/password sync |
-| **Device Groups** | `/groups` | Fine-grained per-member role assignment (`view_only` / `control` / `manage`), group-level session watermark enforcement, and default group policy binding |
+| **Device Groups** | `/groups` | Fine-grained per-member role assignment (`view_only` / `control` / `manage`), group-level session watermark enforcement, default group policy binding, and **preferred relay node pinning** |
 | **Policies (Strategies)** | `/strategies` | Visual editor for 22 official client security & permission options (clipboard, file transfer, terminal, privacy mode, approval mode, auto-disconnect, IP & ID allowlists), incrementally pushed over heartbeats |
 | **Security & 2FA** | `/security` | TOTP QR enrollment & deactivation, 8 single-use recovery codes, active terminal session revocation, and **scoped Personal Access Token (PAT) management** |
 | **Users** | `/users` | *(Admin)* Create/edit/disable accounts, reset passwords, manage roles, view 2FA status, and perform emergency 2FA resets |
-| **System & Integrations** | `/system` | *(Admin)* Configure and test 6 Webhook channels, **manage OIDC / OAuth2 SSO providers**, export full JSON snapshots & perform idempotent restore imports, one-click copy CLI ops cheat sheet |
+| **System & Integrations** | `/system` | *(Admin)* **Live built-in Signaling & Relay status, active relay stream monitoring with one-click Kick, multi-`hbbr` Relay Pool CRUD & manual probe**, 6 Webhook channels, **OIDC / OAuth2 SSO providers**, full JSON snapshots & idempotent restore imports, one-click copy CLI ops cheat sheet |
 | **Audit Logs** | `/audits` | Server-side paginated search (filter by login/connection/file/alarm type and keyword), JSON detail viewer, one-click UTF-8 BOM CSV export |
 | **Web Remote & Guest Share** | `/remote/:id`, `/share/:token` | Standalone full-screen viewport & no-login guest share entry (lazy-loaded): dual-track GPU decoding (WebCodecs / Live WebM MSE), streaming File Transfer, Opus audio, Privacy Mode, auto-reconnect, Mobile Touchpad Mode, server-enforced Read-Only mode & dynamic session watermark, expiry countdown & live revoke kick |
 | **Client Setup** | `/setup` | Interactive configuration generator for Windows / macOS / Linux config strings, `rustdesk--<config>.exe` filenames, `--config` commands, and mobile `config=` SVG QR codes |
@@ -108,36 +110,37 @@ flowchart LR
         TLS["TLS Termination + WebSocket Upgrade + X-Forwarded-For"]
     end
 
-    subgraph Server["RustDeck Single Binary (rustdeck · Port 21114)"]
-        HTTP["Axum API + rust-embed React 19 Web Console"]
+    subgraph Server["RustDeck Single Binary (rustdeck · 21114 / optional 21115-21117)"]
+        HTTP["Axum API + rust-embed React 19 Web Console (:21114)"]
         WRC["Clean-Room Web Remote Bridge (Zero-Transcode + NaCl E2EE)"]
-        KX["Optional: hbbs TCP KeyExchange Proxy"]
-        BG["Background Jobs: Expiry Cleanup / Offline Watch / Webhook Dispatch"]
+        RDV["Optional: Built-In Signaling Engine (:21115 / :21116 TCP+UDP · ACL / Sticky Routing)"]
+        BRL["Optional: Built-In Relay Engine (:21117 TCP · Metrics / Live Kick)"]
+        BG["Background Jobs: Expiry Cleanup / Offline Watch / 30s Relay Prober / Webhooks"]
         DB[("SeaORM Storage: SQLite (Default) / PostgreSQL / MySQL")]
         HTTP <--> DB
         WRC <--> DB
+        RDV <--> DB
         BG <--> DB
     end
 
-    subgraph Relay["Optional: Self-Hosted hbbs + hbbr or Public Network"]
-        HBBS["hbbs (:21115 Online Check / :21116 ID & NAT Punch)"]
-        HBBR["hbbr (:21117 Relay Forwarding)"]
+    subgraph Relay["Optional: Multi-hbbr Relay Pool or Legacy External hbbs"]
+        HBBR["External hbbr Relay Pool (:21117 · CIDR / Group Smart Routing)"]
     end
 
-    C1 -- "HTTP/HTTPS (Login/2FA / Address Book / Policies / Heartbeat & Kick / Audit)" --> TLS
+    C1 -- "HTTP/HTTPS (Login/2FA/SSO / Address Book / Policies / Heartbeat & Kick / Audit)" --> TLS
     C2 -- "HTTP/HTTPS" --> TLS
     WEB -- "HTTPS + WSS (WebCodecs / Live WebM MSE)" --> TLS
     TLS -- "HTTP/WS :21114" --> HTTP
     HTTP --- WRC
-    WRC -. "LAN Direct / hbbr Relay (NaCl E2EE)" .-> HBBR
-    WRC -. "Signaling" .-> HBBS
-    C1 -. "TCP/UDP :21115-21117" .-> KX
-    KX -. "Plaintext Upstream" .-> HBBS
-    C2 -. "TCP/UDP :21115-21117" .-> HBBS
-    HBBS --- HBBR
+    C1 -. "TCP/UDP :21115-21116 (v0/v1 KeyExchange & True-IP P2P Punch)" .-> RDV
+    C2 -. "TCP/UDP :21115-21116" .-> RDV
+    C1 -. "TCP :21117 (Relay Fallback)" .-> BRL
+    C2 -. "TCP :21117 (Relay Pool)" .-> HBBR
+    WRC -. "LAN Direct / Built-In or External hbbr Relay" .-> BRL
+    WRC -. "Signaling" .-> RDV
 ```
 
-> **Deployment Flexibility**: `RustDeck` runs completely standalone—pair it with your **existing `hbbs`/`hbbr`**, use **public relay servers**, or spin up the complete self-hosted stack via Docker Compose `--profile full`.
+> **Deployment Flexibility**: `RustDeck` adapts cleanly to 3 topologies — **① Single-Container All-in-One** (`docker-compose.builtin.yml`: zero external `hbbs`/`hbbr`, all ports + zero-trust signaling ACL + full true-source-IP P2P hole-punching in one binary), **② Built-in Signaling + Multi-`hbbr` Relay Pool** (high-throughput enterprise fleets), or **③ Control Plane / API Only** alongside existing `hbbs`/`hbbr` or public relays.
 
 ### Core API Overview
 
@@ -174,9 +177,31 @@ cd rustdeck
 cp .env.example .env
 ```
 
-Choose from **4 built-in Compose profiles** (or point directly to an existing external database):
+Choose from **5 built-in Compose deployment options** (or point directly to an existing external database):
 
-#### 1. Standalone RustDeck (Default SQLite)
+#### 1. Single-Container All-in-One (Recommended — Zero External `hbbs`/`hbbr`)
+
+Runs everything inside a single `rustdeck` container: `21114` (API / Web Console / Web Remote), `21115` (NAT test & online dots), `21116/tcp+udp` (built-in clean-room signaling with v0/v1 `KeyExchange`, true-IP cross-WAN hole-punching, WebRTC SDP/ICE & zero-trust ACL), and `21117/tcp` (built-in lightweight relay, optionally combined with a managed multi-`hbbr` pool):
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
+
+# View the auto-generated Ed25519 public key (enter into clients)
+cat ./data/id_ed25519.pub
+
+# Combine with bundled PostgreSQL or MySQL if needed:
+# docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres up -d
+```
+
+> [!TIP]
+> **Zero-Reconfiguration Migration from Existing `hbbs`**: Copy your existing `hbbs` `id_ed25519` and `id_ed25519.pub` into `./data/` (or point `RUSTDESK_RENDEZVOUS_KEY_FILE` to them) before starting. Every existing desktop and mobile client continues working with **zero client-side changes**, while immediately gaining true-source-IP P2P hole-punching, native v0/v1 `KeyExchange` for 1.4.x/1.5.x+ signed-in clients, and signaling-level zero-trust ACLs.
+>
+> [!NOTE]
+> **Non-Root Security & TrueNAS SCALE Convenience**: The container runs as non-root **`10001:10001`** by default (with `no-new-privileges:true`).
+> - **TrueNAS SCALE users**: Simply set `RUSTDESK_UID=568` and `RUSTDESK_GID=568` in `.env` (matching TrueNAS's built-in `apps` user) and ensure your host dataset is owned by `apps:apps` (if upgrading from an older root container, run `chown -R 568:568 /mnt/<pool>/<dataset>` once).
+> - **Standard Linux hosts upgrading from older releases**: If `./data` was created by an older root container, run `chown -R 10001:10001 ./data` once (or set `RUSTDESK_UID`/`RUSTDESK_GID` to match your host user).
+
+#### 2. Standalone Control Plane (Default SQLite)
 
 Ideal when you already run `hbbs`/`hbbr` or rely on public relay servers:
 
@@ -184,9 +209,9 @@ Ideal when you already run `hbbs`/`hbbr` or rely on public relay servers:
 docker compose up -d
 ```
 
-#### 2. Full Self-Hosted Stack (RustDeck + `hbbs` + `hbbr`)
+#### 3. Legacy External Stack (RustDeck + External `hbbs` + `hbbr`)
 
-Starts `rustdeck` alongside the official open-source `hbbs` (ID/rendezvous) and `hbbr` (relay) servers:
+Starts `rustdeck` alongside the official open-source `hbbs` (ID/rendezvous) and `hbbr` (relay) containers:
 
 ```bash
 docker compose --profile full up -d
@@ -230,7 +255,7 @@ cat ./data/hbbs/id_ed25519.pub
 > - **Cross-WAN classic IPv4 hole-punching**: cannot obtain clients' true public IPv4 addresses, so clients smoothly fall back after ~1s to your self-hosted `hbbr` relay (`21117/tcp`, direct and unproxied).
 > - **IPv6 direct & newer WebRTC P2P**: do not depend on `hbbs`'s observed TCP source IP and can still connect P2P when both endpoints support them.
 
-#### 3. RustDeck + Built-in PostgreSQL 16
+#### 4. RustDeck + Built-in PostgreSQL 16
 
 ```bash
 # Set in .env first (replace password if you changed RUSTDESK_PG_PASS):
@@ -238,11 +263,14 @@ cat ./data/hbbs/id_ed25519.pub
 
 docker compose --profile postgres up -d
 
-# Or combine with hbbs + hbbr for the full stack:
+# Single-container All-in-One + PostgreSQL (recommended):
+docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres up -d
+
+# Or combine with external hbbs + hbbr:
 docker compose --profile postgres --profile full up -d
 ```
 
-#### 4. RustDeck + Built-in MySQL 8.4
+#### 5. RustDeck + Built-in MySQL 8.4
 
 ```bash
 # Set in .env first (replace password if you changed RUSTDESK_MYSQL_PASS):
@@ -250,7 +278,10 @@ docker compose --profile postgres --profile full up -d
 
 docker compose --profile mysql up -d
 
-# Or combine with hbbs + hbbr for the full stack:
+# Single-container All-in-One + MySQL (recommended):
+docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile mysql up -d
+
+# Or combine with external hbbs + hbbr:
 docker compose --profile mysql --profile full up -d
 ```
 
@@ -344,7 +375,7 @@ cargo run
 # Terminal 2 (web/): Start Vite dev server with HMR (/api including WebSocket & /healthz proxy to 127.0.0.1:21114)
 cd web && npm run dev
 
-# Type-check & full automated test suite (unit tests + 7 domain integration suites)
+# Type-check & full automated test suite (unit tests + 10 domain integration suites)
 cd web && npm run typecheck && cd ..
 cargo test --locked
 ```
@@ -446,11 +477,11 @@ server {
 | Port | Protocol | Service | Purpose |
 | --- | --- | --- | --- |
 | `443` | TCP | Caddy / Nginx | Recommended public HTTPS entry point for API & Web Console |
-| `21114` | TCP | `rustdeck` | HTTP API & Web Console (bind to `127.0.0.1` behind a port-443 proxy in production) |
-| `21115` | TCP | `hbbs` *(optional)* | NAT type test & in-client online green-dot queries |
-| `21116` | TCP & UDP | `hbbs` *(optional)* | ID registration, heartbeat keepalive & TCP/UDP NAT hole punching (open both TCP and UDP) |
-| `21117` | TCP | `hbbr` *(optional)* | Relay traffic forwarding when P2P hole punching fails |
-| `21118` / `21119` | TCP | `hbbs` / `hbbr` *(optional)* | Bundled WebSocket ports in upstream `hbbs`/`hbbr` images (unused by RustDeck; no need to expose) |
+| `21114` | TCP | `rustdeck` | HTTP API, Web Console & Built-in Web Remote (bind to `127.0.0.1` behind a port-443 proxy in production) |
+| `21115` | TCP | `rustdeck` *(built-in)* / `hbbs` *(external)* | NAT type test & in-client online green-dot queries |
+| `21116` | TCP & UDP | `rustdeck` *(built-in)* / `hbbs` *(external)* | ID registration, heartbeat keepalive, `KeyExchange` & TCP/UDP NAT hole punching (open both TCP and UDP) |
+| `21117` | TCP | `rustdeck` *(built-in)* / `hbbr` *(external)* | Relay traffic forwarding when P2P hole punching fails (or connect multiple external `hbbr` pool nodes) |
+| `21118` / `21119` | TCP | External `hbbs` / `hbbr` only | Bundled WebSocket ports in upstream images (unused by RustDeck built-in mode and Web Remote; no need to expose) |
 
 ---
 
@@ -459,7 +490,7 @@ server {
 
 ### 1. 6-Channel Webhook Notifications
 
-In **Notifications & Backup** (`/system`), configure multiple notification channels and click **Send Test** to verify immediately. Five subscription events are supported: `conn_incoming` (incoming remote connection), `login_success` (account sign-in), `login_rate_limited` (brute-force rate limit alert), `device_offline` (watched device went offline), and `device_online` (watched device came back online).
+In **System & Integrations** (`/system`), configure multiple notification channels and click **Send Test** to verify immediately. Five subscription events are supported: `conn_incoming` (incoming remote connection), `login_success` (account sign-in), `login_rate_limited` (brute-force rate limit alert), `device_offline` (watched device went offline), and `device_online` (watched device came back online).
 
 | Provider (`provider`) | Example `URL` | `Secret` Field Usage |
 | --- | --- | --- |
@@ -477,7 +508,9 @@ In **Notifications & Backup** (`/system`), configure multiple notification chann
 
 ### 3. Full JSON Backup/Import & Audit CSV Export
 
-- **Configuration Snapshot**: Export `rustdeck-backup-YYYYMMDD.json` from **Notifications & Backup** (includes policies, groups, devices & WOL settings, personal/shared address books & tags, and webhooks; **never exports password hashes, TOTP secrets, or tokens**). Restores run as an idempotent transactional upsert—ideal for migrations or disaster recovery.
+- **Configuration Snapshot**: Export `rustdeck-backup-YYYYMMDD.json` from **System & Integrations** (`/system`) (includes relay pool nodes, policies, groups with member roles & watermark flags, devices & WOL settings, personal/shared address books & tags, and webhooks; **never exports user password hashes, TOTP secrets, or tokens**). Restores run as an idempotent transactional upsert—ideal for migrations or disaster recovery.
+  > [!WARNING]
+  > To support cross-instance and cross-master-key migrations, exported logical JSON snapshots contain decrypted **saved address-book device passwords** and **webhook secrets**. Always store snapshots encrypted offline and never commit them to public or untrusted locations.
 - **Audit CSV Export**: Filter logs by event category and keyword in **Audit Logs**, and export `rustdeck-audits.csv` with a UTF-8 BOM (up to 5,000 rows, Excel-ready with proper Unicode display).
 
 ---
@@ -501,7 +534,7 @@ When `RUSTDESK_DATABASE_URL` is unset, RustDeck falls back to `RUSTDESK_API_DB` 
 
 ### Lossless Cross-Database Migration (`migrate-data`)
 
-Upgrading from SQLite to PostgreSQL/MySQL—or moving between database engines—takes a single built-in CLI command. `migrate-data` copies **all 13 tables** inside a transaction in foreign-key topological order, preserves original primary key IDs, and resets PostgreSQL auto-increment sequences automatically:
+Upgrading from SQLite to PostgreSQL/MySQL—or moving between database engines—takes a single built-in CLI command. `migrate-data` copies **all 20 tables** inside a transaction in foreign-key topological order, preserves original primary key IDs, and resets PostgreSQL auto-increment sequences automatically:
 
 ```bash
 # Losslessly migrate local SQLite data to PostgreSQL (--clear-target empties the target DB first)
@@ -554,14 +587,15 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 1. **Zero-Default First-Run Setup**: RustDeck ships with no default admin credentials. Create your initial administrator using the one-time `Setup Token` printed in startup logs (or via `rustdeck init-admin`) with a strong password.
 2. **Enable TOTP 2FA & Store Recovery Codes Offline**: Bind an authenticator app via **Security & 2FA** or the top-bar status pill, and keep the 8 single-use recovery codes in a safe offline location.
 3. **Terminate TLS on Port 443 & Harden Exposure**: Always place Caddy/Nginx in front on port `443`, set `RUSTDESK_TRUST_PROXY=true` (keep `false` if exposed directly), consider `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` to block internet scanners from inserting unknown devices, and restrict `RUSTDESK_CORS_ORIGIN` to your console domain.
-4. **Back Up Configurations, Databases & Relay Keys Regularly**: Export logical JSON snapshots from **Notifications & Backup**, and back up your database file (or `pg_dump`/`mysqldump`) along with self-hosted `hbbs` keys (`./data/hbbs/id_ed25519*`).
+4. **Back Up Configurations, Databases & Signaling Keys Regularly**: Export logical JSON snapshots from **System & Integrations** (store encrypted!), and back up your database file (or `pg_dump`/`mysqldump`) along with Ed25519 signaling keys (`./data/id_ed25519*` for built-in mode, or `./data/hbbs/id_ed25519*` for external `hbbs`).
+5. **Run Non-Root**: Containers default to UID/GID `10001:10001`. On TrueNAS SCALE, set `RUSTDESK_UID=568` and `RUSTDESK_GID=568` to align cleanly with the built-in `apps` user without running as root.
 
 ---
 
 <a id="env-vars"></a>
 ## ⚙️ Complete Environment Variables Reference
 
-All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **28 core options** in `src/config.rs` (no default admin credentials exist in configuration):
+All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **41 core options** in `src/config.rs` (no default admin credentials exist in configuration):
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -576,13 +610,26 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_ONLINE_TIMEOUT_SECS` | `--online-timeout-secs` | `90` | Heartbeat timeout in seconds before the Web Console marks a device offline (minimum `10`) |
 | `RUSTDESK_ID_SERVER` | `--id-server` | `""` | Optional ID server host shown in the Client Setup wizard for config strings and mobile QR codes |
 | `RUSTDESK_RELAY_SERVER` | `--relay-server` | `""` | Optional relay server host shown in the Client Setup wizard |
-| `RUSTDESK_KEY` | `--key` | `""` | Optional self-hosted `hbbs` public key shown in the Client Setup wizard |
+| `RUSTDESK_KEY` | `--key` | `""` | Optional Ed25519 public key shown in the Client Setup wizard (auto-derived from `RUSTDESK_RENDEZVOUS_KEY_FILE` or `RUSTDESK_HBBS_KEY_FILE` when left blank) |
 | `RUSTDESK_TRUST_PROXY` | `--trust-proxy` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers (enable **only** behind a trusted Caddy/Nginx proxy) |
 | `RUSTDESK_ALLOW_UNBOUND_REGISTER` | `--allow-unbound-register` | `true` | Allow unknown unbound devices to register via `/api/sysinfo` & `/api/heartbeat` (set `false` on private public deployments) |
 | `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | Days to retain audit logs (hourly cleanup purges expired tokens, 2FA challenges, and old audits; `0` keeps audits forever) |
 | `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `*` | Allowed CORS origins (restrict to your console origin in production; comma-separated for multiple origins) |
 | `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | Maximum HTTP request body size in bytes (default `2 MiB`, minimum `65536`) |
-| `RUSTDESK_HBBS_PROXY_ADDR` | `--hbbs-proxy-addr` | `""` | Optional TCP listen address for the built-in `hbbs` `KeyExchange` proxy (e.g. `0.0.0.0:21116` or `0.0.0.0:21126`; empty disables) |
+| `RUSTDESK_RENDEZVOUS_ENABLED` | `--rendezvous-enabled` | `false` | Enable the built-in clean-room Rendezvous signaling engine (replaces external `hbbs`; mutually exclusive with `RUSTDESK_HBBS_PROXY_ADDR`) |
+| `RUSTDESK_RENDEZVOUS_ADDR` | `--rendezvous-addr` | `0.0.0.0:21116` | Listen address for built-in Rendezvous TCP + UDP signaling (standard port `21116`) |
+| `RUSTDESK_RENDEZVOUS_NAT_PORT` | `--rendezvous-nat-port` | `0` | TCP port for NAT-type test & online green-dot queries (`0` = auto `rendezvous_port - 1`, i.e. `21115`) |
+| `RUSTDESK_RENDEZVOUS_KEY_FILE` | `--rendezvous-key-file` | `./data/id_ed25519` | Ed25519 key file or directory (reuses an existing `hbbs` key for zero-reconfig migration, or auto-generates a compliant keypair) |
+| `RUSTDESK_RENDEZVOUS_REQUIRE_KEY` | `--rendezvous-require-key` | `true` | Require clients to present the matching Ed25519 public key (`licence_key`) during signaling & built-in relay |
+| `RUSTDESK_RENDEZVOUS_ACL_MODE` | `--rendezvous-acl-mode` | `permissive` | Signaling ACL mode: `permissive` (key/IP/disabled-device block), `authenticated` (valid login session required), or `strict` (full RBAC allowlist); signed-in `view_only` group members receive server-authoritative 2-bit read-only `ControlPermissions` masks in all modes |
+| `RUSTDESK_RENDEZVOUS_LAN_CIDRS` | `--rendezvous-lan-cidrs` | `""` | Optional comma-separated LAN CIDRs for split-horizon intranet relay selection (e.g. `10.0.0.0/8,192.168.0.0/16`) |
+| `RUSTDESK_RENDEZVOUS_ALWAYS_RELAY` | `--rendezvous-always-relay` | `false` | Force all mediated connections through relays instead of P2P hole-punching |
+| `RUSTDESK_RENDEZVOUS_IP_ALLOWLIST` | `--rendezvous-ip-allowlist` | `""` | Optional comma-separated IP/CIDR allowlist for built-in signaling (empty allows all) |
+| `RUSTDESK_RENDEZVOUS_IP_DENYLIST` | `--rendezvous-ip-denylist` | `""` | Optional comma-separated IP/CIDR denylist for built-in signaling |
+| `RUSTDESK_BUILTIN_RELAY_ENABLED` | `--builtin-relay-enabled` | `false` | Enable the built-in lightweight clean-room Relay engine (single-container `hbbr` replacement on TCP `21117`) |
+| `RUSTDESK_BUILTIN_RELAY_ADDR` | `--builtin-relay-addr` | `0.0.0.0:21117` | Listen address for the built-in Relay TCP server |
+| `RUSTDESK_BUILTIN_RELAY_PUBLIC_HOST` | `--builtin-relay-public-host` | `""` | Optional advertised `host:port` for the built-in Relay (falls back to `RUSTDESK_RELAY_SERVER` / `RUSTDESK_ID_SERVER`) |
+| `RUSTDESK_HBBS_PROXY_ADDR` | `--hbbs-proxy-addr` | `""` | Optional TCP listen address for the legacy external-`hbbs` `KeyExchange` proxy (mutually exclusive with built-in Rendezvous; empty disables) |
 | `RUSTDESK_HBBS_UPSTREAM` | `--hbbs-upstream` | `""` | Upstream open-source `hbbs` TCP address when the proxy is enabled (e.g. `hbbs:21116` or `192.168.1.10:21116`) |
 | `RUSTDESK_HBBS_KEY_FILE` | `--hbbs-key-file` | `""` | Path to `hbbs` Ed25519 private key (`id_ed25519`) or its directory (e.g. `/hbbs`); auto-derives public key if `RUSTDESK_KEY` is blank |
 | `RUSTDESK_HBBS_PROXY_UDP` | `--hbbs-proxy-udp` | `false` | Also transparently proxy UDP registration/heartbeat datagrams on the same port (lets RustDeck take over `21116/tcp+udp` with zero router changes; cross-WAN connections smoothly fall back to your `hbbr` relay or WebRTC) |
@@ -599,7 +646,11 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | Environment Variable | Scope | Default | Description |
 | --- | --- | --- | --- |
 | `RUST_LOG` | Global Runtime | `info` | Log verbosity level (`error` / `warn` / `info` / `debug` / `trace`) |
-| `RUSTDESK_API_HOST_PORT` | Docker Compose | `21114` | Published host port for the RustDeck container |
+| `RUSTDESK_UID` / `RUSTDESK_GID` | Docker Compose | `10001` | Non-root container UID / GID (set to `568` on TrueNAS SCALE to match the built-in `apps` user) |
+| `RUSTDESK_API_HOST_PORT` | Docker Compose | `21114` | Published host port for the RustDeck API & Web Console |
+| `RUSTDESK_NAT_HOST_PORT` | Docker Compose (`builtin`) | `21115` | Published host port for built-in NAT test & online green dots |
+| `RUSTDESK_RENDEZVOUS_HOST_PORT` | Docker Compose (`builtin`) | `21116` | Published host port (TCP + UDP) for built-in signaling |
+| `RUSTDESK_RELAY_HOST_PORT` | Docker Compose (`builtin`) | `21117` | Published host port for built-in relay |
 | `RUSTDESK_PG_PASS` | Docker Compose (`--profile postgres`) | `rustdesk123456` | Password for the `rustdesk` user in the bundled PostgreSQL container |
 | `RUSTDESK_MYSQL_PASS` | Docker Compose (`--profile mysql`) | `rustdesk123456` | Password for the `rustdesk` user in the bundled MySQL container |
 | `RUSTDESK_MYSQL_ROOT_PASS` | Docker Compose (`--profile mysql`) | `root123456` | Password for the `root` user in the bundled MySQL container |
@@ -631,9 +682,11 @@ rustdeck/
 │   ├── main.rs                 # Entry point (.env loader, CLI subcommand dispatch, server & background tasks)
 │   ├── lib.rs                  # App assembly entry build_app()
 │   ├── env_loader.rs           # Zero-dependency .env auto-discovery & parser
-│   ├── config.rs               # clap CLI flags & 23 core environment variables
-│   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / migrate-data / healthcheck)
-│   ├── hbbs_proxy.rs           # Pure-Rust hbbs TCP KeyExchange (v0/v1) proxy & plaintext passthrough
+│   ├── config.rs               # clap CLI flags & full environment variable definitions (including built-in signaling & relay)
+│   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / encrypt-secrets / migrate-data / healthcheck)
+│   ├── hbbs_proxy.rs           # Pure-Rust KeyExchange (v0/v1) stream primitives & optional external-hbbs proxy
+│   ├── rendezvous/             # Clean-room Apache-2.0 built-in signaling engine (wire codec, Ed25519 keys, ACL/read-only mask, sticky routing, 21115/21116 servers)
+│   ├── relay/                  # Clean-room Apache-2.0 built-in lightweight relay engine (21117/tcp pairing/forwarding, byte metrics, live kick)
 │   ├── remote/                 # Clean-room Apache-2.0 Web Remote backend (Protobuf wire codec, NaCl E2EE, hbbs/hbbr bridge & session limits)
 │   ├── wol.rs                  # Pure-Rust Wake-on-LAN MAC validation & Magic Packet sender
 │   ├── notify.rs               # Async 6-channel Webhook dispatcher
@@ -642,8 +695,8 @@ rustdeck/
 │   ├── error.rs                # Unified AppError / AppResult & HTTP error responses
 │   ├── store/                  # SeaORM multi-database storage layer (SQLite / PostgreSQL / MySQL)
 │   │   ├── mod.rs              # Pool management, URL normalization & auto-migration
-│   │   ├── entities/           # 13 core table entity definitions
-│   │   ├── migration/          # Cross-dialect schema migrations (v1/v2) & lossless legacy SQLite upgrade
+│   │   ├── entities/           # 20 core table entity definitions (including rendezvous_peers, relay_nodes, etc.)
+│   │   ├── migration/          # Cross-dialect schema migrations (v1–v5) & lossless legacy SQLite upgrade
 │   │   ├── users.rs            # User management & bcrypt authentication
 │   │   ├── sessions.rs         # Token issuance & multi-device revocation
 │   │   ├── two_fa.rs           # TOTP secret enrollment, challenge tokens & recovery codes
@@ -669,12 +722,13 @@ rustdeck/
 │       ├── api/                # Strongly typed REST API client
 │       ├── components/         # RustDeckLogo, ThemeProvider, CommandPalette, Modal, etc.
 │       ├── i18n/               # Strongly typed multilingual dictionaries (zh-CN / en-US) & language provider
-│       ├── pages/              # 10 console feature pages + LoginPage + lazy-loaded full-screen RemoteSessionPage
+│       ├── pages/              # 10 console feature pages + FirstRunSetupPage / LoginPage / GuestSharePage + lazy-loaded full-screen RemoteSessionPage
 │       ├── remote/             # Dual-track GPU decoder (WebCodecs / Live WebM MSE) & keyboard/mouse/IME mapper
 │       └── utils/              # Formatting, safe SVG rendering & 22-option policy metadata
-├── tests/                      # 7 domain-split integration test suites (including E2E encrypted Web Remote & RBAC tests)
+├── tests/                      # 10 domain-split integration test suites (including E2E built-in signaling/ACL/relay, Web Remote & RBAC tests)
 ├── Dockerfile                  # 3-stage production image build (Node 22 -> Rust -> slim Debian runtime)
 ├── docker-compose.yml          # Standalone / full / postgres / mysql Compose templates
+├── docker-compose.builtin.yml  # Single-container All-in-One (API + Built-in Signaling + Built-in Relay) Compose overlay
 └── .env.example                # Environment variable configuration template
 ```
 

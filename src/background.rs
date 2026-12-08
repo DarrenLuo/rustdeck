@@ -1,20 +1,110 @@
 use crate::config::Config;
 use crate::notify;
-use crate::store::Store;
+use crate::rendezvous::RendezvousHandle;
+use crate::store::{Store, relay_probe_target, unmap_ipv4};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::net::TcpStream;
+use tokio::sync::{Semaphore, watch};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
+
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+const MAX_CONCURRENT_RELAY_PROBES: usize = 8;
+
+fn relay_probe_semaphore() -> &'static Arc<Semaphore> {
+    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
+    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_RELAY_PROBES)))
+}
+
+fn is_forbidden_probe_ip(ip: IpAddr) -> bool {
+    match unmap_ipv4(ip) {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() // 169.254.0.0/16 (includes cloud IMDS 169.254.169.254)
+        }
+        IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254);
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds
+        }
+    }
+}
+
+/// Probes TCP reachability and connect RTT (ms) for a managed `hbbr` relay host,
+/// validating resolved IPs against cloud metadata / link-local / special ranges.
+pub async fn probe_relay_host(host: &str) -> (bool, Option<i32>) {
+    let Ok(_permit) = relay_probe_semaphore().clone().acquire_owned().await else {
+        return (false, None);
+    };
+    let target = relay_probe_target(host);
+    let resolved: Vec<SocketAddr> =
+        match tokio::time::timeout(RELAY_PROBE_TIMEOUT, tokio::net::lookup_host(&target)).await {
+            Ok(Ok(iter)) => iter.collect(),
+            Ok(Err(err)) => {
+                debug!(target = %target, error = %err, "relay probe DNS lookup failed");
+                return (false, None);
+            }
+            Err(_) => {
+                debug!(target = %target, "relay probe DNS lookup timed out");
+                return (false, None);
+            }
+        };
+    if resolved.is_empty() {
+        return (false, None);
+    }
+    let mut safe_addrs = Vec::with_capacity(resolved.len());
+    for sa in resolved {
+        if sa.port() == 0 || is_forbidden_probe_ip(sa.ip()) {
+            warn!(target = %target, addr = %sa, "refusing to probe unsafe/link-local relay address");
+            return (false, None);
+        }
+        safe_addrs.push(sa);
+    }
+
+    let started = Instant::now();
+    match tokio::time::timeout(
+        RELAY_PROBE_TIMEOUT,
+        TcpStream::connect(safe_addrs.as_slice()),
+    )
+    .await
+    {
+        Ok(Ok(stream)) => {
+            drop(stream);
+            let ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
+            (true, Some(ms.max(1)))
+        }
+        Ok(Err(err)) => {
+            debug!(target = %target, error = %err, "relay TCP health probe failed");
+            (false, None)
+        }
+        Err(_) => {
+            debug!(target = %target, "relay TCP health probe timed out");
+            (false, None)
+        }
+    }
+}
 
 /// Spawns periodic background maintenance tasks bound to the server's graceful shutdown signal:
 /// 1. Hourly database cleanup of expired tokens, expired 2FA challenges, and old audit logs.
 /// 2. 30-second watcher monitoring `watch_offline` devices and dispatching offline/online Webhooks.
+/// 3. 30-second TCP health & RTT prober for all enabled managed `relay_nodes`.
 pub fn spawn_background_tasks(
     store: Store,
     config: Config,
+    shutdown: watch::Receiver<bool>,
+) -> Vec<JoinHandle<()>> {
+    spawn_background_tasks_with_rendezvous(store, config, None, shutdown)
+}
+
+pub fn spawn_background_tasks_with_rendezvous(
+    store: Store,
+    config: Config,
+    rendezvous: Option<RendezvousHandle>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
     // Task 1: Periodic cleanup every 1 hour (first tick 30s after startup).
@@ -60,6 +150,69 @@ pub fn spawn_background_tasks(
         }
     });
 
+    // Task 3: Multi-hbbr Relay Pool TCP health & RTT prober every 30s (first probe 2s after boot).
+    let probe_store = store.clone();
+    let probe_rz = rendezvous;
+    let mut probe_shutdown = shutdown.clone();
+    let prober_handle = tokio::spawn(async move {
+        let mut ticker = interval_at(
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_secs(30),
+        );
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Ok(nodes) = probe_store.list_relay_nodes().await {
+                        let enabled: Vec<_> = nodes.into_iter().filter(|n| n.enabled).collect();
+                        if !enabled.is_empty() {
+                            let mut probe_tasks = tokio::task::JoinSet::new();
+                            for node in enabled {
+                                let store_clone = probe_store.clone();
+                                probe_tasks.spawn(async move {
+                                    let (healthy, latency_ms) = probe_relay_host(&node.host).await;
+                                    let _ = store_clone
+                                        .record_relay_probe_result(
+                                            node.id,
+                                            &node.host,
+                                            healthy,
+                                            latency_ms,
+                                        )
+                                        .await;
+                                });
+                            }
+                            let mut cancelled = false;
+                            while !probe_tasks.is_empty() {
+                                tokio::select! {
+                                    _ = probe_tasks.join_next() => {}
+                                    changed = probe_shutdown.changed() => {
+                                        if changed.is_err() || *probe_shutdown.borrow() {
+                                            probe_tasks.abort_all();
+                                            cancelled = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            if cancelled {
+                                break;
+                            }
+                        }
+                        if let Some(ref rz) = probe_rz {
+                            rz.refresh_relay_table().await;
+                        }
+                    }
+                }
+                changed = probe_shutdown.changed() => {
+                    if changed.is_err() || *probe_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
     // Task 2: Fleet online/offline transition monitor every 30 seconds:
     // - Records availability timeline events for all devices
     // - Dispatches offline/online Webhooks for `watch_offline` devices
@@ -73,7 +226,7 @@ pub fn spawn_background_tasks(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    match store.list_all_devices(online_timeout).await {
+                    match store.list_devices_for_watcher(online_timeout).await {
                         Ok(devices) => {
                             let mut seen_ids = HashSet::with_capacity(devices.len());
                             for dev in devices {
@@ -159,5 +312,5 @@ pub fn spawn_background_tasks(
         }
     });
 
-    vec![cleanup_handle, watcher_handle]
+    vec![cleanup_handle, watcher_handle, prober_handle]
 }

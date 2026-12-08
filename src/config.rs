@@ -1,5 +1,45 @@
 use clap::Parser;
+use serde::{Deserialize, Serialize};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
+
+/// Signaling-level Access Control mode enforced by RustDeck's built-in Rendezvous engine.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RendezvousAclMode {
+    /// Drop-in compatible with `hbbs -k _`: enforces key/IP lists, blocks disabled devices,
+    /// validates tokens & injects `view_only` ControlPermissions when signed in, and permits
+    /// anonymous peers.
+    Permissive,
+    /// Requires a valid non-disabled RustDeck session token on signaling requests (`21116`),
+    /// plus disabled-device blocking.
+    Authenticated,
+    /// Enterprise zero-trust: requires a valid token AND full RustDeck RBAC authorization
+    /// (admin / owner / shared AB / group member), hard-denying unauthorized cross-group peers
+    /// and enforcing native `view_only` ControlPermissions.
+    Strict,
+}
+
+impl RendezvousAclMode {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "" | "permissive" | "open" => Ok(Self::Permissive),
+            "authenticated" | "auth" => Ok(Self::Authenticated),
+            "strict" | "rbac" => Ok(Self::Strict),
+            other => Err(format!(
+                "Invalid RUSTDESK_RENDEZVOUS_ACL_MODE '{other}' (expected 'permissive', 'authenticated', or 'strict')"
+            )),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Permissive => "permissive",
+            Self::Authenticated => "authenticated",
+            Self::Strict => "strict",
+        }
+    }
+}
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -198,6 +238,115 @@ pub struct Config {
         action = clap::ArgAction::Set
     )]
     pub metrics_public: bool,
+
+    /// Enable RustDeck's built-in clean-room Rendezvous signaling engine (replaces external `hbbs`)
+    #[arg(
+        long = "rendezvous-enabled",
+        env = "RUSTDESK_RENDEZVOUS_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub rendezvous_enabled: bool,
+
+    /// Listen address for built-in Rendezvous TCP+UDP signaling (standard port is 21116)
+    #[arg(
+        long = "rendezvous-addr",
+        env = "RUSTDESK_RENDEZVOUS_ADDR",
+        default_value = "0.0.0.0:21116"
+    )]
+    pub rendezvous_addr: String,
+
+    /// Optional override for NAT-test & Online-status TCP port (0 = auto `rendezvous_port - 1`, i.e. 21115)
+    #[arg(
+        long = "rendezvous-nat-port",
+        env = "RUSTDESK_RENDEZVOUS_NAT_PORT",
+        default_value_t = 0
+    )]
+    pub rendezvous_nat_port: u16,
+
+    /// Path to Ed25519 signing key (`id_ed25519` file or directory) for built-in Rendezvous;
+    /// reuses an existing `hbbs` key untouched or auto-generates a compliant keypair on first run
+    #[arg(
+        long = "rendezvous-key-file",
+        env = "RUSTDESK_RENDEZVOUS_KEY_FILE",
+        default_value = "./data/id_ed25519"
+    )]
+    pub rendezvous_key_file: String,
+
+    /// Require clients to present the matching Ed25519 public key (`licence_key`) on signaling & built-in relay
+    #[arg(
+        long = "rendezvous-require-key",
+        env = "RUSTDESK_RENDEZVOUS_REQUIRE_KEY",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub rendezvous_require_key: bool,
+
+    /// Signaling ACL enforcement level: `permissive` (default), `authenticated`, or `strict`
+    #[arg(
+        long = "rendezvous-acl-mode",
+        env = "RUSTDESK_RENDEZVOUS_ACL_MODE",
+        default_value = "permissive"
+    )]
+    pub rendezvous_acl_mode: String,
+
+    /// Comma-separated LAN CIDRs for split-horizon intranet detection (e.g. `10.0.0.0/8,192.168.0.0/16`)
+    #[arg(
+        long = "rendezvous-lan-cidrs",
+        env = "RUSTDESK_RENDEZVOUS_LAN_CIDRS",
+        default_value = ""
+    )]
+    pub rendezvous_lan_cidrs: String,
+
+    /// Force all connections mediated by built-in Rendezvous to use relay servers instead of P2P hole-punching
+    #[arg(
+        long = "rendezvous-always-relay",
+        env = "RUSTDESK_RENDEZVOUS_ALWAYS_RELAY",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub rendezvous_always_relay: bool,
+
+    /// Optional comma-separated IP/CIDR allowlist for built-in Rendezvous connections (empty = allow all)
+    #[arg(
+        long = "rendezvous-ip-allowlist",
+        env = "RUSTDESK_RENDEZVOUS_IP_ALLOWLIST",
+        default_value = ""
+    )]
+    pub rendezvous_ip_allowlist: String,
+
+    /// Optional comma-separated IP/CIDR denylist for built-in Rendezvous connections
+    #[arg(
+        long = "rendezvous-ip-denylist",
+        env = "RUSTDESK_RENDEZVOUS_IP_DENYLIST",
+        default_value = ""
+    )]
+    pub rendezvous_ip_denylist: String,
+
+    /// Enable RustDeck's built-in lightweight clean-room Relay engine (`hbbr` replacement on TCP 21117)
+    #[arg(
+        long = "builtin-relay-enabled",
+        env = "RUSTDESK_BUILTIN_RELAY_ENABLED",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub builtin_relay_enabled: bool,
+
+    /// Listen address for built-in Relay TCP server (standard port is 21117)
+    #[arg(
+        long = "builtin-relay-addr",
+        env = "RUSTDESK_BUILTIN_RELAY_ADDR",
+        default_value = "0.0.0.0:21117"
+    )]
+    pub builtin_relay_addr: String,
+
+    /// Optional advertised `host:port` for the built-in Relay when clients should reach it via a specific host
+    #[arg(
+        long = "builtin-relay-public-host",
+        env = "RUSTDESK_BUILTIN_RELAY_PUBLIC_HOST",
+        default_value = ""
+    )]
+    pub builtin_relay_public_host: String,
 }
 
 impl Config {
@@ -209,15 +358,111 @@ impl Config {
         self.token_ttl_days.max(1)
     }
 
+    pub fn parse_rendezvous_acl_mode(&self) -> Result<RendezvousAclMode, String> {
+        RendezvousAclMode::parse(&self.rendezvous_acl_mode)
+    }
+
+    pub fn effective_rendezvous_addr(&self) -> Result<SocketAddr, String> {
+        let addr = self
+            .rendezvous_addr
+            .trim()
+            .parse::<SocketAddr>()
+            .map_err(|e| {
+                format!(
+                    "Invalid RUSTDESK_RENDEZVOUS_ADDR '{}': {e}",
+                    self.rendezvous_addr
+                )
+            })?;
+        if addr.port() == 0 {
+            return Err("RUSTDESK_RENDEZVOUS_ADDR port must be between 1 and 65535".to_string());
+        }
+        Ok(addr)
+    }
+
+    pub fn effective_rendezvous_nat_addr(&self) -> Result<SocketAddr, String> {
+        let base = self.effective_rendezvous_addr()?;
+        let nat_port = if self.rendezvous_nat_port > 0 {
+            if self.rendezvous_nat_port == base.port() {
+                return Err(format!(
+                    "RUSTDESK_RENDEZVOUS_NAT_PORT ({}) cannot equal RUSTDESK_RENDEZVOUS_ADDR port ({})",
+                    self.rendezvous_nat_port,
+                    base.port()
+                ));
+            }
+            self.rendezvous_nat_port
+        } else {
+            base.port()
+                .checked_sub(1)
+                .filter(|&p| p > 0)
+                .ok_or_else(|| {
+                    "RUSTDESK_RENDEZVOUS_ADDR port must be >= 2 when RUSTDESK_RENDEZVOUS_NAT_PORT=0"
+                        .to_string()
+                })?
+        };
+        Ok(SocketAddr::new(base.ip(), nat_port))
+    }
+
+    /// Resolves the advertised default relay host when no managed relay node overrides it.
+    pub fn effective_default_relay_host(&self) -> String {
+        let pub_host = self.builtin_relay_public_host.trim();
+        if !pub_host.is_empty() {
+            return pub_host.to_string();
+        }
+        let relay = self.relay_server.trim();
+        if !relay.is_empty() {
+            return relay.to_string();
+        }
+        let id = self.id_server.trim();
+        if !id.is_empty() {
+            let host_only = strip_host_port(id);
+            if !host_only.is_empty() {
+                if self.builtin_relay_enabled
+                    && let Ok(addr) = self.builtin_relay_addr.trim().parse::<SocketAddr>()
+                    && addr.port() > 0
+                    && addr.port() != 21117
+                {
+                    return format!("{host_only}:{}", addr.port());
+                }
+                return host_only;
+            }
+        }
+        String::new()
+    }
+
     /// Resolves the preferred hbbs TCP address for Web Remote Control signaling:
-    /// prefers internal `RUSTDESK_HBBS_UPSTREAM` when configured to avoid WAN hairpin,
-    /// falling back to `RUSTDESK_ID_SERVER`.
+    /// prefers local built-in Rendezvous when enabled (avoiding stale external upstreams or WAN
+    /// hairpin), then explicit `RUSTDESK_HBBS_UPSTREAM`, falling back to `RUSTDESK_ID_SERVER`.
     pub fn effective_web_remote_hbbs(&self) -> String {
+        if self.rendezvous_enabled
+            && let Ok(addr) = self.effective_rendezvous_addr()
+        {
+            return loopback_target_for(addr);
+        }
         let up = self.hbbs_upstream.trim();
         if !up.is_empty() {
             return up.to_string();
         }
         self.id_server.trim().to_string()
+    }
+
+    /// Resolves an explicit internal relay address override (`RUSTDESK_HBBS_RELAY_UPSTREAM`).
+    pub fn effective_web_remote_relay_override(&self) -> Option<String> {
+        let explicit = self.hbbs_relay_upstream.trim();
+        if !explicit.is_empty() {
+            return Some(explicit.to_string());
+        }
+        None
+    }
+
+    /// Resolves the local loopback/bind dial target for the in-process built-in relay, if active.
+    pub fn effective_builtin_relay_local_target(&self) -> Option<String> {
+        if self.builtin_relay_enabled
+            && let Ok(addr) = self.builtin_relay_addr.trim().parse::<SocketAddr>()
+            && addr.port() > 0
+        {
+            return Some(loopback_target_for(addr));
+        }
+        None
     }
 
     /// Resolves the effective SeaORM database connection URL from `--database-url` /
@@ -326,6 +571,48 @@ fn normalize_sqlite_rest(rest: &str, had_double_slash: bool) -> String {
     }
 }
 
+fn strip_host_port(raw: &str) -> String {
+    let mut trimmed = raw.trim();
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        trimmed = rest;
+    }
+    if let Some((before_slash, _)) = trimmed.split_once('/') {
+        trimmed = before_slash;
+    }
+    trimmed = trimmed.trim().trim_end_matches(':');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some(end) = rest.find(']') {
+            return trimmed[..end + 2].to_string();
+        }
+        return trimmed.to_string();
+    }
+    if let Ok(v6) = trimmed.parse::<std::net::Ipv6Addr>() {
+        return format!("[{v6}]");
+    }
+    if let Some((host, port)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+        && port.parse::<u16>().is_ok()
+    {
+        return host.trim_end_matches(':').to_string();
+    }
+    trimmed.to_string()
+}
+
+pub(crate) fn loopback_target_for(addr: SocketAddr) -> String {
+    match addr.ip() {
+        IpAddr::V4(v4) if v4.is_unspecified() => {
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), addr.port()).to_string()
+        }
+        IpAddr::V6(v6) if v6.is_unspecified() => {
+            SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), addr.port()).to_string()
+        }
+        _ => addr.to_string(),
+    }
+}
+
 fn has_mode_param(query: &str) -> bool {
     query.split('&').any(|kv| {
         kv.split('=')
@@ -390,5 +677,38 @@ mod tests {
             Config::redact_database_url("sqlite::memory:"),
             "sqlite::memory:"
         );
+    }
+
+    #[test]
+    fn effective_hosts_ipv6_ports_and_web_remote_priority() {
+        let mut cfg = Config::try_parse_from(["rustdeck"]).unwrap();
+        cfg.rendezvous_enabled = true;
+        cfg.rendezvous_addr = "0.0.0.0:21116".to_string();
+        cfg.hbbs_upstream = "legacy-hbbs:21116".to_string();
+        // Built-in rendezvous must win over stale external hbbs_upstream
+        assert_eq!(cfg.effective_web_remote_hbbs(), "127.0.0.1:21116");
+
+        // Bare IPv6 and URL-wrapped hosts: omit default 21117, append non-default custom port
+        cfg.builtin_relay_enabled = true;
+        cfg.builtin_relay_addr = "0.0.0.0:21117".to_string();
+        cfg.id_server = "2001:db8::1".to_string();
+        assert_eq!(cfg.effective_default_relay_host(), "[2001:db8::1]");
+
+        cfg.builtin_relay_addr = "0.0.0.0:21127".to_string();
+        assert_eq!(cfg.effective_default_relay_host(), "[2001:db8::1]:21127");
+
+        cfg.id_server = "https://rd.example.com:21116/extra".to_string();
+        assert_eq!(cfg.effective_default_relay_host(), "rd.example.com:21127");
+
+        // Invalid rendezvous port 0 or nat_port == base.port() rejected
+        cfg.rendezvous_addr = "0.0.0.0:0".to_string();
+        assert!(cfg.effective_rendezvous_nat_addr().is_err());
+
+        cfg.rendezvous_addr = "0.0.0.0:21116".to_string();
+        cfg.rendezvous_nat_port = 21116;
+        assert!(cfg.effective_rendezvous_nat_addr().is_err());
+
+        cfg.rendezvous_nat_port = 0;
+        assert_eq!(cfg.effective_rendezvous_nat_addr().unwrap().port(), 21115);
     }
 }

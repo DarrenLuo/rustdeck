@@ -1,5 +1,7 @@
 //! Pure-Rust Prometheus / OpenMetrics exposition registry (zero external metrics crate).
 
+use crate::relay::BuiltinRelayMetricsSnapshot;
+use crate::rendezvous::RendezvousMetricsSnapshot;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -16,6 +18,8 @@ pub struct DbMetricsSnapshot {
     pub oidc_providers_enabled: u64,
     pub active_pat_tokens: u64,
     pub active_native_connections: u64,
+    pub relay_nodes_total: u64,
+    pub relay_nodes_healthy: u64,
 }
 
 #[derive(Debug)]
@@ -90,6 +94,30 @@ impl MetricsRegistry {
         web_remote_max: usize,
         web_remote_total: u64,
         db: &DbMetricsSnapshot,
+    ) -> String {
+        self.render_prometheus_full(
+            db_backend,
+            encryption_at_rest,
+            web_remote_active,
+            web_remote_max,
+            web_remote_total,
+            db,
+            None,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_prometheus_full(
+        &self,
+        db_backend: &str,
+        encryption_at_rest: bool,
+        web_remote_active: usize,
+        web_remote_max: usize,
+        web_remote_total: u64,
+        db: &DbMetricsSnapshot,
+        rendezvous: Option<&RendezvousMetricsSnapshot>,
+        builtin_relay: Option<&BuiltinRelayMetricsSnapshot>,
     ) -> String {
         let version = env!("CARGO_PKG_VERSION");
         let total_conns = db.active_native_connections + web_remote_active as u64;
@@ -274,6 +302,150 @@ impl MetricsRegistry {
             self.wol_packets_sent.load(Ordering::Relaxed)
         );
 
+        let _ = writeln!(
+            out,
+            "# HELP rustdeck_relay_nodes_total Total configured managed hbbr relay nodes."
+        );
+        let _ = writeln!(out, "# TYPE rustdeck_relay_nodes_total gauge");
+        let _ = writeln!(out, "rustdeck_relay_nodes_total {}", db.relay_nodes_total);
+
+        let _ = writeln!(
+            out,
+            "# HELP rustdeck_relay_nodes_healthy Currently enabled and healthy managed hbbr relay nodes."
+        );
+        let _ = writeln!(out, "# TYPE rustdeck_relay_nodes_healthy gauge");
+        let _ = writeln!(
+            out,
+            "rustdeck_relay_nodes_healthy {}",
+            db.relay_nodes_healthy
+        );
+
+        if let Some(rz) = rendezvous {
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_rendezvous_registered_peers Currently online peers registered with built-in Rendezvous."
+            );
+            let _ = writeln!(out, "# TYPE rustdeck_rendezvous_registered_peers gauge");
+            let _ = writeln!(
+                out,
+                "rustdeck_rendezvous_registered_peers {}",
+                rz.registered_peers
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_rendezvous_tcp_peers Online peers connected via persistent TCP signaling."
+            );
+            let _ = writeln!(out, "# TYPE rustdeck_rendezvous_tcp_peers gauge");
+            let _ = writeln!(
+                out,
+                "rustdeck_rendezvous_tcp_peers {}",
+                rz.tcp_signaling_peers
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_rendezvous_punch_requests_total Cumulative built-in Rendezvous punch requests by outcome."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE rustdeck_rendezvous_punch_requests_total counter"
+            );
+            for (outcome, val) in [
+                ("ok", rz.punch_ok),
+                ("lan", rz.punch_lan),
+                ("relay", rz.punch_relay),
+                ("offline", rz.punch_offline),
+                ("not_found", rz.punch_not_found),
+                ("acl_denied", rz.punch_acl_denied),
+                ("key_mismatch", rz.punch_key_mismatch),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "rustdeck_rendezvous_punch_requests_total{{outcome=\"{outcome}\"}} {val}"
+                );
+            }
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_rendezvous_relay_requests_total Cumulative built-in Rendezvous relay requests by outcome."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE rustdeck_rendezvous_relay_requests_total counter"
+            );
+            for (outcome, val) in [
+                ("ok", rz.relay_ok),
+                ("acl_denied", rz.relay_acl_denied),
+                ("offline", rz.relay_offline),
+            ] {
+                let _ = writeln!(
+                    out,
+                    "rustdeck_rendezvous_relay_requests_total{{outcome=\"{outcome}\"}} {val}"
+                );
+            }
+        }
+
+        if let Some(rl) = builtin_relay {
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_builtin_relay_active_streams Active paired TCP streams on the built-in Relay engine."
+            );
+            let _ = writeln!(out, "# TYPE rustdeck_builtin_relay_active_streams gauge");
+            let _ = writeln!(
+                out,
+                "rustdeck_builtin_relay_active_streams {}",
+                rl.active_streams
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_builtin_relay_waiting_peers Unpaired TCP legs currently waiting on the built-in Relay engine."
+            );
+            let _ = writeln!(out, "# TYPE rustdeck_builtin_relay_waiting_peers gauge");
+            let _ = writeln!(
+                out,
+                "rustdeck_builtin_relay_waiting_peers {}",
+                rl.waiting_peers
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_builtin_relay_streams_total Cumulative streams paired on the built-in Relay engine."
+            );
+            let _ = writeln!(out, "# TYPE rustdeck_builtin_relay_streams_total counter");
+            let _ = writeln!(
+                out,
+                "rustdeck_builtin_relay_streams_total {}",
+                rl.total_streams_paired
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_builtin_relay_bytes_total Cumulative bytes forwarded by the built-in Relay engine."
+            );
+            let _ = writeln!(out, "# TYPE rustdeck_builtin_relay_bytes_total counter");
+            let _ = writeln!(
+                out,
+                "rustdeck_builtin_relay_bytes_total {}",
+                rl.total_bytes_forwarded
+            );
+
+            let _ = writeln!(
+                out,
+                "# HELP rustdeck_builtin_relay_key_rejections_total Cumulative unauthorized/key-mismatched connections rejected by the built-in Relay engine."
+            );
+            let _ = writeln!(
+                out,
+                "# TYPE rustdeck_builtin_relay_key_rejections_total counter"
+            );
+            let _ = writeln!(
+                out,
+                "rustdeck_builtin_relay_key_rejections_total {}",
+                rl.key_rejections
+            );
+        }
+
         out
     }
 }
@@ -301,6 +473,8 @@ mod tests {
             oidc_providers_enabled: 1,
             active_pat_tokens: 2,
             active_native_connections: 3,
+            relay_nodes_total: 2,
+            relay_nodes_healthy: 2,
         };
         let body = reg.render_prometheus("sqlite", true, 1, 32, 7, &snap);
         assert!(body.contains("rustdeck_devices_total 12\n"));

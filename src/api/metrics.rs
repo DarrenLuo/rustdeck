@@ -47,10 +47,13 @@ pub async fn prometheus_metrics(
                     .store
                     .validate_api_token(token, &client_ip)
                     .await
-                    .map_err(|_| AppError::unauthorized("Unauthorized"))?;
-                if !session.has_pat_scope(SCOPE_METRICS_READ) {
+                    .map_err(|err| match err {
+                        AppError::Internal(_) => err,
+                        _ => AppError::unauthorized("Unauthorized"),
+                    })?;
+                if !session.user.is_admin || !session.has_pat_scope(SCOPE_METRICS_READ) {
                     return Err(AppError::forbidden(
-                        "Personal Access Token requires 'metrics:read' scope",
+                        "Admin Personal Access Token with 'metrics:read' scope required",
                     ));
                 }
             } else {
@@ -58,7 +61,10 @@ pub async fn prometheus_metrics(
                     .store
                     .validate_token(token)
                     .await
-                    .map_err(|_| AppError::unauthorized("Unauthorized"))?;
+                    .map_err(|err| match err {
+                        AppError::Internal(_) => err,
+                        _ => AppError::unauthorized("Unauthorized"),
+                    })?;
                 if !session.user.is_admin {
                     return Err(AppError::forbidden(
                         "Admin permission required to read /metrics",
@@ -72,13 +78,23 @@ pub async fn prometheus_metrics(
         .store
         .get_metrics_snapshot(state.config.online_timeout())
         .await?;
-    let body = state.metrics.render_prometheus(
+    let rz_snap = match state.rendezvous {
+        Some(ref rz) => Some(rz.metrics_snapshot().await),
+        None => None,
+    };
+    let rl_snap = match state.builtin_relay {
+        Some(ref rl) => Some(rl.metrics_snapshot().await),
+        None => None,
+    };
+    let body = state.metrics.render_prometheus_full(
         state.store.backend_name(),
         state.store.encryption_at_rest_enabled(),
         state.remote_manager.active_session_count(),
         state.remote_manager.max_sessions(),
         state.remote_manager.total_sessions_started(),
         &db_snap,
+        rz_snap.as_ref(),
+        rl_snap.as_ref(),
     );
 
     Ok((

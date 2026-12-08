@@ -5,9 +5,10 @@ use crate::crypto::{
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
     ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
-    device_group_access, device_status_event, oidc_provider, strategy, tfa_challenge, token, user,
-    webhook_config,
+    device_group_access, device_status_event, oidc_provider, relay_node, remote_share,
+    rendezvous_peer, strategy, tfa_challenge, token, user, webhook_config,
 };
+use crate::store::relays::{normalize_relay_host, parse_cidr_list};
 use crate::store::strategies::sanitize_strategy_options;
 use crate::store::webhooks::validate_and_normalize_webhook;
 use crate::store::{
@@ -73,6 +74,30 @@ pub struct BackupSnapshot {
     pub address_books: Vec<BackupAddressBook>,
     #[serde(default)]
     pub webhooks: Vec<BackupWebhook>,
+    #[serde(default)]
+    pub relay_nodes: Vec<BackupRelayNode>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupRelayNode {
+    pub name: String,
+    pub host: String,
+    #[serde(default)]
+    pub region: String,
+    #[serde(default)]
+    pub cidr_rules: String,
+    #[serde(default = "default_relay_weight_backup")]
+    pub weight: i32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub is_default: bool,
+    #[serde(default)]
+    pub notes: String,
+}
+
+fn default_relay_weight_backup() -> i32 {
+    100
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,6 +110,17 @@ pub struct BackupStrategy {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackupGroupMember {
+    pub username: String,
+    #[serde(default = "default_group_member_role")]
+    pub role: String,
+}
+
+fn default_group_member_role() -> String {
+    crate::store::GROUP_ROLE_CONTROL.to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupGroup {
     pub name: String,
     #[serde(default)]
@@ -92,7 +128,13 @@ pub struct BackupGroup {
     #[serde(default)]
     pub strategy_name: Option<String>,
     #[serde(default)]
+    pub relay_node_name: Option<String>,
+    #[serde(default)]
+    pub watermark_enabled: bool,
+    #[serde(default)]
     pub member_usernames: Vec<String>,
+    #[serde(default)]
+    pub members: Vec<BackupGroupMember>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -215,6 +257,8 @@ pub struct ImportReport {
     pub peers: usize,
     pub tags: usize,
     pub webhooks: usize,
+    #[serde(default)]
+    pub relay_nodes: usize,
 }
 
 fn normalize_backup_tags(tags: &[String]) -> Vec<String> {
@@ -263,6 +307,26 @@ impl Store {
             0
         };
 
+        // Prune stale rendezvous_peers (>180 days inactive) & expired/revoked remote_shares (>30 days)
+        let stale_peer_cutoff = now.saturating_sub(180 * 86_400);
+        let _ = rendezvous_peer::Entity::delete_many()
+            .filter(rendezvous_peer::Column::UpdatedAt.lt(stale_peer_cutoff))
+            .exec(self.db())
+            .await;
+        let stale_share_cutoff = now.saturating_sub(30 * 86_400);
+        let _ = remote_share::Entity::delete_many()
+            .filter(
+                sea_orm::Condition::any()
+                    .add(remote_share::Column::ExpiresAt.lt(stale_share_cutoff))
+                    .add(
+                        sea_orm::Condition::all()
+                            .add(remote_share::Column::Revoked.ne(0))
+                            .add(remote_share::Column::CreatedAt.lt(stale_share_cutoff)),
+                    ),
+            )
+            .exec(self.db())
+            .await;
+
         Ok(CleanupReport {
             expired_tokens: tok_res.rows_affected,
             expired_challenges: chal_res.rows_affected,
@@ -284,19 +348,22 @@ impl Store {
         self.revoke_all_user_sessions(user_id).await
     }
 
-    /// Exports a portable JSON inventory snapshot (excluding password hashes,
-    /// TOTP secrets, recovery codes, and auth tokens).
+    /// Exports a portable JSON inventory snapshot inside a single transaction
+    /// (excluding user password hashes, TOTP secrets, recovery codes, and auth tokens;
+    /// note that saved address-book device passwords and webhook secrets are decrypted
+    /// for portability and must be stored securely).
     pub async fn export_backup(&self) -> AppResult<BackupSnapshot> {
         let now = now_ts();
+        let tx = self.db().begin().await?;
 
-        let users = user::Entity::find().all(self.db()).await?;
+        let users = user::Entity::find().all(&tx).await?;
         let user_id_to_name: HashMap<i64, String> =
             users.into_iter().map(|u| (u.id, u.username)).collect();
 
         let strategy_rows = strategy::Entity::find()
             .order_by_asc(strategy::Column::Name)
             .order_by_asc(strategy::Column::Id)
-            .all(self.db())
+            .all(&tx)
             .await?;
         let mut strategy_id_to_name: HashMap<i64, String> =
             HashMap::with_capacity(strategy_rows.len());
@@ -312,22 +379,47 @@ impl Store {
             });
         }
 
+        let relay_rows = relay_node::Entity::find()
+            .order_by_desc(relay_node::Column::IsDefault)
+            .order_by_desc(relay_node::Column::Weight)
+            .order_by_asc(relay_node::Column::Id)
+            .all(&tx)
+            .await?;
+        let mut relay_id_to_name: HashMap<i64, String> = HashMap::with_capacity(relay_rows.len());
+        let mut relay_nodes = Vec::with_capacity(relay_rows.len());
+        for r in relay_rows {
+            relay_id_to_name.insert(r.id, r.name.clone());
+            relay_nodes.push(BackupRelayNode {
+                name: r.name,
+                host: r.host,
+                region: r.region,
+                cidr_rules: r.cidr_rules,
+                weight: r.weight,
+                enabled: r.enabled != 0,
+                is_default: r.is_default != 0,
+                notes: r.notes,
+            });
+        }
+
         let group_rows = device_group::Entity::find()
             .order_by_asc(device_group::Column::Name)
             .order_by_asc(device_group::Column::Id)
-            .all(self.db())
+            .all(&tx)
             .await?;
         let access_rows = device_group_access::Entity::find()
             .order_by_asc(device_group_access::Column::UserId)
-            .all(self.db())
+            .all(&tx)
             .await?;
-        let mut group_members: HashMap<i64, Vec<String>> = HashMap::new();
+        let mut group_members: HashMap<i64, Vec<BackupGroupMember>> = HashMap::new();
         for row in access_rows {
             if let Some(uname) = user_id_to_name.get(&row.user_id) {
                 group_members
                     .entry(row.group_id)
                     .or_default()
-                    .push(uname.clone());
+                    .push(BackupGroupMember {
+                        username: uname.clone(),
+                        role: crate::store::groups::normalize_group_role(&row.role).to_string(),
+                    });
             }
         }
 
@@ -336,21 +428,27 @@ impl Store {
         for g in group_rows {
             group_id_to_name.insert(g.id, g.name.clone());
             let mut members = group_members.remove(&g.id).unwrap_or_default();
-            members.sort();
-            members.dedup();
+            members.sort_by(|a, b| a.username.cmp(&b.username));
+            members.dedup_by(|a, b| a.username == b.username);
+            let member_usernames = members.iter().map(|m| m.username.clone()).collect();
             device_groups.push(BackupGroup {
                 name: g.name,
                 note: g.note,
                 strategy_name: g
                     .strategy_id
                     .and_then(|sid| strategy_id_to_name.get(&sid).cloned()),
-                member_usernames: members,
+                relay_node_name: g
+                    .relay_node_id
+                    .and_then(|rid| relay_id_to_name.get(&rid).cloned()),
+                watermark_enabled: g.watermark_enabled != 0,
+                member_usernames,
+                members,
             });
         }
 
         let device_rows = device::Entity::find()
             .order_by_asc(device::Column::DeviceId)
-            .all(self.db())
+            .all(&tx)
             .await?;
         let devices = device_rows
             .into_iter()
@@ -384,16 +482,16 @@ impl Store {
             .order_by_desc(address_book::Column::IsPersonal)
             .order_by_asc(address_book::Column::Name)
             .order_by_asc(address_book::Column::Guid)
-            .all(self.db())
+            .all(&tx)
             .await?;
-        let share_rows = address_book_share::Entity::find().all(self.db()).await?;
+        let share_rows = address_book_share::Entity::find().all(&tx).await?;
         let tag_rows = ab_tag::Entity::find()
             .order_by_asc(ab_tag::Column::Name)
-            .all(self.db())
+            .all(&tx)
             .await?;
         let peer_rows = ab_peer::Entity::find()
             .order_by_asc(ab_peer::Column::PeerId)
-            .all(self.db())
+            .all(&tx)
             .await?;
 
         let mut shares_by_ab: HashMap<String, Vec<BackupAddressBookShare>> = HashMap::new();
@@ -471,8 +569,9 @@ impl Store {
 
         let webhook_rows = webhook_config::Entity::find()
             .order_by_asc(webhook_config::Column::Id)
-            .all(self.db())
+            .all(&tx)
             .await?;
+        tx.commit().await?;
         let mut webhooks = Vec::with_capacity(webhook_rows.len());
         for w in webhook_rows {
             let plain_secret = self.cipher().decrypt(PURPOSE_WEBHOOK_SECRET, &w.secret)?;
@@ -494,6 +593,7 @@ impl Store {
             devices,
             address_books,
             webhooks,
+            relay_nodes,
         })
     }
 
@@ -572,6 +672,92 @@ impl Store {
             report.strategies += 1;
         }
 
+        // 1b. Relay nodes (before device groups so group.relay_node_name resolves cleanly)
+        let mut relay_name_to_id: HashMap<String, i64> = relay_node::Entity::find()
+            .all(&tx)
+            .await?
+            .into_iter()
+            .map(|r| (r.name, r.id))
+            .collect();
+        let mut default_imported = false;
+        for rn in snapshot.relay_nodes {
+            let name = rn.name.trim().to_string();
+            if name.is_empty() {
+                continue;
+            }
+            if name.chars().count() > 120 {
+                return Err(AppError::bad_request(format!(
+                    "Backup relay node name '{name}' exceeds 120 characters"
+                )));
+            }
+            let host = normalize_relay_host(&rn.host)?;
+            let cidr_rules = rn.cidr_rules.trim().to_string();
+            if cidr_rules.chars().count() > 1000 {
+                return Err(AppError::bad_request(format!(
+                    "Backup relay node '{name}' cidr_rules exceeds 1000 characters"
+                )));
+            }
+            if !cidr_rules.is_empty() {
+                parse_cidr_list(&cidr_rules).map_err(AppError::bad_request)?;
+            }
+            // Enforce single default relay invariant across the snapshot and existing DB rows
+            let eff_default = rn.is_default && !default_imported;
+            if eff_default {
+                default_imported = true;
+                relay_node::Entity::update_many()
+                    .col_expr(
+                        relay_node::Column::IsDefault,
+                        sea_orm::sea_query::Expr::value(0),
+                    )
+                    .filter(relay_node::Column::IsDefault.ne(0))
+                    .exec(&tx)
+                    .await?;
+            }
+            let saved = if let Some(existing) = relay_node::Entity::find()
+                .filter(relay_node::Column::Name.eq(&name))
+                .one(&tx)
+                .await?
+            {
+                let host_changed = existing.host != host;
+                let mut active: relay_node::ActiveModel = existing.into();
+                active.host = Set(host);
+                active.region = Set(rn.region.trim().chars().take(60).collect());
+                active.cidr_rules = Set(cidr_rules);
+                active.weight = Set(rn.weight.clamp(1, 10_000));
+                active.enabled = Set(i32::from(rn.enabled));
+                active.is_default = Set(i32::from(eff_default));
+                active.notes = Set(rn.notes.trim().chars().take(500).collect());
+                active.updated_at = Set(now);
+                if host_changed {
+                    active.healthy = Set(1);
+                    active.last_latency_ms = Set(None);
+                    active.last_checked_at = Set(None);
+                }
+                active.update(&tx).await?
+            } else {
+                relay_node::ActiveModel {
+                    id: NotSet,
+                    name: Set(name.clone()),
+                    host: Set(host),
+                    region: Set(rn.region.trim().chars().take(60).collect()),
+                    cidr_rules: Set(cidr_rules),
+                    weight: Set(rn.weight.clamp(1, 10_000)),
+                    enabled: Set(i32::from(rn.enabled)),
+                    is_default: Set(i32::from(eff_default)),
+                    healthy: Set(1),
+                    last_latency_ms: Set(None),
+                    last_checked_at: Set(None),
+                    notes: Set(rn.notes.trim().chars().take(500).collect()),
+                    created_at: Set(now),
+                    updated_at: Set(now),
+                }
+                .insert(&tx)
+                .await?
+            };
+            relay_name_to_id.insert(saved.name, saved.id);
+            report.relay_nodes += 1;
+        }
+
         // Pre-seed group name -> id map
         let mut group_name_to_id: HashMap<String, i64> = device_group::Entity::find()
             .all(&tx)
@@ -580,7 +766,7 @@ impl Store {
             .map(|g| (g.name, g.id))
             .collect();
 
-        // 2. Device groups
+        // 2. Device groups (preserving watermark_enabled, relay_node_id, and fine-grained member roles)
         for g in snapshot.device_groups {
             let name = g.name.trim().to_string();
             if name.is_empty() {
@@ -593,6 +779,13 @@ impl Store {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .and_then(|sname| strategy_name_to_id.get(sname).copied());
+            let relay_node_id = g
+                .relay_node_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|rname| relay_name_to_id.get(rname).copied());
+            let watermark_flag = i32::from(g.watermark_enabled);
 
             let saved = if let Some(existing) = device_group::Entity::find()
                 .filter(device_group::Column::Name.eq(&name))
@@ -602,6 +795,8 @@ impl Store {
                 let mut active: device_group::ActiveModel = existing.into();
                 active.note = Set(note);
                 active.strategy_id = Set(strategy_id);
+                active.watermark_enabled = Set(watermark_flag);
+                active.relay_node_id = Set(relay_node_id);
                 active.update(&tx).await?
             } else {
                 device_group::ActiveModel {
@@ -609,26 +804,52 @@ impl Store {
                     name: Set(name.clone()),
                     note: Set(note),
                     strategy_id: Set(strategy_id),
-                    watermark_enabled: Set(0),
+                    watermark_enabled: Set(watermark_flag),
+                    relay_node_id: Set(relay_node_id),
                     created_at: Set(now),
                 }
                 .insert(&tx)
                 .await?
             };
 
-            for uname in g.member_usernames {
+            // Prefer rich `members` (preserving view_only / control / manage roles); fall back
+            // to legacy `member_usernames` (defaulting to control) when importing older snapshots.
+            let resolved_members: Vec<(String, &'static str)> = if !g.members.is_empty() {
+                g.members
+                    .into_iter()
+                    .map(|m| {
+                        (
+                            m.username,
+                            crate::store::groups::normalize_group_role(&m.role),
+                        )
+                    })
+                    .collect()
+            } else {
+                g.member_usernames
+                    .into_iter()
+                    .map(|u| (u, crate::store::GROUP_ROLE_CONTROL))
+                    .collect()
+            };
+
+            for (uname, role) in resolved_members {
                 if let Some(&uid) = user_name_to_id.get(uname.trim()) {
-                    let exists = device_group_access::Entity::find()
+                    if let Some(existing_access) = device_group_access::Entity::find()
                         .filter(device_group_access::Column::GroupId.eq(saved.id))
                         .filter(device_group_access::Column::UserId.eq(uid))
                         .one(&tx)
                         .await?
-                        .is_some();
-                    if !exists {
+                    {
+                        if existing_access.role != role {
+                            let mut active: device_group_access::ActiveModel =
+                                existing_access.into();
+                            active.role = Set(role.to_string());
+                            active.update(&tx).await?;
+                        }
+                    } else {
                         device_group_access::ActiveModel {
                             group_id: Set(saved.id),
                             user_id: Set(uid),
-                            role: Set(crate::store::GROUP_ROLE_CONTROL.to_string()),
+                            role: Set(role.to_string()),
                         }
                         .insert(&tx)
                         .await?;

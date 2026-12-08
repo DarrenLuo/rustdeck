@@ -109,6 +109,77 @@ pub async fn overview(
         })
         .await?;
 
+    let effective_key = state
+        .rendezvous
+        .as_ref()
+        .map(|r| r.public_key().to_string())
+        .filter(|k| !k.is_empty())
+        .unwrap_or_else(|| state.config.key.clone());
+    let effective_relay = if !state.config.relay_server.trim().is_empty() {
+        state.config.relay_server.clone()
+    } else {
+        state.config.effective_default_relay_host()
+    };
+
+    let mut server_info = serde_json::Map::new();
+    server_info.insert("auto_add_ab".into(), json!(state.config.auto_add_ab));
+    server_info.insert(
+        "online_timeout_secs".into(),
+        json!(state.config.online_timeout_secs),
+    );
+    server_info.insert("id_server".into(), json!(state.config.id_server));
+    server_info.insert("relay_server".into(), json!(effective_relay));
+    server_info.insert("key".into(), json!(effective_key));
+    server_info.insert(
+        "web_remote_enabled".into(),
+        json!(
+            state.config.web_remote_enabled && !state.config.effective_web_remote_hbbs().is_empty()
+        ),
+    );
+    server_info.insert(
+        "remote_watermark".into(),
+        json!(state.config.remote_watermark),
+    );
+    // Only expose internal deployment topology & security posture metadata to admins.
+    if session.user.is_admin {
+        server_info.insert("db_backend".into(), json!(state.store.backend_name()));
+        server_info.insert("trust_proxy".into(), json!(state.config.trust_proxy));
+        server_info.insert(
+            "allow_unbound_register".into(),
+            json!(state.config.allow_unbound_register),
+        );
+        server_info.insert(
+            "audit_retention_days".into(),
+            json!(state.config.audit_retention_days),
+        );
+        server_info.insert(
+            "encryption_at_rest".into(),
+            json!(state.store.encryption_at_rest_enabled()),
+        );
+        server_info.insert(
+            "rendezvous_enabled".into(),
+            json!(state.rendezvous.is_some()),
+        );
+        server_info.insert(
+            "rendezvous_acl_mode".into(),
+            json!(
+                state
+                    .rendezvous
+                    .as_ref()
+                    .map(|r| r.acl_mode().as_str())
+                    .unwrap_or("")
+            ),
+        );
+        server_info.insert(
+            "builtin_relay_enabled".into(),
+            json!(state.builtin_relay.is_some()),
+        );
+        server_info.insert(
+            "hbbs_proxy_enabled".into(),
+            json!(!state.config.hbbs_proxy_addr.trim().is_empty()),
+        );
+    }
+
     Ok(Json(json!({
         "user": UserPayload::from(&session.user),
         "stats": {
@@ -121,21 +192,7 @@ pub async fn overview(
             "active_connections": active_connections,
             "total_strategies": total_strategies,
         },
-        "server_info": {
-            "auto_add_ab": state.config.auto_add_ab,
-            "online_timeout_secs": state.config.online_timeout_secs,
-            "id_server": state.config.id_server,
-            "relay_server": state.config.relay_server,
-            "key": state.config.key,
-            "db_backend": state.store.backend_name(),
-            "trust_proxy": state.config.trust_proxy,
-            "allow_unbound_register": state.config.allow_unbound_register,
-            "audit_retention_days": state.config.audit_retention_days,
-            "web_remote_enabled": state.config.web_remote_enabled
-                && !state.config.effective_web_remote_hbbs().is_empty(),
-            "encryption_at_rest": state.store.encryption_at_rest_enabled(),
-            "remote_watermark": state.config.remote_watermark,
-        },
+        "server_info": Value::Object(server_info),
     })))
 }
 

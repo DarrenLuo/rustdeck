@@ -8,6 +8,7 @@ pub mod remote;
 pub mod security;
 pub mod setup;
 pub mod shares;
+pub mod signaling;
 pub mod strategies;
 pub mod tokens;
 pub mod users;
@@ -85,6 +86,27 @@ pub fn router() -> Router<AppState> {
             "/api/console/oidc/providers/{id}",
             put(crate::api::oidc::admin_update_provider)
                 .delete(crate::api::oidc::admin_delete_provider),
+        )
+        // Built-in Signaling Status & Multi-hbbr Relay Pool
+        .route(
+            "/api/console/signaling/status",
+            get(signaling::signaling_status),
+        )
+        .route(
+            "/api/console/relays",
+            get(signaling::list_relays).post(signaling::create_relay),
+        )
+        .route(
+            "/api/console/relays/{id}",
+            put(signaling::update_relay).delete(signaling::delete_relay),
+        )
+        .route(
+            "/api/console/relays/{id}/probe",
+            post(signaling::probe_relay),
+        )
+        .route(
+            "/api/console/relays/streams/{uuid}/kick",
+            post(signaling::kick_relay_stream),
         )
         // Console 2FA
         .route("/api/console/2fa/status", get(security::two_fa_status))

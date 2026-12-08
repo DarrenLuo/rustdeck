@@ -10,7 +10,7 @@ use crate::store::users::User;
 use crate::store::{Store, clean_device_id, format_peer_os, normalize_platform, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -353,6 +353,7 @@ impl Store {
         let mut can_control = viewer.is_admin;
         let mut can_manage = viewer.is_admin;
         let mut watermark_enabled = false;
+        let mut explicit_group_view_only = false;
 
         if let Some(ref dev) = dev_opt {
             if dev.user_id == Some(viewer.id) {
@@ -383,7 +384,10 @@ impl Store {
                             can_control = true;
                         }
                         _ => {
-                            // view_only: allowed = true, can_control stays false unless another grant permits control
+                            // view_only: allowed = true, can_control stays false unless viewer owns device
+                            if dev.user_id != Some(viewer.id) {
+                                explicit_group_view_only = true;
+                            }
                         }
                     }
                 }
@@ -395,20 +399,38 @@ impl Store {
             .filter(address_book::Column::OwnerUserId.eq(viewer.id))
             .all(self.db())
             .await?;
-        let shared_guids: Vec<String> = address_book_share::Entity::find()
+        let share_rows = address_book_share::Entity::find()
             .filter(address_book_share::Column::UserId.eq(viewer.id))
             .all(self.db())
-            .await?
-            .into_iter()
-            .map(|s| s.ab_guid)
-            .collect();
+            .await?;
+        let shared_guids: HashSet<String> = share_rows.iter().map(|s| s.ab_guid.clone()).collect();
         let shared_abs = if shared_guids.is_empty() {
             Vec::new()
         } else {
             address_book::Entity::find()
-                .filter(address_book::Column::Guid.is_in(shared_guids))
+                .filter(address_book::Column::Guid.is_in(shared_guids.iter().cloned()))
                 .all(self.db())
                 .await?
+        };
+
+        // Determine which owners of shared address books are administrators (needed to ensure
+        // non-admins cannot bypass fleet RBAC via self-created or cross-shared address books).
+        let shared_owner_ids: HashSet<i64> = shared_abs
+            .iter()
+            .filter(|ab| ab.is_personal == 0)
+            .map(|ab| ab.owner_user_id)
+            .collect();
+        let admin_ab_owners: HashSet<i64> = if shared_owner_ids.is_empty() {
+            HashSet::new()
+        } else {
+            user::Entity::find()
+                .filter(user::Column::Id.is_in(shared_owner_ids))
+                .all(self.db())
+                .await?
+                .into_iter()
+                .filter(|u| u.is_admin != 0 && u.status == 1)
+                .map(|u| u.id)
+                .collect()
         };
 
         let mut ab_map: HashMap<String, address_book::Model> = HashMap::new();
@@ -431,13 +453,25 @@ impl Store {
 
             for peer in peers {
                 let ab = ab_map.get(&peer.ab_guid);
-                let is_personal = ab.is_some_and(|a| a.is_personal != 0);
-                // Shared address books explicitly shared with the viewer authorize managed devices.
-                // A user's own personal address book NEVER bypasses fleet RBAC for a managed
-                // device owned by another user or placed in a restricted group.
-                if !is_personal || !is_managed_device {
+                // Managed-device RBAC:
+                // - A user's own address books (personal OR self-created shared) NEVER bypass
+                //   fleet RBAC for managed devices they don't already own.
+                // - An address book explicitly shared WITH the viewer authorizes a managed device
+                //   only if its owner actually has authority over that device (active admin or
+                //   device owner), and never escalates an explicit `view_only` group restriction.
+                let grants_managed_via_shared_ab = ab.is_some_and(|a| {
+                    a.is_personal == 0
+                        && shared_guids.contains(&a.guid)
+                        && (admin_ab_owners.contains(&a.owner_user_id)
+                            || dev_opt
+                                .as_ref()
+                                .is_some_and(|d| d.user_id == Some(a.owner_user_id)))
+                });
+                if !is_managed_device || grants_managed_via_shared_ab {
                     allowed = true;
-                    can_control = true;
+                    if !explicit_group_view_only {
+                        can_control = true;
+                    }
                 }
                 if ab_hostname.is_empty() {
                     if !peer.alias.trim().is_empty() {
@@ -647,7 +681,16 @@ impl Store {
             .note
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| existing.note.clone());
-        let new_status = input.status.unwrap_or(existing.status);
+        let new_status = match input.status {
+            Some(0) => 0,
+            Some(1) => 1,
+            Some(_) => {
+                return Err(AppError::bad_request(
+                    "Invalid device status: must be 0 (disabled) or 1 (enabled)",
+                ));
+            }
+            None => existing.status,
+        };
         let new_mac_address = input
             .mac_address
             .map(|s| s.trim().to_string())
@@ -694,4 +737,77 @@ impl Store {
         self.clear_live_device_state(&clean_id);
         Ok(())
     }
+
+    /// Lightweight indexed query returning only the subset of `peer_ids` that are currently
+    /// enabled (`status = 1`) and online via HTTP heartbeat (avoids full-fleet hydration on `21115/tcp`).
+    pub async fn list_online_device_ids_in(
+        &self,
+        peer_ids: &[String],
+        online_timeout: Duration,
+    ) -> AppResult<HashSet<String>> {
+        if peer_ids.is_empty() {
+            return Ok(HashSet::new());
+        }
+        let cutoff = now_ts().saturating_sub(online_timeout.as_secs() as i64);
+        let mut online_ids = HashSet::new();
+        // Chunk IN-clauses so SQLite's bind parameter limit (999) is never exceeded.
+        for chunk in peer_ids.chunks(500) {
+            let rows: Vec<String> = device::Entity::find()
+                .select_only()
+                .column(device::Column::DeviceId)
+                .filter(device::Column::DeviceId.is_in(chunk.iter().cloned()))
+                .filter(device::Column::Status.eq(1))
+                .filter(device::Column::LastSeenAt.gt(0))
+                .filter(device::Column::LastSeenAt.gte(cutoff))
+                .into_tuple()
+                .all(self.db())
+                .await?;
+            online_ids.extend(rows);
+        }
+        Ok(online_ids)
+    }
+
+    /// Lightweight projection of devices for the 30s background timeline & offline watcher
+    /// (avoids hydrating users, groups, and strategies every tick).
+    pub async fn list_devices_for_watcher(
+        &self,
+        online_timeout: Duration,
+    ) -> AppResult<Vec<DeviceWatchSnapshot>> {
+        let now = now_ts();
+        let timeout_secs = online_timeout.as_secs() as i64;
+        let rows: Vec<(String, String, String, i64, i32)> = device::Entity::find()
+            .select_only()
+            .column(device::Column::DeviceId)
+            .column(device::Column::Hostname)
+            .column(device::Column::Ip)
+            .column(device::Column::LastSeenAt)
+            .column(device::Column::WatchOffline)
+            .into_tuple()
+            .all(self.db())
+            .await?;
+        Ok(rows
+            .into_iter()
+            .map(
+                |(id, hostname, ip, last_seen_at, watch_offline)| DeviceWatchSnapshot {
+                    id,
+                    hostname,
+                    ip,
+                    last_seen_at,
+                    online: last_seen_at > 0 && now.saturating_sub(last_seen_at) <= timeout_secs,
+                    watch_offline: watch_offline != 0,
+                },
+            )
+            .collect())
+    }
+}
+
+/// Minimal device row projection used by the periodic status watcher.
+#[derive(Debug, Clone)]
+pub struct DeviceWatchSnapshot {
+    pub id: String,
+    pub hostname: String,
+    pub ip: String,
+    pub last_seen_at: i64,
+    pub online: bool,
+    pub watch_offline: bool,
 }

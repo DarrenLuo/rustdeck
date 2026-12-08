@@ -472,6 +472,12 @@ impl Store {
             }
         }
 
+        // Cascade-remove OIDC identity links so deleted SSO users can re-provision cleanly.
+        crate::store::entities::oidc_user_link::Entity::delete_many()
+            .filter(crate::store::entities::oidc_user_link::Column::UserId.eq(id))
+            .exec(&tx)
+            .await?;
+
         user::Entity::delete_by_id(id).exec(&tx).await?;
         tx.commit().await?;
         Ok(())

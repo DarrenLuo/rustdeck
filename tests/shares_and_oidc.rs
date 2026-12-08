@@ -897,6 +897,52 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     .await;
     assert!(replay["error"].as_str().is_some());
 
+    // 6.5 P1-11: Deleting an OIDC user cleans oidc_user_links so the same (provider, sub) can sign in again cleanly
+    let (st, _, _) = delete_json(
+        &app,
+        &format!("/api/console/users/{alice_uid}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (_, hdrs_relogin, _) =
+        send_empty(&app, Method::GET, "/api/oidc/web/start/corp-sso", None).await;
+    let params_relogin = parse_query_params(
+        hdrs_relogin
+            .get(header::LOCATION)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+    );
+    idp_state.codes.lock().unwrap().insert(
+        "code_alice_relogin".to_string(),
+        MockCodeGrant {
+            code_challenge: params_relogin.get("code_challenge").unwrap().clone(),
+            sub: "sub-alice-001".to_string(),
+            preferred_username: "alice.sso".to_string(),
+            email: "alice@corp.test".to_string(),
+            groups: vec!["eng".to_string()],
+        },
+    );
+    let (st_relogin, cb_relogin, _) = send_empty(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/oidc/callback?code=code_alice_relogin&state={}",
+            params_relogin.get("state").unwrap()
+        ),
+        None,
+    )
+    .await;
+    assert_eq!(st_relogin, StatusCode::TEMPORARY_REDIRECT);
+    let relogin_loc = cb_relogin.get(header::LOCATION).unwrap().to_str().unwrap();
+    assert!(
+        relogin_loc.starts_with("/#oidc_token="),
+        "deleted OIDC user must be able to re-login cleanly without orphan link lockout, got: {relogin_loc}"
+    );
+
     // 7. Admin updates provider (without re-sending client_secret -> keeps existing) & deletes provider
     let (st, updated_p, raw) = put_json(
         &app,

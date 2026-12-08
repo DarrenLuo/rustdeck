@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   BellRing,
   Loader2,
@@ -18,6 +18,7 @@ import { useConfirm } from "../components/ConfirmDialog";
 import { ToneBadge } from "../components/StatusBadge";
 import { BackupAndCliSection } from "../components/system/BackupAndCliSection";
 import { OidcProvidersSection } from "../components/system/OidcProvidersSection";
+import { SignalingRelaySection } from "../components/system/SignalingRelaySection";
 import {
   getEventLabel,
   getProviderMeta,
@@ -39,34 +40,50 @@ export function SystemPage({
   const { showToast } = useToast();
   const confirm = useConfirm();
 
+  const tRef = useRef(t);
+  tRef.current = t;
+  const toastRef = useRef(showToast);
+  toastRef.current = showToast;
+  const reqSeqRef = useRef(0);
+  const initializedRef = useRef(false);
+
   const [webhooks, setWebhooks] = useState<WebhookConfig[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<WebhookConfig | null>(null);
-  const [testingId, setTestingId] = useState<number | null>(null);
-  const [togglingId, setTogglingId] = useState<number | null>(null);
+  const [testingIds, setTestingIds] = useState<Set<number>>(() => new Set());
+  const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
 
-  const loadWebhooks = useCallback(async () => {
-    setLoading(true);
+  const loadWebhooks = useCallback(async (silent = false) => {
+    const seq = ++reqSeqRef.current;
+    if (!silent) setLoading(true);
     try {
       const data = await listWebhooks();
+      if (seq !== reqSeqRef.current) return;
       setWebhooks(data);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("system.webhook.loadFailed"),
-        "error",
-      );
+      if (seq !== reqSeqRef.current) return;
+      if (!silent) {
+        toastRef.current(
+          err instanceof Error
+            ? err.message
+            : tRef.current("system.webhook.loadFailed"),
+          "error",
+        );
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current && !silent) setLoading(false);
     }
-  }, [showToast, t]);
+  }, []);
 
   useEffect(() => {
-    void loadWebhooks();
+    const silent = initializedRef.current;
+    initializedRef.current = true;
+    void loadWebhooks(silent);
   }, [loadWebhooks, refreshTick]);
 
   const handleToggleEnabled = async (wh: WebhookConfig) => {
-    setTogglingId(wh.id);
+    setTogglingIds((prev) => new Set(prev).add(wh.id));
     try {
       await updateWebhook(wh.id, {
         name: wh.name,
@@ -82,19 +99,23 @@ export function SystemPage({
           : t("system.webhook.disabledToast", { name: wh.name }),
         "success",
       );
-      await loadWebhooks();
+      await loadWebhooks(true);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : t("system.webhook.toggleFailed"),
         "error",
       );
     } finally {
-      setTogglingId(null);
+      setTogglingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(wh.id);
+        return next;
+      });
     }
   };
 
   const handleTest = async (wh: WebhookConfig) => {
-    setTestingId(wh.id);
+    setTestingIds((prev) => new Set(prev).add(wh.id));
     try {
       const res = await testWebhook(wh.id);
       showToast(
@@ -107,7 +128,11 @@ export function SystemPage({
         "error",
       );
     } finally {
-      setTestingId(null);
+      setTestingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(wh.id);
+        return next;
+      });
     }
   };
 
@@ -194,7 +219,7 @@ export function SystemPage({
                       </ToneBadge>
                       <button
                         type="button"
-                        disabled={togglingId === wh.id}
+                        disabled={togglingIds.has(wh.id)}
                         onClick={() => void handleToggleEnabled(wh)}
                         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
                           wh.enabled
@@ -241,11 +266,11 @@ export function SystemPage({
                   <div className="flex flex-wrap items-center gap-1.5">
                     <button
                       type="button"
-                      disabled={testingId === wh.id}
+                      disabled={testingIds.has(wh.id)}
                       onClick={() => void handleTest(wh)}
                       className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-2.5 py-1.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/20 disabled:opacity-50"
                     >
-                      {testingId === wh.id ? (
+                      {testingIds.has(wh.id) ? (
                         <Loader2 className="h-3.5 w-3.5 animate-spin" />
                       ) : (
                         <Send className="h-3.5 w-3.5" />
@@ -279,10 +304,13 @@ export function SystemPage({
         )}
       </section>
 
-      {/* Section B: OIDC / OAuth2 Enterprise SSO Providers */}
+      {/* Section B: Built-in Signaling Engine & Multi-hbbr Relay Pool */}
+      <SignalingRelaySection refreshTick={refreshTick} />
+
+      {/* Section C: OIDC / OAuth2 Enterprise SSO Providers */}
       <OidcProvidersSection refreshTick={refreshTick} />
 
-      {/* Section C: Backup Export/Import + CLI Cheat Sheet */}
+      {/* Section D: Backup Export/Import + CLI Cheat Sheet */}
       <BackupAndCliSection onBackupImported={handleBackupImported} />
 
       <WebhookModal

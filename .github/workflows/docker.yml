@@ -17,9 +17,11 @@ concurrency:
 
 jobs:
   verify:
-    name: Verify Tag & Formatting
+    name: Verify Tag, Lint & Tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 25
+    env:
+      CARGO_TERM_COLOR: always
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -34,13 +36,35 @@ jobs:
             exit 1
           fi
 
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build production SPA for rust-embed
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
       - name: Check formatting (rustfmt)
         run: cargo fmt --all -- --check
+
+      - name: Lint (clippy)
+        run: cargo clippy --all-targets --locked -- -D warnings
+
+      - name: Run unit and integration tests
+        run: cargo test --locked
 
   build:
     name: Build (${{ matrix.platform }})

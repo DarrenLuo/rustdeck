@@ -12,6 +12,7 @@ web/node_modules
 web/dist
 README*.md
 docker-compose.yml
+docker-compose.builtin.yml
 *.db
 *.db-shm
 *.db-wal

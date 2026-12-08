@@ -344,6 +344,8 @@ pub struct AppState {
     pub remote_manager: Arc<crate::remote::RemoteSessionManager>,
     pub oidc_flows: Arc<crate::oidc::OidcFlowManager>,
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
+    pub rendezvous: Option<crate::rendezvous::RendezvousHandle>,
+    pub builtin_relay: Option<crate::relay::BuiltinRelayHandle>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -303,11 +303,12 @@ impl Store {
         let active_shares_total = remote_share::Entity::find()
             .filter(remote_share::Column::Revoked.eq(0))
             .filter(remote_share::Column::ExpiresAt.gt(now))
-            .all(self.db())
-            .await?
-            .into_iter()
-            .filter(|s| s.used_count < s.max_uses)
-            .count() as u64;
+            .filter(sea_orm::ExprTrait::lt(
+                sea_orm::sea_query::Expr::col(remote_share::Column::UsedCount),
+                sea_orm::sea_query::Expr::col(remote_share::Column::MaxUses),
+            ))
+            .count(self.db())
+            .await?;
 
         let oidc_providers_enabled = oidc_provider::Entity::find()
             .filter(oidc_provider::Column::Enabled.ne(0))
@@ -316,13 +317,16 @@ impl Store {
 
         let active_pat_tokens = api_token::Entity::find()
             .filter(api_token::Column::Revoked.eq(0))
-            .all(self.db())
-            .await?
-            .into_iter()
-            .filter(|t| t.expires_at == 0 || t.expires_at > now)
-            .count() as u64;
+            .filter(
+                sea_orm::Condition::any()
+                    .add(api_token::Column::ExpiresAt.eq(0))
+                    .add(api_token::Column::ExpiresAt.gt(now)),
+            )
+            .count(self.db())
+            .await?;
 
         let active_native_connections = self.count_active_native_connections(now, online_timeout);
+        let (relay_nodes_total, relay_nodes_healthy) = self.count_relay_nodes().await?;
 
         Ok(DbMetricsSnapshot {
             devices_total,
@@ -335,6 +339,8 @@ impl Store {
             oidc_providers_enabled,
             active_pat_tokens,
             active_native_connections,
+            relay_nodes_total: relay_nodes_total.max(0) as u64,
+            relay_nodes_healthy: relay_nodes_healthy.max(0) as u64,
         })
     }
 }

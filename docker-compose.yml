@@ -1,24 +1,27 @@
 # =============================================================================
 # RustDeck — Open-Source Self-Hosted Web Console & API Server for RustDesk
 #
-# 支持多种数据库与部署组合（开箱默认 SQLite，亦可按需开启 PostgreSQL / MySQL / 全栈）：
+# 支持多种数据库与部署组合（开箱默认 SQLite，亦可按需开启内置全栈 / PostgreSQL / MySQL / 外部 hbbs+hbbr）：
 #   1) 默认 SQLite（仅运行 RustDeck API 与 Web 控制台，适合已有 hbbs/hbbr 或使用公共服务器的场景）：
 #        docker compose up -d
-#   2) SQLite + 官方开源 hbbs/hbbr 完整自托管全栈：
+#   2) 单容器内置全栈（推荐！零外部 hbbs/hbbr，由单个 rustdeck 容器接管 21114-21117 全部端口）：
+#        docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
+#        （可与数据库叠加：docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres up -d）
+#   3) SQLite + 官方开源 hbbs/hbbr 外挂全栈：
 #        docker compose --profile full up -d
-#   3) 使用内置 PostgreSQL 16：
+#   4) 使用内置 PostgreSQL 16：
 #        先在 .env 中设置：
 #          RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
 #        再运行：
 #          docker compose --profile postgres up -d
 #        （可与全栈叠加：docker compose --profile postgres --profile full up -d）
-#   4) 使用内置 MySQL 8.4：
+#   5) 使用内置 MySQL 8.4：
 #        先在 .env 中设置：
 #          RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
 #        再运行：
 #          docker compose --profile mysql up -d
 #        （可与全栈叠加：docker compose --profile mysql --profile full up -d）
-#   5) 连接外部已有 PostgreSQL / MySQL / MariaDB：
+#   6) 连接外部已有 PostgreSQL / MySQL / MariaDB：
 #        在 .env 中设置 RUSTDESK_DATABASE_URL 后直接运行 docker compose up -d 即可。
 #
 # 首次运行安全初始化（无默认管理员密码）：
@@ -34,6 +37,8 @@ services:
     image: rustdeck:latest
     container_name: rustdeck
     restart: unless-stopped
+    # 非 root 运行（默认 10001:10001）；TrueNAS SCALE 用户可在 .env 中设为 RUSTDESK_UID=568 RUSTDESK_GID=568 直接匹配 apps 用户
+    user: "${RUSTDESK_UID:-10001}:${RUSTDESK_GID:-10001}"
     security_opt:
       - no-new-privileges:true
     logging:
@@ -69,11 +74,22 @@ services:
       RUSTDESK_ID_SERVER: ${RUSTDESK_ID_SERVER:-}
       RUSTDESK_RELAY_SERVER: ${RUSTDESK_RELAY_SERVER:-}
       RUSTDESK_KEY: ${RUSTDESK_KEY:-}
-      # 可选：内置 hbbs TCP KeyExchange 握手代理（解决已登录客户端连开源 hbbs 报 Failed to secure tcp 超时）
-      # 开启示例（搭配下方 --profile full 时，可将 hbbs 的 21116/tcp 交由 rustdeck 代理，hbbs 保留 21116/udp）：
-      #   RUSTDESK_HBBS_PROXY_ADDR: 0.0.0.0:21116
-      #   RUSTDESK_HBBS_UPSTREAM: hbbs:21116
-      #   RUSTDESK_HBBS_KEY_FILE: /hbbs/id_ed25519
+      # 可选：内置净室 Rendezvous 信令引擎 & 内置轻量中继引擎（默认关闭；使用 docker-compose.builtin.yml 一键启用并映射 21115-21117）
+      # 注意：容器内密钥路径固定为 /data/id_ed25519（映射到宿主机 ./data），防止 .env 中的相对路径写入临时容器层
+      RUSTDESK_RENDEZVOUS_ENABLED: ${RUSTDESK_RENDEZVOUS_ENABLED:-false}
+      RUSTDESK_RENDEZVOUS_ADDR: ${RUSTDESK_RENDEZVOUS_ADDR:-0.0.0.0:21116}
+      RUSTDESK_RENDEZVOUS_NAT_PORT: ${RUSTDESK_RENDEZVOUS_NAT_PORT:-0}
+      RUSTDESK_RENDEZVOUS_KEY_FILE: /data/id_ed25519
+      RUSTDESK_RENDEZVOUS_REQUIRE_KEY: ${RUSTDESK_RENDEZVOUS_REQUIRE_KEY:-true}
+      RUSTDESK_RENDEZVOUS_ACL_MODE: ${RUSTDESK_RENDEZVOUS_ACL_MODE:-permissive}
+      RUSTDESK_RENDEZVOUS_LAN_CIDRS: ${RUSTDESK_RENDEZVOUS_LAN_CIDRS:-}
+      RUSTDESK_RENDEZVOUS_ALWAYS_RELAY: ${RUSTDESK_RENDEZVOUS_ALWAYS_RELAY:-false}
+      RUSTDESK_RENDEZVOUS_IP_ALLOWLIST: ${RUSTDESK_RENDEZVOUS_IP_ALLOWLIST:-}
+      RUSTDESK_RENDEZVOUS_IP_DENYLIST: ${RUSTDESK_RENDEZVOUS_IP_DENYLIST:-}
+      RUSTDESK_BUILTIN_RELAY_ENABLED: ${RUSTDESK_BUILTIN_RELAY_ENABLED:-false}
+      RUSTDESK_BUILTIN_RELAY_ADDR: ${RUSTDESK_BUILTIN_RELAY_ADDR:-0.0.0.0:21117}
+      RUSTDESK_BUILTIN_RELAY_PUBLIC_HOST: ${RUSTDESK_BUILTIN_RELAY_PUBLIC_HOST:-}
+      # 可选：内置 hbbs TCP KeyExchange 握手代理（仅保留外部开源 hbbs 时按需开启；与上方内置信令引擎互斥）
       RUSTDESK_HBBS_PROXY_ADDR: ${RUSTDESK_HBBS_PROXY_ADDR:-}
       RUSTDESK_HBBS_UPSTREAM: ${RUSTDESK_HBBS_UPSTREAM:-}
       RUSTDESK_HBBS_KEY_FILE: ${RUSTDESK_HBBS_KEY_FILE:-}
@@ -81,7 +97,12 @@ services:
       # 可选：内置免客户端 Web 远程控制（复用 21114 端口，零转码桥接 + 浏览器硬件解码）
       RUSTDESK_WEB_REMOTE_ENABLED: ${RUSTDESK_WEB_REMOTE_ENABLED:-true}
       RUSTDESK_WEB_REMOTE_MAX_SESSIONS: ${RUSTDESK_WEB_REMOTE_MAX_SESSIONS:-32}
+      RUSTDESK_REMOTE_WATERMARK: ${RUSTDESK_REMOTE_WATERMARK:-false}
       RUSTDESK_HBBS_RELAY_UPSTREAM: ${RUSTDESK_HBBS_RELAY_UPSTREAM:-}
+      # 可选：静态密钥信封加密与 Prometheus 监控抓取
+      RUSTDESK_MASTER_KEY: ${RUSTDESK_MASTER_KEY:-}
+      RUSTDESK_METRICS_TOKEN: ${RUSTDESK_METRICS_TOKEN:-}
+      RUSTDESK_METRICS_PUBLIC: ${RUSTDESK_METRICS_PUBLIC:-false}
       # 日志级别（error / warn / info / debug / trace）
       RUST_LOG: ${RUST_LOG:-info}
     healthcheck:

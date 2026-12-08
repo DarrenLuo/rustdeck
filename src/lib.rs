@@ -9,7 +9,9 @@ pub mod hbbs_proxy;
 pub mod metrics;
 pub mod notify;
 pub mod oidc;
+pub mod relay;
 pub mod remote;
+pub mod rendezvous;
 pub mod store;
 pub mod totp;
 pub mod wol;
@@ -38,6 +40,17 @@ pub fn build_app_with_remote_manager(
     setup_token: Option<String>,
     remote_manager: Arc<remote::RemoteSessionManager>,
 ) -> Router {
+    build_app_with_services(store, config, setup_token, remote_manager, None, None)
+}
+
+pub fn build_app_with_services(
+    store: store::Store,
+    config: config::Config,
+    setup_token: Option<String>,
+    remote_manager: Arc<remote::RemoteSessionManager>,
+    rendezvous: Option<rendezvous::RendezvousHandle>,
+    builtin_relay: Option<relay::BuiltinRelayHandle>,
+) -> Router {
     let state = api::AppState {
         store,
         config,
@@ -47,6 +60,8 @@ pub fn build_app_with_remote_manager(
         remote_manager,
         oidc_flows: Arc::new(oidc::OidcFlowManager::new()),
         metrics: Arc::new(metrics::MetricsRegistry::new()),
+        rendezvous,
+        builtin_relay,
     };
     api::router(state)
 }

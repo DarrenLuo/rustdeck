@@ -1,7 +1,7 @@
 use clap::Parser;
 use rustdeck::{
     api::console::setup::SetupTokenGuard,
-    background, build_app_with_remote_manager,
+    background, build_app_with_services,
     cli::{
         Cli, CliCommand, run_encrypt_secrets, run_healthcheck, run_init_admin, run_migrate_data,
         run_reset_2fa, run_reset_password,
@@ -10,7 +10,11 @@ use rustdeck::{
     crypto::SecretCipher,
     env_loader, hbbs_proxy,
     remote::RemoteSessionManager,
-    store::Store,
+    rendezvous::{
+        SignalingPolicy, generate_internal_web_token, load_or_generate_signing_key,
+        spawn_rendezvous_server,
+    },
+    store::{Store, parse_cidr_list},
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -86,10 +90,75 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     // for the hbbs key file) so containers stop promptly on signal.
     let signal_task = tokio::spawn(shutdown_signal(shutdown_tx.clone()));
 
-    // Optional built-in hbbs TCP KeyExchange proxy (fixes `Failed to secure tcp: deadline has elapsed`
-    // for logged-in 1.4.x/1.5.x+ RustDesk clients connecting to open-source hbbs).
-    let proxy_handle = if !cfg.hbbs_proxy_addr.trim().is_empty() {
-        let proxy_addr = cfg.hbbs_proxy_addr.trim().to_string();
+    // -------------------------------------------------------------------------
+    // Pre-flight validation: mutual exclusion, port uniqueness, IP policies,
+    // single authoritative signing/public key, and socket binding BEFORE spawn.
+    // -------------------------------------------------------------------------
+    let api_addr: SocketAddr = cfg
+        .addr
+        .trim()
+        .parse()
+        .map_err(|e| format!("Invalid RUSTDESK_API_ADDR '{}': {e}", cfg.addr))?;
+    if api_addr.port() == 0 {
+        return Err("RUSTDESK_API_ADDR port must be between 1 and 65535".into());
+    }
+
+    let proxy_enabled = !cfg.hbbs_proxy_addr.trim().is_empty();
+    if cfg.rendezvous_enabled && proxy_enabled {
+        return Err(
+            "RUSTDESK_RENDEZVOUS_ENABLED and RUSTDESK_HBBS_PROXY_ADDR are mutually exclusive; clear RUSTDESK_HBBS_PROXY_ADDR when using built-in Rendezvous"
+                .into(),
+        );
+    }
+
+    let mut used_tcp_ports: std::collections::HashMap<u16, &'static str> =
+        std::collections::HashMap::from([(api_addr.port(), "RUSTDESK_API_ADDR")]);
+    let mut reserve_tcp_port =
+        |port: u16, label: &'static str| -> Result<(), Box<dyn std::error::Error>> {
+            if port == 0 {
+                return Err(format!("{label} port must be between 1 and 65535").into());
+            }
+            if let Some(prev) = used_tcp_ports.insert(port, label) {
+                return Err(format!(
+                    "Port conflict on TCP {port}: both {prev} and {label} use port {port}"
+                )
+                .into());
+            }
+            Ok(())
+        };
+
+    let rz_plan = if cfg.rendezvous_enabled {
+        let rz_addr = cfg.effective_rendezvous_addr()?;
+        let nat_addr = cfg.effective_rendezvous_nat_addr()?;
+        reserve_tcp_port(rz_addr.port(), "RUSTDESK_RENDEZVOUS_ADDR")?;
+        reserve_tcp_port(nat_addr.port(), "RUSTDESK_RENDEZVOUS_NAT_PORT")?;
+        let acl_mode = cfg.parse_rendezvous_acl_mode()?;
+        let lan_cidrs = parse_cidr_list(&cfg.rendezvous_lan_cidrs)
+            .map_err(|e| format!("Invalid RUSTDESK_RENDEZVOUS_LAN_CIDRS: {e}"))?;
+        Some((rz_addr, nat_addr, acl_mode, lan_cidrs))
+    } else {
+        None
+    };
+
+    let relay_addr_opt = if cfg.builtin_relay_enabled {
+        let relay_addr: SocketAddr = cfg.builtin_relay_addr.trim().parse().map_err(|e| {
+            format!(
+                "Invalid RUSTDESK_BUILTIN_RELAY_ADDR '{}': {e}",
+                cfg.builtin_relay_addr
+            )
+        })?;
+        reserve_tcp_port(relay_addr.port(), "RUSTDESK_BUILTIN_RELAY_ADDR")?;
+        Some(relay_addr)
+    } else {
+        None
+    };
+
+    let proxy_plan = if proxy_enabled {
+        let proxy_addr_str = cfg.hbbs_proxy_addr.trim().to_string();
+        let proxy_addr: SocketAddr = proxy_addr_str
+            .parse()
+            .map_err(|e| format!("Invalid RUSTDESK_HBBS_PROXY_ADDR '{proxy_addr_str}': {e}"))?;
+        reserve_tcp_port(proxy_addr.port(), "RUSTDESK_HBBS_PROXY_ADDR")?;
         let upstream = cfg.hbbs_upstream.trim().to_string();
         let key_file = cfg.hbbs_key_file.trim().to_string();
         if upstream.is_empty() {
@@ -104,70 +173,228 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .into(),
             );
         }
-        let mut wait_rx = shutdown_tx.subscribe();
-        let signing_key = hbbs_proxy::load_signing_key_with_wait(
-            &key_file,
-            Duration::from_secs(30),
-            &mut wait_rx,
-        )
-        .await?;
-        let derived_pub = hbbs_proxy::public_key_base64(&signing_key);
-        if cfg.key.trim().is_empty() {
-            cfg.key = derived_pub.clone();
-        } else if cfg.key.trim() != derived_pub {
-            warn!(
-                configured_key = %cfg.key.trim(),
-                derived_key = %derived_pub,
-                "RUSTDESK_KEY does not match the public key derived from RUSTDESK_HBBS_KEY_FILE; clients will reject KeyExchange signatures unless the keys match"
-            );
-        }
-        let proxy_listener = TcpListener::bind(&proxy_addr).await?;
-        let proxy_local = proxy_listener.local_addr()?;
-        let udp_handle = if cfg.hbbs_proxy_udp {
-            let udp_socket = UdpSocket::bind(&proxy_addr).await?;
-            let udp_local = udp_socket.local_addr()?;
-            info!(
-                listen = %udp_local,
-                upstream = %upstream,
-                "hbbs UDP transparent proxy listening"
-            );
-            Some(tokio::spawn(hbbs_proxy::run_udp_proxy(
-                udp_socket,
-                upstream.clone(),
-                shutdown_tx.subscribe(),
-            )))
-        } else {
-            None
-        };
-        info!(
-            listen = %proxy_local,
-            upstream = %upstream,
-            udp_enabled = cfg.hbbs_proxy_udp,
-            public_key = %derived_pub,
-            "hbbs TCP KeyExchange proxy listening"
-        );
-        let tcp_handle = tokio::spawn(hbbs_proxy::run_proxy(
-            proxy_listener,
-            upstream,
-            signing_key,
-            shutdown_tx.subscribe(),
-        ));
-        Some((tcp_handle, udp_handle))
+        Some((proxy_addr_str, upstream, key_file))
     } else {
         None
     };
 
-    let bg_handles = background::spawn_background_tasks(store.clone(), cfg.clone(), shutdown_rx);
+    let ip_allowlist = parse_cidr_list(&cfg.rendezvous_ip_allowlist)
+        .map_err(|e| format!("Invalid RUSTDESK_RENDEZVOUS_IP_ALLOWLIST: {e}"))?;
+    let ip_denylist = parse_cidr_list(&cfg.rendezvous_ip_denylist)
+        .map_err(|e| format!("Invalid RUSTDESK_RENDEZVOUS_IP_DENYLIST: {e}"))?;
+
+    // Helpful container guard: warn loudly if a relative `./data/...` key path is used when `/data` exists.
+    if (cfg.rendezvous_enabled || cfg.builtin_relay_enabled)
+        && cfg.rendezvous_key_file.trim().starts_with("./data")
+        && std::path::Path::new("/data").is_dir()
+        && std::env::current_dir()
+            .ok()
+            .is_some_and(|cwd| cwd == std::path::Path::new("/app"))
+    {
+        warn!(
+            configured = %cfg.rendezvous_key_file,
+            "RUSTDESK_RENDEZVOUS_KEY_FILE is a relative path under /app while /data volume exists; use /data/id_ed25519 in Docker to persist identity keys across recreates"
+        );
+    }
+
+    // Resolve ONE single authoritative Ed25519 key across Rendezvous, Proxy, Built-in Relay,
+    // Web Remote, and `/api/console/overview`. Fail closed on any load error or explicit mismatch.
+    let mut rz_signing_key = None;
+    let mut proxy_signing_key = None;
+    if cfg.rendezvous_enabled {
+        let (sk, derived_pub, _) = load_or_generate_signing_key(&cfg.rendezvous_key_file)?;
+        if cfg.key.trim().is_empty() {
+            cfg.key = derived_pub;
+        } else if cfg.key.trim() != derived_pub {
+            return Err(format!(
+                "RUSTDESK_KEY ('{}') does not match the public key derived from RUSTDESK_RENDEZVOUS_KEY_FILE ('{derived_pub}'); unset RUSTDESK_KEY or update it to match",
+                cfg.key.trim()
+            )
+            .into());
+        }
+        rz_signing_key = Some(sk);
+    } else if let Some((_, _, ref key_file)) = proxy_plan {
+        let mut wait_rx = shutdown_tx.subscribe();
+        let sk =
+            hbbs_proxy::load_signing_key_with_wait(key_file, Duration::from_secs(30), &mut wait_rx)
+                .await?;
+        let derived_pub = hbbs_proxy::public_key_base64(&sk);
+        if cfg.key.trim().is_empty() {
+            cfg.key = derived_pub;
+        } else if cfg.key.trim() != derived_pub {
+            return Err(format!(
+                "RUSTDESK_KEY ('{}') does not match the public key derived from RUSTDESK_HBBS_KEY_FILE ('{derived_pub}'); unset RUSTDESK_KEY or update it to match",
+                cfg.key.trim()
+            )
+            .into());
+        }
+        proxy_signing_key = Some(sk);
+    } else if cfg.builtin_relay_enabled {
+        if cfg.key.trim().is_empty() && !cfg.rendezvous_key_file.trim().is_empty() {
+            let (_, derived_pub, _) = load_or_generate_signing_key(&cfg.rendezvous_key_file)?;
+            cfg.key = derived_pub;
+        }
+        if cfg.rendezvous_require_key && cfg.key.trim().is_empty() {
+            return Err(
+                "RUSTDESK_BUILTIN_RELAY_ENABLED with RUSTDESK_RENDEZVOUS_REQUIRE_KEY=true requires RUSTDESK_KEY or RUSTDESK_RENDEZVOUS_KEY_FILE (refusing to start an open relay)"
+                    .into(),
+            );
+        }
+    }
+
+    // Bind ALL network sockets BEFORE spawning background tasks so partial bind failures exit cleanly
+    let listener = TcpListener::bind(&cfg.addr).await?;
+    let local_addr = listener.local_addr()?;
+
+    let rz_sockets = if let Some((rz_addr, nat_addr, acl_mode, lan_cidrs)) = rz_plan {
+        let udp_socket = UdpSocket::bind(rz_addr).await?;
+        let tcp_listener = TcpListener::bind(rz_addr).await?;
+        let nat_listener = TcpListener::bind(nat_addr).await?;
+        Some((udp_socket, tcp_listener, nat_listener, acl_mode, lan_cidrs))
+    } else {
+        None
+    };
+
+    let relay_listener_opt = if let Some(relay_addr) = relay_addr_opt {
+        Some(TcpListener::bind(relay_addr).await?)
+    } else {
+        None
+    };
+
+    let proxy_sockets = if let Some((proxy_addr, upstream, _)) = proxy_plan {
+        let proxy_listener = TcpListener::bind(&proxy_addr).await?;
+        let udp_socket = if cfg.hbbs_proxy_udp {
+            Some(UdpSocket::bind(&proxy_addr).await?)
+        } else {
+            None
+        };
+        Some((proxy_listener, udp_socket, upstream))
+    } else {
+        None
+    };
+
+    let mut service_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+
+    // Start Built-in Rendezvous Signaling Engine
+    let rendezvous_handle =
+        if let (Some((udp_socket, tcp_listener, nat_listener, acl_mode, lan_cidrs)), Some(sk)) =
+            (rz_sockets, rz_signing_key)
+        {
+            let policy = SignalingPolicy {
+                acl_mode,
+                require_key: cfg.rendezvous_require_key,
+                expected_public_key: cfg.key.trim().to_string(),
+                lan_cidrs,
+                always_relay: cfg.rendezvous_always_relay,
+                ip_allowlist: ip_allowlist.clone(),
+                ip_denylist: ip_denylist.clone(),
+                default_relay_host: cfg.effective_default_relay_host(),
+                internal_web_token: generate_internal_web_token(),
+            };
+            let (handle, handles) = spawn_rendezvous_server(
+                store.clone(),
+                sk,
+                policy,
+                cfg.online_timeout(),
+                udp_socket,
+                tcp_listener,
+                nat_listener,
+                shutdown_tx.subscribe(),
+            )
+            .await?;
+            service_handles.extend(handles);
+            Some(handle)
+        } else {
+            None
+        };
+
+    // Start Built-in Lightweight Relay Engine
+    let builtin_relay_handle = if let Some(relay_listener) = relay_listener_opt {
+        let public_host = cfg.effective_default_relay_host();
+        let require_authorized_uuid = rendezvous_handle.as_ref().is_some_and(|rz| {
+            matches!(
+                rz.acl_mode(),
+                rustdeck::config::RendezvousAclMode::Authenticated
+                    | rustdeck::config::RendezvousAclMode::Strict
+            )
+        });
+        let relay_policy = rustdeck::relay::BuiltinRelayPolicy {
+            ip_allowlist,
+            ip_denylist,
+            require_authorized_uuid,
+        };
+        let (handle, task) = rustdeck::relay::spawn_builtin_relay_server_with_policy(
+            relay_listener,
+            public_host,
+            cfg.rendezvous_require_key,
+            cfg.key.trim().to_string(),
+            relay_policy,
+            shutdown_tx.subscribe(),
+        )?;
+        if let Some(ref rz) = rendezvous_handle {
+            rz.attach_builtin_relay(handle.clone()).await;
+        }
+        service_handles.push(task);
+        Some(handle)
+    } else {
+        None
+    };
+
+    // Start Optional External-hbbs KeyExchange Proxy
+    let proxy_handle =
+        if let (Some((proxy_listener, udp_socket_opt, upstream)), Some(signing_key)) =
+            (proxy_sockets, proxy_signing_key)
+        {
+            let proxy_local = proxy_listener.local_addr()?;
+            let udp_handle = if let Some(udp_socket) = udp_socket_opt {
+                let udp_local = udp_socket.local_addr()?;
+                info!(
+                    listen = %udp_local,
+                    upstream = %upstream,
+                    "hbbs UDP transparent proxy listening"
+                );
+                Some(tokio::spawn(hbbs_proxy::run_udp_proxy(
+                    udp_socket,
+                    upstream.clone(),
+                    shutdown_tx.subscribe(),
+                )))
+            } else {
+                None
+            };
+            info!(
+                listen = %proxy_local,
+                upstream = %upstream,
+                udp_enabled = cfg.hbbs_proxy_udp,
+                public_key = %cfg.key.trim(),
+                "hbbs TCP KeyExchange proxy listening"
+            );
+            let tcp_handle = tokio::spawn(hbbs_proxy::run_proxy(
+                proxy_listener,
+                upstream,
+                signing_key,
+                shutdown_tx.subscribe(),
+            ));
+            Some((tcp_handle, udp_handle))
+        } else {
+            None
+        };
+
+    let bg_handles = background::spawn_background_tasks_with_rendezvous(
+        store.clone(),
+        cfg.clone(),
+        rendezvous_handle.clone(),
+        shutdown_rx,
+    );
 
     let remote_manager = Arc::new(RemoteSessionManager::new(cfg.web_remote_max_sessions));
-    let app = build_app_with_remote_manager(
+    let app = build_app_with_services(
         store,
         cfg.clone(),
         setup_token.clone(),
         remote_manager.clone(),
+        rendezvous_handle,
+        builtin_relay_handle,
     );
-    let listener = TcpListener::bind(&cfg.addr).await?;
-    let local_addr = listener.local_addr()?;
     info!("Listening on http://{local_addr}");
 
     if let Some(ref token) = setup_token {
@@ -205,6 +432,9 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(udp_handle) = udp_handle {
             let _ = tokio::time::timeout(Duration::from_secs(3), udp_handle).await;
         }
+    }
+    for handle in service_handles {
+        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
     }
     for handle in bg_handles {
         let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;

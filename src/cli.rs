@@ -2,8 +2,9 @@ use crate::config::{Config, normalize_database_url};
 use crate::crypto::SecretCipher;
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
-    ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
-    device_group_access, strategy, tfa_challenge, token, user, webhook_config,
+    ab_peer, ab_tag, address_book, address_book_share, api_token, audit_log, device, device_group,
+    device_group_access, device_status_event, oidc_provider, oidc_user_link, relay_node,
+    remote_share, rendezvous_peer, strategy, tfa_challenge, token, user, webhook_config,
 };
 use crate::store::{Store, UpdateUserInput, User};
 use clap::{Parser, Subcommand};
@@ -59,7 +60,7 @@ pub enum CliCommand {
         #[arg(long)]
         user: String,
     },
-    /// Copy all 13 database tables between SQLite, PostgreSQL, and MySQL/MariaDB
+    /// Copy all 20 database tables between SQLite, PostgreSQL, and MySQL/MariaDB
     MigrateData {
         /// Source database URL or SQLite path
         #[arg(long)]
@@ -93,6 +94,7 @@ pub enum CliCommand {
 pub struct MigrationCounts {
     pub users: usize,
     pub strategies: usize,
+    pub relay_nodes: usize,
     pub device_groups: usize,
     pub device_group_access: usize,
     pub devices: usize,
@@ -104,12 +106,19 @@ pub struct MigrationCounts {
     pub tfa_challenges: usize,
     pub audit_logs: usize,
     pub webhook_configs: usize,
+    pub remote_shares: usize,
+    pub oidc_providers: usize,
+    pub oidc_user_links: usize,
+    pub api_tokens: usize,
+    pub device_status_events: usize,
+    pub rendezvous_peers: usize,
 }
 
 impl MigrationCounts {
     pub fn total(&self) -> usize {
         self.users
             + self.strategies
+            + self.relay_nodes
             + self.device_groups
             + self.device_group_access
             + self.devices
@@ -121,6 +130,12 @@ impl MigrationCounts {
             + self.tfa_challenges
             + self.audit_logs
             + self.webhook_configs
+            + self.remote_shares
+            + self.oidc_providers
+            + self.oidc_user_links
+            + self.api_tokens
+            + self.device_status_events
+            + self.rendezvous_peers
     }
 }
 
@@ -128,11 +143,14 @@ impl fmt::Display for MigrationCounts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "users={}, strategies={}, device_groups={}, device_group_access={}, devices={}, \
-             address_books={}, address_book_shares={}, ab_peers={}, ab_tags={}, tokens={}, \
-             tfa_challenges={}, audit_logs={}, webhook_configs={} (total={})",
+            "users={}, strategies={}, relay_nodes={}, device_groups={}, device_group_access={}, \
+             devices={}, address_books={}, address_book_shares={}, ab_peers={}, ab_tags={}, \
+             tokens={}, tfa_challenges={}, audit_logs={}, webhook_configs={}, remote_shares={}, \
+             oidc_providers={}, oidc_user_links={}, api_tokens={}, device_status_events={}, \
+             rendezvous_peers={} (total={})",
             self.users,
             self.strategies,
+            self.relay_nodes,
             self.device_groups,
             self.device_group_access,
             self.devices,
@@ -144,18 +162,35 @@ impl fmt::Display for MigrationCounts {
             self.tfa_challenges,
             self.audit_logs,
             self.webhook_configs,
+            self.remote_shares,
+            self.oidc_providers,
+            self.oidc_user_links,
+            self.api_tokens,
+            self.device_status_events,
+            self.rendezvous_peers,
             self.total()
         )
     }
 }
 
-/// Resolves the loopback `/healthz` URL from the configured listen address (`RUSTDESK_API_ADDR`).
+/// Resolves the local `/healthz` URL from the configured listen address (`RUSTDESK_API_ADDR`),
+/// handling IPv4, IPv6 (`[::]:21114` -> `[::1]:21114`), and explicit bind IPs cleanly.
 pub fn resolve_healthcheck_url(listen_addr: &str, override_url: Option<&str>) -> String {
     if let Some(url) = override_url.map(str::trim).filter(|s| !s.is_empty()) {
         return url.to_string();
     }
-    let port = listen_addr
-        .trim()
+    let trimmed = listen_addr.trim();
+    if let Ok(sa) = trimmed.parse::<std::net::SocketAddr>() {
+        let port = if sa.port() > 0 { sa.port() } else { 21114 };
+        let host = match sa.ip() {
+            std::net::IpAddr::V4(v4) if v4.is_unspecified() => "127.0.0.1".to_string(),
+            std::net::IpAddr::V4(v4) => v4.to_string(),
+            std::net::IpAddr::V6(v6) if v6.is_unspecified() => "[::1]".to_string(),
+            std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+        };
+        return format!("http://{host}:{port}/healthz");
+    }
+    let port = trimmed
         .rsplit(':')
         .next()
         .and_then(|p| p.parse::<u16>().ok())
@@ -292,22 +327,35 @@ where
 async fn target_has_existing_data<C: ConnectionTrait>(db: &C) -> Result<bool, sea_orm::DbErr> {
     Ok(user::Entity::find().count(db).await? > 0
         || strategy::Entity::find().count(db).await? > 0
+        || relay_node::Entity::find().count(db).await? > 0
         || device_group::Entity::find().count(db).await? > 0
         || device::Entity::find().count(db).await? > 0
         || address_book::Entity::find().count(db).await? > 0
         || audit_log::Entity::find().count(db).await? > 0
-        || webhook_config::Entity::find().count(db).await? > 0)
+        || webhook_config::Entity::find().count(db).await? > 0
+        || remote_share::Entity::find().count(db).await? > 0
+        || oidc_provider::Entity::find().count(db).await? > 0
+        || oidc_user_link::Entity::find().count(db).await? > 0
+        || api_token::Entity::find().count(db).await? > 0
+        || device_status_event::Entity::find().count(db).await? > 0
+        || rendezvous_peer::Entity::find().count(db).await? > 0)
 }
 
 async fn reset_postgres_sequences<C: ConnectionTrait>(db: &C) -> Result<(), sea_orm::DbErr> {
     const SERIAL_TABLES: &[&str] = &[
         "users",
         "strategies",
+        "relay_nodes",
         "device_groups",
         "devices",
         "tokens",
         "audit_logs",
         "webhook_configs",
+        "remote_shares",
+        "oidc_providers",
+        "oidc_user_links",
+        "api_tokens",
+        "device_status_events",
     ];
 
     for table in SERIAL_TABLES {
@@ -323,8 +371,8 @@ async fn reset_postgres_sequences<C: ConnectionTrait>(db: &C) -> Result<(), sea_
     Ok(())
 }
 
-/// Copies all 13 tables from `from_url` into `to_url` preserving primary keys and
-/// foreign-key relationships, resetting PostgreSQL sequences when targeting Postgres.
+/// Copies all 20 tables from `from_url` into `to_url` preserving primary keys and
+/// foreign-key relationships, resetting all PostgreSQL sequences when targeting Postgres.
 pub async fn run_migrate_data(
     from_url: &str,
     to_url: &str,
@@ -349,69 +397,105 @@ pub async fn run_migrate_data(
     let source = Store::open(from_trimmed).await?;
     let target = Store::open(to_trimmed).await?;
 
-    let src_db = source.db();
+    // Read all 20 tables from a single source transaction snapshot
+    let src_tx = source.db().begin().await?;
     let users = user::Entity::find()
         .order_by_asc(user::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let strategies = strategy::Entity::find()
         .order_by_asc(strategy::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
+        .await?;
+    let relay_nodes = relay_node::Entity::find()
+        .order_by_asc(relay_node::Column::Id)
+        .all(&src_tx)
         .await?;
     let device_groups = device_group::Entity::find()
         .order_by_asc(device_group::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let device_group_accesses = device_group_access::Entity::find()
         .order_by_asc(device_group_access::Column::GroupId)
         .order_by_asc(device_group_access::Column::UserId)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let devices = device::Entity::find()
         .order_by_asc(device::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let address_books = address_book::Entity::find()
         .order_by_asc(address_book::Column::Guid)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let address_book_shares = address_book_share::Entity::find()
         .order_by_asc(address_book_share::Column::AbGuid)
         .order_by_asc(address_book_share::Column::UserId)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let ab_peers = ab_peer::Entity::find()
         .order_by_asc(ab_peer::Column::AbGuid)
         .order_by_asc(ab_peer::Column::PeerId)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let ab_tags = ab_tag::Entity::find()
         .order_by_asc(ab_tag::Column::AbGuid)
         .order_by_asc(ab_tag::Column::Name)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let tokens = token::Entity::find()
         .order_by_asc(token::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let tfa_challenges = tfa_challenge::Entity::find()
         .order_by_asc(tfa_challenge::Column::Secret)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let audit_logs = audit_log::Entity::find()
         .order_by_asc(audit_log::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
     let webhook_configs = webhook_config::Entity::find()
         .order_by_asc(webhook_config::Column::Id)
-        .all(src_db)
+        .all(&src_tx)
         .await?;
+    let remote_shares = remote_share::Entity::find()
+        .order_by_asc(remote_share::Column::Id)
+        .all(&src_tx)
+        .await?;
+    let oidc_providers = oidc_provider::Entity::find()
+        .order_by_asc(oidc_provider::Column::Id)
+        .all(&src_tx)
+        .await?;
+    let oidc_user_links = oidc_user_link::Entity::find()
+        .order_by_asc(oidc_user_link::Column::Id)
+        .all(&src_tx)
+        .await?;
+    let api_tokens = api_token::Entity::find()
+        .order_by_asc(api_token::Column::Id)
+        .all(&src_tx)
+        .await?;
+    let device_status_events = device_status_event::Entity::find()
+        .order_by_asc(device_status_event::Column::Id)
+        .all(&src_tx)
+        .await?;
+    let rendezvous_peers = rendezvous_peer::Entity::find()
+        .order_by_asc(rendezvous_peer::Column::PeerId)
+        .all(&src_tx)
+        .await?;
+    src_tx.commit().await?;
 
     let target_backend = target.db().get_database_backend();
     let tx = target.db().begin().await?;
 
     if clear_target {
-        // Delete in strict reverse FK topological order.
+        // Delete all 20 tables in strict reverse FK topological order.
+        rendezvous_peer::Entity::delete_many().exec(&tx).await?;
+        device_status_event::Entity::delete_many().exec(&tx).await?;
+        api_token::Entity::delete_many().exec(&tx).await?;
+        oidc_user_link::Entity::delete_many().exec(&tx).await?;
+        oidc_provider::Entity::delete_many().exec(&tx).await?;
+        remote_share::Entity::delete_many().exec(&tx).await?;
         webhook_config::Entity::delete_many().exec(&tx).await?;
         audit_log::Entity::delete_many().exec(&tx).await?;
         tfa_challenge::Entity::delete_many().exec(&tx).await?;
@@ -423,6 +507,7 @@ pub async fn run_migrate_data(
         device::Entity::delete_many().exec(&tx).await?;
         device_group_access::Entity::delete_many().exec(&tx).await?;
         device_group::Entity::delete_many().exec(&tx).await?;
+        relay_node::Entity::delete_many().exec(&tx).await?;
         strategy::Entity::delete_many().exec(&tx).await?;
         user::Entity::delete_many().exec(&tx).await?;
     } else if target_has_existing_data(&tx).await? {
@@ -431,7 +516,8 @@ pub async fn run_migrate_data(
         ));
     }
 
-    // Insert all 13 tables in strict topological FK order preserving primary keys.
+    // Insert all 20 tables in strict topological FK order preserving primary keys
+    // (relay_nodes before device_groups; users & oidc_providers before dependents).
     let counts = MigrationCounts {
         users: insert_batches::<user::Entity, _>(
             &tx,
@@ -472,6 +558,29 @@ pub async fn run_migrate_data(
                 .collect(),
         )
         .await?,
+        relay_nodes: insert_batches::<relay_node::Entity, _>(
+            &tx,
+            relay_nodes
+                .into_iter()
+                .map(|m| relay_node::ActiveModel {
+                    id: Set(m.id),
+                    name: Set(m.name),
+                    host: Set(m.host),
+                    region: Set(m.region),
+                    cidr_rules: Set(m.cidr_rules),
+                    weight: Set(m.weight),
+                    enabled: Set(m.enabled),
+                    is_default: Set(m.is_default),
+                    healthy: Set(m.healthy),
+                    last_latency_ms: Set(m.last_latency_ms),
+                    last_checked_at: Set(m.last_checked_at),
+                    notes: Set(m.notes),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
         device_groups: insert_batches::<device_group::Entity, _>(
             &tx,
             device_groups
@@ -482,6 +591,7 @@ pub async fn run_migrate_data(
                     note: Set(m.note),
                     strategy_id: Set(m.strategy_id),
                     watermark_enabled: Set(m.watermark_enabled),
+                    relay_node_id: Set(m.relay_node_id),
                     created_at: Set(m.created_at),
                 })
                 .collect(),
@@ -674,6 +784,121 @@ pub async fn run_migrate_data(
                 .collect(),
         )
         .await?,
+        remote_shares: insert_batches::<remote_share::Entity, _>(
+            &tx,
+            remote_shares
+                .into_iter()
+                .map(|m| remote_share::ActiveModel {
+                    id: Set(m.id),
+                    token_hash: Set(m.token_hash),
+                    token_prefix: Set(m.token_prefix),
+                    device_id: Set(m.device_id),
+                    created_by_user_id: Set(m.created_by_user_id),
+                    label: Set(m.label),
+                    permission: Set(m.permission),
+                    allow_file_transfer: Set(m.allow_file_transfer),
+                    auto_auth: Set(m.auto_auth),
+                    watermark_enabled: Set(m.watermark_enabled),
+                    passcode_hash: Set(m.passcode_hash),
+                    max_uses: Set(m.max_uses),
+                    used_count: Set(m.used_count),
+                    expires_at: Set(m.expires_at),
+                    revoked: Set(m.revoked),
+                    created_at: Set(m.created_at),
+                    last_used_at: Set(m.last_used_at),
+                })
+                .collect(),
+        )
+        .await?,
+        oidc_providers: insert_batches::<oidc_provider::Entity, _>(
+            &tx,
+            oidc_providers
+                .into_iter()
+                .map(|m| oidc_provider::ActiveModel {
+                    id: Set(m.id),
+                    name: Set(m.name),
+                    display_name: Set(m.display_name),
+                    issuer: Set(m.issuer),
+                    client_id: Set(m.client_id),
+                    client_secret: Set(m.client_secret),
+                    auth_url: Set(m.auth_url),
+                    token_url: Set(m.token_url),
+                    userinfo_url: Set(m.userinfo_url),
+                    scopes: Set(m.scopes),
+                    username_claim: Set(m.username_claim),
+                    groups_claim: Set(m.groups_claim),
+                    admin_group: Set(m.admin_group),
+                    auto_create_users: Set(m.auto_create_users),
+                    enabled: Set(m.enabled),
+                    created_at: Set(m.created_at),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
+        oidc_user_links: insert_batches::<oidc_user_link::Entity, _>(
+            &tx,
+            oidc_user_links
+                .into_iter()
+                .map(|m| oidc_user_link::ActiveModel {
+                    id: Set(m.id),
+                    provider_name: Set(m.provider_name),
+                    subject: Set(m.subject),
+                    user_id: Set(m.user_id),
+                    email: Set(m.email),
+                    created_at: Set(m.created_at),
+                })
+                .collect(),
+        )
+        .await?,
+        api_tokens: insert_batches::<api_token::Entity, _>(
+            &tx,
+            api_tokens
+                .into_iter()
+                .map(|m| api_token::ActiveModel {
+                    id: Set(m.id),
+                    user_id: Set(m.user_id),
+                    name: Set(m.name),
+                    token_prefix: Set(m.token_prefix),
+                    token_hash: Set(m.token_hash),
+                    scopes: Set(m.scopes),
+                    expires_at: Set(m.expires_at),
+                    last_used_at: Set(m.last_used_at),
+                    last_used_ip: Set(m.last_used_ip),
+                    revoked: Set(m.revoked),
+                    created_at: Set(m.created_at),
+                })
+                .collect(),
+        )
+        .await?,
+        device_status_events: insert_batches::<device_status_event::Entity, _>(
+            &tx,
+            device_status_events
+                .into_iter()
+                .map(|m| device_status_event::ActiveModel {
+                    id: Set(m.id),
+                    device_id: Set(m.device_id),
+                    status: Set(m.status),
+                    ip: Set(m.ip),
+                    recorded_at: Set(m.recorded_at),
+                })
+                .collect(),
+        )
+        .await?,
+        rendezvous_peers: insert_batches::<rendezvous_peer::Entity, _>(
+            &tx,
+            rendezvous_peers
+                .into_iter()
+                .map(|m| rendezvous_peer::ActiveModel {
+                    peer_id: Set(m.peer_id),
+                    uuid_b64: Set(m.uuid_b64),
+                    pk_b64: Set(m.pk_b64),
+                    last_ip: Set(m.last_ip),
+                    updated_at: Set(m.updated_at),
+                })
+                .collect(),
+        )
+        .await?,
     };
 
     if target_backend == DatabaseBackend::Postgres {
@@ -810,7 +1035,15 @@ mod tests {
         );
         assert_eq!(
             resolve_healthcheck_url("[::]:8080", None),
-            "http://127.0.0.1:8080/healthz"
+            "http://[::1]:8080/healthz"
+        );
+        assert_eq!(
+            resolve_healthcheck_url("127.0.0.2:21114", None),
+            "http://127.0.0.2:21114/healthz"
+        );
+        assert_eq!(
+            resolve_healthcheck_url("[2001:db8::1]:9090", None),
+            "http://[2001:db8::1]:9090/healthz"
         );
         assert_eq!(
             resolve_healthcheck_url("0.0.0.0:21114", Some("http://127.0.0.1:9999/healthz")),

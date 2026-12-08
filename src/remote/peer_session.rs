@@ -18,9 +18,9 @@ use crate::remote::wire::{
     decompress_zstd_bounded, encode_auth_2fa, encode_clipboard_text, encode_empty_message,
     encode_key_event, encode_login_request, encode_misc_capture_displays_set, encode_misc_option,
     encode_misc_refresh_video, encode_misc_switch_display, encode_misc_toggle_privacy_mode,
-    encode_mouse_event, encode_public_key_msg, encode_punch_hole_request, encode_request_relay,
-    encode_test_delay, hash_peer_password, hash_prehashed_password, looks_like_zstd,
-    verify_and_decode_id_pk,
+    encode_mouse_event, encode_public_key_msg, encode_punch_hole_request_with_token,
+    encode_request_relay, encode_request_relay_with_token, encode_test_delay, hash_peer_password,
+    hash_prehashed_password, looks_like_zstd, verify_and_decode_id_pk,
 };
 use crate::store::Store;
 use axum::extract::ws::{Message as WsMessage, WebSocket};
@@ -65,12 +65,36 @@ const DROP_KEYFRAME_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 const RTT_PING_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Network target parameters resolved from RustDeck's configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct RemoteNetworkTarget {
     pub hbbs_addr: String,
     pub relay_override: Option<String>,
     pub default_relay: Option<String>,
+    pub builtin_relay_local: Option<String>,
+    pub builtin_relay_public: Option<String>,
     pub server_pub_key: String,
+    /// Ephemeral loopback-only internal token authorizing Web Remote against built-in Rendezvous.
+    pub internal_token: Option<String>,
+    /// Exact local Rendezvous listener address that may receive `internal_token`.
+    pub internal_rendezvous_addr: Option<SocketAddr>,
+}
+
+impl fmt::Debug for RemoteNetworkTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RemoteNetworkTarget")
+            .field("hbbs_addr", &self.hbbs_addr)
+            .field("relay_override", &self.relay_override)
+            .field("default_relay", &self.default_relay)
+            .field("builtin_relay_local", &self.builtin_relay_local)
+            .field("builtin_relay_public", &self.builtin_relay_public)
+            .field("server_pub_key", &self.server_pub_key)
+            .field(
+                "internal_token",
+                &self.internal_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("internal_rendezvous_addr", &self.internal_rendezvous_addr)
+            .finish()
+    }
 }
 
 /// Verified in-memory credential held strictly for the lifetime of an active desktop
@@ -518,12 +542,27 @@ async fn read_non_kx_rendezvous(stream: &mut TcpStream) -> Result<RendezvousResp
     Err("Unexpected repeated KeyExchange frames from hbbs".to_string())
 }
 
+fn is_forbidden_metadata_or_special(ip: std::net::IpAddr) -> bool {
+    let ip = crate::store::unmap_ipv4(ip);
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() // 169.254.0.0/16 (includes cloud IMDS 169.254.169.254)
+        }
+        std::net::IpAddr::V6(v6) => {
+            let segs = v6.segments();
+            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+            let is_aws_imds = v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254);
+            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds
+        }
+    }
+}
+
 fn is_safe_lan_addr(addr: SocketAddr) -> bool {
     if addr.port() == 0 {
         return false;
     }
-    let ip = addr.ip();
-    !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast()
+    let ip = crate::store::unmap_ipv4(addr.ip());
+    !ip.is_loopback() && !is_forbidden_metadata_or_special(ip)
 }
 
 async fn connect_via_hbbr_once(
@@ -541,7 +580,15 @@ async fn connect_via_hbbr_once(
 
     let uuid = Uuid::new_v4().to_string();
     let secure = !network.server_pub_key.trim().is_empty();
-    let req = encode_request_relay(peer_id, &uuid, relay_hint, &network.server_pub_key, secure);
+    let internal_tok = internal_token_for_peer(&hbbs, network);
+    let req = encode_request_relay_with_token(
+        peer_id,
+        &uuid,
+        relay_hint,
+        &network.server_pub_key,
+        secure,
+        internal_tok,
+    );
     write_frame(&mut hbbs, &req)
         .await
         .map_err(|e| format!("Failed to send RequestRelay to hbbs: {e}"))?;
@@ -571,8 +618,16 @@ async fn connect_via_hbbr_once(
     } else {
         resp_pk
     };
-    let relay_target = resolve_relay_target(network, &resp_relay, relay_hint, hbbs_addr)?;
-    let stream = dial_hbbr(&relay_target, peer_id, &uuid, &network.server_pub_key).await?;
+    let (relay_target, allow_loopback) =
+        resolve_relay_target(network, &resp_relay, relay_hint, hbbs_addr)?;
+    let stream = dial_hbbr(
+        &relay_target,
+        allow_loopback,
+        peer_id,
+        &uuid,
+        &network.server_pub_key,
+    )
+    .await?;
     Ok((stream, signed_pk))
 }
 
@@ -604,45 +659,107 @@ async fn connect_via_hbbr(
     Err(last_err)
 }
 
+fn normalize_host_for_match(raw: &str) -> String {
+    let t = raw.trim().to_ascii_lowercase();
+    t.strip_suffix(":21117").unwrap_or(&t).to_string()
+}
+
+/// Resolves the relay dial target and whether loopback IPs are explicitly permitted
+/// (only true for operator-configured local overrides / in-process built-in relay).
 fn resolve_relay_target(
     network: &RemoteNetworkTarget,
     hbbs_relay: &str,
     hint: &str,
     hbbs_addr: &str,
-) -> Result<String, String> {
+) -> Result<(String, bool), String> {
     if let Some(ref ov) = network.relay_override
         && !ov.trim().is_empty()
     {
-        return Ok(ensure_host_port(ov, 21117));
+        return Ok((ensure_host_port(ov, 21117), true));
     }
-    if !hbbs_relay.trim().is_empty() {
-        return Ok(ensure_host_port(hbbs_relay, 21117));
+
+    // Rewrite to local built-in relay ONLY when signaling picked the built-in relay
+    // (empty or matching its advertised public host), preserving external multi-hbbr pool routing.
+    let chosen = if !hbbs_relay.trim().is_empty() {
+        hbbs_relay.trim()
+    } else if !hint.trim().is_empty() {
+        hint.trim()
+    } else {
+        ""
+    };
+    if let Some(ref local_relay) = network.builtin_relay_local
+        && !local_relay.trim().is_empty()
+    {
+        let matches_builtin = chosen.is_empty()
+            || network
+                .builtin_relay_public
+                .as_deref()
+                .filter(|p| !p.trim().is_empty())
+                .is_some_and(|p| normalize_host_for_match(p) == normalize_host_for_match(chosen))
+            || normalize_host_for_match(local_relay) == normalize_host_for_match(chosen);
+        if matches_builtin {
+            return Ok((ensure_host_port(local_relay, 21117), true));
+        }
     }
-    if !hint.trim().is_empty() {
-        return Ok(ensure_host_port(hint, 21117));
+
+    if !chosen.is_empty() {
+        let local_hbbs = hbbs_addr
+            .parse::<SocketAddr>()
+            .map(|a| crate::store::unmap_ipv4(a.ip()).is_loopback())
+            .unwrap_or(false);
+        return Ok((ensure_host_port(chosen, 21117), local_hbbs));
     }
     if let Some(ref def) = network.default_relay
         && !def.trim().is_empty()
     {
-        return Ok(ensure_host_port(def, 21117));
+        return Ok((ensure_host_port(def, 21117), true));
     }
     let host = extract_host_only(hbbs_addr);
     if host.is_empty() {
         return Err("Cannot determine hbbr relay server address".to_string());
     }
-    Ok(ensure_host_port(&host, 21117))
+    Ok((ensure_host_port(&host, 21117), true))
 }
 
 async fn dial_hbbr(
     relay_addr: &str,
+    allow_loopback: bool,
     peer_id: &str,
     uuid: &str,
     licence_key: &str,
 ) -> Result<TcpStream, String> {
-    let mut conn = tokio::time::timeout(HBBS_CONNECT_TIMEOUT, TcpStream::connect(relay_addr))
-        .await
-        .map_err(|_| format!("Timed out connecting to relay server ({relay_addr})"))?
-        .map_err(|e| format!("Failed to connect to relay server ({relay_addr}): {e}"))?;
+    let resolved: Vec<SocketAddr> =
+        tokio::time::timeout(HBBS_CONNECT_TIMEOUT, tokio::net::lookup_host(relay_addr))
+            .await
+            .map_err(|_| format!("Timed out resolving relay server ({relay_addr})"))?
+            .map_err(|e| format!("Failed to resolve relay server ({relay_addr}): {e}"))?
+            .collect();
+    if resolved.is_empty() {
+        return Err(format!(
+            "Relay server resolved to no addresses ({relay_addr})"
+        ));
+    }
+    let mut validated: Vec<SocketAddr> = Vec::with_capacity(resolved.len());
+    for sa in resolved {
+        let ip = crate::store::unmap_ipv4(sa.ip());
+        if sa.port() == 0
+            || is_forbidden_metadata_or_special(ip)
+            || (!allow_loopback && ip.is_loopback())
+        {
+            return Err(format!(
+                "Refusing to connect to unsafe relay address ({relay_addr} -> {sa})"
+            ));
+        }
+        validated.push(sa);
+    }
+
+    let mut conn = tokio::time::timeout(
+        HBBS_CONNECT_TIMEOUT,
+        TcpStream::connect(validated.as_slice()),
+    )
+    .await
+    .map_err(|_| format!("Timed out connecting to relay server ({relay_addr})"))?
+    .map_err(|e| format!("Failed to connect to relay server ({relay_addr}): {e}"))?;
     let _ = conn.set_nodelay(true);
 
     let req = encode_request_relay(peer_id, uuid, "", licence_key, false);
@@ -652,10 +769,31 @@ async fn dial_hbbr(
     Ok(conn)
 }
 
+fn internal_token_for_peer<'a>(hbbs: &TcpStream, network: &'a RemoteNetworkTarget) -> &'a str {
+    let Some(expected) = network.internal_rendezvous_addr else {
+        return "";
+    };
+    let Ok(peer) = hbbs.peer_addr() else {
+        return "";
+    };
+    let peer_ip = crate::store::unmap_ipv4(peer.ip());
+    let expected_ip = crate::store::unmap_ipv4(expected.ip());
+    let ip_matches = if expected_ip.is_unspecified() {
+        peer_ip.is_loopback()
+    } else {
+        peer_ip == expected_ip || peer_ip.is_loopback()
+    };
+    if ip_matches && peer.port() == expected.port() {
+        network.internal_token.as_deref().unwrap_or("")
+    } else {
+        ""
+    }
+}
+
 async fn query_hbbs_punch_hole(
     hbbs_addr: &str,
     peer_id: &str,
-    server_pub_key: &str,
+    network: &RemoteNetworkTarget,
 ) -> Result<RendezvousResponse, String> {
     let mut last_err = String::new();
     for attempt in 0..2 {
@@ -667,7 +805,14 @@ async fn query_hbbs_punch_hole(
                     .map_err(|e| format!("Failed to connect to ID server ({hbbs_addr}): {e}"))?;
             let _ = hbbs.set_nodelay(true);
 
-            let punch_req = encode_punch_hole_request(peer_id, server_pub_key, "1.4.0", false);
+            let internal_tok = internal_token_for_peer(&hbbs, network);
+            let punch_req = encode_punch_hole_request_with_token(
+                peer_id,
+                &network.server_pub_key,
+                "1.4.0",
+                false,
+                internal_tok,
+            );
             write_frame(&mut hbbs, &punch_req)
                 .await
                 .map_err(|e| format!("Failed to send PunchHoleRequest: {e}"))?;
@@ -705,7 +850,7 @@ async fn establish_and_handshake_peer_inner(
         );
     }
 
-    match query_hbbs_punch_hole(&hbbs_addr, peer_id, &network.server_pub_key).await? {
+    match query_hbbs_punch_hole(&hbbs_addr, peer_id, network).await? {
         RendezvousResponse::PunchHoleResponse {
             socket_addr,
             pk,
@@ -790,8 +935,16 @@ async fn establish_and_handshake_peer_inner(
             if !refuse_reason.is_empty() {
                 return Err(format!("Relay refused: {refuse_reason}"));
             }
-            let relay_target = resolve_relay_target(network, &relay_server, "", &hbbs_addr)?;
-            let stream = dial_hbbr(&relay_target, peer_id, &uuid, &network.server_pub_key).await?;
+            let (relay_target, allow_loopback) =
+                resolve_relay_target(network, &relay_server, "", &hbbs_addr)?;
+            let stream = dial_hbbr(
+                &relay_target,
+                allow_loopback,
+                peer_id,
+                &uuid,
+                &network.server_pub_key,
+            )
+            .await?;
             if let Some(ref mut sock) = ws {
                 send_ws_json(
                     sock,

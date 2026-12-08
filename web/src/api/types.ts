@@ -42,6 +42,10 @@ export interface ServerInfo {
   web_remote_enabled?: boolean;
   encryption_at_rest?: boolean;
   remote_watermark?: boolean;
+  rendezvous_enabled?: boolean;
+  rendezvous_acl_mode?: string;
+  builtin_relay_enabled?: boolean;
+  hbbs_proxy_enabled?: boolean;
 }
 
 export interface OverviewStats {
@@ -136,6 +140,8 @@ export interface DeviceGroup {
   note: string;
   strategy_id: number | null;
   strategy_name: string;
+  relay_node_id?: number | null;
+  relay_node_name?: string;
   watermark_enabled?: boolean;
   user_ids: number[];
   members?: DeviceGroupMember[];
@@ -366,6 +372,7 @@ export interface BackupSnapshot {
   devices?: unknown[];
   address_books?: BackupAddressBookPreview[];
   webhooks?: unknown[];
+  relay_nodes?: unknown[];
   [key: string]: unknown;
 }
 
@@ -377,6 +384,7 @@ export interface BackupImportCounts {
   peers: number;
   tags: number;
   webhooks: number;
+  relay_nodes?: number;
 }
 
 export interface BackupImportResponse {
@@ -451,4 +459,91 @@ export interface BatchDevicesResponse {
   action: BatchDevicesAction;
   succeeded: string[];
   failed: Array<{ device_id: string; error: string }>;
+}
+
+export interface RelayNode {
+  id: number;
+  name: string;
+  host: string;
+  region: string;
+  cidr_rules: string;
+  weight: number;
+  enabled: boolean;
+  is_default: boolean;
+  healthy: boolean;
+  last_latency_ms: number | null;
+  last_checked_at: number | null;
+  notes: string;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface RelayNodeInput {
+  name: string;
+  host: string;
+  region: string;
+  cidr_rules: string;
+  weight: number;
+  enabled: boolean;
+  is_default: boolean;
+  notes: string;
+}
+
+export interface ActiveRelayStream {
+  uuid: string;
+  peer_id: string;
+  addr_a: string;
+  addr_b: string;
+  bytes_forwarded: number;
+  started_at: number;
+}
+
+export interface RendezvousMetrics {
+  registered_peers: number;
+  total_known_peers: number;
+  tcp_signaling_peers: number;
+  pending_controllers: number;
+  punch_ok: number;
+  punch_lan: number;
+  punch_relay: number;
+  punch_offline: number;
+  punch_not_found: number;
+  punch_acl_denied: number;
+  punch_key_mismatch: number;
+  relay_ok: number;
+  relay_acl_denied: number;
+  relay_offline: number;
+}
+
+export interface BuiltinRelayMetrics {
+  active_streams: number;
+  waiting_peers: number;
+  total_streams_paired: number;
+  total_bytes_forwarded: number;
+  key_rejections: number;
+}
+
+export interface SignalingStatusResponse {
+  rendezvous: {
+    enabled: boolean;
+    proxy_enabled?: boolean;
+    listen_addr?: string;
+    nat_addr?: string;
+    public_key?: string;
+    acl_mode?: string;
+    require_key?: boolean;
+    always_relay?: boolean;
+    metrics?: RendezvousMetrics;
+  };
+  builtin_relay: {
+    enabled: boolean;
+    listen_addr?: string;
+    public_host?: string;
+    require_key?: boolean;
+    metrics?: BuiltinRelayMetrics;
+    active_streams: ActiveRelayStream[];
+  };
+  default_relay_host: string;
+  relay_pool_total: number;
+  relay_pool_healthy: number;
 }

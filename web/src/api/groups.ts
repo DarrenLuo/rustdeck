@@ -7,6 +7,7 @@ export interface GroupUpsertPayload {
   user_ids?: number[];
   members?: DeviceGroupMember[];
   strategy_id?: number | null;
+  relay_node_id?: number | null;
   watermark_enabled?: boolean;
 }
 

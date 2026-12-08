@@ -448,6 +448,65 @@ async fn test_prometheus_metrics_auth_and_counters() {
     assert!(body.contains("rustdeck_users_total 2\n"));
     assert!(body.contains("rustdeck_login_attempts_total{result=\"success\"} 2\n"));
 
+    // 5.5 P2-6: Demoting an admin immediately blocks their previously-issued metrics:read PAT (403)
+    //     and non-admin /api/console/overview hides internal ops posture fields
+    let bob_ov = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&bob_token),
+        None,
+    )
+    .await;
+    assert!(
+        bob_ov["server_info"].get("db_backend").is_none(),
+        "non-admin overview must omit internal ops field db_backend"
+    );
+    assert!(
+        bob_ov["server_info"].get("trust_proxy").is_none(),
+        "non-admin overview must omit internal ops field trust_proxy"
+    );
+
+    let ex_admin = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({ "username": "exadmin", "password": "Password123!", "is_admin": true })),
+    )
+    .await;
+    let ex_admin_id = ex_admin["id"].as_i64().unwrap();
+    let ex_admin_tok = login_as(&app, "exadmin", "Password123!").await;
+    let ex_metrics_pat = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/tokens",
+        Some(&ex_admin_tok),
+        Some(json!({ "name": "ExAdmin Prom", "scopes": ["metrics:read"] })),
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_empty(&app, Method::GET, "/metrics", Some(&ex_metrics_pat)).await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Demote exadmin -> metrics:read PAT must immediately fail with 403
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/users/{ex_admin_id}"),
+        Some(&admin_token),
+        Some(json!({ "is_admin": false })),
+    )
+    .await;
+    let (st, _, _) = send_empty(&app, Method::GET, "/metrics", Some(&ex_metrics_pat)).await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "demoted ex-admin's metrics:read PAT must be rejected"
+    );
+
     // 6) Static RUSTDESK_METRICS_TOKEN -> 200 OK
     let (st, _, body2) = send_empty(
         &app,

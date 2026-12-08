@@ -1,4 +1,4 @@
-import { Copy, Database, Lock, QrCode, ShieldCheck } from "lucide-react";
+import { Copy, Database, Globe, Lock, QrCode, Radio, ShieldCheck } from "lucide-react";
 import type { DbBackend, ServerInfo } from "../../api/types";
 import { useI18n } from "../../i18n";
 import type { NavPageId } from "../SidebarLayout";
@@ -117,6 +117,37 @@ export function ServerInfoCard({
               </span>
             </ToneBadge>
           )}
+          {serverInfo?.rendezvous_enabled && (
+            <ToneBadge
+              tone="cyan"
+              title={t("dashboard.server.signalingBuiltinTip")}
+            >
+              <Radio className="h-3 w-3" />
+              <span>
+                {t("dashboard.server.signalingBuiltin", {
+                  mode: serverInfo.rendezvous_acl_mode || "permissive",
+                })}
+              </span>
+            </ToneBadge>
+          )}
+          {!serverInfo?.rendezvous_enabled && serverInfo?.hbbs_proxy_enabled && (
+            <ToneBadge
+              tone="blue"
+              title={t("dashboard.server.signalingProxyTip")}
+            >
+              <Radio className="h-3 w-3" />
+              <span>{t("dashboard.server.signalingProxy")}</span>
+            </ToneBadge>
+          )}
+          {serverInfo?.builtin_relay_enabled && (
+            <ToneBadge
+              tone="violet"
+              title={t("dashboard.server.relayBuiltinTip")}
+            >
+              <Globe className="h-3 w-3" />
+              <span>{t("dashboard.server.relayBuiltin")}</span>
+            </ToneBadge>
+          )}
         </div>
 
         <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-xs">
@@ -134,9 +165,22 @@ export function ServerInfoCard({
             </button>
           </div>
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">{t("dashboard.server.idServer")}</span>
-            <span className="truncate font-mono text-slate-200">
-              {serverInfo?.id_server || t("dashboard.server.notConfigured")}
+            <span className="shrink-0 text-slate-400">
+              {t("dashboard.server.idServer")}
+            </span>
+            <span
+              className="max-w-[180px] truncate font-mono text-slate-200"
+              title={
+                serverInfo?.id_server ||
+                (serverInfo?.rendezvous_enabled
+                  ? window.location.hostname
+                  : t("dashboard.server.notConfigured"))
+              }
+            >
+              {serverInfo?.id_server ||
+                (serverInfo?.rendezvous_enabled
+                  ? window.location.hostname
+                  : t("dashboard.server.notConfigured"))}
             </span>
           </div>
           <div className="flex items-center justify-between gap-2">
