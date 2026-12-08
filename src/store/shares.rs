@@ -227,7 +227,9 @@ impl Store {
         viewer: &User,
         device_id_filter: Option<&str>,
     ) -> AppResult<Vec<RemoteShare>> {
-        let mut q = remote_share::Entity::find().order_by_desc(remote_share::Column::CreatedAt);
+        let mut q = remote_share::Entity::find()
+            .order_by_desc(remote_share::Column::CreatedAt)
+            .order_by_desc(remote_share::Column::Id);
         if let Some(dev_filter) = device_id_filter {
             let clean = clean_device_id(dev_filter);
             if !clean.is_empty() {

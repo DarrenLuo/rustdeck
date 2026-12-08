@@ -28,9 +28,9 @@ export function SetupMobileQrCard({
       <div className="mb-4 flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Smartphone className="h-4 w-4 text-cyan-400" />
-          <h3 className="text-sm font-semibold text-slate-100">
+          <h2 className="text-sm font-semibold text-slate-100">
             {t("setup.mobile.title")}
-          </h3>
+          </h2>
         </div>
         <ToneBadge tone="cyan">{t("setup.mobile.protocolBadge")}</ToneBadge>
       </div>

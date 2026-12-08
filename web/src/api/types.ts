@@ -30,6 +30,7 @@ export type LoginResponse = LoginAccessResponse | LoginChallengeResponse;
 export type DbBackend = "sqlite" | "postgres" | "mysql";
 
 export interface ServerInfo {
+  version?: string;
   auto_add_ab: boolean;
   online_timeout_secs: number;
   id_server: string;

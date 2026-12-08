@@ -3,8 +3,10 @@ import {
   AlertTriangle,
   Copy,
   Globe,
+  Loader2,
   QrCode,
   RotateCcw,
+  ShieldAlert,
   SlidersHorizontal,
 } from "lucide-react";
 import { generateClientConfig } from "../api/overview";
@@ -28,10 +30,35 @@ interface SetupDraft {
   relay: string;
   api: string;
   key: string;
+  relayTouched?: boolean;
 }
 
 interface SetupPageProps {
   serverInfo?: ServerInfo;
+}
+
+function isLoopbackHost(raw: string): boolean {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return false;
+  let host = trimmed;
+  try {
+    if (trimmed.includes("://")) {
+      host = new URL(trimmed).hostname.toLowerCase();
+    } else if (trimmed.startsWith("[")) {
+      const end = trimmed.indexOf("]");
+      host = end > 0 ? trimmed.slice(1, end) : trimmed;
+    } else {
+      host = trimmed.split(":")[0];
+    }
+  } catch {
+    host = trimmed;
+  }
+  return (
+    host === "localhost" ||
+    host === "::1" ||
+    host === "0.0.0.0" ||
+    host.startsWith("127.")
+  );
 }
 
 function loadDraft(defaults: SetupDraft): SetupDraft {
@@ -40,16 +67,20 @@ function loadDraft(defaults: SetupDraft): SetupDraft {
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<SetupDraft>;
     // Never let an empty saved draft string permanently mask non-empty server defaults
-    // (e.g. an auto-derived Ed25519 key after enabling built-in Rendezvous).
+    // for required fields, while preserving an explicitly cleared optional relay field.
+    const relayTouched = Boolean(parsed.relayTouched);
     return {
       host:
         typeof parsed.host === "string" && parsed.host.trim()
           ? parsed.host
           : defaults.host,
       relay:
-        typeof parsed.relay === "string" && parsed.relay.trim()
+        relayTouched && typeof parsed.relay === "string"
           ? parsed.relay
-          : defaults.relay,
+          : typeof parsed.relay === "string" && parsed.relay.trim()
+            ? parsed.relay
+            : defaults.relay,
+      relayTouched,
       api:
         typeof parsed.api === "string" && parsed.api.trim()
           ? parsed.api
@@ -100,7 +131,8 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
     // Backfill newly-available server defaults into untouched empty fields
     setForm((prev) => {
       const nextHost = prev.host.trim() ? prev.host : defs.host;
-      const nextRelay = prev.relay.trim() ? prev.relay : defs.relay;
+      const nextRelay =
+        prev.relayTouched || prev.relay.trim() ? prev.relay : defs.relay;
       const nextKey = prev.key.trim() ? prev.key : defs.key;
       if (nextHost === prev.host && nextRelay === prev.relay && nextKey === prev.key) {
         return prev;
@@ -285,7 +317,13 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 id="setup-relay-server"
                 type="text"
                 value={form.relay}
-                onChange={(e) => persistForm({ ...form, relay: e.target.value })}
+                onChange={(e) =>
+                  persistForm({
+                    ...form,
+                    relay: e.target.value,
+                    relayTouched: true,
+                  })
+                }
                 placeholder={t("setup.relayServerPlaceholder")}
                 className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
               />
@@ -356,9 +394,14 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="submit"
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500"
+                disabled={loading}
+                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
               >
-                <QrCode className="h-3.5 w-3.5" />
+                {loading ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <QrCode className="h-3.5 w-3.5" />
+                )}
                 <span>{t("setup.generateBtn")}</span>
               </button>
               <button
@@ -370,7 +413,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 <span>{t("setup.resetBtn")}</span>
               </button>
             </div>
-            <span className="text-xs text-slate-400">
+            <span aria-live="polite" className="text-xs text-slate-400">
               {loading
                 ? t("setup.statusGenerating")
                 : error
@@ -381,6 +424,40 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </span>
           </div>
         </form>
+
+        {(isLoopbackHost(form.host) || isLoopbackHost(form.api)) && (
+          <div
+            role="status"
+            className="mt-4 flex items-start gap-2.5 rounded-xl border border-amber-500/35 bg-amber-500/10 p-3.5 text-xs leading-5 text-amber-200"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+            <div>
+              <p className="font-semibold text-amber-100">
+                {t("setup.loopbackWarnTitle")}
+              </p>
+              <p className="mt-0.5 text-amber-200/85">
+                {t("setup.loopbackWarnDesc")}
+              </p>
+            </div>
+          </div>
+        )}
+
+        {window.location.protocol !== "https:" && !isLoopbackHost(hostname) && (
+          <div
+            role="status"
+            className="mt-3 flex items-start gap-2.5 rounded-xl border border-cyan-500/30 bg-cyan-500/10 p-3.5 text-xs leading-5 text-cyan-200"
+          >
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-cyan-400" />
+            <div>
+              <p className="font-semibold text-cyan-100">
+                {t("setup.httpWarnTitle")}
+              </p>
+              <p className="mt-0.5 text-cyan-200/85">
+                {t("setup.httpWarnDesc")}
+              </p>
+            </div>
+          </div>
+        )}
 
         {!form.host.trim() ? (
           <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/8 p-4">
@@ -415,7 +492,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </div>
           </div>
         ) : error ? (
-          <div className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+          <div
+            role="alert"
+            className="mt-4 rounded-xl border border-rose-500/40 bg-rose-500/10 px-4 py-3 text-sm text-rose-300"
+          >
             {error}
           </div>
         ) : config?.config_string ? (
@@ -439,6 +519,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             <input
               type="text"
               readOnly
+              aria-label={t("setup.configInputAria")}
               value={config.config_string}
               onFocus={(e) => e.currentTarget.select()}
               className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 font-mono text-xs text-cyan-200 outline-none"
@@ -472,9 +553,9 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
       <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-5">
         <div className="grid grid-cols-1 gap-4 text-xs leading-5 text-slate-400 md:grid-cols-3">
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">
+            <h3 className="mb-1 font-semibold text-slate-200">
               {t("setup.infoPortsTitle")}
-            </h4>
+            </h3>
             <p>
               <code className="text-slate-200">hbbs</code>
               {t("setup.infoPortsHbbsTail")}
@@ -487,9 +568,9 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </p>
           </div>
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">
+            <h3 className="mb-1 font-semibold text-slate-200">
               {t("setup.infoHttpsTitle")}
-            </h4>
+            </h3>
             <p>
               {t("setup.infoHttpsPrefix")}{" "}
               <code className="text-slate-200">
@@ -501,9 +582,9 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             </p>
           </div>
           <div>
-            <h4 className="mb-1 font-semibold text-slate-200">
+            <h3 className="mb-1 font-semibold text-slate-200">
               {t("setup.infoPublicRelayTitle")}
-            </h4>
+            </h3>
             <p>{t("setup.infoPublicRelayDesc")}</p>
           </div>
         </div>

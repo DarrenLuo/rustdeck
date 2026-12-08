@@ -31,6 +31,12 @@ pub struct AuditListQuery {
     pub device_id: Option<String>,
     #[serde(default)]
     pub keyword: Option<String>,
+    #[serde(default)]
+    pub from_ts: Option<String>,
+    #[serde(default)]
+    pub to_ts: Option<String>,
+    #[serde(default)]
+    pub before_id: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -41,12 +47,22 @@ pub struct AuditExportQuery {
     pub device_id: Option<String>,
     #[serde(default)]
     pub keyword: Option<String>,
+    #[serde(default)]
+    pub from_ts: Option<String>,
+    #[serde(default)]
+    pub to_ts: Option<String>,
 }
 
 fn parse_u64_opt(raw: Option<&str>) -> Option<u64> {
     raw.map(str::trim)
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<u64>().ok())
+}
+
+fn parse_i64_opt(raw: Option<&str>) -> Option<i64> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<i64>().ok())
 }
 
 fn clean_opt(raw: Option<String>) -> Option<String> {
@@ -93,6 +109,9 @@ pub async fn list_audits(
             audit_type: clean_opt(query.audit_type),
             device_id: clean_device_id_opt(query.device_id),
             keyword: clean_opt(query.keyword),
+            from_ts: parse_i64_opt(query.from_ts.as_deref()),
+            to_ts: parse_i64_opt(query.to_ts.as_deref()),
+            before_id: parse_i64_opt(query.before_id.as_deref()),
             allowed_device_ids,
             allowed_username,
         })
@@ -115,19 +134,28 @@ pub async fn export_audits(
     let audit_type = clean_opt(query.audit_type);
     let device_id = clean_device_id_opt(query.device_id);
     let keyword = clean_opt(query.keyword);
+    let from_ts = parse_i64_opt(query.from_ts.as_deref());
+    let to_ts = parse_i64_opt(query.to_ts.as_deref());
 
+    // Keyset cursor export (`id < last_id`) guarantees zero duplicates or skipped rows
+    // even if new audit records arrive concurrently while exporting.
     let mut rows: Vec<AuditLog> = Vec::new();
-    let mut page: u64 = 1;
+    let mut before_id: Option<i64> = None;
 
     while rows.len() < MAX_EXPORT_ROWS {
-        let (batch, total) = state
+        let remaining = (MAX_EXPORT_ROWS - rows.len()) as u64;
+        let batch_size = remaining.min(MAX_PAGE_SIZE);
+        let (batch, _) = state
             .store
             .list_audit_logs_paginated(StoreAuditQuery {
-                page,
-                page_size: MAX_PAGE_SIZE,
+                page: 1,
+                page_size: batch_size,
                 audit_type: audit_type.clone(),
                 device_id: device_id.clone(),
                 keyword: keyword.clone(),
+                from_ts,
+                to_ts,
+                before_id,
                 allowed_device_ids: allowed_device_ids.clone(),
                 allowed_username: allowed_username.clone(),
             })
@@ -136,11 +164,13 @@ pub async fn export_audits(
         if batch.is_empty() {
             break;
         }
+        let next_before = batch.last().map(|r| r.id);
+        let fetched = batch.len() as u64;
         rows.extend(batch);
-        if rows.len() as u64 >= total {
+        if fetched < batch_size || next_before == before_id {
             break;
         }
-        page += 1;
+        before_id = next_before;
     }
     rows.truncate(MAX_EXPORT_ROWS);
 

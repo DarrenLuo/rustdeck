@@ -202,7 +202,7 @@ impl Store {
         }
 
         let tokens = query
-            .order_by_desc(token::Column::LastUsedAt)
+            .order_by_desc(token::Column::CreatedAt)
             .order_by_desc(token::Column::Id)
             .all(self.db())
             .await?;
@@ -240,6 +240,13 @@ impl Store {
                 is_current,
             });
         }
+
+        sessions.sort_by(|a, b| {
+            b.is_current
+                .cmp(&a.is_current)
+                .then_with(|| b.created_at.cmp(&a.created_at))
+                .then_with(|| b.id.cmp(&a.id))
+        });
 
         Ok(sessions)
     }

@@ -4,6 +4,7 @@ import {
   Copy,
   Globe,
   KeyRound,
+  Loader2,
   Lock,
   LogIn,
   ShieldCheck,
@@ -14,6 +15,7 @@ import { ApiError } from "../api/client";
 import { getWebOidcStartUrl, listPublicOidcProviders } from "../api/oidc";
 import type { OidcProviderPublic, User } from "../api/types";
 import { LanguageToggle } from "../components/LanguageToggle";
+import { PasswordInput } from "../components/PasswordInput";
 import { RustDeckLogo } from "../components/RustDeckLogo";
 import { ThemeToggle } from "../components/ThemeProvider";
 import { useToast } from "../components/ToastProvider";
@@ -131,7 +133,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
   };
 
   return (
-    <div className="console-bg relative flex min-h-screen flex-col items-center justify-center p-4">
+    <div className="console-bg relative flex min-h-dvh flex-col items-center justify-center p-4 pt-16">
       <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
         <LanguageToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
         <ThemeToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
@@ -191,14 +193,14 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                   {t("login.password")}
                 </span>
                 <div className="relative">
-                  <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                  <input
-                    type="password"
+                  <Lock className="pointer-events-none absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                  <PasswordInput
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     autoComplete="current-password"
+                    required
                     placeholder={t("login.passwordPlaceholder")}
-                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-3 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                   />
                 </div>
               </label>
@@ -206,9 +208,13 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               <button
                 type="submit"
                 disabled={submitting}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-500 disabled:opacity-50"
+                className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-700 disabled:opacity-50"
               >
-                <KeyRound className="h-4 w-4" />
+                {submitting ? (
+                  <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                ) : (
+                  <KeyRound className="h-4 w-4" aria-hidden="true" />
+                )}
                 <span>{submitting ? t("login.submitting") : t("login.submit")}</span>
               </button>
 
@@ -224,9 +230,9 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                       <a
                         key={provider.name}
                         href={getWebOidcStartUrl(provider.name)}
-                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-800/80 hover:text-white"
+                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-800/80 hover:text-slate-100"
                       >
-                        <LogIn className="h-4 w-4 text-cyan-400" />
+                        <LogIn className="h-4 w-4 text-cyan-400" aria-hidden="true" />
                         <span>
                           {t("login.ssoContinueWith", {
                             name: provider.display_name,
@@ -296,9 +302,13 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-500 disabled:opacity-50"
+                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
                 >
-                  <ShieldCheck className="h-4 w-4" />
+                  {submitting ? (
+                    <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+                  ) : (
+                    <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+                  )}
                   <span>
                     {submitting ? t("login.twoFaVerifying") : t("login.twoFaVerifySubmit")}
                   </span>

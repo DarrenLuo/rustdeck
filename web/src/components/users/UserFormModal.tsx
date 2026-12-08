@@ -1,9 +1,10 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Save } from "lucide-react";
+import { Loader2, Save } from "lucide-react";
 import type { User } from "../../api/types";
 import { createUser, updateUser } from "../../api/users";
 import { useI18n } from "../../i18n";
 import { Modal } from "../Modal";
+import { PasswordInput } from "../PasswordInput";
 import { useToast } from "../ToastProvider";
 
 interface UserFormModalProps {
@@ -30,10 +31,12 @@ export function UserFormModal({
   const [note, setNote] = useState("");
   const [isAdmin, setIsAdmin] = useState(false);
   const [status, setStatus] = useState(1);
+  const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setFormError("");
     if (editing) {
       setUsername(editing.name);
       setPassword("");
@@ -56,13 +59,14 @@ export function UserFormModal({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!editing && (!username.trim() || password.length < 4)) {
-      showToast(t("users.errCreateValidation"), "warning");
+      setFormError(t("users.errCreateValidation"));
       return;
     }
     if (editing && password && password.length < 4) {
-      showToast(t("users.errPasswordMinLength"), "warning");
+      setFormError(t("users.errPasswordMinLength"));
       return;
     }
+    setFormError("");
     setSubmitting(true);
     try {
       if (editing) {
@@ -89,9 +93,8 @@ export function UserFormModal({
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(
+      setFormError(
         err instanceof Error ? err.message : t("users.saveFailed"),
-        "error",
       );
     } finally {
       setSubmitting(false);
@@ -101,7 +104,10 @@ export function UserFormModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      closeOnBackdrop={false}
       title={
         editing
           ? t("users.editModalTitle", { name: editing.name })
@@ -112,8 +118,9 @@ export function UserFormModal({
         <>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>
@@ -123,23 +130,47 @@ export function UserFormModal({
             disabled={submitting}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
-            <Save className="h-4 w-4" />
+            {submitting ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )}
             <span>{submitting ? t("common.saving") : t("common.save")}</span>
           </button>
         </>
       }
     >
-      <form id="user-upsert-form" onSubmit={handleSubmit} className="space-y-4">
+      <form
+        id="user-upsert-form"
+        onSubmit={handleSubmit}
+        autoComplete="off"
+        className="space-y-4"
+      >
+        {formError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+          >
+            {formError}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
-              {t("users.fieldUsername")} <span className="text-rose-400">*</span>
+              {t("users.fieldUsername")}{" "}
+              <span className="text-rose-400">*</span>
             </span>
             <input
               type="text"
+              name="rustdeck_target_user"
+              autoComplete="off"
               value={username}
               disabled={Boolean(editing)}
-              onChange={(e) => setUsername(e.target.value)}
+              onChange={(e) => {
+                setUsername(e.target.value);
+                if (formError) setFormError("");
+              }}
               placeholder={t("users.fieldUsernamePlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500 disabled:opacity-60"
             />
@@ -150,16 +181,20 @@ export function UserFormModal({
                 ? t("users.fieldResetPassword")
                 : t("users.fieldInitPassword")}
             </span>
-            <input
-              type="password"
+            <PasswordInput
+              name="rustdeck_target_password"
+              autoComplete="new-password"
               value={password}
-              onChange={(e) => setPassword(e.target.value)}
+              onChange={(e) => {
+                setPassword(e.target.value);
+                if (formError) setFormError("");
+              }}
               placeholder={
                 editing
                   ? t("users.fieldResetPasswordPlaceholder")
                   : t("users.fieldInitPasswordPlaceholder")
               }
-              className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
+              className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pr-10 pl-3 text-sm text-slate-100 outline-none focus:border-blue-500"
             />
           </label>
         </div>
@@ -171,6 +206,7 @@ export function UserFormModal({
             </span>
             <input
               type="text"
+              autoComplete="off"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
@@ -182,6 +218,7 @@ export function UserFormModal({
             </span>
             <input
               type="email"
+              autoComplete="off"
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
@@ -195,6 +232,7 @@ export function UserFormModal({
           </span>
           <input
             type="text"
+            autoComplete="off"
             value={note}
             onChange={(e) => setNote(e.target.value)}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"

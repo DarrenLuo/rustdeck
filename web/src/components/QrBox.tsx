@@ -64,7 +64,7 @@ export function QrBox({
         <div className="qr-white-box relative rounded-2xl border-2 border-slate-200/90 bg-white p-3.5 shadow-xl shadow-black/40">
           <div
             ref={mountRef}
-            className={`qr-svg-container flex items-center justify-center text-xs text-slate-600 ${sizeClass}`}
+            className={`qr-svg-container flex items-center justify-center text-xs text-inherit ${sizeClass}`}
           />
           {loading && (
             <div className="absolute inset-0 flex items-center justify-center rounded-2xl bg-white/80 backdrop-blur-[1px]">

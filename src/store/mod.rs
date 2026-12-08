@@ -39,7 +39,10 @@ use crate::crypto::SecretCipher;
 use crate::error::{AppError, AppResult};
 use live_conns::LiveRuntime;
 use migration::Migrator;
-use sea_orm::{ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection};
+use sea_orm::{
+    ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
+    EntityTrait, PaginatorTrait, QueryFilter,
+};
 use sea_orm_migration::MigratorTrait;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -151,6 +154,57 @@ impl Store {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// Lightweight SQL `COUNT(*)` snapshot for admin console overview cards,
+    /// avoiding full-table hydration on periodic 15s console refreshes.
+    pub async fn count_admin_overview_stats(
+        &self,
+        online_timeout: Duration,
+    ) -> AppResult<AdminOverviewCounts> {
+        let now = now_ts();
+        let cutoff = now.saturating_sub(online_timeout.as_secs() as i64);
+
+        let total_devices = entities::device::Entity::find().count(self.db()).await?;
+        let online_devices = entities::device::Entity::find()
+            .filter(entities::device::Column::LastSeenAt.gt(0))
+            .filter(entities::device::Column::LastSeenAt.gte(cutoff))
+            .count(self.db())
+            .await?;
+        let total_users = entities::user::Entity::find().count(self.db()).await?;
+        let shared_abs = entities::address_book::Entity::find()
+            .filter(entities::address_book::Column::IsPersonal.eq(0))
+            .count(self.db())
+            .await?;
+        let total_groups = entities::device_group::Entity::find()
+            .count(self.db())
+            .await?;
+        let total_strategies = entities::strategy::Entity::find().count(self.db()).await?;
+        let total_audits = entities::audit_log::Entity::find().count(self.db()).await?;
+        let native_active_connections = self.count_active_native_connections(now, online_timeout);
+
+        Ok(AdminOverviewCounts {
+            total_devices,
+            online_devices,
+            total_users,
+            total_address_books: shared_abs.saturating_add(1),
+            total_groups,
+            total_strategies,
+            total_audits,
+            native_active_connections,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AdminOverviewCounts {
+    pub total_devices: u64,
+    pub online_devices: u64,
+    pub total_users: u64,
+    pub total_address_books: u64,
+    pub total_groups: u64,
+    pub total_strategies: u64,
+    pub total_audits: u64,
+    pub native_active_connections: u64,
 }
 
 fn is_sqlite_memory_url(url: &str) -> bool {

@@ -4,9 +4,10 @@ use axum::http::{Method, StatusCode, header};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
 use common::{
     delete_json, expect_ok_empty_json, expect_ok_json, get_json, header_str, login_as,
-    login_like_flutter, now_unix_secs, post_json, post_sysinfo, send_empty, send_raw, setup_app,
+    login_like_flutter, now_unix_secs, post_heartbeat, post_json, post_sysinfo, send_empty,
+    send_raw, setup_app, setup_app_with_config, test_config,
 };
-use rustdeck::store::Store;
+use rustdeck::store::{CreateAuditInput, Store};
 use sea_orm::{ConnectionTrait, Database};
 use serde_json::{Value, json};
 
@@ -238,6 +239,10 @@ async fn test_web_console_assets_crud_password_change_and_logout() {
     assert_eq!(overview["server_info"]["id_server"], "id.example.com");
     assert_eq!(overview["server_info"]["relay_server"], "relay.example.com");
     assert_eq!(overview["server_info"]["key"], "test-public-key");
+    assert_eq!(
+        overview["server_info"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(overview["server_info"]["auto_add_ab"], true);
     assert_eq!(overview["server_info"]["db_backend"], "sqlite");
 
@@ -662,4 +667,310 @@ async fn test_legacy_sqlite_tokens_table_migration_preserves_data() {
 
     // Drop Store explicitly so Windows releases file locks before TempSqliteCleanup drops.
     drop(store);
+}
+
+#[tokio::test]
+async fn test_v090_stable_device_ordering_version_and_audit_filters_export() {
+    let (app, store) = setup_app_with_config(test_config()).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // 1. Seed 3 online devices (with mixed-case hostnames & duplicate hostname to test ID tie-breaker)
+    //    plus 1 manually added offline device.
+    for (id, uuid, hostname) in [
+        ("300000003", "u-3", "Zeta-Host"),
+        ("100000001", "u-1", "alpha-host"),
+        ("200000002", "u-2", "Alpha-Host"),
+    ] {
+        let (status, text) = post_sysinfo(
+            &app,
+            Some("text/plain"),
+            json!({
+                "id": id,
+                "uuid": uuid,
+                "hostname": hostname,
+                "username": "ops",
+                "os": "linux / Ubuntu 24.04",
+                "cpu": "x86_64",
+                "memory": "16GB",
+                "version": "1.3.7"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "sysinfo {id} failed: {text}");
+    }
+
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices",
+        Some(&admin_token),
+        Some(json!({
+            "id": "400000004",
+            "hostname": "Beta-Offline",
+            "platform": "Windows",
+            "add_to_ab": false
+        })),
+    )
+    .await;
+
+    let fetch_device_ids = || async {
+        let resp = expect_ok_json(
+            &app,
+            Method::GET,
+            "/api/console/devices",
+            Some(&admin_token),
+            None,
+        )
+        .await;
+        resp["data"]
+            .as_array()
+            .expect("devices data array")
+            .iter()
+            .map(|d| d["id"].as_str().unwrap().to_string())
+            .collect::<Vec<_>>()
+    };
+
+    // Expected: online first + case-insensitive hostname ASC + device ID ASC, offline last.
+    assert_eq!(
+        fetch_device_ids().await,
+        vec!["100000001", "200000002", "300000003", "400000004"]
+    );
+
+    // Seed an earlier audit row before sleeping across a 1-second timestamp boundary.
+    store
+        .record_audit(CreateAuditInput {
+            audit_type: "conn".to_string(),
+            device_id: "123456789".to_string(),
+            peer_id: "555666777".to_string(),
+            action: "new".to_string(),
+            ip: "10.0.0.1".to_string(),
+            note: "earlier-window".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("record early audit");
+
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let boundary_ts = now_unix_secs() as i64;
+
+    // 2. Send reverse-order heartbeats so Zeta-Host has a strictly newer last_seen_at ->
+    //    device ordering MUST stay completely stable (no jumping!).
+    for (id, uuid) in [("300000003", "u-3"), ("200000002", "u-2")] {
+        let (status, _, text) = post_heartbeat(
+            &app,
+            None,
+            json!({
+                "id": id,
+                "uuid": uuid,
+                "ver": 10307,
+                "modified_at": 0
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "heartbeat {id} failed: {text}");
+    }
+    assert_eq!(
+        fetch_device_ids().await,
+        vec!["100000001", "200000002", "300000003", "400000004"],
+        "heartbeats must never reshuffle online device list order"
+    );
+
+    // Bringing Beta-Offline online places it alphabetically between Alpha-Host and Zeta-Host.
+    let (status, _, text) = post_heartbeat(
+        &app,
+        None,
+        json!({
+            "id": "400000004",
+            "uuid": "u-4",
+            "ver": 10307,
+            "modified_at": 0
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "heartbeat offline device: {text}");
+    assert_eq!(
+        fetch_device_ids().await,
+        vec!["100000001", "200000002", "400000004", "300000003"]
+    );
+
+    // 3. Overview server_info.version & COUNT(*) stats accuracy for admin & non-admin.
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "viewer1",
+            "password": "viewerPassword123",
+            "display_name": "Viewer One"
+        })),
+    )
+    .await;
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/groups",
+        Some(&admin_token),
+        Some(json!({"name": "Ops-Group", "note": "test", "user_ids": []})),
+    )
+    .await;
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/strategies",
+        Some(&admin_token),
+        Some(json!({"name": "Baseline", "config_options": {"access-mode": "full"}})),
+    )
+    .await;
+
+    let admin_overview = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        admin_overview["server_info"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert_eq!(admin_overview["server_info"]["version"], "0.9.0");
+    assert_eq!(admin_overview["stats"]["total_devices"], 4);
+    assert_eq!(admin_overview["stats"]["online_devices"], 4);
+    assert_eq!(admin_overview["stats"]["total_users"], 2);
+    assert_eq!(admin_overview["stats"]["total_groups"], 1);
+    assert_eq!(admin_overview["stats"]["total_strategies"], 1);
+    assert!(
+        admin_overview["stats"]["total_address_books"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1
+    );
+
+    let viewer_token = login_as(&app, "viewer1", "viewerPassword123").await;
+    let viewer_overview = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&viewer_token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        viewer_overview["server_info"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(
+        viewer_overview["server_info"].get("db_backend").is_none(),
+        "non-admin overview must not leak admin-only deployment metadata"
+    );
+
+    // 4. Audit time range (from_ts/to_ts), spaced RustDesk ID keyword search, before_id & CSV export.
+    store
+        .record_audit(CreateAuditInput {
+            audit_type: "conn".to_string(),
+            device_id: "123456789".to_string(),
+            peer_id: "555666777".to_string(),
+            action: "close".to_string(),
+            ip: "10.0.0.2".to_string(),
+            note: "recent-target".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("record recent target audit");
+    store
+        .record_audit(CreateAuditInput {
+            audit_type: "file".to_string(),
+            device_id: "987654321".to_string(),
+            peer_id: "111222333".to_string(),
+            action: "upload".to_string(),
+            ip: "10.0.0.3".to_string(),
+            note: "recent-other".to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect("record recent other audit");
+
+    // Spaced RustDesk ID keyword ("123 456 789") must match device_id "123456789".
+    let spaced = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/audits?keyword=123%20456%20789",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let spaced_rows = spaced["data"].as_array().unwrap();
+    assert_eq!(spaced["total"], 2);
+    assert_eq!(spaced_rows.len(), 2);
+    assert!(spaced_rows.iter().all(|r| r["device_id"] == "123456789"));
+
+    // Time range filtering: from_ts excludes the earlier row; to_ts excludes the newer rows.
+    let recent_for_target = expect_ok_json(
+        &app,
+        Method::GET,
+        &format!("/api/console/audits?keyword=123%20456%20789&from_ts={boundary_ts}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(recent_for_target["total"], 1);
+    assert_eq!(recent_for_target["data"][0]["note"], "recent-target");
+
+    let early_only = expect_ok_json(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/console/audits?keyword=123%20456%20789&to_ts={}",
+            boundary_ts - 1
+        ),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(early_only["total"], 1);
+    assert_eq!(early_only["data"][0]["note"], "earlier-window");
+
+    // Keyset pagination via before_id returns strictly lower IDs with zero duplication.
+    let latest_id = spaced_rows[0]["id"].as_i64().unwrap();
+    let older_page = expect_ok_json(
+        &app,
+        Method::GET,
+        &format!("/api/console/audits?keyword=123%20456%20789&before_id={latest_id}&page_size=10"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let older_rows = older_page["data"].as_array().unwrap();
+    assert_eq!(older_rows.len(), 1);
+    assert!(older_rows[0]["id"].as_i64().unwrap() < latest_id);
+    assert_eq!(older_rows[0]["note"], "earlier-window");
+
+    // Keyset CSV export respects both spaced ID keyword and time range without duplicates.
+    let (export_status, export_headers, export_csv) = send_empty(
+        &app,
+        Method::GET,
+        &format!("/api/console/audits/export?keyword=123%20456%20789&from_ts={boundary_ts}"),
+        Some(&admin_token),
+    )
+    .await;
+    assert_eq!(export_status, StatusCode::OK);
+    assert!(
+        header_str(&export_headers, &header::CONTENT_TYPE).starts_with("text/csv"),
+        "expected text/csv content type"
+    );
+    let csv_lines: Vec<&str> = export_csv
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    assert_eq!(
+        csv_lines.len(),
+        2,
+        "expected header + 1 matching audit row in CSV, got: {export_csv}"
+    );
+    assert!(csv_lines[1].contains("123456789"));
+    assert!(csv_lines[1].contains("recent-target"));
+    assert!(!export_csv.contains("earlier-window"));
+    assert!(!export_csv.contains("987654321"));
 }

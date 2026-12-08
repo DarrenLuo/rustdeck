@@ -19,7 +19,7 @@ use sea_orm::{
     TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use uuid::Uuid;
 
 pub const BACKUP_VERSION: u32 = 1;
@@ -106,7 +106,7 @@ pub struct BackupStrategy {
     #[serde(default)]
     pub note: String,
     #[serde(default)]
-    pub config_options: HashMap<String, String>,
+    pub config_options: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,7 +370,7 @@ impl Store {
         let mut strategies = Vec::with_capacity(strategy_rows.len());
         for s in strategy_rows {
             strategy_id_to_name.insert(s.id, s.name.clone());
-            let raw_opts: HashMap<String, String> =
+            let raw_opts: BTreeMap<String, String> =
                 serde_json::from_str(&s.config_options_json).unwrap_or_default();
             strategies.push(BackupStrategy {
                 name: s.name,

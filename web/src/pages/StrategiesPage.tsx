@@ -1,13 +1,17 @@
 import { useMemo, useState } from "react";
 import {
+  ArrowUpDown,
   Eye,
   FolderKanban,
+  Loader2,
   Monitor,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
   SlidersHorizontal,
   Trash2,
+  X,
 } from "lucide-react";
 import { deleteStrategy } from "../api/strategies";
 import type { Strategy, User } from "../api/types";
@@ -28,6 +32,8 @@ interface StrategiesPageProps {
   onRefresh: () => Promise<void>;
 }
 
+type StrategySortKey = "name" | "devices" | "updatedAt";
+
 export function StrategiesPage({
   currentUser,
   strategies,
@@ -37,20 +43,37 @@ export function StrategiesPage({
   const { showToast } = useToast();
   const confirm = useConfirm();
   const [search, setSearch] = useState("");
+  const [sortBy, setSortBy] = useState<StrategySortKey>("name");
   const [viewTarget, setViewTarget] = useState<Strategy | null>(null);
   const [formOpen, setFormOpen] = useState(false);
   const [editing, setEditing] = useState<Strategy | null>(null);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
 
   const filtered = useMemo(() => {
     const kw = search.trim().toLowerCase();
-    if (!kw) return strategies;
-    return strategies.filter((s) => {
-      const ruleText = describeStrategyOptions(s.config_options, t)
-        .map((r) => `${r.key} ${r.label} ${r.text}`)
-        .join(" ");
-      return `${s.name} ${s.note} ${ruleText}`.toLowerCase().includes(kw);
+    const list = !kw
+      ? strategies
+      : strategies.filter((s) => {
+          const ruleText = describeStrategyOptions(s.config_options, t)
+            .map((r) => `${r.key} ${r.label} ${r.text}`)
+            .join(" ");
+          return `${s.name} ${s.note} ${ruleText}`.toLowerCase().includes(kw);
+        });
+    return [...list].sort((a, b) => {
+      if (sortBy === "devices") {
+        const diff = b.device_count - a.device_count;
+        if (diff !== 0) return diff;
+      } else if (sortBy === "updatedAt") {
+        const diff = (b.updated_at || 0) - (a.updated_at || 0);
+        if (diff !== 0) return diff;
+      }
+      const nameCmp = a.name.localeCompare(b.name, undefined, {
+        sensitivity: "base",
+      });
+      if (nameCmp !== 0) return nameCmp;
+      return a.id - b.id;
     });
-  }, [strategies, search, t]);
+  }, [strategies, search, sortBy, t]);
 
   const handleDelete = async (strategy: Strategy) => {
     const ok = await confirm({
@@ -64,6 +87,7 @@ export function StrategiesPage({
       danger: true,
     });
     if (!ok) return;
+    setDeletingId(strategy.id);
     try {
       await deleteStrategy(strategy.id);
       showToast(t("strategies.deletedToast"), "success");
@@ -73,21 +97,51 @@ export function StrategiesPage({
         err instanceof Error ? err.message : t("strategies.deleteFailed"),
         "error",
       );
+    } finally {
+      setDeletingId(null);
     }
   };
 
   return (
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4">
-        <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
-          <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
-          <input
-            type="text"
-            value={search}
-            onChange={(e) => setSearch(e.target.value)}
-            placeholder={t("strategies.searchPlaceholder")}
-            className="w-full rounded-xl border border-slate-700/80 bg-slate-950 py-2 pr-3 pl-9 text-sm text-slate-100 outline-none focus:border-blue-500"
-          />
+        <div className="flex flex-1 flex-wrap items-center gap-2.5">
+          <div className="relative min-w-[220px] flex-1 sm:max-w-sm">
+            <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
+            <input
+              type="text"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder={t("strategies.searchPlaceholder")}
+              aria-label={t("strategies.searchPlaceholder")}
+              className="w-full rounded-xl border border-slate-700/80 bg-slate-950 py-2 pr-8 pl-9 text-sm text-slate-100 outline-none focus:border-blue-500"
+            />
+            {search && (
+              <button
+                type="button"
+                onClick={() => setSearch("")}
+                aria-label={t("common.clearSearch")}
+                className="absolute top-1/2 right-2.5 -translate-y-1/2 rounded p-0.5 text-slate-400 hover:text-slate-200"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
+
+          <label className="inline-flex items-center gap-1.5 text-xs text-slate-400">
+            <ArrowUpDown className="h-3.5 w-3.5" />
+            <span className="sr-only">{t("strategies.sort.label")}</span>
+            <select
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as StrategySortKey)}
+              aria-label={t("strategies.sort.label")}
+              className="rounded-xl border border-slate-700/80 bg-slate-950 px-2.5 py-2 text-xs text-slate-200 outline-none focus:border-blue-500"
+            >
+              <option value="name">{t("strategies.sort.name")}</option>
+              <option value="devices">{t("strategies.sort.devices")}</option>
+              <option value="updatedAt">{t("strategies.sort.updatedAt")}</option>
+            </select>
+          </label>
         </div>
 
         {currentUser.is_admin && (
@@ -106,8 +160,18 @@ export function StrategiesPage({
       </div>
 
       {filtered.length === 0 ? (
-        <div className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-12 text-center text-sm text-slate-500">
-          {t("strategies.empty")}
+        <div className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-slate-800/90 bg-slate-900/75 p-12 text-center text-sm text-slate-500">
+          <span>{t("strategies.empty")}</span>
+          {search && (
+            <button
+              type="button"
+              onClick={() => setSearch("")}
+              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-3 py-1.5 text-xs text-slate-200 hover:bg-slate-700"
+            >
+              <RotateCcw className="h-3.5 w-3.5" />
+              <span>{t("common.clearSearch")}</span>
+            </button>
+          )}
         </div>
       ) : (
         <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
@@ -125,8 +189,10 @@ export function StrategiesPage({
                         <SlidersHorizontal className="h-4 w-4" />
                       </div>
                       <div>
-                        <h3 className="font-semibold text-slate-100">{s.name}</h3>
-                        <p className="text-[11px] text-slate-500">
+                        <h2 className="font-semibold text-slate-100">
+                          {s.name}
+                        </h2>
+                        <p className="text-[11px] tabular-nums text-slate-500">
                           {t("strategies.updatedAt", {
                             time: formatTime(s.updated_at),
                           })}
@@ -135,11 +201,11 @@ export function StrategiesPage({
                     </div>
 
                     <div className="flex items-center gap-1.5">
-                      <ToneBadge tone="blue" className="font-mono">
+                      <ToneBadge tone="blue" className="font-mono tabular-nums">
                         <Monitor className="h-3 w-3" />
                         <span>{s.device_count}</span>
                       </ToneBadge>
-                      <ToneBadge tone="cyan" className="font-mono">
+                      <ToneBadge tone="cyan" className="font-mono tabular-nums">
                         <FolderKanban className="h-3 w-3" />
                         <span>{s.group_count}</span>
                       </ToneBadge>
@@ -198,10 +264,15 @@ export function StrategiesPage({
                       </button>
                       <button
                         type="button"
-                        onClick={() => handleDelete(s)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20"
+                        disabled={deletingId === s.id}
+                        onClick={() => void handleDelete(s)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 hover:bg-rose-500/20 disabled:opacity-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        {deletingId === s.id ? (
+                          <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        ) : (
+                          <Trash2 className="h-3.5 w-3.5" />
+                        )}
                         <span>{t("common.delete")}</span>
                       </button>
                     </>

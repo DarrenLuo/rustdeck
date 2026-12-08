@@ -1,3 +1,4 @@
+import { useRef, type KeyboardEvent } from "react";
 import { Apple, Copy, Monitor, Shield, Terminal } from "lucide-react";
 import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
@@ -65,27 +66,47 @@ export function SetupPlatformTabs({
     { id: "macos", label: "macOS", Icon: Apple },
     { id: "linux", label: "Linux", Icon: Terminal },
   ];
+  const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleTabKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx = idx;
+    if (e.key === "ArrowRight") nextIdx = (idx + 1) % tabs.length;
+    else if (e.key === "ArrowLeft") nextIdx = (idx - 1 + tabs.length) % tabs.length;
+    else if (e.key === "Home") nextIdx = 0;
+    else if (e.key === "End") nextIdx = tabs.length - 1;
+    else return;
+    e.preventDefault();
+    onSelectPlatform(tabs[nextIdx].id);
+    tabRefs.current[nextIdx]?.focus();
+  };
 
   return (
     <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75">
       <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-5 py-4">
-        <h3 className="text-sm font-semibold text-slate-100">
+        <h2 className="text-sm font-semibold text-slate-100">
           {t("setup.platform.title")}
-        </h3>
+        </h2>
         <div
           role="tablist"
           aria-label={t("setup.platform.tabsAria")}
           className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs"
         >
-          {tabs.map(({ id, label, Icon }) => {
+          {tabs.map(({ id, label, Icon }, idx) => {
             const active = platform === id;
             return (
               <button
                 key={id}
+                ref={(el) => {
+                  tabRefs.current[idx] = el;
+                }}
+                id={`setup-tab-${id}`}
                 type="button"
                 role="tab"
                 aria-selected={active}
+                aria-controls="setup-platform-panel"
+                tabIndex={active ? 0 : -1}
                 onClick={() => onSelectPlatform(id)}
+                onKeyDown={(e) => handleTabKeyDown(e, idx)}
                 className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
                   active
                     ? "bg-blue-600 text-white"
@@ -100,14 +121,19 @@ export function SetupPlatformTabs({
         </div>
       </div>
 
-      <div className="space-y-4 p-5">
+      <div
+        id="setup-platform-panel"
+        role="tabpanel"
+        aria-labelledby={`setup-tab-${platform}`}
+        className="space-y-4 p-5"
+      >
         {/* Method 1: Clipboard Import (common across all 3 platforms) */}
         <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <h4 className="text-sm font-semibold text-slate-100">
+              <h3 className="text-sm font-semibold text-slate-100">
                 {t("setup.platform.method1Title")}
-              </h4>
+              </h3>
               <ToneBadge tone="emerald">
                 {t("setup.platform.recommendedBadge")}
               </ToneBadge>
@@ -157,9 +183,9 @@ export function SetupPlatformTabs({
             <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
-                  <h4 className="text-sm font-semibold text-slate-100">
+                  <h3 className="text-sm font-semibold text-slate-100">
                     {t("setup.platform.winRenameTitle")}
-                  </h4>
+                  </h3>
                   <ToneBadge tone="blue">
                     {t("setup.platform.winRenameBadge")}
                   </ToneBadge>
@@ -186,9 +212,9 @@ export function SetupPlatformTabs({
 
             <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
               <div className="flex items-center gap-2">
-                <h4 className="text-sm font-semibold text-slate-100">
+                <h3 className="text-sm font-semibold text-slate-100">
                   {t("setup.platform.winPsTitle")}
-                </h4>
+                </h3>
                 <ToneBadge tone="amber">
                   {t("setup.platform.winPsBadge")}
                 </ToneBadge>
@@ -210,9 +236,9 @@ export function SetupPlatformTabs({
           <>
             <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
               <div className="flex items-center gap-2">
-                <h4 className="text-sm font-semibold text-slate-100">
+                <h3 className="text-sm font-semibold text-slate-100">
                   {t("setup.platform.cliMethodTitle")}
-                </h4>
+                </h3>
                 <ToneBadge tone="blue">Terminal</ToneBadge>
               </div>
               <CodeBlock
@@ -243,9 +269,9 @@ export function SetupPlatformTabs({
         {platform === "linux" && (
           <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
             <div className="flex items-center gap-2">
-              <h4 className="text-sm font-semibold text-slate-100">
+              <h3 className="text-sm font-semibold text-slate-100">
                 {t("setup.platform.cliMethodTitle")}
-              </h4>
+              </h3>
               <ToneBadge tone="blue">
                 {t("setup.platform.linuxCliBadge")}
               </ToneBadge>

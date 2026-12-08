@@ -126,6 +126,7 @@ export function BackupAndCliSection({
         t("system.backup.confirmWebhooks", { count: webhooksCount }),
       ].join("\n"),
       confirmText: t("system.backup.confirmBtn"),
+      danger: true,
     });
     if (!ok) return;
 
@@ -264,7 +265,7 @@ export function BackupAndCliSection({
                 <button
                   type="button"
                   onClick={() => void handleCopyCmd(item.cmd)}
-                  className="inline-flex items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
+                  className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
                 >
                   <Copy className="h-3 w-3" />
                   <span>{t("common.copy")}</span>

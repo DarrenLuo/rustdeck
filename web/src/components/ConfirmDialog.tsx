@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -27,8 +28,11 @@ const ConfirmContext = createContext<ConfirmContextValue | null>(null);
 
 export function ConfirmProvider({ children }: { children: ReactNode }) {
   const { t } = useI18n();
+  const descId = useId();
   const [options, setOptions] = useState<ConfirmOptions | null>(null);
   const resolverRef = useRef<((accepted: boolean) => void) | null>(null);
+  const cancelBtnRef = useRef<HTMLButtonElement>(null);
+  const confirmBtnRef = useRef<HTMLButtonElement>(null);
 
   const settle = useCallback((accepted: boolean) => {
     const resolve = resolverRef.current;
@@ -58,9 +62,14 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
         title={options?.title ?? t("common.confirmAction")}
         size="sm"
         zIndexClass="z-[80]"
+        role="alertdialog"
+        descriptionId={descId}
+        closeOnBackdrop={false}
+        initialFocusRef={options?.danger ? cancelBtnRef : confirmBtnRef}
         footer={
           <>
             <button
+              ref={cancelBtnRef}
               type="button"
               onClick={() => settle(false)}
               className="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
@@ -68,12 +77,13 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
               {options?.cancelText ?? t("common.cancel")}
             </button>
             <button
+              ref={confirmBtnRef}
               type="button"
               onClick={() => settle(true)}
               className={`rounded-lg px-4 py-2 text-sm font-medium text-white transition ${
                 options?.danger
-                  ? "bg-rose-600 hover:bg-rose-500"
-                  : "bg-blue-600 hover:bg-blue-500"
+                  ? "bg-rose-600 hover:bg-rose-700"
+                  : "bg-blue-600 hover:bg-blue-700"
               }`}
             >
               {options?.confirmText ?? t("common.confirm")}
@@ -90,12 +100,15 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
             }`}
           >
             {options?.danger ? (
-              <ShieldAlert className="h-5 w-5" />
+              <ShieldAlert className="h-5 w-5" aria-hidden="true" />
             ) : (
-              <AlertTriangle className="h-5 w-5" />
+              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
             )}
           </div>
-          <p className="pt-0.5 text-sm leading-6 text-slate-300 whitespace-pre-line">
+          <p
+            id={descId}
+            className="pt-0.5 text-sm leading-6 whitespace-pre-line text-slate-300"
+          >
             {options?.message}
           </p>
         </div>

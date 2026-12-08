@@ -79,7 +79,7 @@ export function RemoteWatermark({ text }: RemoteWatermarkProps) {
     if (!host || !layer) return;
 
     const enforceStyles = (el: HTMLDivElement) => {
-      el.style.position = "absolute";
+      el.style.position = "fixed";
       el.style.inset = "0";
       el.style.pointerEvents = "none";
       el.style.userSelect = "none";
@@ -114,11 +114,11 @@ export function RemoteWatermark({ text }: RemoteWatermarkProps) {
     <div
       ref={hostRef}
       aria-hidden="true"
-      className="pointer-events-none absolute inset-0 z-20 overflow-hidden select-none"
+      className="pointer-events-none fixed inset-0 z-20 overflow-hidden select-none"
     >
       <div
         ref={layerRef}
-        className="pointer-events-none absolute inset-0 select-none"
+        className="pointer-events-none fixed inset-0 select-none"
         style={{
           backgroundImage: `url("${tileUrl}")`,
           backgroundRepeat: "repeat",

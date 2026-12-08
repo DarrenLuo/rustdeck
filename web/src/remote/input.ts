@@ -545,24 +545,38 @@ export function isModifierCode(code: string): boolean {
   );
 }
 
-export function extractEventModifiers(e: {
-  ctrlKey: boolean;
-  shiftKey: boolean;
-  altKey: boolean;
-  metaKey: boolean;
-  getModifierState?: (key: "CapsLock" | "NumLock" | "AltGraph") => boolean;
-}): number[] {
+function maybeSwapCmdCtrlCode(code: string, swap: boolean): string {
+  if (!swap) return code;
+  if (code === "MetaLeft") return "ControlLeft";
+  if (code === "MetaRight") return "ControlRight";
+  if (code === "ControlLeft") return "MetaLeft";
+  if (code === "ControlRight") return "MetaRight";
+  return code;
+}
+
+export function extractEventModifiers(
+  e: {
+    ctrlKey: boolean;
+    shiftKey: boolean;
+    altKey: boolean;
+    metaKey: boolean;
+    getModifierState?: (key: "CapsLock" | "NumLock" | "AltGraph") => boolean;
+  },
+  swapCmdCtrl = false,
+): number[] {
   const mods: number[] = [];
   const altGraph = typeof e.getModifierState === "function" && e.getModifierState("AltGraph");
+  const ctrlPressed = swapCmdCtrl ? e.metaKey : e.ctrlKey;
+  const metaPressed = swapCmdCtrl ? e.ctrlKey : e.metaKey;
   // On Windows keyboards, AltGr sets both ctrlKey and altKey simultaneously; emit RAlt cleanly.
   if (altGraph) {
     mods.push(ControlKey.RAlt);
   } else {
-    if (e.ctrlKey) mods.push(ControlKey.Control);
+    if (ctrlPressed) mods.push(ControlKey.Control);
     if (e.altKey) mods.push(ControlKey.Alt);
   }
   if (e.shiftKey) mods.push(ControlKey.Shift);
-  if (e.metaKey) mods.push(ControlKey.Meta);
+  if (metaPressed) mods.push(ControlKey.Meta);
   if (typeof e.getModifierState === "function") {
     if (e.getModifierState("CapsLock")) mods.push(ControlKey.CapsLock);
     if (e.getModifierState("NumLock")) mods.push(ControlKey.NumLock);
@@ -732,9 +746,11 @@ export function buildKeyEventCmd(
   down: boolean,
   inputMode: KeyboardInputMode,
   platform: TargetPlatform,
+  swapCmdCtrl = false,
 ): KeyCmdPayload | null {
+  const mappedCode = maybeSwapCmdCtrlCode(e.code, swapCmdCtrl);
   if (inputMode === "map") {
-    const hwCode = lookupPlatformCode(e.code, platform);
+    const hwCode = lookupPlatformCode(mappedCode, platform);
     if (hwCode !== undefined) {
       const lockMods: number[] = [];
       if (e.getModifierState("CapsLock")) lockMods.push(ControlKey.CapsLock);
@@ -748,7 +764,7 @@ export function buildKeyEventCmd(
       };
     }
     // Fall back to ControlKey if an uncommon key isn't in hardware map
-    const fallbackCk = CODE_TO_CONTROL_KEY[e.code];
+    const fallbackCk = CODE_TO_CONTROL_KEY[mappedCode];
     if (fallbackCk !== undefined) {
       return {
         type: "key",
@@ -765,8 +781,8 @@ export function buildKeyEventCmd(
     return null;
   }
 
-  const mods = extractEventModifiers(e);
-  const ck = CODE_TO_CONTROL_KEY[e.code];
+  const mods = extractEventModifiers(e, swapCmdCtrl);
+  const ck = CODE_TO_CONTROL_KEY[mappedCode];
   if (ck !== undefined) {
     const filteredMods = mods.filter((m) => m !== ck);
     return {
@@ -778,10 +794,35 @@ export function buildKeyEventCmd(
     };
   }
 
+  const hasHotkey = e.ctrlKey || e.altKey || e.metaKey;
+  // When Ctrl/Alt/Meta is held, resolve physical Key/Digit codes first so macOS Option+key
+  // and non-Latin keyboard layouts still trigger standard hotkeys cleanly.
+  if (hasHotkey) {
+    if (mappedCode.startsWith("Key") && mappedCode.length === 4) {
+      const ch = mappedCode.charAt(3).toLowerCase().charCodeAt(0);
+      return {
+        type: "key",
+        down,
+        chr: ch,
+        modifiers: mods.length > 0 ? mods : undefined,
+        mode: 0,
+      };
+    }
+    if (mappedCode.startsWith("Digit") && mappedCode.length === 6) {
+      const ch = mappedCode.charAt(5).charCodeAt(0);
+      return {
+        type: "key",
+        down,
+        chr: ch,
+        modifiers: mods.length > 0 ? mods : undefined,
+        mode: 0,
+      };
+    }
+  }
+
   if (e.key && e.key.length === 1) {
     const code = e.key.charCodeAt(0);
     if (code >= 0x20 && code <= 0x7e) {
-      const hasHotkey = e.ctrlKey || e.altKey || e.metaKey;
       // In text mode on Windows/macOS, only send normal printable chars on keydown
       // without Shift held in modifiers (the char itself already reflects Shift).
       const charMods = hasHotkey
@@ -812,8 +853,8 @@ export function buildKeyEventCmd(
     return null;
   }
 
-  if (e.code.startsWith("Key") && e.code.length === 4) {
-    const ch = e.code.charAt(3).toLowerCase().charCodeAt(0);
+  if (mappedCode.startsWith("Key") && mappedCode.length === 4) {
+    const ch = mappedCode.charAt(3).toLowerCase().charCodeAt(0);
     return {
       type: "key",
       down,
@@ -822,8 +863,8 @@ export function buildKeyEventCmd(
       mode: 0,
     };
   }
-  if (e.code.startsWith("Digit") && e.code.length === 6) {
-    const ch = e.code.charAt(5).charCodeAt(0);
+  if (mappedCode.startsWith("Digit") && mappedCode.length === 6) {
+    const ch = mappedCode.charAt(5).charCodeAt(0);
     return {
       type: "key",
       down,
@@ -839,17 +880,36 @@ export function buildKeyEventCmd(
 export function buildReleasePressedCodes(
   codes: Iterable<string>,
   platform: TargetPlatform,
+  inputMode: KeyboardInputMode = "map",
+  swapCmdCtrl = false,
 ): KeyCmdPayload[] {
   const out: KeyCmdPayload[] = [];
-  for (const code of codes) {
-    const hwCode = lookupPlatformCode(code, platform);
-    if (hwCode !== undefined) {
-      out.push({ type: "key", down: false, chr: hwCode, mode: 1 });
-    } else {
-      const ck = CODE_TO_CONTROL_KEY[code];
-      if (ck !== undefined) {
-        out.push({ type: "key", down: false, control_key: ck, mode: 0 });
+  for (const rawCode of codes) {
+    const code = maybeSwapCmdCtrlCode(rawCode, swapCmdCtrl);
+    if (inputMode === "map") {
+      const hwCode = lookupPlatformCode(code, platform);
+      if (hwCode !== undefined) {
+        out.push({ type: "key", down: false, chr: hwCode, mode: 1 });
+        continue;
       }
+    }
+    const ck = CODE_TO_CONTROL_KEY[code];
+    if (ck !== undefined) {
+      out.push({ type: "key", down: false, control_key: ck, mode: 0 });
+    } else if (code.startsWith("Key") && code.length === 4) {
+      out.push({
+        type: "key",
+        down: false,
+        chr: code.charAt(3).toLowerCase().charCodeAt(0),
+        mode: 0,
+      });
+    } else if (code.startsWith("Digit") && code.length === 6) {
+      out.push({
+        type: "key",
+        down: false,
+        chr: code.charAt(5).charCodeAt(0),
+        mode: 0,
+      });
     }
   }
   return out;
@@ -870,7 +930,10 @@ export type RemoteShortcutId =
   | "win"
   | "alt_tab"
   | "ctrl_shift_esc"
-  | "lock_screen";
+  | "lock_screen"
+  | "cmd_space"
+  | "cmd_tab"
+  | "cmd_opt_esc";
 
 export function buildShortcutSequence(id: RemoteShortcutId): KeyCmdPayload[] {
   switch (id) {
@@ -922,6 +985,65 @@ export function buildShortcutSequence(id: RemoteShortcutId): KeyCmdPayload[] {
         },
         { type: "key", down: false, control_key: ControlKey.Shift, mode: 0 },
         { type: "key", down: false, control_key: ControlKey.Control, mode: 0 },
+      ];
+    case "cmd_space":
+      return [
+        { type: "key", down: true, control_key: ControlKey.Meta, mode: 0 },
+        {
+          type: "key",
+          down: true,
+          control_key: ControlKey.Space,
+          modifiers: [ControlKey.Meta],
+          mode: 0,
+        },
+        {
+          type: "key",
+          down: false,
+          control_key: ControlKey.Space,
+          modifiers: [ControlKey.Meta],
+          mode: 0,
+        },
+        { type: "key", down: false, control_key: ControlKey.Meta, mode: 0 },
+      ];
+    case "cmd_tab":
+      return [
+        { type: "key", down: true, control_key: ControlKey.Meta, mode: 0 },
+        {
+          type: "key",
+          down: true,
+          control_key: ControlKey.Tab,
+          modifiers: [ControlKey.Meta],
+          mode: 0,
+        },
+        {
+          type: "key",
+          down: false,
+          control_key: ControlKey.Tab,
+          modifiers: [ControlKey.Meta],
+          mode: 0,
+        },
+        { type: "key", down: false, control_key: ControlKey.Meta, mode: 0 },
+      ];
+    case "cmd_opt_esc":
+      return [
+        { type: "key", down: true, control_key: ControlKey.Meta, mode: 0 },
+        { type: "key", down: true, control_key: ControlKey.Alt, mode: 0 },
+        {
+          type: "key",
+          down: true,
+          control_key: ControlKey.Escape,
+          modifiers: [ControlKey.Meta, ControlKey.Alt],
+          mode: 0,
+        },
+        {
+          type: "key",
+          down: false,
+          control_key: ControlKey.Escape,
+          modifiers: [ControlKey.Meta, ControlKey.Alt],
+          mode: 0,
+        },
+        { type: "key", down: false, control_key: ControlKey.Alt, mode: 0 },
+        { type: "key", down: false, control_key: ControlKey.Meta, mode: 0 },
       ];
   }
 }

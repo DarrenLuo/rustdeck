@@ -20,6 +20,7 @@ export interface DecodedVideoStats {
   width: number;
   height: number;
   mode: DecoderMode;
+  hardwareAcceleration: "hardware" | "software" | "mse";
 }
 
 export interface ParsedCursorData {
@@ -297,6 +298,7 @@ export class RemoteVideoEngine {
   private mseSyncTimer: number | null = null;
   private msePruneTimer: number | null = null;
   private msePrunePending = false;
+  private mseUnsupportedReportedCodec: number | null = null;
   private expectedDisplay = 0;
   private expectedWidth = 1920;
   private expectedHeight = 1080;
@@ -321,6 +323,12 @@ export class RemoteVideoEngine {
         width: this.currentWidth,
         height: this.currentHeight,
         mode: this.mode,
+        hardwareAcceleration:
+          this.mode === "mse"
+            ? "mse"
+            : this.wcPreferSoftware
+              ? "software"
+              : "hardware",
       });
       this.framesInWindow = 0;
     }, 1000);
@@ -677,7 +685,14 @@ export class RemoteVideoEngine {
   private decodeMse(codecId: number, isKey: boolean, payload: Uint8Array): void {
     const codec: WebmVideoCodec | null =
       codecId === 1 ? "vp9" : codecId === 3 ? "vp8" : null;
-    if (!codec) return;
+    if (!codec) {
+      if (this.mseUnsupportedReportedCodec !== codecId) {
+        this.mseUnsupportedReportedCodec = codecId;
+        const name = CODEC_ID_TO_NAME[codecId] ?? `codec-${codecId}`;
+        this.callbacks.onError?.(`MSE_UNSUPPORTED_CODEC:${name}`);
+      }
+      return;
+    }
 
     if (!this.mediaSource || this.mseCodec !== codec) {
       this.initMse(codec);

@@ -321,6 +321,7 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
             .filter(address_book::Column::IsPersonal.eq(0))
             .order_by_asc(address_book::Column::Name)
             .order_by_asc(address_book::Column::CreatedAt)
+            .order_by_asc(address_book::Column::Guid)
             .all(db)
             .await?;
 
@@ -355,6 +356,7 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
     let models = query
         .order_by_asc(address_book::Column::Name)
         .order_by_asc(address_book::Column::CreatedAt)
+        .order_by_asc(address_book::Column::Guid)
         .all(db)
         .await?;
 

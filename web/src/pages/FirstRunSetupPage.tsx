@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import {
   Copy,
   KeyRound,
+  Loader2,
   Lock,
   RefreshCw,
   ShieldCheck,
@@ -13,6 +14,7 @@ import { completeInitialSetup, getSetupStatus } from "../api/auth";
 import { ApiError } from "../api/client";
 import type { User } from "../api/types";
 import { LanguageToggle } from "../components/LanguageToggle";
+import { PasswordInput } from "../components/PasswordInput";
 import { RustDeckLogo } from "../components/RustDeckLogo";
 import { ThemeToggle } from "../components/ThemeProvider";
 import { useToast } from "../components/ToastProvider";
@@ -125,7 +127,7 @@ export function FirstRunSetupPage({
   };
 
   return (
-    <div className="console-bg relative flex min-h-screen flex-col items-center justify-center p-4 py-10">
+    <div className="console-bg relative flex min-h-dvh flex-col items-center justify-center p-4 pt-16 pb-10">
       <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
         <LanguageToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
         <ThemeToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
@@ -230,34 +232,34 @@ export function FirstRunSetupPage({
             <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  {t("firstRun.passwordLabel")}
+                  {t("firstRun.passwordLabel")} <span className="text-rose-400">*</span>
                 </span>
                 <div className="relative">
-                  <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                  <input
-                    type="password"
+                  <Lock className="pointer-events-none absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                  <PasswordInput
                     value={password}
                     onChange={(e) => setPassword(e.target.value)}
                     autoComplete="new-password"
+                    required
                     placeholder={t("firstRun.passwordPlaceholder")}
-                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-3 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                   />
                 </div>
               </label>
 
               <label className="block">
                 <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  {t("firstRun.confirmPasswordLabel")}
+                  {t("firstRun.confirmPasswordLabel")} <span className="text-rose-400">*</span>
                 </span>
                 <div className="relative">
-                  <Lock className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                  <input
-                    type="password"
+                  <Lock className="pointer-events-none absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                  <PasswordInput
                     value={confirmPassword}
                     onChange={(e) => setConfirmPassword(e.target.value)}
                     autoComplete="new-password"
+                    required
                     placeholder={t("firstRun.confirmPasswordPlaceholder")}
-                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-3 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                   />
                 </div>
               </label>
@@ -266,9 +268,13 @@ export function FirstRunSetupPage({
             <button
               type="submit"
               disabled={submitting}
-              className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-500 disabled:opacity-50"
+              className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-700 disabled:opacity-50"
             >
-              <ShieldCheck className="h-4 w-4" />
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+              ) : (
+                <ShieldCheck className="h-4 w-4" aria-hidden="true" />
+              )}
               <span>
                 {submitting ? t("firstRun.submitting") : t("firstRun.submit")}
               </span>
@@ -284,10 +290,11 @@ export function FirstRunSetupPage({
               <button
                 type="button"
                 onClick={() => void handleCopyCli()}
-                className="shrink-0 rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+                className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
                 title={t("common.copy")}
+                aria-label={t("common.copy")}
               >
-                <Copy className="h-3.5 w-3.5" />
+                <Copy className="h-3.5 w-3.5" aria-hidden="true" />
               </button>
             </div>
 

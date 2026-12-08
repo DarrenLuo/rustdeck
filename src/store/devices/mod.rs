@@ -258,12 +258,12 @@ impl Store {
     pub async fn list_all_devices(&self, online_timeout: Duration) -> AppResult<Vec<Device>> {
         let now = now_ts();
         let models = device::Entity::find()
-            .order_by_desc(device::Column::LastSeenAt)
-            .order_by_desc(device::Column::Id)
+            .order_by_asc(device::Column::DeviceId)
             .all(self.db())
             .await?;
         let mut devices = hydrate_devices(self.db(), models, now, online_timeout).await?;
         self.populate_active_conn_counts(&mut devices, now, online_timeout);
+        sort_devices_stably(&mut devices);
         Ok(devices)
     }
 
@@ -312,13 +312,13 @@ impl Store {
         }
 
         let models = query
-            .order_by_desc(device::Column::LastSeenAt)
             .order_by_asc(device::Column::DeviceId)
             .all(self.db())
             .await?;
 
         let mut devices = hydrate_devices(self.db(), models, now, online_timeout).await?;
         self.populate_active_conn_counts(&mut devices, now, online_timeout);
+        sort_devices_stably(&mut devices);
         Ok(devices)
     }
 
@@ -448,6 +448,7 @@ impl Store {
             let peers = ab_peer::Entity::find()
                 .filter(ab_peer::Column::AbGuid.is_in(guids))
                 .filter(ab_peer::Column::PeerId.eq(&clean_id))
+                .order_by_asc(ab_peer::Column::AbGuid)
                 .all(self.db())
                 .await?;
 
@@ -799,6 +800,32 @@ impl Store {
             )
             .collect())
     }
+}
+
+/// Stable default fleet order: online devices first, then case-insensitive display name
+/// (`hostname` falling back to `id`), with unique `id` as the deterministic tie-breaker.
+/// Never sorts by volatile `last_seen_at`, so periodic heartbeats do not shuffle rows.
+fn sort_devices_stably(devices: &mut [Device]) {
+    devices.sort_by(|a, b| {
+        b.online
+            .cmp(&a.online)
+            .then_with(|| {
+                let name_a = if a.hostname.trim().is_empty() {
+                    a.id.as_str()
+                } else {
+                    a.hostname.trim()
+                };
+                let name_b = if b.hostname.trim().is_empty() {
+                    b.id.as_str()
+                } else {
+                    b.hostname.trim()
+                };
+                name_a
+                    .to_ascii_lowercase()
+                    .cmp(&name_b.to_ascii_lowercase())
+            })
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 /// Minimal device row projection used by the periodic status watcher.

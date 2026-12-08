@@ -399,7 +399,12 @@ pub async fn list_active_connections(
         session.user.is_admin,
         &accessible_ids,
     ));
-    conns.sort_by_key(|a| std::cmp::Reverse(a.started_at));
+    conns.sort_by(|a, b| {
+        b.started_at
+            .cmp(&a.started_at)
+            .then_with(|| a.device_id.cmp(&b.device_id))
+            .then_with(|| a.conn_id.cmp(&b.conn_id))
+    });
     Ok(Json(json!({ "data": conns })))
 }
 

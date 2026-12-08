@@ -230,6 +230,7 @@ impl Store {
     pub async fn list_oidc_providers(&self) -> AppResult<Vec<OidcProviderView>> {
         let rows = oidc_provider::Entity::find()
             .order_by_asc(oidc_provider::Column::Name)
+            .order_by_asc(oidc_provider::Column::Id)
             .all(self.db())
             .await?;
         Ok(rows.into_iter().map(model_to_view).collect())
@@ -239,6 +240,7 @@ impl Store {
         let rows = oidc_provider::Entity::find()
             .filter(oidc_provider::Column::Enabled.ne(0))
             .order_by_asc(oidc_provider::Column::Name)
+            .order_by_asc(oidc_provider::Column::Id)
             .all(self.db())
             .await?;
         Ok(rows

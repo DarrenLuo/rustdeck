@@ -46,6 +46,26 @@ export function cleanDeviceId(id: string | null | undefined): string {
   return String(id ?? "").replace(/\s+/g, "").trim();
 }
 
+/** Matches a search query against text fields plus an optional RustDesk ID (supporting spaced IDs like "123 456 789"). */
+export function matchesSearchQuery(
+  rawQuery: string,
+  fields: Array<string | null | undefined>,
+  deviceId?: string | null,
+): boolean {
+  const kw = rawQuery.trim().toLowerCase();
+  if (!kw) return true;
+  if (fields.some((f) => (f ?? "").toLowerCase().includes(kw))) {
+    return true;
+  }
+  if (deviceId) {
+    const clean = cleanDeviceId(deviceId).toLowerCase();
+    const compactKw = cleanDeviceId(kw);
+    if (compactKw && clean.includes(compactKw)) return true;
+    if (formatRustDeskId(deviceId).toLowerCase().includes(kw)) return true;
+  }
+  return false;
+}
+
 export function formatRustDeskId(id: string | null | undefined): string {
   const raw = cleanDeviceId(id);
   if (!raw) return "-";
@@ -152,6 +172,25 @@ export function formatTime(ts: number | string | null | undefined): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
+export function formatUtcTime(ts: number | string | null | undefined): string {
+  const ms = toTimestampMs(ts);
+  if (!ms) return "-";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getUTCFullYear()}-${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())} ${pad(d.getUTCHours())}:${pad(d.getUTCMinutes())}:${pad(d.getUTCSeconds())} UTC`;
+}
+
+export function getLocalTimezoneLabel(): string {
+  const offsetMins = -new Date().getTimezoneOffset();
+  const sign = offsetMins >= 0 ? "+" : "-";
+  const abs = Math.abs(offsetMins);
+  const hours = Math.floor(abs / 60);
+  const mins = abs % 60;
+  return mins === 0
+    ? `UTC${sign}${hours}`
+    : `UTC${sign}${hours}:${String(mins).padStart(2, "0")}`;
+}
+
 export function formatRelativeTime(
   ts: number | string | null | undefined,
   emptyLabel?: string,
@@ -172,10 +211,8 @@ export function formatRelativeTime(
   return formatTime(ms);
 }
 
-export function formatDurationSince(ts: number | null | undefined): string {
-  const ms = toTimestampMs(ts);
-  if (!ms) return translate("time.inProgress");
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+export function formatDuration(totalSeconds: number): string {
+  const diffSec = Math.max(0, Math.floor(totalSeconds));
   if (diffSec < 60) return translate("time.seconds", { n: diffSec });
   const mins = Math.floor(diffSec / 60);
   const secs = diffSec % 60;
@@ -195,6 +232,12 @@ export function formatDurationSince(ts: number | null | undefined): string {
     d: Math.floor(hours / 24),
     h: hours % 24,
   });
+}
+
+export function formatDurationSince(ts: number | null | undefined): string {
+  const ms = toTimestampMs(ts);
+  if (!ms) return translate("time.inProgress");
+  return formatDuration((Date.now() - ms) / 1000);
 }
 
 export async function copyToClipboard(text: string): Promise<boolean> {

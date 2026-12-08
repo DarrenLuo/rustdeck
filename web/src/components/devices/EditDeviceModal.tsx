@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Save } from "lucide-react";
+import { Loader2, Save } from "lucide-react";
 import { updateDevice } from "../../api/devices";
 import type { Device, DeviceGroup, Strategy, User } from "../../api/types";
 import { useI18n } from "../../i18n";
@@ -38,6 +38,7 @@ export function EditDeviceModal({
   const [groupId, setGroupId] = useState("");
   const [strategyId, setStrategyId] = useState("");
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     if (device) {
@@ -50,12 +51,14 @@ export function EditDeviceModal({
       setUserId(device.user_id != null ? String(device.user_id) : "");
       setGroupId(device.device_group_id != null ? String(device.device_group_id) : "");
       setStrategyId(device.strategy_id != null ? String(device.strategy_id) : "");
+      setError("");
     }
   }, [device]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!device) return;
+    setError("");
     setSubmitting(true);
     try {
       await updateDevice(device.id, {
@@ -77,10 +80,7 @@ export function EditDeviceModal({
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("devices.edit.failed"),
-        "error",
-      );
+      setError(err instanceof Error ? err.message : t("devices.edit.failed"));
     } finally {
       setSubmitting(false);
     }
@@ -89,7 +89,11 @@ export function EditDeviceModal({
   return (
     <Modal
       open={Boolean(device)}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      closeOnBackdrop={false}
+      closeOnEscape={!submitting}
       title={t("devices.edit.title", {
         id: device ? formatRustDeskId(device.id) : "",
       })}
@@ -98,8 +102,9 @@ export function EditDeviceModal({
         <>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>
@@ -107,15 +112,27 @@ export function EditDeviceModal({
             type="submit"
             form="edit-device-form"
             disabled={submitting}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
-            <Save className="h-4 w-4" />
+            {submitting ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Save className="h-4 w-4" aria-hidden="true" />
+            )}
             <span>{submitting ? t("common.saving") : t("devices.edit.saveBtn")}</span>
           </button>
         </>
       }
     >
       <form id="edit-device-form" onSubmit={handleSubmit} className="space-y-4">
+        {error && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
+          >
+            {error}
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
@@ -215,7 +232,7 @@ export function EditDeviceModal({
                 <option value="">{t("devices.edit.unboundOption")}</option>
                 {users.map((u) => (
                   <option key={u.id} value={u.id}>
-                    {u.name}
+                    {u.display_name ? `${u.display_name} (@${u.name})` : u.name}
                   </option>
                 ))}
               </select>

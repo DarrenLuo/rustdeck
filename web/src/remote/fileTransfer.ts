@@ -13,6 +13,7 @@ export interface FileTransferTask {
   remotePath: string;
   totalBytes: number;
   transferredBytes: number;
+  startedAt: number;
   status: "active" | "done" | "error" | "cancelled";
   error?: string;
 }
@@ -131,11 +132,14 @@ export function formatFileSize(bytes: number): string {
 }
 
 export function triggerBrowserBlobDownload(chunks: Uint8Array[], fileName: string): void {
-  const blobParts: BlobPart[] = chunks.map((chunk) => {
-    const copy = new Uint8Array(chunk.byteLength);
-    copy.set(chunk);
-    return copy;
-  });
+  // Zero-copy when each chunk owns an exact-sized ArrayBuffer (the common path from parseFileDownloadPacket).
+  const blobParts: BlobPart[] = chunks.map((chunk) =>
+    chunk.buffer instanceof ArrayBuffer &&
+    chunk.byteOffset === 0 &&
+    chunk.byteLength === chunk.buffer.byteLength
+      ? chunk.buffer
+      : chunk.slice().buffer,
+  );
   const blob = new Blob(blobParts, { type: "application/octet-stream" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");

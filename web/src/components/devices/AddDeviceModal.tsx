@@ -1,4 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
+import { Loader2, Plus } from "lucide-react";
 import { createDevice } from "../../api/devices";
 import type { DeviceGroup, User } from "../../api/types";
 import { useI18n } from "../../i18n";
@@ -36,6 +37,7 @@ export function AddDeviceModal({
   const [watchOffline, setWatchOffline] = useState(false);
   const [addToAb, setAddToAb] = useState(true);
   const [submitting, setSubmitting] = useState(false);
+  const [error, setError] = useState("");
 
   useEffect(() => {
     if (open) {
@@ -49,14 +51,16 @@ export function AddDeviceModal({
       setWolBroadcast("");
       setWatchOffline(false);
       setAddToAb(true);
+      setError("");
     }
   }, [open]);
 
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
+    setError("");
     const cleaned = cleanDeviceId(id);
     if (!cleaned) {
-      showToast(t("devices.add.errIdRequired"), "warning");
+      setError(t("devices.add.errIdRequired"));
       return;
     }
     setSubmitting(true);
@@ -86,10 +90,7 @@ export function AddDeviceModal({
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("devices.add.failed"),
-        "error",
-      );
+      setError(err instanceof Error ? err.message : t("devices.add.failed"));
     } finally {
       setSubmitting(false);
     }
@@ -98,7 +99,11 @@ export function AddDeviceModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      closeOnBackdrop={false}
+      closeOnEscape={!submitting}
       title={t("devices.add.title")}
       subtitle={t("devices.add.subtitle")}
       size="md"
@@ -106,8 +111,9 @@ export function AddDeviceModal({
         <>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm font-medium text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>
@@ -115,14 +121,27 @@ export function AddDeviceModal({
             type="submit"
             form="add-device-form"
             disabled={submitting}
-            className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
           >
-            {submitting ? t("devices.add.creating") : t("devices.add.submit")}
+            {submitting ? (
+              <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
+            ) : (
+              <Plus className="h-4 w-4" aria-hidden="true" />
+            )}
+            <span>{submitting ? t("devices.add.creating") : t("devices.add.submit")}</span>
           </button>
         </>
       }
     >
       <form id="add-device-form" onSubmit={handleSubmit} className="space-y-4">
+        {error && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
+          >
+            {error}
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">

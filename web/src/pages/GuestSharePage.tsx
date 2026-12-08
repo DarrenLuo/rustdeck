@@ -1,4 +1,12 @@
-import { lazy, Suspense, useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 import {
   AlertTriangle,
   Clock,
@@ -18,11 +26,13 @@ import {
 } from "../api/remote";
 import type { PublicShareInfo } from "../api/types";
 import { LanguageToggle } from "../components/LanguageToggle";
+import { PasswordInput } from "../components/PasswordInput";
 import { RustDeckLogo } from "../components/RustDeckLogo";
 import { PlatformBadge, ToneBadge } from "../components/StatusBadge";
 import { ThemeToggle } from "../components/ThemeProvider";
 import { useI18n } from "../i18n";
-import { formatRustDeskId, formatTime } from "../utils/format";
+import { probeBrowserDecoder, type DecoderMode } from "../remote/decoder";
+import { formatDuration, formatRustDeskId, formatTime } from "../utils/format";
 
 const RemoteSessionPage = lazy(() => import("./RemoteSessionPage"));
 
@@ -32,14 +42,34 @@ interface GuestSharePageProps {
 
 export default function GuestSharePage({ token }: GuestSharePageProps) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
+
   const [loading, setLoading] = useState(true);
   const [info, setInfo] = useState<PublicShareInfo | null>(null);
   const [loadError, setLoadError] = useState("");
+  const [decoderSupport, setDecoderSupport] = useState<DecoderMode | "probing">(
+    "probing",
+  );
+  const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [guestName, setGuestName] = useState("");
   const [passcode, setPasscode] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState("");
-  const [activeTicket, setActiveTicket] = useState<RemoteTicketResponse | null>(null);
+  const [activeTicket, setActiveTicket] = useState<RemoteTicketResponse | null>(
+    null,
+  );
+
+  // Probe browser decoding capabilities upfront BEFORE consuming a 1-use guest share quota
+  useEffect(() => {
+    let active = true;
+    void probeBrowserDecoder().then((res) => {
+      if (active) setDecoderSupport(res.mode);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const fetchInfo = useCallback(async () => {
     setLoading(true);
@@ -50,20 +80,35 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
     } catch (err) {
       setInfo(null);
       setLoadError(
-        err instanceof Error ? err.message : t("remote.share.notFoundDesc"),
+        err instanceof Error
+          ? err.message
+          : tRef.current("remote.share.notFoundDesc"),
       );
     } finally {
       setLoading(false);
     }
-  }, [token, t]);
+  }, [token]);
 
   useEffect(() => {
     void fetchInfo();
   }, [fetchInfo]);
 
+  useEffect(() => {
+    if (!info || info.status !== "active" || activeTicket) return;
+    setNowSec(Math.floor(Date.now() / 1000));
+    const id = window.setInterval(() => {
+      setNowSec(Math.floor(Date.now() / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [info, activeTicket]);
+
   const handleJoin = async (e: FormEvent) => {
     e.preventDefault();
     if (!info || info.status !== "active" || submitting) return;
+    if (decoderSupport === "unsupported") {
+      setSubmitError(t("remote.error.unsupportedDecoder"));
+      return;
+    }
     if (info.requires_passcode && !passcode.trim()) {
       setSubmitError(t("remote.share.passcodeRequired"));
       return;
@@ -98,7 +143,7 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
     return (
       <Suspense
         fallback={
-          <div className="fixed inset-0 flex items-center justify-center bg-slate-950 text-slate-300">
+          <div className="fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300">
             <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
           </div>
         }
@@ -116,17 +161,22 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
   }
 
   const isViewOnly = info?.permission !== "control";
+  const remainingSec = info ? Math.max(0, info.expires_at - nowSec) : 0;
+  const effectiveStatus =
+    info?.status === "active" && info.expires_at > 0 && remainingSec === 0
+      ? "expired"
+      : info?.status;
   const statusReasonKey =
-    info?.status === "revoked"
+    effectiveStatus === "revoked"
       ? "remote.share.statusRevoked"
-      : info?.status === "expired"
+      : effectiveStatus === "expired"
         ? "remote.share.statusExpired"
-        : info?.status === "exhausted"
+        : effectiveStatus === "exhausted"
           ? "remote.share.statusExhausted"
           : null;
 
   return (
-    <div className="console-bg relative flex min-h-screen flex-col items-center justify-center p-4">
+    <div className="console-bg relative flex min-h-dvh flex-col items-center justify-center p-4 pt-16">
       <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
         <LanguageToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
         <ThemeToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
@@ -175,7 +225,10 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
                     </div>
                   </div>
                   {info.platform && (
-                    <PlatformBadge platform={info.platform} os={info.platform} />
+                    <PlatformBadge
+                      platform={info.platform}
+                      os={info.platform}
+                    />
                   )}
                 </div>
 
@@ -210,12 +263,18 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
                   )}
                 </div>
 
-                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-[11px] text-slate-400">
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-slate-800/80 pt-2.5 text-[11px] tabular-nums text-slate-400">
                   <span className="inline-flex items-center gap-1">
                     <Clock className="h-3 w-3 text-slate-500" />
-                    {t("remote.share.expiresAtLabel", {
-                      time: formatTime(info.expires_at),
-                    })}
+                    <span>
+                      {effectiveStatus === "active" && remainingSec > 0
+                        ? t("remote.share.remainingCountdown", {
+                            time: formatDuration(remainingSec),
+                          })
+                        : t("remote.share.expiresAtLabel", {
+                            time: formatTime(info.expires_at),
+                          })}
+                    </span>
                   </span>
                   <span className="font-mono">
                     {t("remote.share.remainingUses", {
@@ -225,8 +284,21 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
                 </div>
               </div>
 
+              {decoderSupport === "unsupported" && (
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200"
+                >
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+                  <span>{t("remote.error.unsupportedDecoder")}</span>
+                </div>
+              )}
+
               {statusReasonKey ? (
-                <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200">
+                <div
+                  role="alert"
+                  className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200"
+                >
                   <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
                   <span>{t(statusReasonKey)}</span>
                 </div>
@@ -265,14 +337,17 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
                         <span className="text-rose-400">*</span>
                       </span>
                       <div className="relative">
-                        <KeyRound className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                        <input
-                          type="password"
+                        <KeyRound className="pointer-events-none absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                        <PasswordInput
                           value={passcode}
-                          onChange={(e) => setPasscode(e.target.value)}
+                          onChange={(e) => {
+                            setPasscode(e.target.value);
+                            if (submitError) setSubmitError("");
+                          }}
                           autoFocus
+                          autoComplete="off"
                           placeholder={t("remote.share.passcodePlaceholder")}
-                          className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-3 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                          className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-10 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
                         />
                       </div>
                     </label>
@@ -280,10 +355,14 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
 
                   <button
                     type="submit"
-                    disabled={submitting}
+                    disabled={
+                      submitting ||
+                      decoderSupport === "probing" ||
+                      decoderSupport === "unsupported"
+                    }
                     className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-500 disabled:opacity-50"
                   >
-                    {submitting ? (
+                    {submitting || decoderSupport === "probing" ? (
                       <Loader2 className="h-4 w-4 animate-spin" />
                     ) : (
                       <MonitorPlay className="h-4 w-4" />

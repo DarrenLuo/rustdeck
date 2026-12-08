@@ -46,6 +46,9 @@ pub struct AuditQuery {
     pub audit_type: Option<String>,
     pub device_id: Option<String>,
     pub keyword: Option<String>,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    pub before_id: Option<i64>,
     pub allowed_device_ids: Option<Vec<String>>,
     pub allowed_username: Option<String>,
 }
@@ -215,20 +218,41 @@ impl Store {
             select = select.filter(scope);
         }
 
+        if let Some(from_ts) = query.from_ts {
+            select = select.filter(audit_log::Column::CreatedAt.gte(from_ts));
+        }
+        if let Some(to_ts) = query.to_ts {
+            select = select.filter(audit_log::Column::CreatedAt.lte(to_ts));
+        }
+        if let Some(before_id) = query.before_id {
+            select = select.filter(audit_log::Column::Id.lt(before_id));
+        }
+
         if let Some(kw) = query
             .keyword
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let pattern = format!("%{}%", kw.to_lowercase());
-            let kw_cond = Condition::any()
+            let lower = kw.to_lowercase();
+            let pattern = format!("%{lower}%");
+            let mut kw_cond = Condition::any()
                 .add(lower_like_expr(audit_log::Column::DeviceId, &pattern))
                 .add(lower_like_expr(audit_log::Column::PeerId, &pattern))
                 .add(lower_like_expr(audit_log::Column::Ip, &pattern))
                 .add(lower_like_expr(audit_log::Column::Action, &pattern))
                 .add(lower_like_expr(audit_log::Column::Note, &pattern))
                 .add(lower_like_expr(audit_log::Column::InfoJson, &pattern));
+            let compact = clean_device_id(&lower);
+            if !compact.is_empty() && compact != lower {
+                let compact_pattern = format!("%{compact}%");
+                kw_cond = kw_cond
+                    .add(lower_like_expr(
+                        audit_log::Column::DeviceId,
+                        &compact_pattern,
+                    ))
+                    .add(lower_like_expr(audit_log::Column::PeerId, &compact_pattern));
+            }
             select = select.filter(kw_cond);
         }
 

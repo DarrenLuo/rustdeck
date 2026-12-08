@@ -11,7 +11,7 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
 #[derive(Debug, Default, Deserialize)]
 struct StrategyUpsertRequest {
@@ -20,7 +20,7 @@ struct StrategyUpsertRequest {
     #[serde(default)]
     note: Option<String>,
     #[serde(default)]
-    config_options: Option<HashMap<String, String>>,
+    config_options: Option<BTreeMap<String, String>>,
 }
 
 pub async fn list_strategies(

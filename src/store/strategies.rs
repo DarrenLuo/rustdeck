@@ -7,7 +7,7 @@ use sea_orm::{
     PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait, Value,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Official RustDesk client blocked heartbeat strategy config options
 /// (exact list from `rustdesk/src/hbbs_http/sync.rs:312-342`).
@@ -48,7 +48,7 @@ pub struct Strategy {
     pub id: i64,
     pub name: String,
     pub note: String,
-    pub config_options: HashMap<String, String>,
+    pub config_options: BTreeMap<String, String>,
     pub device_count: i64,
     pub group_count: i64,
     pub created_at: i64,
@@ -56,8 +56,8 @@ pub struct Strategy {
 }
 
 /// Strips empty keys and all official RustDesk blocked heartbeat strategy keys.
-pub fn sanitize_strategy_options(opts: &HashMap<String, String>) -> HashMap<String, String> {
-    let mut sanitized = HashMap::with_capacity(opts.len());
+pub fn sanitize_strategy_options(opts: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    let mut sanitized = BTreeMap::new();
     for (k, v) in opts {
         let key = k.trim();
         if key.is_empty() {
@@ -75,7 +75,7 @@ pub fn sanitize_strategy_options(opts: &HashMap<String, String>) -> HashMap<Stri
 }
 
 fn model_to_strategy(m: strategy::Model, device_count: i64, group_count: i64) -> Strategy {
-    let raw_options: HashMap<String, String> =
+    let raw_options: BTreeMap<String, String> =
         serde_json::from_str(&m.config_options_json).unwrap_or_default();
     let config_options = sanitize_strategy_options(&raw_options);
     Strategy {
@@ -107,7 +107,7 @@ impl Store {
         &self,
         name: &str,
         note: &str,
-        config_options: &HashMap<String, String>,
+        config_options: &BTreeMap<String, String>,
     ) -> AppResult<Strategy> {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -146,7 +146,7 @@ impl Store {
         id: i64,
         name: &str,
         note: &str,
-        config_options: &HashMap<String, String>,
+        config_options: &BTreeMap<String, String>,
     ) -> AppResult<Strategy> {
         let name = name.trim().to_string();
         if name.is_empty() {
@@ -315,7 +315,7 @@ mod tests {
 
     #[test]
     fn sanitize_strips_all_blocked_options_and_keeps_policy_options() {
-        let mut raw = HashMap::new();
+        let mut raw = BTreeMap::new();
         for &blocked in BLOCKED_CONFIG_OPTIONS {
             raw.insert(blocked.to_string(), "evil".to_string());
         }

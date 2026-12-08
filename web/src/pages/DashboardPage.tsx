@@ -1,12 +1,11 @@
-import { useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
   BookUser,
-  Copy,
   ExternalLink,
   FolderKanban,
-  Monitor,
+  Loader2,
   MonitorPlay,
   PowerOff,
   Radio,
@@ -19,76 +18,122 @@ import { disconnectConn } from "../api/devices";
 import { openWebRemoteTab } from "../api/remote";
 import type { ActiveConnection, Device, OverviewResponse } from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
-import { ActiveConnBadges } from "../components/devices/ActiveConnBadges";
+import { CopyableValue } from "../components/CopyableValue";
 import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
-import type { NavPageId } from "../components/SidebarLayout";
+import { ActiveConnBadges } from "../components/devices/ActiveConnBadges";
+import type { NavNavigate, NavPageId } from "../components/SidebarLayout";
 import { OnlineDot, PlatformBadge, ToneBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import {
   connectUrl,
-  copyToClipboard,
   formatControllerSummary,
   formatDurationSince,
   formatRelativeTime,
   formatRustDeskId,
   isWebRemoteConn,
 } from "../utils/format";
+import { readSessionStorage, writeSessionStorage } from "../utils/storage";
+
+const TWO_FA_BANNER_KEY = "rustdeck_2fa_banner_dismissed";
 
 interface DashboardPageProps {
   overview: OverviewResponse | null;
   devices: Device[];
   activeConns: ActiveConnection[];
-  onNavigate: (page: NavPageId) => void;
+  initialLoading?: boolean;
+  onNavigate: NavNavigate;
   onRefresh: () => Promise<void>;
+}
+
+function stableOnlineCompare(a: Device, b: Device): number {
+  if ((a.active_conn_count > 0) !== (b.active_conn_count > 0)) {
+    return a.active_conn_count > 0 ? -1 : 1;
+  }
+  const na = (a.hostname || a.id).trim().toLowerCase();
+  const nb = (b.hostname || b.id).trim().toLowerCase();
+  const cmp = na.localeCompare(nb);
+  if (cmp !== 0) return cmp;
+  return a.id.localeCompare(b.id);
 }
 
 export function DashboardPage({
   overview,
   devices,
   activeConns,
+  initialLoading = false,
   onNavigate,
   onRefresh,
 }: DashboardPageProps) {
   const { t } = useI18n();
   const { showToast } = useToast();
   const confirm = useConfirm();
-  const [bannerDismissed, setBannerDismissed] = useState(false);
+  const [bannerDismissed, setBannerDismissed] = useState<boolean>(() =>
+    readSessionStorage(TWO_FA_BANNER_KEY, false),
+  );
+  const [disconnectingKeys, setDisconnectingKeys] = useState<Set<string>>(() => new Set());
+  const [queuedKeys, setQueuedKeys] = useState<Set<string>>(() => new Set());
+  const [, setDurationTick] = useState(0);
+
   const stats = overview?.stats;
   const serverInfo = overview?.server_info;
+  const isAdmin = Boolean(overview?.user?.is_admin);
   const showTwoFaBanner =
     Boolean(overview?.user) && !overview?.user?.totp_enabled && !bannerDismissed;
 
-  const recentOnline = devices
-    .filter((d) => d.online)
-    .sort((a, b) => b.last_seen_at - a.last_seen_at)
-    .slice(0, 6);
+  // Keep live session durations ticking every 5s while sessions exist
+  useEffect(() => {
+    if (activeConns.length === 0) return;
+    const id = window.setInterval(() => setDurationTick((v) => v + 1), 5000);
+    return () => window.clearInterval(id);
+  }, [activeConns.length]);
+
+  // Clear queued disconnect pills once sessions disappear
+  useEffect(() => {
+    if (queuedKeys.size === 0) return;
+    const live = new Set(activeConns.map((c) => `${c.device_id}:${c.conn_id}`));
+    setQueuedKeys((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (live.has(k)) next.add(k);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [activeConns, queuedKeys.size]);
+
+  const recentOnline = useMemo(
+    () => devices.filter((d) => d.online).sort(stableOnlineCompare).slice(0, 6),
+    [devices],
+  );
+
+  const totalDevices = stats?.total_devices ?? 0;
+  const onlineDevices = stats?.online_devices ?? 0;
+  const onlinePct =
+    totalDevices > 0 ? Math.min(100, Math.round((onlineDevices / totalDevices) * 100)) : 0;
 
   const statCards: Array<{
     key: string;
     label: string;
     value: number;
-    icon: typeof Monitor;
+    icon: typeof Radio;
     accent: string;
     page: NavPageId;
+    params?: Record<string, string>;
     sub?: string;
+    progressPct?: number;
   }> = [
     {
       key: "online",
-      label: t("dashboard.stat.onlineDevices"),
-      value: stats?.online_devices ?? 0,
+      label: t("dashboard.stat.fleetOnline"),
+      value: onlineDevices,
       icon: Radio,
       accent: "text-emerald-400 bg-emerald-500/12 border-emerald-500/25",
       page: "devices",
-      sub: t("dashboard.stat.totalCount", { count: stats?.total_devices ?? 0 }),
-    },
-    {
-      key: "total",
-      label: t("dashboard.stat.totalDevices"),
-      value: stats?.total_devices ?? 0,
-      icon: Monitor,
-      accent: "text-blue-400 bg-blue-500/12 border-blue-500/25",
-      page: "devices",
+      params: { filter: "online" },
+      sub: t("dashboard.stat.onlineSub", { total: totalDevices }),
+      progressPct: onlinePct,
     },
     {
       key: "activeConns",
@@ -97,6 +142,7 @@ export function DashboardPage({
       icon: Activity,
       accent: "text-cyan-400 bg-cyan-500/12 border-cyan-500/25",
       page: "devices",
+      params: activeConns.length > 0 ? { filter: "active" } : undefined,
     },
     {
       key: "addressBooks",
@@ -122,17 +168,23 @@ export function DashboardPage({
       accent: "text-violet-400 bg-violet-500/12 border-violet-500/25",
       page: "strategies",
     },
-    {
-      key: "users",
-      label: t("dashboard.stat.users"),
-      value: stats?.total_users ?? 0,
-      icon: Users,
-      accent: "text-slate-300 bg-slate-700/40 border-slate-700",
-      page: overview?.user?.is_admin ? "users" : "security",
-    },
+    ...(isAdmin
+      ? [
+          {
+            key: "users",
+            label: t("dashboard.stat.users"),
+            value: stats?.total_users ?? 0,
+            icon: Users,
+            accent: "text-slate-300 bg-slate-700/40 border-slate-700",
+            page: "users" as NavPageId,
+          },
+        ]
+      : []),
   ];
 
   const handleDisconnect = async (conn: ActiveConnection) => {
+    const key = `${conn.device_id}:${conn.conn_id}`;
+    if (disconnectingKeys.has(key)) return;
     const webConn = isWebRemoteConn(conn);
     const ok = await confirm({
       title: t("dashboard.disconnect.title"),
@@ -151,8 +203,12 @@ export function DashboardPage({
       danger: true,
     });
     if (!ok) return;
+    setDisconnectingKeys((prev) => new Set(prev).add(key));
     try {
       await disconnectConn(conn.device_id, conn.conn_id);
+      if (!webConn) {
+        setQueuedKeys((prev) => new Set(prev).add(key));
+      }
       showToast(
         webConn ? t("dashboard.disconnect.webSent") : t("dashboard.disconnect.sent"),
         "success",
@@ -163,15 +219,18 @@ export function DashboardPage({
         err instanceof Error ? err.message : t("dashboard.disconnect.failed"),
         "error",
       );
+    } finally {
+      setDisconnectingKeys((prev) => {
+        const next = new Set(prev);
+        next.delete(key);
+        return next;
+      });
     }
   };
 
-  const handleCopy = async (text: string, label: string) => {
-    const ok = await copyToClipboard(text);
-    showToast(
-      ok ? t("dashboard.copiedLabel", { label }) : t("common.copyFailed"),
-      ok ? "success" : "error",
-    );
+  const dismissBanner = () => {
+    setBannerDismissed(true);
+    writeSessionStorage(TWO_FA_BANNER_KEY, true);
   };
 
   return (
@@ -179,7 +238,7 @@ export function DashboardPage({
       {showTwoFaBanner && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
           <div className="flex min-w-0 items-center gap-2.5">
-            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" />
+            <ShieldAlert className="h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
             <span className="leading-relaxed">
               {t("dashboard.twoFaBanner.text")}
             </span>
@@ -191,49 +250,69 @@ export function DashboardPage({
               className="inline-flex items-center gap-1 rounded-lg bg-amber-500/25 px-3 py-1.5 text-xs font-semibold text-amber-100 ring-1 ring-inset ring-amber-400/40 transition hover:bg-amber-500/35"
             >
               <span>{t("dashboard.twoFaBanner.action")}</span>
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
             <button
               type="button"
-              onClick={() => setBannerDismissed(true)}
-              className="rounded-lg p-1 text-amber-300/70 transition hover:bg-amber-500/20 hover:text-amber-100"
+              onClick={dismissBanner}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-amber-300/80 transition hover:bg-amber-500/20 hover:text-amber-100"
               aria-label={t("dashboard.twoFaBanner.dismiss")}
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
         </div>
       )}
 
-      {/* Stat cards */}
-      <div className="grid grid-cols-2 gap-3.5 sm:grid-cols-3 xl:grid-cols-7">
+      {/* Balanced KPI stat cards (6 for admin, 5 for member) */}
+      <div
+        className={`grid grid-cols-2 gap-3.5 sm:grid-cols-3 ${
+          isAdmin ? "xl:grid-cols-6" : "xl:grid-cols-5"
+        }`}
+      >
         {statCards.map((card) => {
           const Icon = card.icon;
           return (
             <button
               key={card.key}
               type="button"
-              onClick={() => onNavigate(card.page)}
+              onClick={() => onNavigate(card.page, card.params)}
               className="group flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4 text-left transition hover:border-slate-700 hover:bg-slate-900"
             >
-              <div className="flex items-center justify-between">
-                <span className="text-xs font-medium text-slate-400">
+              <div className="flex items-center justify-between gap-2">
+                <span className="truncate text-xs font-medium text-slate-400">
                   {card.label}
                 </span>
                 <span
-                  className={`flex h-7 w-7 items-center justify-center rounded-lg border ${card.accent}`}
+                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${card.accent}`}
                 >
-                  <Icon className="h-3.5 w-3.5" />
+                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                 </span>
               </div>
-              <div className="mt-3 flex items-baseline justify-between gap-2">
-                <span className="font-mono text-2xl font-bold tabular-nums text-slate-100">
-                  {card.value}
-                </span>
-                {card.sub && (
-                  <span className="text-[11px] text-slate-500">{card.sub}</span>
-                )}
-              </div>
+              {initialLoading ? (
+                <div className="mt-3 h-7 w-16 animate-pulse rounded-md bg-slate-800/80" />
+              ) : (
+                <div className="mt-3 space-y-1.5">
+                  <div className="flex items-baseline justify-between gap-2">
+                    <span className="font-mono text-2xl font-bold tabular-nums text-slate-100">
+                      {card.value}
+                    </span>
+                    {card.sub && (
+                      <span className="truncate text-[11px] tabular-nums text-slate-400">
+                        {card.sub}
+                      </span>
+                    )}
+                  </div>
+                  {typeof card.progressPct === "number" && (
+                    <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
+                      <div
+                        className="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
+                        style={{ width: `${card.progressPct}%` }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
             </button>
           );
         })}
@@ -264,44 +343,62 @@ export function DashboardPage({
           </span>
         </div>
 
-        {activeConns.length === 0 ? (
+        {initialLoading ? (
+          <div className="space-y-3 px-5 py-5">
+            <div className="h-10 w-full animate-pulse rounded-xl bg-slate-800/60" />
+            <div className="h-10 w-3/4 animate-pulse rounded-xl bg-slate-800/40" />
+          </div>
+        ) : activeConns.length === 0 ? (
           <div className="px-5 py-8 text-center text-sm text-slate-500">
             {t("dashboard.activeConns.empty")}
           </div>
         ) : (
           <div className="divide-y divide-slate-800/70">
             {activeConns.map((conn) => {
+              const key = `${conn.device_id}:${conn.conn_id}`;
               const webConn = isWebRemoteConn(conn);
               const controllerSummary = formatControllerSummary(conn, t("common.unknown"));
-              const showPeerId = !webConn && Boolean(conn.peer_id);
+              const showPeerId =
+                !webConn &&
+                Boolean(conn.peer_id) &&
+                controllerSummary !== formatRustDeskId(conn.peer_id);
+              const isBusy = disconnectingKeys.has(key);
+              const isQueued = queuedKeys.has(key);
               return (
                 <div
-                  key={`${conn.device_id}-${conn.conn_id}`}
+                  key={key}
                   className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
                 >
                   <div className="min-w-0 space-y-1.5">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-2 py-0.5 text-xs font-semibold text-cyan-200">
+                      <span className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-2 py-0.5 text-xs font-semibold text-cyan-200">
                         <span>{controllerSummary}</span>
-                        {showPeerId &&
-                          controllerSummary !== formatRustDeskId(conn.peer_id) && (
-                            <code className="font-mono text-[11px] font-normal text-cyan-300/80">
-                              ({formatRustDeskId(conn.peer_id)})
-                            </code>
-                          )}
+                        {showPeerId && (
+                          <CopyableValue
+                            value={conn.peer_id}
+                            display={`(${formatRustDeskId(conn.peer_id)})`}
+                            className="text-[11px] font-normal text-cyan-300/85"
+                          />
+                        )}
                       </span>
-                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-500" />
-                      <span className="font-medium text-slate-100">
+                      <ArrowRight className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+                      <button
+                        type="button"
+                        onClick={() => onNavigate("devices", { q: conn.device_id })}
+                        className="font-medium text-slate-100 transition hover:text-blue-400 hover:underline"
+                      >
                         {conn.device_hostname || t("common.unnamedDevice")}
-                      </span>
-                      <span className="font-mono text-xs text-blue-300">
-                        {formatRustDeskId(conn.device_id)}
-                      </span>
+                      </button>
+                      <CopyableValue
+                        value={conn.device_id}
+                        display={formatRustDeskId(conn.device_id)}
+                        className="text-xs text-blue-300"
+                      />
                       <ActiveConnBadges conn={conn} />
                     </div>
                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
                       {conn.peer_ip && (
-                        <span className="font-mono text-slate-300">{conn.peer_ip}</span>
+                        <CopyableValue value={conn.peer_ip} className="text-slate-300" />
                       )}
                       {!webConn && conn.user_name && (
                         <span>
@@ -309,9 +406,11 @@ export function DashboardPage({
                         </span>
                       )}
                       {!webConn && (
-                        <span className="font-mono text-slate-500">#{conn.conn_id}</span>
+                        <span className="font-mono tabular-nums text-slate-500">
+                          #{conn.conn_id}
+                        </span>
                       )}
-                      <span>
+                      <span className="tabular-nums">
                         {t("dashboard.activeConns.duration", {
                           duration: formatDurationSince(conn.started_at),
                         })}
@@ -320,11 +419,24 @@ export function DashboardPage({
                   </div>
                   <button
                     type="button"
+                    disabled={isBusy || isQueued}
                     onClick={() => handleDisconnect(conn)}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-500/35 bg-rose-500/12 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500/20"
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-60 ${
+                      isQueued
+                        ? "border-amber-500/40 bg-amber-500/12 text-amber-300"
+                        : "border-rose-500/35 bg-rose-500/12 text-rose-300 hover:bg-rose-500/20"
+                    }`}
                   >
-                    <PowerOff className="h-3.5 w-3.5" />
-                    <span>{t("devices.action.forceDisconnect")}</span>
+                    {isBusy || isQueued ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                    ) : (
+                      <PowerOff className="h-3.5 w-3.5" aria-hidden="true" />
+                    )}
+                    <span>
+                      {isQueued
+                        ? t("dashboard.disconnect.pending")
+                        : t("devices.action.forceDisconnect")}
+                    </span>
                   </button>
                 </div>
               );
@@ -333,7 +445,7 @@ export function DashboardPage({
         )}
       </section>
 
-      {/* Bottom 2 columns: Recent online devices + Quick Setup */}
+      {/* Bottom 2 columns: Online devices + Quick Setup */}
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
         <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 lg:col-span-2">
           <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-3.5">
@@ -342,15 +454,21 @@ export function DashboardPage({
             </h2>
             <button
               type="button"
-              onClick={() => onNavigate("devices")}
+              onClick={() => onNavigate("devices", { filter: "online" })}
               className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 transition hover:text-blue-300"
             >
               <span>{t("dashboard.recentOnline.viewAll")}</span>
-              <ArrowRight className="h-3.5 w-3.5" />
+              <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           </div>
 
-          {recentOnline.length === 0 ? (
+          {initialLoading ? (
+            <div className="space-y-3 px-5 py-5">
+              {[0, 1, 2].map((i) => (
+                <div key={i} className="h-12 w-full animate-pulse rounded-xl bg-slate-800/50" />
+              ))}
+            </div>
+          ) : recentOnline.length === 0 ? (
             <div className="px-5 py-10 text-center text-sm text-slate-500">
               {t("dashboard.recentOnline.empty")}
             </div>
@@ -364,9 +482,14 @@ export function DashboardPage({
                   <div className="min-w-0 flex-1 space-y-1">
                     <div className="flex flex-wrap items-center gap-2">
                       <OnlineDot online={dev.online} />
-                      <span className="truncate font-medium text-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => onNavigate("devices", { q: dev.id })}
+                        title={dev.hostname || t("common.unnamedDevice")}
+                        className="max-w-[220px] truncate font-medium text-slate-100 transition hover:text-blue-400 hover:underline"
+                      >
                         {dev.hostname || t("common.unnamedDevice")}
-                      </span>
+                      </button>
                       <PlatformBadge platform={dev.platform} os={dev.os} />
                       {dev.active_conn_count > 0 && (
                         <ToneBadge tone="cyan">
@@ -376,12 +499,15 @@ export function DashboardPage({
                         </ToneBadge>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                      <span className="font-mono text-slate-300">
-                        {formatRustDeskId(dev.id)}
-                      </span>
-                      {dev.ip && <span className="font-mono">{dev.ip}</span>}
-                      <span>
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                      <CopyableValue
+                        value={dev.id}
+                        display={formatRustDeskId(dev.id)}
+                        copiedToast={t("cmd.copiedDeviceId", { id: dev.id })}
+                        className="text-slate-300"
+                      />
+                      {dev.ip && <CopyableValue value={dev.ip} className="text-slate-400" />}
+                      <span className="tabular-nums">
                         {t("dashboard.recentOnline.heartbeat", {
                           time: formatRelativeTime(dev.last_seen_at),
                         })}
@@ -389,15 +515,6 @@ export function DashboardPage({
                     </div>
                   </div>
                   <div className="flex items-center gap-1.5">
-                    <button
-                      type="button"
-                      onClick={() => handleCopy(dev.id, t("devices.field.deviceId"))}
-                      className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
-                      title={t("cmd.copyDeviceIdTitle")}
-                      aria-label={t("cmd.copyDeviceIdTitle")}
-                    >
-                      <Copy className="h-3.5 w-3.5" />
-                    </button>
                     {serverInfo?.web_remote_enabled !== false && (
                       <button
                         type="button"
@@ -405,15 +522,15 @@ export function DashboardPage({
                         className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
                         title={t("remote.action.webControlTitle")}
                       >
-                        <MonitorPlay className="h-3.5 w-3.5" />
+                        <MonitorPlay className="h-3.5 w-3.5" aria-hidden="true" />
                         <span>{t("remote.action.webControl")}</span>
                       </button>
                     )}
                     <a
                       href={connectUrl(dev.id)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500"
+                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700"
                     >
-                      <ExternalLink className="h-3.5 w-3.5" />
+                      <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{t("devices.action.connect")}</span>
                     </a>
                   </div>
@@ -423,11 +540,7 @@ export function DashboardPage({
           )}
         </section>
 
-        <ServerInfoCard
-          serverInfo={serverInfo}
-          onCopy={(text, label) => void handleCopy(text, label)}
-          onNavigate={onNavigate}
-        />
+        <ServerInfoCard serverInfo={serverInfo} onNavigate={onNavigate} />
       </div>
     </div>
   );

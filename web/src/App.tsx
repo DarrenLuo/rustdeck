@@ -57,8 +57,12 @@ function RootRouter() {
     return (
       <Suspense
         fallback={
-          <div className="console-bg flex min-h-screen items-center justify-center text-slate-300">
-            <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
+          <div
+            role="status"
+            className="console-bg flex min-h-dvh items-center justify-center text-slate-300"
+          >
+            <Loader2 className="h-6 w-6 animate-spin text-blue-400" aria-hidden="true" />
+            <span className="sr-only">Loading...</span>
           </div>
         }
       >
@@ -71,8 +75,12 @@ function RootRouter() {
     return (
       <Suspense
         fallback={
-          <div className="fixed inset-0 flex items-center justify-center bg-slate-950 text-slate-300">
-            <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
+          <div
+            role="status"
+            className="fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300"
+          >
+            <Loader2 className="h-6 w-6 animate-spin text-blue-400" aria-hidden="true" />
+            <span className="sr-only">Loading remote session...</span>
           </div>
         }
       >

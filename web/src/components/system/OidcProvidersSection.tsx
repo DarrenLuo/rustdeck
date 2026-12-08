@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
   KeyRound,
+  Loader2,
   Pencil,
   Plus,
   Save,
@@ -20,6 +21,7 @@ import { useI18n } from "../../i18n";
 import { copyToClipboard } from "../../utils/format";
 import { useConfirm } from "../ConfirmDialog";
 import { Modal } from "../Modal";
+import { PasswordInput } from "../PasswordInput";
 import { ToneBadge } from "../StatusBadge";
 import { useToast } from "../ToastProvider";
 
@@ -29,14 +31,22 @@ interface OidcProvidersSectionProps {
 
 export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps) {
   const { t } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const { showToast } = useToast();
+  const toastRef = useRef(showToast);
+  toastRef.current = showToast;
   const confirm = useConfirm();
+  const reqSeqRef = useRef(0);
+  const initializedRef = useRef(false);
 
   const [providers, setProviders] = useState<OidcProviderView[]>([]);
   const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<OidcProviderView | null>(null);
+  const [formError, setFormError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [deletingId, setDeletingId] = useState<number | null>(null);
   const [copiedCb, setCopiedCb] = useState(false);
 
   // Form fields
@@ -58,27 +68,37 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
 
   const callbackUrl = `${window.location.origin}/api/oidc/callback`;
 
-  const loadProviders = useCallback(async () => {
-    setLoading(true);
+  const loadProviders = useCallback(async (silent = false) => {
+    const seq = ++reqSeqRef.current;
+    if (!silent) setLoading(true);
     try {
       const list = await listOidcProviders();
+      if (seq !== reqSeqRef.current) return;
       setProviders(list);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("system.oidc.loadFailed"),
-        "error",
-      );
+      if (seq !== reqSeqRef.current) return;
+      if (!silent) {
+        toastRef.current(
+          err instanceof Error
+            ? err.message
+            : tRef.current("system.oidc.loadFailed"),
+          "error",
+        );
+      }
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current && !silent) setLoading(false);
     }
-  }, [showToast, t]);
+  }, []);
 
   useEffect(() => {
-    void loadProviders();
+    const silent = initializedRef.current;
+    initializedRef.current = true;
+    void loadProviders(silent);
   }, [loadProviders, refreshTick]);
 
   useEffect(() => {
     if (!modalOpen) return;
+    setFormError("");
     if (editing) {
       setName(editing.name);
       setDisplayName(editing.display_name);
@@ -130,13 +150,14 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !displayName.trim() || !clientId.trim()) {
-      showToast(t("system.oidc.errRequired"), "warning");
+      setFormError(t("system.oidc.errRequired"));
       return;
     }
     if (!issuer.trim() && (!authUrl.trim() || !tokenUrl.trim())) {
-      showToast(t("system.oidc.errEndpointRequired"), "warning");
+      setFormError(t("system.oidc.errEndpointRequired"));
       return;
     }
+    setFormError("");
     setSaving(true);
     try {
       const payload = {
@@ -164,11 +185,10 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
       }
       setModalOpen(false);
       setEditing(null);
-      await loadProviders();
+      await loadProviders(true);
     } catch (err) {
-      showToast(
+      setFormError(
         err instanceof Error ? err.message : t("system.oidc.saveFailed"),
-        "error",
       );
     } finally {
       setSaving(false);
@@ -183,15 +203,18 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
       danger: true,
     });
     if (!ok) return;
+    setDeletingId(p.id);
     try {
       await deleteOidcProvider(p.id);
       showToast(t("system.oidc.deleted"), "success");
-      await loadProviders();
+      await loadProviders(true);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : t("system.oidc.deleteFailed"),
         "error",
       );
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -320,10 +343,15 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
                 </button>
                 <button
                   type="button"
+                  disabled={deletingId === p.id}
                   onClick={() => void handleDelete(p)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20"
+                  className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
                 >
-                  <Trash2 className="h-3.5 w-3.5" />
+                  {deletingId === p.id ? (
+                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                  ) : (
+                    <Trash2 className="h-3.5 w-3.5" />
+                  )}
                   <span>{t("common.delete")}</span>
                 </button>
               </div>
@@ -335,9 +363,12 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
       <Modal
         open={modalOpen}
         onClose={() => {
-          setModalOpen(false);
-          setEditing(null);
+          if (!saving) {
+            setModalOpen(false);
+            setEditing(null);
+          }
         }}
+        closeOnBackdrop={false}
         title={
           editing
             ? t("system.oidc.editTitle", { name: editing.display_name })
@@ -348,11 +379,12 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
           <>
             <button
               type="button"
+              disabled={saving}
               onClick={() => {
                 setModalOpen(false);
                 setEditing(null);
               }}
-              className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+              className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700 disabled:opacity-50"
             >
               {t("common.cancel")}
             </button>
@@ -362,13 +394,30 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
               disabled={saving}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
             >
-              <Save className="h-4 w-4" />
+              {saving ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Save className="h-4 w-4" />
+              )}
               <span>{saving ? t("common.saving") : t("common.save")}</span>
             </button>
           </>
         }
       >
-        <form id="oidc-provider-form" onSubmit={handleSubmit} className="space-y-4">
+        <form
+          id="oidc-provider-form"
+          onSubmit={handleSubmit}
+          autoComplete="off"
+          className="space-y-4"
+        >
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+            >
+              {formError}
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
             <label className="block">
               <span className="mb-1 block text-xs font-medium text-slate-300">
@@ -423,6 +472,7 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
               </span>
               <input
                 type="text"
+                autoComplete="off"
                 value={clientId}
                 onChange={(e) => setClientId(e.target.value)}
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
@@ -433,8 +483,8 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
               <span className="mb-1 block text-xs font-medium text-slate-300">
                 {t("system.oidc.fieldClientSecret")}
               </span>
-              <input
-                type="password"
+              <PasswordInput
+                autoComplete="new-password"
                 value={clientSecret}
                 onChange={(e) => setClientSecret(e.target.value)}
                 placeholder={
@@ -442,7 +492,7 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
                     ? t("system.oidc.keepSecretPlaceholder")
                     : t("system.oidc.optionalSecretPlaceholder")
                 }
-                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pr-10 pl-3 font-mono text-sm text-slate-100 outline-none focus:border-blue-500"
               />
             </label>
           </div>
@@ -501,6 +551,7 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
           <div>
             <button
               type="button"
+              aria-expanded={showManualUrls}
               onClick={() => setShowManualUrls((v) => !v)}
               className="text-xs font-medium text-blue-400 hover:text-blue-300"
             >

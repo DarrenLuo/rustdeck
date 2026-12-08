@@ -24,9 +24,18 @@ import type {
 import { listUsers } from "./api/users";
 import { ChangePasswordModal } from "./components/ChangePasswordModal";
 import { CommandPalette } from "./components/CommandPalette";
-import { SidebarLayout, type NavPageId } from "./components/SidebarLayout";
+import {
+  PAGE_TITLE_KEYS,
+  PAGE_TO_PATH,
+  PATH_TO_PAGE,
+  type NavNavigate,
+  type NavPageId,
+} from "./components/navConfig";
+import { hasOpenOverlay } from "./components/overlayManager";
+import { SidebarLayout } from "./components/SidebarLayout";
 import { useToast } from "./components/ToastProvider";
 import { useI18n } from "./i18n";
+import { readStorage, writeStorage } from "./utils/storage";
 
 const AddressBooksPage = lazy(() =>
   import("./pages/AddressBooksPage").then((m) => ({ default: m.AddressBooksPage })),
@@ -65,32 +74,7 @@ const UsersPage = lazy(() =>
   import("./pages/UsersPage").then((m) => ({ default: m.UsersPage })),
 );
 
-const PATH_TO_PAGE: Record<string, NavPageId> = {
-  "/": "dashboard",
-  "/dashboard": "dashboard",
-  "/devices": "devices",
-  "/address-books": "address-books",
-  "/groups": "groups",
-  "/strategies": "strategies",
-  "/security": "security",
-  "/users": "users",
-  "/audits": "audits",
-  "/system": "system",
-  "/setup": "setup",
-};
-
-const PAGE_TO_PATH: Record<NavPageId, string> = {
-  dashboard: "/",
-  devices: "/devices",
-  "address-books": "/address-books",
-  groups: "/groups",
-  strategies: "/strategies",
-  security: "/security",
-  users: "/users",
-  audits: "/audits",
-  system: "/system",
-  setup: "/setup",
-};
+const AUTO_REFRESH_KEY = "rustdeck_auto_refresh";
 
 function resolvePageFromPath(pathname: string): NavPageId {
   const clean = pathname.replace(/\/+$/, "") || "/";
@@ -99,8 +83,12 @@ function resolvePageFromPath(pathname: string): NavPageId {
 
 function PageFallback() {
   return (
-    <div className="flex min-h-[260px] items-center justify-center text-slate-400">
-      <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
+    <div
+      role="status"
+      className="flex min-h-[260px] items-center justify-center text-slate-400"
+    >
+      <Loader2 className="h-5 w-5 animate-spin text-blue-400" aria-hidden="true" />
+      <span className="sr-only">Loading...</span>
     </div>
   );
 }
@@ -117,22 +105,30 @@ export default function ConsoleShell() {
   // Monotonically incremented on login, logout, and 401 so stale in-flight
   // fetchAllData responses never resurrect a cleared session.
   const sessionGenRef = useRef(0);
+  // Monotonically incremented per fetchAllData call so slower background polls
+  // never overwrite fresher post-mutation refreshes.
+  const fetchSeqRef = useRef(0);
+  const inFlightRef = useRef(false);
+  const lastFetchedMsRef = useRef(0);
 
   const [bootstrapping, setBootstrapping] = useState(true);
+  const [initialDataLoaded, setInitialDataLoaded] = useState(false);
   const [needsSetup, setNeedsSetup] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [activePage, setActivePage] = useState<NavPageId>(() =>
     resolvePageFromPath(window.location.pathname),
   );
-  const [autoRefresh, setAutoRefresh] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [navSeq, setNavSeq] = useState(0);
+  const [autoRefresh, setAutoRefresh] = useState<boolean>(() =>
+    readStorage(AUTO_REFRESH_KEY, true),
+  );
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
+  const [syncError, setSyncError] = useState(false);
+  const [loggingOut, setLoggingOut] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
-  const [deviceJump, setDeviceJump] = useState<{
-    query: string;
-    seq: number;
-  } | null>(null);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [devices, setDevices] = useState<Device[]>([]);
@@ -144,8 +140,11 @@ export default function ConsoleShell() {
 
   const clearSessionState = useCallback(() => {
     sessionGenRef.current += 1;
+    fetchSeqRef.current += 1;
+    inFlightRef.current = false;
     clearStoredToken();
     setUser(null);
+    setInitialDataLoaded(false);
     setOverview(null);
     setDevices([]);
     setActiveConns([]);
@@ -153,6 +152,8 @@ export default function ConsoleShell() {
     setGroups([]);
     setStrategies([]);
     setUsers([]);
+    setLastUpdatedAt(null);
+    setSyncError(false);
   }, []);
 
   useEffect(() => {
@@ -166,25 +167,53 @@ export default function ConsoleShell() {
   useEffect(() => {
     const onPopState = () => {
       setActivePage(resolvePageFromPath(window.location.pathname));
+      setNavSeq((s) => s + 1);
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
   }, []);
 
-  const navigate = useCallback((page: NavPageId) => {
-    setActivePage(page);
-    const targetPath = PAGE_TO_PATH[page];
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState(null, "", targetPath);
+  const navigate = useCallback<NavNavigate>((page, params) => {
+    const basePath = PAGE_TO_PATH[page];
+    const qs = new URLSearchParams();
+    if (params) {
+      for (const [k, v] of Object.entries(params)) {
+        if (v != null && String(v).trim() !== "") {
+          qs.set(k, String(v).trim());
+        }
+      }
     }
+    const queryStr = qs.toString();
+    const targetUrl = queryStr ? `${basePath}?${queryStr}` : basePath;
+    const currentUrl = `${window.location.pathname}${window.location.search}`;
+    if (currentUrl !== targetUrl) {
+      window.history.pushState(null, "", targetUrl);
+    }
+    setActivePage(page);
+    setNavSeq((s) => s + 1);
+    window.scrollTo({ top: 0 });
   }, []);
 
-  const fetchAllData = useCallback(async (silent = false) => {
+  const toggleAutoRefresh = useCallback(() => {
+    setAutoRefresh((prev) => {
+      const next = !prev;
+      writeStorage(AUTO_REFRESH_KEY, next);
+      return next;
+    });
+  }, []);
+
+  const fetchAllData = useCallback(async (mode: "silent" | "manual" | "mutation" = "silent") => {
     if (!getStoredToken()) return;
+    // Skip overlapping background polls while another fetch is already in flight
+    if (mode === "silent" && inFlightRef.current) return;
+
     const gen = sessionGenRef.current;
-    setRefreshing(true);
+    const seq = ++fetchSeqRef.current;
+    inFlightRef.current = true;
+    if (mode === "manual") setManualRefreshing(true);
+
     try {
-      const [ov, devs, conns, abs, grps, strats, usrs] = await Promise.all([
+      const results = await Promise.allSettled([
         getOverview(),
         listDevices(),
         listActiveConns(),
@@ -193,29 +222,74 @@ export default function ConsoleShell() {
         listStrategies(),
         listUsers(),
       ]);
-      // Discard results if user logged out or switched session while requests were in flight
-      if (gen !== sessionGenRef.current || !getStoredToken()) {
+
+      // Discard results if session changed or a newer fetch superseded this one
+      if (gen !== sessionGenRef.current || seq !== fetchSeqRef.current || !getStoredToken()) {
         return;
       }
-      setOverview(ov);
-      setUser(ov.user);
-      setDevices(devs);
-      setActiveConns(conns);
-      setAddressBooks(abs);
-      setGroups(grps);
-      setStrategies(strats);
-      setUsers(usrs);
-      setRefreshTick((tick) => tick + 1);
-    } catch (err) {
-      if (gen === sessionGenRef.current && !silent) {
-        showToastRef.current(
-          err instanceof Error ? err.message : tRef.current("api.refreshFailed"),
-          "error",
-        );
+
+      const [ovRes, devRes, connRes, abRes, grpRes, stratRes, usrRes] = results;
+      let anyFailed = false;
+      let firstError: unknown = null;
+
+      if (ovRes.status === "fulfilled") {
+        setOverview(ovRes.value);
+        setUser(ovRes.value.user);
+      } else {
+        anyFailed = true;
+        firstError ??= ovRes.reason;
       }
+      if (devRes.status === "fulfilled") setDevices(devRes.value);
+      else {
+        anyFailed = true;
+        firstError ??= devRes.reason;
+      }
+      if (connRes.status === "fulfilled") setActiveConns(connRes.value);
+      else {
+        anyFailed = true;
+        firstError ??= connRes.reason;
+      }
+      if (abRes.status === "fulfilled") setAddressBooks(abRes.value);
+      else {
+        anyFailed = true;
+        firstError ??= abRes.reason;
+      }
+      if (grpRes.status === "fulfilled") setGroups(grpRes.value);
+      else {
+        anyFailed = true;
+        firstError ??= grpRes.reason;
+      }
+      if (stratRes.status === "fulfilled") setStrategies(stratRes.value);
+      else {
+        anyFailed = true;
+        firstError ??= stratRes.reason;
+      }
+      if (usrRes.status === "fulfilled") setUsers(usrRes.value);
+      else {
+        anyFailed = true;
+        firstError ??= usrRes.reason;
+      }
+
+      const now = Date.now();
+      lastFetchedMsRef.current = now;
+      if (!anyFailed) {
+        setLastUpdatedAt(now);
+        setSyncError(false);
+      } else {
+        setSyncError(true);
+        if (mode === "manual") {
+          showToastRef.current(
+            firstError instanceof Error ? firstError.message : tRef.current("api.refreshFailed"),
+            "error",
+          );
+        }
+      }
+      setInitialDataLoaded(true);
+      setRefreshTick((tick) => tick + 1);
     } finally {
-      if (gen === sessionGenRef.current) {
-        setRefreshing(false);
+      if (seq === fetchSeqRef.current) {
+        inFlightRef.current = false;
+        if (mode === "manual") setManualRefreshing(false);
       }
     }
   }, []);
@@ -246,7 +320,7 @@ export default function ConsoleShell() {
 
         const token = getStoredToken();
         if (token) {
-          await fetchAllData(true);
+          await fetchAllData("mutation");
         }
         if (!getStoredToken()) {
           try {
@@ -266,45 +340,88 @@ export default function ConsoleShell() {
     };
   }, [fetchAllData]);
 
-  // Global Ctrl+K / Cmd+K shortcut for Command Palette
+  // Global Ctrl+K / Cmd+K shortcut for Command Palette (suppressed when another modal is open)
   useEffect(() => {
     if (!user) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        if (!cmdPaletteOpen && hasOpenOverlay()) return;
         e.preventDefault();
         setCmdPaletteOpen((v) => !v);
       }
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [user]);
+  }, [user, cmdPaletteOpen]);
 
-  // 15s auto-refresh loop when logged in
+  // 15s auto-refresh loop + immediate silent refresh when returning to tab after >15s
   useEffect(() => {
     if (!user || !autoRefresh) return;
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
-        void fetchAllData(true);
+        void fetchAllData("silent");
       }
     }, 15_000);
-    return () => window.clearInterval(id);
+    const onVisibility = () => {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() - lastFetchedMsRef.current >= 15_000
+      ) {
+        void fetchAllData("silent");
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [user, autoRefresh, fetchAllData]);
+
+  const effectivePage: NavPageId =
+    user && (activePage === "users" || activePage === "system") && !user.is_admin
+      ? "dashboard"
+      : activePage;
+
+  // Normalize unknown or unauthorized URLs back to their resolved path
+  useEffect(() => {
+    if (!user) return;
+    const expectedPath = PAGE_TO_PATH[effectivePage];
+    const cleanCurrent = window.location.pathname.replace(/\/+$/, "") || "/";
+    if (
+      cleanCurrent !== expectedPath &&
+      !(effectivePage === "dashboard" && cleanCurrent === "/dashboard")
+    ) {
+      window.history.replaceState(null, "", expectedPath);
+    }
+  }, [user, effectivePage]);
+
+  // Keep browser document.title synced with active console page & locale
+  useEffect(() => {
+    if (!user) {
+      document.title = t("brand.documentTitle");
+      return;
+    }
+    const pageTitle = t(PAGE_TITLE_KEYS[effectivePage].titleKey);
+    document.title = `${pageTitle} — RustDeck`;
+  }, [user, effectivePage, t]);
 
   const handleAuthenticated = async (token: string, authedUser: User) => {
     sessionGenRef.current += 1;
     setNeedsSetup(false);
+    setInitialDataLoaded(false);
     setStoredToken(token);
     setUser(authedUser);
     showToast(
       t("auth.welcomeBack", { name: authedUser.display_name || authedUser.name }),
       "success",
     );
-    await fetchAllData(true);
+    await fetchAllData("mutation");
   };
 
   const handleInitialSetupComplete = async (token: string, authedUser: User) => {
     sessionGenRef.current += 1;
     setNeedsSetup(false);
+    setInitialDataLoaded(false);
     setStoredToken(token);
     setUser(authedUser);
     showToast(
@@ -313,16 +430,19 @@ export default function ConsoleShell() {
       }),
       "success",
     );
-    await fetchAllData(true);
+    await fetchAllData("mutation");
   };
 
   const handleLogout = async () => {
-    // Advance generation immediately so any in-flight refresh cannot restore state
+    if (loggingOut) return;
+    setLoggingOut(true);
     sessionGenRef.current += 1;
     try {
       await logout();
     } catch {
       // Clear local session regardless of network failure
+    } finally {
+      setLoggingOut(false);
     }
     clearSessionState();
     showToast(t("auth.loggedOut"), "info");
@@ -330,9 +450,12 @@ export default function ConsoleShell() {
 
   if (bootstrapping) {
     return (
-      <div className="console-bg flex min-h-screen items-center justify-center text-slate-300">
+      <div
+        role="status"
+        className="console-bg flex min-h-dvh items-center justify-center text-slate-300"
+      >
         <div className="flex items-center gap-2.5 text-sm">
-          <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
+          <Loader2 className="h-5 w-5 animate-spin text-blue-400" aria-hidden="true" />
           <span>{t("common.loadingConsole")}</span>
         </div>
       </div>
@@ -354,10 +477,6 @@ export default function ConsoleShell() {
     );
   }
 
-  const effectivePage: NavPageId =
-    (activePage === "users" || activePage === "system") && !user.is_admin
-      ? "dashboard"
-      : activePage;
   const webRemoteEnabled = overview?.server_info?.web_remote_enabled !== false;
 
   return (
@@ -367,13 +486,17 @@ export default function ConsoleShell() {
         activePage={effectivePage}
         onNavigate={navigate}
         autoRefresh={autoRefresh}
-        onToggleAutoRefresh={() => setAutoRefresh((v) => !v)}
-        refreshing={refreshing}
-        onManualRefresh={() => void fetchAllData(false)}
+        onToggleAutoRefresh={toggleAutoRefresh}
+        refreshing={manualRefreshing}
+        onManualRefresh={() => void fetchAllData("manual")}
         onOpenCommandPalette={() => setCmdPaletteOpen(true)}
         onOpenChangePassword={() => setChangePwdOpen(true)}
         onLogout={() => void handleLogout()}
+        loggingOut={loggingOut}
         activeConnCount={activeConns.length}
+        serverVersion={overview?.server_info?.version}
+        lastUpdatedAt={lastUpdatedAt}
+        syncError={syncError}
       >
         <Suspense fallback={<PageFallback />}>
           {effectivePage === "dashboard" && (
@@ -381,8 +504,9 @@ export default function ConsoleShell() {
               overview={overview}
               devices={devices}
               activeConns={activeConns}
+              initialLoading={!initialDataLoaded}
               onNavigate={navigate}
-              onRefresh={() => fetchAllData(true)}
+              onRefresh={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "devices" && (
@@ -395,17 +519,22 @@ export default function ConsoleShell() {
               strategies={strategies}
               addressBooks={addressBooks}
               webRemoteEnabled={webRemoteEnabled}
-              initialSearch={deviceJump}
-              onRefresh={() => fetchAllData(true)}
+              initialLoading={!initialDataLoaded}
+              navSeq={navSeq}
+              onNavigate={navigate}
+              onRefresh={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "address-books" && (
             <AddressBooksPage
               currentUser={user}
               addressBooks={addressBooks}
+              devices={devices}
               users={users}
               webRemoteEnabled={webRemoteEnabled}
-              onRefreshList={() => fetchAllData(true)}
+              refreshTick={refreshTick}
+              onNavigate={navigate}
+              onRefreshList={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "groups" && (
@@ -414,35 +543,42 @@ export default function ConsoleShell() {
               groups={groups}
               users={users}
               strategies={strategies}
-              onRefresh={() => fetchAllData(true)}
+              onNavigate={navigate}
+              onRefresh={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "strategies" && (
             <StrategiesPage
               currentUser={user}
               strategies={strategies}
-              onRefresh={() => fetchAllData(true)}
+              onRefresh={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "security" && (
             <SecurityPage
               currentUser={user}
               refreshTick={refreshTick}
-              onUserUpdated={() => fetchAllData(true)}
+              onUserUpdated={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "users" && (
             <UsersPage
               currentUser={user}
               users={users}
-              onRefresh={() => fetchAllData(true)}
+              onRefresh={() => fetchAllData("mutation")}
             />
           )}
-          {effectivePage === "audits" && <AuditsPage refreshTick={refreshTick} />}
+          {effectivePage === "audits" && (
+            <AuditsPage
+              refreshTick={refreshTick}
+              navSeq={navSeq}
+              onNavigate={navigate}
+            />
+          )}
           {effectivePage === "system" && (
             <SystemPage
               refreshTick={refreshTick}
-              onBackupImported={() => fetchAllData(true)}
+              onBackupImported={() => fetchAllData("mutation")}
             />
           )}
           {effectivePage === "setup" && (
@@ -462,15 +598,13 @@ export default function ConsoleShell() {
         user={user}
         devices={devices}
         webRemoteEnabled={webRemoteEnabled}
-        onNavigate={(page) => {
-          if (page === "devices") setDeviceJump(null);
-          navigate(page);
-        }}
-        onJumpToDevice={(dev) => {
-          setDeviceJump({ query: dev.id, seq: Date.now() });
-          navigate("devices");
-        }}
+        autoRefresh={autoRefresh}
+        onNavigate={(page) => navigate(page)}
+        onJumpToDevice={(dev) => navigate("devices", { q: dev.id })}
         onOpenChangePassword={() => setChangePwdOpen(true)}
+        onManualRefresh={() => void fetchAllData("manual")}
+        onToggleAutoRefresh={toggleAutoRefresh}
+        onLogout={() => void handleLogout()}
       />
     </>
   );

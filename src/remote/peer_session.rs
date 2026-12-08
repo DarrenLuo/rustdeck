@@ -1327,7 +1327,11 @@ pub async fn run_web_remote_bridge(
         if *kick_rx.borrow() {
             send_ws_json(
                 &mut ws,
-                json!({ "type": "closed", "reason": "Disconnected by administrator" }),
+                json!({
+                    "type": "closed",
+                    "reason": "Disconnected by administrator",
+                    "reason_code": "admin_kicked",
+                }),
             )
             .await;
             return Ok(SessionOutcome {
@@ -1342,7 +1346,11 @@ pub async fn run_web_remote_bridge(
                 if *kick_rx.borrow() {
                     send_ws_json(
                         &mut ws,
-                        json!({ "type": "closed", "reason": "Disconnected by administrator" }),
+                        json!({
+                            "type": "closed",
+                            "reason": "Disconnected by administrator",
+                            "reason_code": "admin_kicked",
+                        }),
                     )
                     .await;
                     return Ok(SessionOutcome {
@@ -1975,7 +1983,13 @@ pub async fn run_web_remote_bridge(
             } => {
                 final_reason = "Share link expired".to_string();
                 let _ = ws_ctrl_tx.send(WsMessage::Text(
-                    json!({ "type": "closed", "reason": final_reason }).to_string().into()
+                    json!({
+                        "type": "closed",
+                        "reason": final_reason,
+                        "reason_code": "share_expired",
+                    })
+                    .to_string()
+                    .into()
                 )).await;
                 break;
             }
@@ -1983,7 +1997,13 @@ pub async fn run_web_remote_bridge(
                 if *kick_rx.borrow() {
                     final_reason = "Disconnected by administrator".to_string();
                     let _ = ws_ctrl_tx.send(WsMessage::Text(
-                        json!({ "type": "closed", "reason": final_reason }).to_string().into()
+                        json!({
+                            "type": "closed",
+                            "reason": final_reason,
+                            "reason_code": "admin_kicked",
+                        })
+                        .to_string()
+                        .into()
                     )).await;
                     break;
                 }

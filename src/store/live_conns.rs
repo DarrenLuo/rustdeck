@@ -20,6 +20,7 @@ const PENDING_DISCONNECT_TTL_SECS: i64 = 300;
 #[derive(Debug, Clone, Default)]
 pub(super) struct LiveDeviceConns {
     pub(super) conn_ids: Vec<i32>,
+    pub(super) first_seen: HashMap<i32, i64>,
     pub(super) updated_at: i64,
 }
 
@@ -234,10 +235,21 @@ impl Store {
                     rt.active_conns.remove(&oldest_key);
                 }
             }
+            let prev_first_seen = rt
+                .active_conns
+                .get(&clean_id)
+                .map(|e| e.first_seen.clone())
+                .unwrap_or_default();
+            let mut first_seen = HashMap::with_capacity(unique.len());
+            for &cid in &unique {
+                let ts = prev_first_seen.get(&cid).copied().unwrap_or(now);
+                first_seen.insert(cid, ts);
+            }
             rt.active_conns.insert(
                 clean_id,
                 LiveDeviceConns {
                     conn_ids: unique,
+                    first_seen,
                     updated_at: now,
                 },
             );
@@ -309,14 +321,29 @@ impl Store {
                 .retain(|_, entry| now.saturating_sub(entry.updated_at) <= timeout_secs);
             rt.conn_meta
                 .retain(|_, m| now.saturating_sub(m.updated_at) <= LIVE_CONN_META_TTL_SECS);
-            let snap: Vec<(String, Vec<i32>, i64)> = rt
+            type DeviceConnSnap = (String, Vec<(i32, i64)>, i64);
+            let snap: Vec<DeviceConnSnap> = rt
                 .active_conns
                 .iter()
-                .map(|(dev_id, entry)| (dev_id.clone(), entry.conn_ids.clone(), entry.updated_at))
+                .map(|(dev_id, entry)| {
+                    let cids = entry
+                        .conn_ids
+                        .iter()
+                        .map(|&cid| {
+                            let fs = entry
+                                .first_seen
+                                .get(&cid)
+                                .copied()
+                                .unwrap_or(entry.updated_at);
+                            (cid, fs)
+                        })
+                        .collect();
+                    (dev_id.clone(), cids, entry.updated_at)
+                })
                 .collect();
             let mut meta: HashMap<(String, i32), LiveConnMeta> = HashMap::new();
             for (dev_id, cids, _) in &snap {
-                for &cid in cids {
+                for &(cid, _) in cids {
                     if let Some(m) = rt.conn_meta.get(&(dev_id.clone(), cid)) {
                         meta.insert((dev_id.clone(), cid), m.clone());
                     }
@@ -404,7 +431,7 @@ impl Store {
         let all_conn_ids: Vec<i64> = snapshot
             .iter()
             .filter(|(dev_id, _, _)| viewer.is_admin || device_meta.contains_key(dev_id))
-            .flat_map(|(_, cids, _)| cids.iter().map(|&c| i64::from(c)))
+            .flat_map(|(_, cids, _)| cids.iter().map(|&(c, _)| i64::from(c)))
             .collect::<HashSet<_>>()
             .into_iter()
             .collect();
@@ -505,7 +532,7 @@ impl Store {
                 None => continue,
             };
 
-            for conn_id in conn_ids {
+            for (conn_id, first_seen_at) in conn_ids {
                 let mut merged = live_meta_map
                     .remove(&(device_id.clone(), conn_id))
                     .unwrap_or_default();
@@ -536,7 +563,7 @@ impl Store {
                 let started_at = if merged.started_at > 0 {
                     merged.started_at
                 } else {
-                    last_heartbeat_at
+                    first_seen_at
                 };
 
                 active.push(ActiveConnection {
@@ -613,8 +640,8 @@ impl Store {
         }
 
         active.sort_by(|a, b| {
-            b.last_heartbeat_at
-                .cmp(&a.last_heartbeat_at)
+            b.started_at
+                .cmp(&a.started_at)
                 .then_with(|| a.device_id.cmp(&b.device_id))
                 .then_with(|| a.conn_id.cmp(&b.conn_id))
         });

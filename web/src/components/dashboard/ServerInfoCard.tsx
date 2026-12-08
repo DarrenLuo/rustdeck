@@ -1,13 +1,13 @@
-import { Copy, Database, Globe, Lock, QrCode, Radio, ShieldCheck } from "lucide-react";
+import { Database, Globe, Lock, QrCode, Radio, ShieldCheck } from "lucide-react";
 import type { DbBackend, ServerInfo } from "../../api/types";
 import { useI18n } from "../../i18n";
-import type { NavPageId } from "../SidebarLayout";
+import { CopyableValue } from "../CopyableValue";
+import type { NavNavigate } from "../SidebarLayout";
 import { ToneBadge, type BadgeTone } from "../StatusBadge";
 
 interface ServerInfoCardProps {
   serverInfo?: ServerInfo;
-  onCopy: (text: string, label: string) => void;
-  onNavigate: (page: NavPageId) => void;
+  onNavigate: NavNavigate;
 }
 
 const DB_ENGINE_META: Record<DbBackend, { label: string; tone: BadgeTone }> = {
@@ -16,11 +16,7 @@ const DB_ENGINE_META: Record<DbBackend, { label: string; tone: BadgeTone }> = {
   mysql: { label: "MySQL", tone: "amber" },
 };
 
-export function ServerInfoCard({
-  serverInfo,
-  onCopy,
-  onNavigate,
-}: ServerInfoCardProps) {
+export function ServerInfoCard({ serverInfo, onNavigate }: ServerInfoCardProps) {
   const { t } = useI18n();
   const dbMeta = serverInfo?.db_backend
     ? DB_ENGINE_META[serverInfo.db_backend] ?? {
@@ -30,6 +26,12 @@ export function ServerInfoCard({
     : null;
 
   const retentionDays = serverInfo?.audit_retention_days;
+  const effectiveIdServer =
+    serverInfo?.id_server ||
+    (serverInfo?.rendezvous_enabled ? window.location.hostname : "");
+  const versionText = serverInfo?.version
+    ? `v${serverInfo.version.replace(/^v/i, "")}`
+    : "";
 
   return (
     <section className="flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/75 p-5">
@@ -37,7 +39,7 @@ export function ServerInfoCard({
         <div className="flex items-start justify-between gap-2.5">
           <div className="flex items-center gap-2.5">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border border-blue-500/30 bg-blue-500/12 text-blue-400">
-              <QrCode className="h-4 w-4" />
+              <QrCode className="h-4 w-4" aria-hidden="true" />
             </div>
             <div>
               <h2 className="text-sm font-semibold text-slate-100">
@@ -51,7 +53,7 @@ export function ServerInfoCard({
 
           {dbMeta && (
             <ToneBadge tone={dbMeta.tone} title={t("dashboard.server.dbTooltip")}>
-              <Database className="h-3 w-3" />
+              <Database className="h-3 w-3" aria-hidden="true" />
               <span>{dbMeta.label}</span>
             </ToneBadge>
           )}
@@ -67,7 +69,7 @@ export function ServerInfoCard({
                   : t("dashboard.server.trustProxyDirectTip")
               }
             >
-              <ShieldCheck className="h-3 w-3" />
+              <ShieldCheck className="h-3 w-3" aria-hidden="true" />
               <span>
                 {serverInfo.trust_proxy
                   ? t("dashboard.server.trustProxyOn")
@@ -109,7 +111,7 @@ export function ServerInfoCard({
                   : t("dashboard.server.encryptionOffTip")
               }
             >
-              <Lock className="h-3 w-3" />
+              <Lock className="h-3 w-3" aria-hidden="true" />
               <span>
                 {serverInfo.encryption_at_rest
                   ? t("dashboard.server.encryptionOn")
@@ -122,7 +124,7 @@ export function ServerInfoCard({
               tone="cyan"
               title={t("dashboard.server.signalingBuiltinTip")}
             >
-              <Radio className="h-3 w-3" />
+              <Radio className="h-3 w-3" aria-hidden="true" />
               <span>
                 {t("dashboard.server.signalingBuiltin", {
                   mode: serverInfo.rendezvous_acl_mode || "permissive",
@@ -135,7 +137,7 @@ export function ServerInfoCard({
               tone="blue"
               title={t("dashboard.server.signalingProxyTip")}
             >
-              <Radio className="h-3 w-3" />
+              <Radio className="h-3 w-3" aria-hidden="true" />
               <span>{t("dashboard.server.signalingProxy")}</span>
             </ToneBadge>
           )}
@@ -144,44 +146,54 @@ export function ServerInfoCard({
               tone="violet"
               title={t("dashboard.server.relayBuiltinTip")}
             >
-              <Globe className="h-3 w-3" />
+              <Globe className="h-3 w-3" aria-hidden="true" />
               <span>{t("dashboard.server.relayBuiltin")}</span>
             </ToneBadge>
           )}
         </div>
 
         <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/70 p-3.5 text-xs">
+          {versionText && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-400">{t("dashboard.server.version")}</span>
+              <CopyableValue
+                value={versionText}
+                label={t("dashboard.server.version")}
+                className="font-semibold text-cyan-300"
+              />
+            </div>
+          )}
           <div className="flex items-center justify-between gap-2">
-            <span className="text-slate-400">{t("dashboard.server.apiServer")}</span>
-            <button
-              type="button"
-              onClick={() =>
-                onCopy(window.location.origin, t("dashboard.server.apiUrlLabel"))
-              }
-              className="inline-flex max-w-[180px] items-center gap-1 font-mono text-cyan-300 hover:underline"
-            >
-              <span className="truncate">{window.location.origin}</span>
-              <Copy className="h-3 w-3 shrink-0" />
-            </button>
+            <span className="shrink-0 text-slate-400">
+              {t("dashboard.server.apiServer")}
+            </span>
+            <CopyableValue
+              value={window.location.origin}
+              copiedToast={t("dashboard.copiedLabel", {
+                label: t("dashboard.server.apiUrlLabel"),
+              })}
+              label={t("dashboard.server.apiUrlLabel")}
+              className="max-w-[190px] text-cyan-300"
+            />
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="shrink-0 text-slate-400">
               {t("dashboard.server.idServer")}
             </span>
-            <span
-              className="max-w-[180px] truncate font-mono text-slate-200"
-              title={
-                serverInfo?.id_server ||
-                (serverInfo?.rendezvous_enabled
-                  ? window.location.hostname
-                  : t("dashboard.server.notConfigured"))
-              }
-            >
-              {serverInfo?.id_server ||
-                (serverInfo?.rendezvous_enabled
-                  ? window.location.hostname
-                  : t("dashboard.server.notConfigured"))}
-            </span>
+            {effectiveIdServer ? (
+              <CopyableValue
+                value={effectiveIdServer}
+                copiedToast={t("dashboard.copiedLabel", {
+                  label: t("dashboard.server.idServer"),
+                })}
+                label={t("dashboard.server.idServer")}
+                className="max-w-[190px] text-slate-200"
+              />
+            ) : (
+              <span className="font-mono text-slate-500">
+                {t("dashboard.server.notConfigured")}
+              </span>
+            )}
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-slate-400">{t("dashboard.server.autoAddAb")}</span>
@@ -205,7 +217,7 @@ export function ServerInfoCard({
             <span className="text-slate-400">
               {t("dashboard.server.onlineTimeout")}
             </span>
-            <span className="font-mono text-slate-300">
+            <span className="font-mono tabular-nums text-slate-300">
               {t("time.seconds", { n: serverInfo?.online_timeout_secs ?? 90 })}
             </span>
           </div>
@@ -215,9 +227,9 @@ export function ServerInfoCard({
       <button
         type="button"
         onClick={() => onNavigate("setup")}
-        className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-500"
+        className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700"
       >
-        <QrCode className="h-4 w-4" />
+        <QrCode className="h-4 w-4" aria-hidden="true" />
         <span>{t("dashboard.server.goSetup")}</span>
       </button>
     </section>

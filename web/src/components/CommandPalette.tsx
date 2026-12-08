@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import {
   ArrowRight,
   Check,
@@ -6,11 +7,14 @@ import {
   Globe,
   KeyRound,
   Languages,
+  LogOut,
   Monitor,
   MonitorPlay,
   Moon,
+  RefreshCw,
   Search,
   Sun,
+  Timer,
   X,
 } from "lucide-react";
 import { openWebRemoteTab } from "../api/remote";
@@ -22,6 +26,13 @@ import {
   formatRustDeskId,
 } from "../utils/format";
 import { NAV_ITEMS, PAGE_TITLE_KEYS, type NavPageId } from "./navConfig";
+import {
+  lockBodyScroll,
+  popOverlay,
+  pushOverlay,
+  trapFocusKeyDown,
+  unlockBodyScroll,
+} from "./overlayManager";
 import { useTheme, type ThemeMode } from "./ThemeProvider";
 import { useToast } from "./ToastProvider";
 
@@ -31,9 +42,13 @@ interface CommandPaletteProps {
   user: User;
   devices: Device[];
   webRemoteEnabled?: boolean;
+  autoRefresh?: boolean;
   onNavigate: (page: NavPageId) => void;
   onJumpToDevice: (device: Device) => void;
   onOpenChangePassword: () => void;
+  onManualRefresh?: () => void;
+  onToggleAutoRefresh?: () => void;
+  onLogout?: () => void;
 }
 
 type PaletteGroupId = "nav" | "devices" | "theme" | "language" | "actions";
@@ -98,36 +113,40 @@ function badgeClass(tone: PaletteBadgeTone): string {
   return "bg-slate-800 text-slate-400";
 }
 
+function stableCompareDevices(a: Device, b: Device): number {
+  if (a.online !== b.online) return a.online ? -1 : 1;
+  const na = (a.hostname || a.id).trim().toLowerCase();
+  const nb = (b.hostname || b.id).trim().toLowerCase();
+  const cmp = na.localeCompare(nb);
+  if (cmp !== 0) return cmp;
+  return a.id.localeCompare(b.id);
+}
+
 export function CommandPalette({
   open,
   onClose,
   user,
   devices,
   webRemoteEnabled = true,
+  autoRefresh = true,
   onNavigate,
   onJumpToDevice,
   onOpenChangePassword,
+  onManualRefresh,
+  onToggleAutoRefresh,
+  onLogout,
 }: CommandPaletteProps) {
   const { mode, setMode } = useTheme();
   const { locale, setLocale, supportedLocales, t } = useI18n();
   const { showToast } = useToast();
+  const listboxId = useId();
   const [query, setQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [activeId, setActiveId] = useState<string>("");
+  const panelRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
-  const itemRefs = useRef<Array<HTMLDivElement | null>>([]);
-
-  useEffect(() => {
-    if (!open) return;
-    setQuery("");
-    setActiveIndex(0);
-    const timer = window.setTimeout(() => inputRef.current?.focus(), 10);
-    const prevOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-    return () => {
-      window.clearTimeout(timer);
-      document.body.style.overflow = prevOverflow;
-    };
-  }, [open]);
+  const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   const items = useMemo<PaletteItem[]>(() => {
     const kw = query.trim().toLowerCase();
@@ -140,7 +159,7 @@ export function CommandPalette({
         group: "devices",
         title: t("cmd.webRemoteDirectTitle", { id: formatRustDeskId(kwCompact) }),
         subtitle: t("cmd.webRemoteDirectSub"),
-        icon: <MonitorPlay className="h-4 w-4 text-cyan-400" />,
+        icon: <MonitorPlay className="h-4 w-4 text-cyan-400" aria-hidden="true" />,
         onSelect: () => {
           openWebRemoteTab(kwCompact);
           onClose();
@@ -162,7 +181,7 @@ export function CommandPalette({
         group: "nav",
         title,
         subtitle: desc,
-        icon: <Icon className="h-4 w-4 text-blue-400" />,
+        icon: <Icon className="h-4 w-4 text-blue-400" aria-hidden="true" />,
         onSelect: () => {
           onNavigate(nav.id);
           onClose();
@@ -171,9 +190,7 @@ export function CommandPalette({
     }
 
     const matchedDevices = [...devices]
-      .sort((a, b) =>
-        a.online !== b.online ? (a.online ? -1 : 1) : b.last_seen_at - a.last_seen_at,
-      )
+      .sort(stableCompareDevices)
       .filter((dev) => {
         if (!kw) return true;
         const cleanId = cleanDeviceId(dev.id).toLowerCase();
@@ -221,7 +238,7 @@ export function CommandPalette({
           mode === item.mode
             ? { text: t("common.current"), tone: "current" }
             : undefined,
-        icon: <Icon className="h-4 w-4 text-cyan-400" />,
+        icon: <Icon className="h-4 w-4 text-cyan-400" aria-hidden="true" />,
         onSelect: () => {
           setMode(item.mode);
           showToast(t("theme.switchedToast", { label: t(item.shortLabelKey) }), "info");
@@ -244,7 +261,7 @@ export function CommandPalette({
           locale === opt.code
             ? { text: t("common.current"), tone: "current" }
             : undefined,
-        icon: <Languages className="h-4 w-4 text-violet-400" />,
+        icon: <Languages className="h-4 w-4 text-violet-400" aria-hidden="true" />,
         onSelect: () => {
           setLocale(opt.code);
           showToast(t("lang.switchedToast", { label: opt.label }), "info");
@@ -253,13 +270,53 @@ export function CommandPalette({
       });
     }
 
-    if (!kw || "change password pwd 修改密码 改密码 账号安全".includes(kw)) {
+    if (onManualRefresh) {
+      const title = t("cmd.actionRefreshTitle");
+      const sub = t("cmd.actionRefreshSub");
+      if (!kw || `${title} ${sub} refresh reload sync 刷新 同步`.toLowerCase().includes(kw)) {
+        list.push({
+          id: "action:refresh",
+          group: "actions",
+          title,
+          subtitle: sub,
+          icon: <RefreshCw className="h-4 w-4 text-blue-400" aria-hidden="true" />,
+          onSelect: () => {
+            onManualRefresh();
+            onClose();
+          },
+        });
+      }
+    }
+
+    if (onToggleAutoRefresh) {
+      const title = t("cmd.actionToggleAutoRefreshTitle");
+      const sub = t("cmd.actionToggleAutoRefreshSub", {
+        state: autoRefresh ? t("common.enabled") : t("common.disabled"),
+      });
+      if (!kw || `${title} ${sub} auto refresh timer 自动刷新 轮询`.toLowerCase().includes(kw)) {
+        list.push({
+          id: "action:toggle-auto-refresh",
+          group: "actions",
+          title,
+          subtitle: sub,
+          icon: <Timer className="h-4 w-4 text-emerald-400" aria-hidden="true" />,
+          onSelect: () => {
+            onToggleAutoRefresh();
+            onClose();
+          },
+        });
+      }
+    }
+
+    const pwdTitle = t("cmd.actionChangePasswordTitle");
+    const pwdSub = t("cmd.actionChangePasswordSub");
+    if (!kw || `${pwdTitle} ${pwdSub} change password pwd 修改密码 改密码 账号安全`.toLowerCase().includes(kw)) {
       list.push({
         id: "action:change-password",
         group: "actions",
-        title: t("cmd.actionChangePasswordTitle"),
-        subtitle: t("cmd.actionChangePasswordSub"),
-        icon: <KeyRound className="h-4 w-4 text-amber-400" />,
+        title: pwdTitle,
+        subtitle: pwdSub,
+        icon: <KeyRound className="h-4 w-4 text-amber-400" aria-hidden="true" />,
         onSelect: () => {
           onClose();
           onOpenChangePassword();
@@ -267,14 +324,15 @@ export function CommandPalette({
       });
     }
 
-    if (!kw || "copy api server origin url 复制 api 地址".includes(kw)) {
-      const origin = window.location.origin;
+    const origin = window.location.origin;
+    const copyTitle = t("cmd.actionCopyOriginTitle");
+    if (!kw || `${copyTitle} ${origin} copy api server origin url 复制 api 地址`.toLowerCase().includes(kw)) {
       list.push({
         id: "action:copy-origin",
         group: "actions",
-        title: t("cmd.actionCopyOriginTitle"),
+        title: copyTitle,
         subtitle: origin,
-        icon: <Globe className="h-4 w-4 text-emerald-400" />,
+        icon: <Globe className="h-4 w-4 text-emerald-400" aria-hidden="true" />,
         onSelect: () => {
           void copyToClipboard(origin).then((ok) =>
             showToast(
@@ -287,12 +345,31 @@ export function CommandPalette({
       });
     }
 
+    if (onLogout) {
+      const outTitle = t("cmd.actionLogoutTitle");
+      const outSub = t("cmd.actionLogoutSub");
+      if (!kw || `${outTitle} ${outSub} logout sign out exit 退出 登出`.toLowerCase().includes(kw)) {
+        list.push({
+          id: "action:logout",
+          group: "actions",
+          title: outTitle,
+          subtitle: outSub,
+          icon: <LogOut className="h-4 w-4 text-rose-400" aria-hidden="true" />,
+          onSelect: () => {
+            onClose();
+            onLogout();
+          },
+        });
+      }
+    }
+
     return list;
   }, [
     query,
     user.is_admin,
     devices,
     webRemoteEnabled,
+    autoRefresh,
     mode,
     setMode,
     locale,
@@ -302,46 +379,91 @@ export function CommandPalette({
     onNavigate,
     onJumpToDevice,
     onOpenChangePassword,
+    onManualRefresh,
+    onToggleAutoRefresh,
+    onLogout,
     onClose,
     showToast,
   ]);
 
+  const activeIndex = useMemo(() => {
+    if (items.length === 0) return -1;
+    const found = items.findIndex((i) => i.id === activeId);
+    return found >= 0 ? found : 0;
+  }, [items, activeId]);
+
+  const activeItem = activeIndex >= 0 ? items[activeIndex] : undefined;
+
   useEffect(() => {
-    setActiveIndex(0);
+    if (!open) return;
+    setQuery("");
+    setActiveId("");
+    const prevActive = document.activeElement as HTMLElement | null;
+    const token = Symbol("command-palette");
+    pushOverlay(token);
+    lockBodyScroll();
+
+    const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
+
+    return () => {
+      window.cancelAnimationFrame(frame);
+      popOverlay(token);
+      unlockBodyScroll();
+      if (prevActive && document.contains(prevActive)) {
+        window.requestAnimationFrame(() => prevActive.focus());
+      }
+    };
+  }, [open]);
+
+  // Reset active highlight to top result when query changes
+  useEffect(() => {
+    if (open) setActiveId("");
   }, [query, open]);
 
   useEffect(() => {
     if (!open) return;
     const onKeyDown = (e: KeyboardEvent) => {
+      // Never intercept IME composition Enter/Arrow keys (e.g. Chinese Pinyin confirmation)
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape") {
         e.preventDefault();
-        onClose();
+        e.stopImmediatePropagation();
+        onCloseRef.current();
+      } else if (e.key === "Tab") {
+        trapFocusKeyDown(e, panelRef.current);
       } else if (e.key === "ArrowDown") {
         e.preventDefault();
-        setActiveIndex((prev) => (items.length === 0 ? 0 : (prev + 1) % items.length));
+        if (items.length > 0) {
+          const next = (activeIndex + 1) % items.length;
+          setActiveId(items[next].id);
+        }
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
-        setActiveIndex((prev) =>
-          items.length === 0 ? 0 : (prev - 1 + items.length) % items.length,
-        );
-      } else if (e.key === "Enter" && items[activeIndex]) {
+        if (items.length > 0) {
+          const next = (activeIndex - 1 + items.length) % items.length;
+          setActiveId(items[next].id);
+        }
+      } else if (e.key === "Enter" && activeItem) {
+        // Allow explicit action buttons inside the palette to handle their own Enter click
+        const target = e.target as HTMLElement | null;
+        if (target && target.tagName === "BUTTON") return;
         e.preventDefault();
-        const activeItem = items[activeIndex];
         if (e.shiftKey && webRemoteEnabled && activeItem.device) {
           openWebRemoteTab(activeItem.device.id);
-          onClose();
+          onCloseRef.current();
         } else {
           activeItem.onSelect();
         }
       }
     };
-    document.addEventListener("keydown", onKeyDown);
-    return () => document.removeEventListener("keydown", onKeyDown);
-  }, [open, items, activeIndex, webRemoteEnabled, onClose]);
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [open, items, activeIndex, activeItem, webRemoteEnabled]);
 
   useEffect(() => {
-    itemRefs.current[activeIndex]?.scrollIntoView({ block: "nearest" });
-  }, [activeIndex]);
+    if (!activeItem) return;
+    itemRefs.current.get(activeItem.id)?.scrollIntoView({ block: "nearest" });
+  }, [activeItem]);
 
   if (!open) return null;
 
@@ -362,22 +484,34 @@ export function CommandPalette({
     if (ok) onClose();
   };
 
-  return (
+  const optionDomId = (itemId: string) =>
+    `${listboxId}-opt-${itemId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
+
+  const paletteNode = (
     <div
-      className="modal-scrim fixed inset-0 z-[70] flex items-start justify-center p-4 pt-[11vh] backdrop-blur-sm"
-      role="dialog"
-      aria-modal="true"
-      aria-label={t("cmd.ariaLabel")}
+      className="modal-scrim fixed inset-0 z-[70] flex items-start justify-center p-4 pt-[10dvh] backdrop-blur-sm"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <div className="animate-modal-in flex max-h-[72vh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl shadow-black/60">
+      <div
+        ref={panelRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={t("cmd.ariaLabel")}
+        className="animate-modal-in flex max-h-[76dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl shadow-black/60"
+      >
         <div className="flex items-center gap-2.5 border-b border-slate-800 px-4 py-3">
-          <Search className="h-4 w-4 shrink-0 text-slate-400" />
+          <Search className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-label={t("cmd.placeholder")}
+            aria-expanded="true"
+            aria-controls={listboxId}
+            aria-activedescendant={activeItem ? optionDomId(activeItem.id) : undefined}
+            aria-autocomplete="list"
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder={t("cmd.placeholder")}
@@ -386,11 +520,14 @@ export function CommandPalette({
           {query && (
             <button
               type="button"
-              onClick={() => setQuery("")}
-              className="rounded-md p-1 text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
+              onClick={() => {
+                setQuery("");
+                inputRef.current?.focus();
+              }}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-800 hover:text-slate-200"
               aria-label={t("common.clearSearch")}
             >
-              <X className="h-3.5 w-3.5" />
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           )}
           <kbd className="hidden rounded-md border border-slate-700 bg-slate-950 px-1.5 py-0.5 font-mono text-[10px] text-slate-400 sm:inline">
@@ -398,7 +535,7 @@ export function CommandPalette({
           </kbd>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-2" role="listbox">
+        <div id={listboxId} className="flex-1 overflow-y-auto p-2" role="listbox">
           {grouped.length === 0 ? (
             <div className="px-4 py-10 text-center text-sm text-slate-500">
               {t("cmd.empty", { query })}
@@ -406,34 +543,38 @@ export function CommandPalette({
           ) : (
             <div className="space-y-3">
               {grouped.map(({ id, label, entries }) => (
-                <div key={id}>
+                <div key={id} role="group" aria-label={label}>
                   <div className="px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-slate-500">
                     {label}
                   </div>
                   <div className="space-y-0.5">
-                    {entries.map(({ item, idx }) => {
-                      const active = idx === activeIndex;
+                    {entries.map(({ item }) => {
+                      const active = activeItem?.id === item.id;
                       return (
                         <div
                           key={item.id}
                           ref={(node) => {
-                            itemRefs.current[idx] = node;
+                            if (node) itemRefs.current.set(item.id, node);
+                            else itemRefs.current.delete(item.id);
                           }}
-                          onMouseEnter={() => setActiveIndex(idx)}
-                          onClick={item.onSelect}
-                          role="option"
-                          aria-selected={active}
-                          className={`flex cursor-pointer items-center justify-between gap-2.5 rounded-xl px-3 py-2 text-left transition ${
+                          onMouseEnter={() => setActiveId(item.id)}
+                          className={`flex items-center justify-between gap-2 rounded-xl px-2 py-1.5 transition ${
                             active
                               ? "bg-blue-500/15 text-slate-100 ring-1 ring-inset ring-blue-500/35"
                               : "text-slate-300 hover:bg-slate-800/60"
                           }`}
                         >
-                          <div className="flex min-w-0 items-center gap-3">
+                          <div
+                            id={optionDomId(item.id)}
+                            role="option"
+                            aria-selected={active}
+                            onClick={item.onSelect}
+                            className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-lg px-1 py-0.5 text-left"
+                          >
                             <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border border-slate-800 bg-slate-950/80">
                               {item.icon}
                             </span>
-                            <div className="min-w-0">
+                            <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-2">
                                 <span className="truncate text-sm font-medium text-slate-100">
                                   {item.title}
@@ -443,51 +584,49 @@ export function CommandPalette({
                                     className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-medium ${badgeClass(item.badge.tone)}`}
                                   >
                                     {item.badge.tone === "current" && (
-                                      <Check className="h-2.5 w-2.5" />
+                                      <Check className="h-2.5 w-2.5" aria-hidden="true" />
                                     )}
                                     {item.badge.text}
                                   </span>
                                 )}
                               </div>
                               {item.subtitle && (
-                                <div className="truncate font-mono text-[11px] text-slate-400">
+                                <div className="truncate font-mono text-[11px] text-slate-400 tabular-nums">
                                   {item.subtitle}
                                 </div>
                               )}
                             </div>
                           </div>
 
-                          <div className="flex shrink-0 items-center gap-1.5">
+                          <div className="flex shrink-0 items-center gap-1.5 pr-1">
                             {item.device && webRemoteEnabled && (
                               <button
                                 type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
+                                onClick={() => {
                                   openWebRemoteTab(item.device!.id);
                                   onClose();
                                 }}
                                 className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-2 py-1 text-[11px] font-medium text-cyan-300 transition hover:bg-cyan-500/20"
                                 title={t("remote.action.webControlTitle")}
                               >
-                                <MonitorPlay className="h-3 w-3" />
+                                <MonitorPlay className="h-3 w-3" aria-hidden="true" />
                                 <span>{t("cmd.webRemoteShort")}</span>
                               </button>
                             )}
                             {item.device && (
                               <button
                                 type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  void handleCopyDeviceId(item.device!);
-                                }}
+                                onClick={() => void handleCopyDeviceId(item.device!)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1 text-[11px] font-medium text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
                                 title={t("cmd.copyDeviceIdTitle")}
                               >
-                                <Copy className="h-3 w-3" />
+                                <Copy className="h-3 w-3" aria-hidden="true" />
                                 <span>{t("cmd.copyDeviceIdShort")}</span>
                               </button>
                             )}
-                            {active && <ArrowRight className="h-3.5 w-3.5 text-blue-400" />}
+                            {active && (
+                              <ArrowRight className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+                            )}
                           </div>
                         </div>
                       );
@@ -506,9 +645,11 @@ export function CommandPalette({
             {webRemoteEnabled && <span>{t("cmd.hintWebRemote")}</span>}
             <span>{t("cmd.hintClose")}</span>
           </div>
-          <span className="font-mono text-slate-400">RustDeck Command</span>
+          <span className="hidden font-mono text-slate-400 sm:inline">RustDeck Command</span>
         </div>
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(paletteNode, document.body) : paletteNode;
 }

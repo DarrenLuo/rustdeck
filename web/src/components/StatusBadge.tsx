@@ -151,6 +151,8 @@ export function AuditTypeBadge({ type }: { type: string }) {
   if (normalized === "conn") return <ToneBadge tone="cyan">{t("badge.auditConn")}</ToneBadge>;
   if (normalized === "file") return <ToneBadge tone="violet">{t("badge.auditFile")}</ToneBadge>;
   if (normalized === "alarm") return <ToneBadge tone="rose">{t("badge.auditAlarm")}</ToneBadge>;
+  if (normalized === "relay_node") return <ToneBadge tone="amber">{t("badge.auditRelayNode")}</ToneBadge>;
+  if (normalized === "relay_stream") return <ToneBadge tone="emerald">{t("badge.auditRelayStream")}</ToneBadge>;
   return <ToneBadge tone="slate">{type || t("common.unknown")}</ToneBadge>;
 }
 

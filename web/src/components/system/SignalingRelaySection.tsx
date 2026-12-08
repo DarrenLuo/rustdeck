@@ -139,6 +139,7 @@ export function SignalingRelaySection({
   const [relays, setRelays] = useState<RelayNode[]>([]);
   const [loading, setLoading] = useState(false);
   const [probingIds, setProbingIds] = useState<Set<number>>(() => new Set());
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
   const [kickingUuids, setKickingUuids] = useState<Set<string>>(() => new Set());
 
   const [modalOpen, setModalOpen] = useState(false);
@@ -151,6 +152,7 @@ export function SignalingRelaySection({
   const [notes, setNotes] = useState("");
   const [enabled, setEnabled] = useState(true);
   const [isDefault, setIsDefault] = useState(false);
+  const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
@@ -210,6 +212,7 @@ export function SignalingRelaySection({
     setNotes("");
     setEnabled(true);
     setIsDefault(relays.length === 0);
+    setFormError("");
     setModalOpen(true);
   };
 
@@ -223,6 +226,7 @@ export function SignalingRelaySection({
     setNotes(node.notes);
     setEnabled(node.enabled);
     setIsDefault(node.is_default);
+    setFormError("");
     setModalOpen(true);
   };
 
@@ -231,11 +235,11 @@ export function SignalingRelaySection({
     const trimmedName = name.trim();
     const trimmedHost = host.trim();
     if (!trimmedName || !trimmedHost) {
-      showToast(t("system.relays.errRequired"), "warning");
+      setFormError(t("system.relays.errRequired"));
       return;
     }
     if (!isValidRelayHostInput(trimmedHost)) {
-      showToast(t("system.relays.errHost"), "warning");
+      setFormError(t("system.relays.errHost"));
       return;
     }
     const weightTrimmed = weight.trim();
@@ -246,14 +250,15 @@ export function SignalingRelaySection({
       parsedWeight < 1 ||
       parsedWeight > 10000
     ) {
-      showToast(t("system.relays.errWeight"), "warning");
+      setFormError(t("system.relays.errWeight"));
       return;
     }
     if (!isValidCidrListInput(cidrRules)) {
-      showToast(t("system.relays.errCidr"), "warning");
+      setFormError(t("system.relays.errCidr"));
       return;
     }
 
+    setFormError("");
     setSubmitting(true);
     try {
       const payload = {
@@ -277,9 +282,8 @@ export function SignalingRelaySection({
       setEditing(null);
       await loadAll(false);
     } catch (err) {
-      showToast(
+      setFormError(
         err instanceof Error ? err.message : t("system.relays.saveFailed"),
-        "error",
       );
     } finally {
       setSubmitting(false);
@@ -324,6 +328,7 @@ export function SignalingRelaySection({
       danger: true,
     });
     if (!ok) return;
+    setDeletingIds((prev) => new Set(prev).add(node.id));
     try {
       await deleteRelayNode(node.id);
       showToast(t("system.relays.deleted"), "success");
@@ -333,6 +338,12 @@ export function SignalingRelaySection({
         err instanceof Error ? err.message : t("system.relays.deleteFailed"),
         "error",
       );
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(node.id);
+        return next;
+      });
     }
   };
 
@@ -569,7 +580,7 @@ export function SignalingRelaySection({
 
       {/* Active Built-in Relay Streams (when any) */}
       {activeStreams.length > 0 && (
-        <div className="mt-4 rounded-xl border border-violet-500/25 bg-violet-950/15 p-3.5">
+        <div className="mt-4 rounded-xl border border-violet-500/25 bg-violet-500/10 p-3.5">
           <h3 className="text-xs font-semibold text-violet-200">
             {t("system.signaling.streamsTitle", { count: activeStreams.length })}
           </h3>
@@ -719,10 +730,15 @@ export function SignalingRelaySection({
                     </button>
                     <button
                       type="button"
+                      disabled={deletingIds.has(node.id)}
                       onClick={() => void handleDelete(node)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {deletingIds.has(node.id) ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
                       <span>{t("common.delete")}</span>
                     </button>
                   </div>
@@ -737,7 +753,7 @@ export function SignalingRelaySection({
       <Modal
         open={modalOpen}
         onClose={closeModal}
-        closeOnBackdrop={!submitting}
+        closeOnBackdrop={false}
         title={
           editing
             ? t("system.relays.modalEditTitle", { name: editing.name })
@@ -760,13 +776,25 @@ export function SignalingRelaySection({
               disabled={submitting}
               className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
             >
-              <Save className="h-4 w-4" />
+              {submitting ? (
+                <Loader2 className="h-4 w-4 animate-spin" />
+              ) : (
+                <Save className="h-4 w-4" />
+              )}
               <span>{submitting ? t("common.saving") : t("common.save")}</span>
             </button>
           </>
         }
       >
         <form id="relay-node-form" onSubmit={handleSubmit} className="space-y-3.5">
+          {formError && (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+            >
+              {formError}
+            </div>
+          )}
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             <label className="block">
               <span className="mb-1 block text-xs font-medium text-slate-300">

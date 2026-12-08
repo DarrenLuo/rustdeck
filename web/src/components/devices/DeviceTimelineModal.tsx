@@ -1,12 +1,12 @@
-import { useCallback, useEffect, useState } from "react";
-import { Activity, Clock, Loader2 } from "lucide-react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Activity, AlertTriangle, Clock, Loader2, RefreshCw } from "lucide-react";
 import { getDeviceTimeline } from "../../api/devices";
-import type { Device, DeviceTimelineResponse } from "../../api/types";
+import type { Device, DeviceTimelineResponse, TimelineBucket } from "../../api/types";
 import { useI18n } from "../../i18n";
 import { formatRustDeskId, formatTime } from "../../utils/format";
+import { CopyableValue } from "../CopyableValue";
 import { Modal } from "../Modal";
 import { OnlineDot, ToneBadge } from "../StatusBadge";
-import { useToast } from "../ToastProvider";
 
 interface DeviceTimelineModalProps {
   device: Device | null;
@@ -20,32 +20,55 @@ export function DeviceTimelineModal({
   onClose,
 }: DeviceTimelineModalProps) {
   const { t } = useI18n();
-  const { showToast } = useToast();
+  const tRef = useRef(t);
+  tRef.current = t;
+  const reqSeqRef = useRef(0);
 
   const [days, setDays] = useState<number>(7);
   const [loading, setLoading] = useState(false);
+  const [error, setError] = useState("");
   const [data, setData] = useState<DeviceTimelineResponse | null>(null);
+  const [activeBucketIdx, setActiveBucketIdx] = useState<number | null>(null);
 
-  const loadTimeline = useCallback(async () => {
-    if (!device) return;
+  const deviceId = device?.id ?? "";
+
+  const loadTimeline = useCallback(async (targetId: string, windowDays: number) => {
+    if (!targetId) return;
+    const seq = ++reqSeqRef.current;
     setLoading(true);
+    setError("");
     try {
-      const res = await getDeviceTimeline(device.id, days);
+      const res = await getDeviceTimeline(targetId, windowDays);
+      if (seq !== reqSeqRef.current) return;
       setData(res);
+      setActiveBucketIdx(null);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("devices.timeline.loadFailed"),
-        "error",
+      if (seq !== reqSeqRef.current) return;
+      setError(
+        err instanceof Error ? err.message : tRef.current("devices.timeline.loadFailed"),
       );
     } finally {
-      setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
-  }, [device, days, showToast, t]);
+  }, []);
+
+  // Immediately clear stale previous-device timeline when device changes
+  useEffect(() => {
+    setData(null);
+    setError("");
+    setActiveBucketIdx(null);
+  }, [deviceId]);
 
   useEffect(() => {
-    if (!device) return;
-    void loadTimeline();
-  }, [device, loadTimeline]);
+    if (!deviceId) {
+      reqSeqRef.current += 1;
+      return;
+    }
+    void loadTimeline(deviceId, days);
+  }, [deviceId, days, loadTimeline]);
+
+  const activeBucket: TimelineBucket | null =
+    data && activeBucketIdx !== null ? (data.buckets[activeBucketIdx] ?? null) : null;
 
   return (
     <Modal
@@ -60,45 +83,88 @@ export function DeviceTimelineModal({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 text-xs">
             <OnlineDot online={data?.current_online ?? Boolean(device?.online)} showLabel />
-            <span className="font-mono text-slate-400">
-              {device ? formatRustDeskId(device.id) : ""}
-            </span>
+            {device && (
+              <CopyableValue
+                value={device.id}
+                display={formatRustDeskId(device.id)}
+                className="text-slate-300"
+              />
+            )}
           </div>
 
-          <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs">
-            {WINDOW_OPTIONS.map((d) => (
-              <button
-                key={d}
-                type="button"
-                onClick={() => setDays(d)}
-                className={`rounded-lg px-3 py-1 font-medium transition ${
-                  days === d
-                    ? "bg-blue-600 text-white"
-                    : "text-slate-400 hover:text-slate-200"
-                }`}
-              >
-                {d === 1
-                  ? t("devices.timeline.window24h")
-                  : t("devices.timeline.windowDays", { days: d })}
-              </button>
-            ))}
+          <div className="flex items-center gap-2">
+            {loading && data && (
+              <Loader2 className="h-4 w-4 animate-spin text-blue-400" aria-hidden="true" />
+            )}
+            <div className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs">
+              {WINDOW_OPTIONS.map((d) => (
+                <button
+                  key={d}
+                  type="button"
+                  onClick={() => setDays(d)}
+                  className={`rounded-lg px-3 py-1 font-medium transition ${
+                    days === d
+                      ? "bg-blue-600 text-white"
+                      : "text-slate-400 hover:text-slate-200"
+                  }`}
+                >
+                  {d === 1
+                    ? t("devices.timeline.window24h")
+                    : t("devices.timeline.windowDays", { days: d })}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
         {loading && !data ? (
           <div className="flex items-center justify-center gap-2 py-12 text-sm text-slate-400">
-            <Loader2 className="h-5 w-5 animate-spin text-blue-400" />
+            <Loader2 className="h-5 w-5 animate-spin text-blue-400" aria-hidden="true" />
             <span>{t("common.loading")}</span>
+          </div>
+        ) : error && !data ? (
+          <div
+            role="alert"
+            className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-500/35 bg-rose-500/10 p-4 text-sm text-rose-300"
+          >
+            <span className="inline-flex items-center gap-2">
+              <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
+              <span>{error}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => void loadTimeline(deviceId, days)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/25"
+            >
+              <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("sidebar.retry")}</span>
+            </button>
           </div>
         ) : data ? (
           <>
+            {error && (
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-2 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3.5 py-2 text-xs text-amber-200"
+              >
+                <span>{error}</span>
+                <button
+                  type="button"
+                  onClick={() => void loadTimeline(deviceId, days)}
+                  className="underline"
+                >
+                  {t("sidebar.retry")}
+                </button>
+              </div>
+            )}
+
             {/* KPI Summary Cards */}
             <div className="grid grid-cols-2 gap-3">
               <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-4">
                 <div className="text-xs text-slate-400">
                   {t("devices.timeline.uptime24h")}
                 </div>
-                <div className="mt-1 font-mono text-2xl font-bold text-emerald-300">
+                <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-emerald-300">
                   {data.uptime_pct_24h.toFixed(1)}%
                 </div>
               </div>
@@ -106,17 +172,17 @@ export function DeviceTimelineModal({
                 <div className="text-xs text-slate-400">
                   {t("devices.timeline.uptimeWindow", { days: data.window_days })}
                 </div>
-                <div className="mt-1 font-mono text-2xl font-bold text-cyan-300">
+                <div className="mt-1 font-mono text-2xl font-bold tabular-nums text-cyan-300">
                   {data.uptime_pct_window.toFixed(1)}%
                 </div>
               </div>
             </div>
 
-            {/* Availability Segmented Bar */}
+            {/* Interactive Touch & Keyboard-Accessible Availability Segmented Bar */}
             <div className="space-y-2 rounded-xl border border-slate-800 bg-slate-950/60 p-4">
-              <div className="flex items-center justify-between text-xs">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                 <span className="inline-flex items-center gap-1.5 font-medium text-slate-200">
-                  <Activity className="h-3.5 w-3.5 text-emerald-400" />
+                  <Activity className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
                   <span>{t("devices.timeline.availabilityBar")}</span>
                 </span>
                 <div className="flex items-center gap-3 text-[11px] text-slate-400">
@@ -135,8 +201,9 @@ export function DeviceTimelineModal({
                 </div>
               </div>
 
-              <div className="flex h-8 w-full items-stretch gap-1 pt-1">
+              <div className="flex h-9 w-full items-stretch gap-1 pt-1">
                 {data.buckets.map((b, idx) => {
+                  const selected = activeBucketIdx === idx;
                   const color =
                     b.status === "online"
                       ? "bg-emerald-500/85 hover:bg-emerald-400"
@@ -151,19 +218,45 @@ export function DeviceTimelineModal({
                       : `${b.uptime_pct.toFixed(1)}%`
                   }`;
                   return (
-                    <div
+                    <button
                       key={`${b.start_at}-${idx}`}
+                      type="button"
                       title={tip}
-                      className={`flex-1 rounded-sm transition ${color}`}
+                      aria-label={tip}
+                      aria-pressed={selected}
+                      onMouseEnter={() => setActiveBucketIdx(idx)}
+                      onFocus={() => setActiveBucketIdx(idx)}
+                      onClick={() => setActiveBucketIdx(idx)}
+                      className={`flex-1 rounded-sm transition ${color} ${
+                        selected ? "ring-2 ring-blue-400 ring-offset-1 ring-offset-slate-950" : ""
+                      }`}
                     />
                   );
                 })}
               </div>
-              <div className="flex justify-between font-mono text-[10px] text-slate-500">
+
+              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px] tabular-nums text-slate-500">
                 <span>
                   {data.buckets[0] ? formatTime(data.buckets[0].start_at) : ""}
                 </span>
                 <span>{t("devices.timeline.nowLabel")}</span>
+              </div>
+
+              <div className="rounded-lg border border-slate-800/80 bg-slate-900/70 px-3 py-1.5 text-[11px] text-slate-300">
+                {activeBucket ? (
+                  <span className="font-mono tabular-nums">
+                    {formatTime(activeBucket.start_at)} ~ {formatTime(activeBucket.end_at)} ·{" "}
+                    <strong className="text-slate-100">
+                      {activeBucket.status === "unknown"
+                        ? t("devices.timeline.noData")
+                        : `${activeBucket.uptime_pct.toFixed(1)}%`}
+                    </strong>
+                  </span>
+                ) : (
+                  <span className="text-slate-500">
+                    {t("devices.timeline.bucketHint")}
+                  </span>
+                )}
               </div>
             </div>
 
@@ -192,13 +285,14 @@ export function DeviceTimelineModal({
                             : t("common.offline")}
                         </ToneBadge>
                         {ev.ip && (
-                          <span className="font-mono text-[11px] text-slate-400">
-                            {ev.ip}
-                          </span>
+                          <CopyableValue
+                            value={ev.ip}
+                            className="text-[11px] text-slate-400"
+                          />
                         )}
                       </div>
-                      <span className="inline-flex items-center gap-1 font-mono text-[11px] text-slate-400">
-                        <Clock className="h-3 w-3 text-slate-500" />
+                      <span className="inline-flex items-center gap-1 font-mono text-[11px] tabular-nums text-slate-400">
+                        <Clock className="h-3 w-3 text-slate-500" aria-hidden="true" />
                         {formatTime(ev.recorded_at)}
                       </span>
                     </div>

@@ -1,6 +1,16 @@
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
+import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useI18n } from "../i18n";
+import {
+  getFocusableElements,
+  isTopOverlay,
+  lockBodyScroll,
+  popOverlay,
+  pushOverlay,
+  trapFocusKeyDown,
+  unlockBodyScroll,
+} from "./overlayManager";
 
 export type ModalSize = "sm" | "md" | "lg" | "xl";
 
@@ -13,7 +23,11 @@ interface ModalProps {
   footer?: ReactNode;
   children: ReactNode;
   closeOnBackdrop?: boolean;
+  closeOnEscape?: boolean;
   zIndexClass?: string;
+  role?: "dialog" | "alertdialog";
+  descriptionId?: string;
+  initialFocusRef?: RefObject<HTMLElement | null>;
 }
 
 const SIZE_CLASSES: Record<ModalSize, string> = {
@@ -22,28 +36,6 @@ const SIZE_CLASSES: Record<ModalSize, string> = {
   lg: "max-w-2xl",
   xl: "max-w-4xl",
 };
-
-// Module-level modal stack and ref-counted body scroll lock so nested modals
-// (e.g. ConfirmDialog over a detail modal) only close the top-most layer on Escape
-// and never corrupt document.body.style.overflow on unmount.
-const openModalStack: symbol[] = [];
-let bodyLockCount = 0;
-let savedBodyOverflow = "";
-
-function lockBodyScroll(): void {
-  if (bodyLockCount === 0) {
-    savedBodyOverflow = document.body.style.overflow;
-    document.body.style.overflow = "hidden";
-  }
-  bodyLockCount += 1;
-}
-
-function unlockBodyScroll(): void {
-  bodyLockCount = Math.max(0, bodyLockCount - 1);
-  if (bodyLockCount === 0) {
-    document.body.style.overflow = savedBodyOverflow;
-  }
-}
 
 export function Modal({
   open,
@@ -54,67 +46,122 @@ export function Modal({
   footer,
   children,
   closeOnBackdrop = true,
+  closeOnEscape = true,
   zIndexClass = "z-50",
+  role = "dialog",
+  descriptionId,
+  initialFocusRef,
 }: ModalProps) {
   const { t } = useI18n();
+  const titleId = useId();
+  const subtitleId = useId();
+  const panelRef = useRef<HTMLDivElement>(null);
+  const backdropMouseDownRef = useRef(false);
   const onCloseRef = useRef(onClose);
+  const closeOnEscapeRef = useRef(closeOnEscape);
   onCloseRef.current = onClose;
+  closeOnEscapeRef.current = closeOnEscape;
 
   useEffect(() => {
     if (!open) return;
+    const prevActive = document.activeElement as HTMLElement | null;
     const token = Symbol("modal");
-    openModalStack.push(token);
+    pushOverlay(token);
     lockBodyScroll();
 
+    const focusTimer = window.requestAnimationFrame(() => {
+      const panel = panelRef.current;
+      if (!panel) return;
+      // Preserve focus if a child already took autoFocus inside this modal
+      if (document.activeElement && panel.contains(document.activeElement)) {
+        return;
+      }
+      if (initialFocusRef?.current && panel.contains(initialFocusRef.current)) {
+        initialFocusRef.current.focus();
+        return;
+      }
+      const focusables = getFocusableElements(panel);
+      if (focusables.length > 0) {
+        focusables[0].focus();
+      } else {
+        panel.focus();
+      }
+    });
+
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && openModalStack[openModalStack.length - 1] === token) {
-        e.stopPropagation();
+      if (!isTopOverlay(token)) return;
+      if (e.key === "Escape") {
+        if (!closeOnEscapeRef.current) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+        e.preventDefault();
+        e.stopImmediatePropagation();
         onCloseRef.current();
+        return;
+      }
+      if (e.key === "Tab") {
+        trapFocusKeyDown(e, panelRef.current);
       }
     };
-    document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("keydown", onKeyDown, true);
 
     return () => {
-      document.removeEventListener("keydown", onKeyDown);
-      const idx = openModalStack.lastIndexOf(token);
-      if (idx !== -1) openModalStack.splice(idx, 1);
+      window.cancelAnimationFrame(focusTimer);
+      document.removeEventListener("keydown", onKeyDown, true);
+      popOverlay(token);
       unlockBodyScroll();
+      if (prevActive && typeof prevActive.focus === "function" && document.contains(prevActive)) {
+        window.requestAnimationFrame(() => prevActive.focus());
+      }
     };
-  }, [open]);
+  }, [open, initialFocusRef]);
 
   if (!open) return null;
 
-  return (
+  const describedBy = descriptionId ?? (subtitle ? subtitleId : undefined);
+
+  const modalNode = (
     <div
       className={`modal-scrim fixed inset-0 ${zIndexClass} flex items-center justify-center p-4 backdrop-blur-sm`}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
       onMouseDown={(e) => {
-        if (closeOnBackdrop && e.target === e.currentTarget) {
+        backdropMouseDownRef.current = e.target === e.currentTarget;
+      }}
+      onClick={(e) => {
+        if (closeOnBackdrop && backdropMouseDownRef.current && e.target === e.currentTarget) {
           onClose();
         }
+        backdropMouseDownRef.current = false;
       }}
     >
       <div
-        className={`animate-modal-in flex max-h-[90vh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900 shadow-2xl shadow-black/60 ${SIZE_CLASSES[size]}`}
+        ref={panelRef}
+        tabIndex={-1}
+        role={role}
+        aria-modal="true"
+        aria-labelledby={titleId}
+        aria-describedby={describedBy}
+        className={`animate-modal-in flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900 shadow-2xl shadow-black/60 outline-none ${SIZE_CLASSES[size]}`}
       >
         <div className="flex items-start justify-between gap-4 border-b border-slate-800 px-5 py-4">
           <div className="min-w-0">
-            <h3 className="truncate text-base font-semibold text-slate-100">
+            <h2 id={titleId} className="truncate text-base font-semibold text-slate-100">
               {title}
-            </h3>
+            </h2>
             {subtitle && (
-              <p className="mt-0.5 text-xs text-slate-400">{subtitle}</p>
+              <p id={subtitleId} className="mt-0.5 text-xs text-slate-400">
+                {subtitle}
+              </p>
             )}
           </div>
           <button
             type="button"
             onClick={onClose}
-            className="rounded-lg p-1.5 text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
             aria-label={t("common.closeModal")}
           >
-            <X className="h-4 w-4" />
+            <X className="h-4 w-4" aria-hidden="true" />
           </button>
         </div>
 
@@ -128,4 +175,6 @@ export function Modal({
       </div>
     </div>
   );
+
+  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
 }

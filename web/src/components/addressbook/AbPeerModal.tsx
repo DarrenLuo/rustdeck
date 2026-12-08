@@ -1,9 +1,9 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Save } from "lucide-react";
+import { Loader2, Save } from "lucide-react";
 import { addAbPeer, updateAbPeer } from "../../api/addressbook";
 import type { AbPeer, AbTag } from "../../api/types";
 import { useI18n } from "../../i18n";
-import { argbToHex, cleanDeviceId } from "../../utils/format";
+import { argbToHex, cleanDeviceId, formatRustDeskId } from "../../utils/format";
 import { Modal } from "../Modal";
 import { useToast } from "../ToastProvider";
 
@@ -34,10 +34,12 @@ export function AbPeerModal({
   const [note, setNote] = useState("");
   const [selectedTags, setSelectedTags] = useState<string[]>([]);
   const [forceRelay, setForceRelay] = useState(false);
+  const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setFormError("");
     if (editingPeer) {
       setPeerId(editingPeer.id);
       setAlias(editingPeer.alias || "");
@@ -71,9 +73,10 @@ export function AbPeerModal({
     e.preventDefault();
     const cleaned = cleanDeviceId(peerId);
     if (!cleaned) {
-      showToast(t("ab.peerModal.errIdRequired"), "warning");
+      setFormError(t("ab.peerModal.errIdRequired"));
       return;
     }
+    setFormError("");
     setSubmitting(true);
     try {
       const payload = {
@@ -96,9 +99,8 @@ export function AbPeerModal({
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(
+      setFormError(
         err instanceof Error ? err.message : t("ab.peerModal.saveFailed"),
-        "error",
       );
     } finally {
       setSubmitting(false);
@@ -108,10 +110,13 @@ export function AbPeerModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      closeOnBackdrop={false}
       title={
         editingPeer
-          ? t("ab.peerModal.editTitle", { id: editingPeer.id })
+          ? t("ab.peerModal.editTitle", { id: formatRustDeskId(editingPeer.id) })
           : t("ab.peerModal.addTitle")
       }
       size="md"
@@ -119,8 +124,9 @@ export function AbPeerModal({
         <>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>
@@ -130,13 +136,26 @@ export function AbPeerModal({
             disabled={submitting}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
-            <Save className="h-4 w-4" />
+            {submitting ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )}
             <span>{submitting ? t("common.saving") : t("common.save")}</span>
           </button>
         </>
       }
     >
       <form id="ab-peer-form" onSubmit={handleSubmit} className="space-y-4">
+        {formError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+          >
+            {formError}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
@@ -146,7 +165,10 @@ export function AbPeerModal({
               type="text"
               value={peerId}
               disabled={Boolean(editingPeer)}
-              onChange={(e) => setPeerId(e.target.value)}
+              onChange={(e) => {
+                setPeerId(e.target.value);
+                if (formError) setFormError("");
+              }}
               placeholder={t("ab.field.deviceIdPlaceholder")}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-sm text-slate-100 outline-none focus:border-blue-500 disabled:opacity-60"
             />
@@ -230,6 +252,7 @@ export function AbPeerModal({
                   <button
                     key={tag.name}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => toggleTag(tag.name)}
                     className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
                       active

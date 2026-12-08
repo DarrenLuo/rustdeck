@@ -4,7 +4,9 @@ import {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
+  type KeyboardEvent,
   type ReactNode,
 } from "react";
 import { Monitor, Moon, Sun } from "lucide-react";
@@ -139,6 +141,25 @@ const THEME_OPTIONS: Array<{
 export function ThemeToggle({ className = "" }: { className?: string }) {
   const { mode, setMode } = useTheme();
   const { t } = useI18n();
+  const btnRefs = useRef<Array<HTMLButtonElement | null>>([]);
+
+  const handleKeyDown = (e: KeyboardEvent<HTMLButtonElement>, idx: number) => {
+    let nextIdx = -1;
+    if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+      nextIdx = (idx + 1) % THEME_OPTIONS.length;
+    } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+      nextIdx = (idx - 1 + THEME_OPTIONS.length) % THEME_OPTIONS.length;
+    } else if (e.key === "Home") {
+      nextIdx = 0;
+    } else if (e.key === "End") {
+      nextIdx = THEME_OPTIONS.length - 1;
+    }
+    if (nextIdx >= 0) {
+      e.preventDefault();
+      setMode(THEME_OPTIONS[nextIdx].id);
+      btnRefs.current[nextIdx]?.focus();
+    }
+  };
 
   return (
     <div
@@ -146,25 +167,30 @@ export function ThemeToggle({ className = "" }: { className?: string }) {
       aria-label={t("theme.ariaLabel")}
       className={`inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 ${className}`}
     >
-      {THEME_OPTIONS.map(({ id, labelKey, Icon }) => {
+      {THEME_OPTIONS.map(({ id, labelKey, Icon }, idx) => {
         const active = mode === id;
         const label = t(labelKey);
         return (
           <button
             key={id}
+            ref={(el) => {
+              btnRefs.current[idx] = el;
+            }}
             type="button"
             role="radio"
             aria-checked={active}
+            tabIndex={active ? 0 : -1}
             aria-label={label}
             title={label}
             onClick={() => setMode(id)}
-            className={`inline-flex items-center justify-center rounded-md p-1.5 transition ${
+            onKeyDown={(e) => handleKeyDown(e, idx)}
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
               active
                 ? "bg-blue-500/15 text-blue-300 ring-1 ring-inset ring-blue-500/35"
                 : "text-slate-400 hover:text-slate-200"
             }`}
           >
-            <Icon className="h-3.5 w-3.5" />
+            <Icon className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
         );
       })}

@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Globe, Info, Lock, RotateCcw, Save, Shield } from "lucide-react";
+import { Globe, Info, Loader2, Lock, RotateCcw, Save, Shield } from "lucide-react";
 import { createStrategy, updateStrategy } from "../../api/strategies";
 import type { Strategy } from "../../api/types";
 import { useI18n } from "../../i18n";
@@ -116,10 +116,12 @@ export function StrategyFormModal({
   const [name, setName] = useState("");
   const [note, setNote] = useState("");
   const [options, setOptions] = useState<Record<string, string>>({});
+  const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
   useEffect(() => {
     if (!open) return;
+    setFormError("");
     setName(editing?.name ?? "");
     setNote(editing?.note ?? "");
     setOptions({ ...(editing?.config_options ?? {}) });
@@ -151,7 +153,7 @@ export function StrategyFormModal({
     e.preventDefault();
     const trimmedName = name.trim();
     if (!trimmedName) {
-      showToast(t("strategies.errNameRequired"), "warning");
+      setFormError(t("strategies.errNameRequired"));
       return;
     }
 
@@ -169,7 +171,7 @@ export function StrategyFormModal({
     if (timeoutRaw !== "") {
       const num = Number(timeoutRaw);
       if (!Number.isInteger(num) || num <= 0) {
-        showToast(t("strategies.errTimeoutPositiveInt"), "warning");
+        setFormError(t("strategies.errTimeoutPositiveInt"));
         return;
       }
       cleanOptions[STRATEGY_TIMEOUT_FIELD.key] = String(num);
@@ -180,6 +182,7 @@ export function StrategyFormModal({
       if (v !== "") cleanOptions[wl.key] = v;
     }
 
+    setFormError("");
     setSubmitting(true);
     try {
       const payload = {
@@ -197,9 +200,8 @@ export function StrategyFormModal({
       onClose();
       await onSuccess();
     } catch (err) {
-      showToast(
+      setFormError(
         err instanceof Error ? err.message : t("strategies.saveFailed"),
-        "error",
       );
     } finally {
       setSubmitting(false);
@@ -209,7 +211,10 @@ export function StrategyFormModal({
   return (
     <Modal
       open={open}
-      onClose={onClose}
+      onClose={() => {
+        if (!submitting) onClose();
+      }}
+      closeOnBackdrop={false}
       title={
         editing
           ? t("strategies.editTitle", { name: editing.name })
@@ -221,8 +226,9 @@ export function StrategyFormModal({
         <>
           <button
             type="button"
+            disabled={submitting}
             onClick={onClose}
-            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700"
+            className="rounded-lg border border-slate-700 bg-slate-800 px-3.5 py-2 text-sm text-slate-200 hover:bg-slate-700 disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>
@@ -232,7 +238,11 @@ export function StrategyFormModal({
             disabled={submitting}
             className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-medium text-white hover:bg-blue-500 disabled:opacity-50"
           >
-            <Save className="h-4 w-4" />
+            {submitting ? (
+              <Loader2 className="h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="h-4 w-4" />
+            )}
             <span>
               {submitting
                 ? t("common.saving")
@@ -245,6 +255,14 @@ export function StrategyFormModal({
       }
     >
       <form id="strategy-upsert-form" onSubmit={handleSubmit} className="space-y-5">
+        {formError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300"
+          >
+            {formError}
+          </div>
+        )}
         <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
           <label className="block">
             <span className="mb-1 block text-xs font-medium text-slate-300">
@@ -275,10 +293,10 @@ export function StrategyFormModal({
         {/* Section 1: 13 Permission Switches */}
         <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+            <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
               <Shield className="h-4 w-4 text-blue-400" />
               <span>{t("strategies.sectionPermissions")}</span>
-            </h4>
+            </h3>
             <button
               type="button"
               onClick={resetPermissions}
@@ -294,20 +312,28 @@ export function StrategyFormModal({
                 options[field.key] === "Y" || options[field.key] === "N"
                   ? options[field.key]
                   : "";
+              const labelId = `strat-perm-${field.key}`;
               return (
                 <div
                   key={field.key}
                   className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-900/70 px-3 py-2"
                 >
                   <div className="min-w-0">
-                    <div className="truncate text-xs font-medium text-slate-200">
+                    <div
+                      id={labelId}
+                      className="truncate text-xs font-medium text-slate-200"
+                    >
                       {t(field.labelKey)}
                     </div>
                     <div className="truncate font-mono text-[10px] text-slate-500">
                       {field.key}
                     </div>
                   </div>
-                  <div className="inline-flex shrink-0 rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]">
+                  <div
+                    role="radiogroup"
+                    aria-labelledby={labelId}
+                    className="inline-flex shrink-0 rounded-lg border border-slate-800 bg-slate-950 p-0.5 text-[11px]"
+                  >
                     {(
                       [
                         ["", t("strategies.triDefault"), "bg-slate-700 text-slate-100"],
@@ -318,6 +344,8 @@ export function StrategyFormModal({
                       <button
                         key={val || "default"}
                         type="button"
+                        role="radio"
+                        aria-checked={cur === val}
                         onClick={() => setOpt(field.key, val)}
                         className={`rounded-md px-2 py-1 font-medium transition ${
                           cur === val
@@ -337,10 +365,10 @@ export function StrategyFormModal({
 
         {/* Section 2: Access & Auth */}
         <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-          <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+          <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
             <Lock className="h-4 w-4 text-amber-400" />
             <span>{t("strategies.sectionAccess")}</span>
-          </h4>
+          </h3>
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             {STRATEGY_ACCESS_SELECTS.map((sel) => (
               <label key={sel.key} className="block">
@@ -383,10 +411,10 @@ export function StrategyFormModal({
 
         {/* Section 3: Whitelists */}
         <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-          <h4 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
+          <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
             <Globe className="h-4 w-4 text-violet-400" />
             <span>{t("strategies.sectionWhitelists")}</span>
-          </h4>
+          </h3>
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             {STRATEGY_WHITELIST_FIELDS.map((wl) => (
               <label key={wl.key} className="block">

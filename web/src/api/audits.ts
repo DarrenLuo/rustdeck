@@ -7,12 +7,17 @@ export interface ListAuditsParams {
   audit_type?: string;
   device_id?: string;
   keyword?: string;
+  from_ts?: number;
+  to_ts?: number;
+  before_id?: number;
 }
 
 export interface ExportAuditsParams {
   audit_type?: string;
   device_id?: string;
   keyword?: string;
+  from_ts?: number;
+  to_ts?: number;
 }
 
 function buildAuditQuery(params: ListAuditsParams): string {
@@ -30,15 +35,26 @@ function buildAuditQuery(params: ListAuditsParams): string {
   if (params.keyword?.trim()) {
     qs.set("keyword", params.keyword.trim());
   }
+  if (params.from_ts && params.from_ts > 0) {
+    qs.set("from_ts", String(Math.floor(params.from_ts)));
+  }
+  if (params.to_ts && params.to_ts > 0) {
+    qs.set("to_ts", String(Math.floor(params.to_ts)));
+  }
+  if (params.before_id && params.before_id > 0) {
+    qs.set("before_id", String(Math.floor(params.before_id)));
+  }
   const encoded = qs.toString();
   return encoded ? `?${encoded}` : "";
 }
 
 export async function listAudits(
   params: ListAuditsParams = {},
+  signal?: AbortSignal,
 ): Promise<AuditListResponse> {
   const res = await apiFetch<AuditListResponse>(
     `/api/console/audits${buildAuditQuery(params)}`,
+    { signal },
   );
   return {
     data: res.data ?? [],

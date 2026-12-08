@@ -53,6 +53,7 @@ export function SystemPage({
   const [editing, setEditing] = useState<WebhookConfig | null>(null);
   const [testingIds, setTestingIds] = useState<Set<number>>(() => new Set());
   const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
+  const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
 
   const loadWebhooks = useCallback(async (silent = false) => {
     const seq = ++reqSeqRef.current;
@@ -144,15 +145,22 @@ export function SystemPage({
       danger: true,
     });
     if (!ok) return;
+    setDeletingIds((prev) => new Set(prev).add(wh.id));
     try {
       await deleteWebhook(wh.id);
       showToast(t("system.webhook.deleted"), "success");
-      await loadWebhooks();
+      await loadWebhooks(true);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : t("system.webhook.deleteFailed"),
         "error",
       );
+    } finally {
+      setDeletingIds((prev) => {
+        const next = new Set(prev);
+        next.delete(wh.id);
+        return next;
+      });
     }
   };
 
@@ -219,6 +227,7 @@ export function SystemPage({
                       </ToneBadge>
                       <button
                         type="button"
+                        aria-pressed={wh.enabled}
                         disabled={togglingIds.has(wh.id)}
                         onClick={() => void handleToggleEnabled(wh)}
                         className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition disabled:opacity-50 ${
@@ -290,10 +299,15 @@ export function SystemPage({
                     </button>
                     <button
                       type="button"
+                      disabled={deletingIds.has(wh.id)}
                       onClick={() => void handleDelete(wh)}
-                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20"
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-xs text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      {deletingIds.has(wh.id) ? (
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                      ) : (
+                        <Trash2 className="h-3.5 w-3.5" />
+                      )}
                       <span>{t("common.delete")}</span>
                     </button>
                   </div>

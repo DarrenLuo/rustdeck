@@ -414,7 +414,8 @@ impl RemoteSessionManager {
         let Ok(map) = self.active.lock() else {
             return Vec::new();
         };
-        map.values()
+        let mut list: Vec<ActiveConnection> = map
+            .values()
             .filter(|e| {
                 is_admin
                     || e.viewer_user_id == viewer_user_id
@@ -450,7 +451,14 @@ impl RemoteSessionManager {
                     last_heartbeat_at: now,
                 }
             })
-            .collect()
+            .collect();
+        list.sort_by(|a, b| {
+            b.started_at
+                .cmp(&a.started_at)
+                .then_with(|| a.device_id.cmp(&b.device_id))
+                .then_with(|| a.conn_id.cmp(&b.conn_id))
+        });
+        list
     }
 }
 

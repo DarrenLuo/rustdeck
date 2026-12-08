@@ -246,7 +246,7 @@ export function describeStrategyOptions(
     });
   }
 
-  for (const [k, rawV] of Object.entries(opts)) {
+  for (const [k, rawV] of Object.entries(opts).sort(([a], [b]) => a.localeCompare(b))) {
     if (seen.has(k)) continue;
     const v = String(rawV ?? "").trim();
     if (!v) continue;

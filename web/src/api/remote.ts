@@ -125,7 +125,7 @@ export type RemoteServerEvent =
   | { type: "file_upload_ack"; job_id: number; blk_id: number }
   | { type: "file_done"; job_id: number; file_num: number }
   | { type: "file_error"; job_id: number; file_num: number; error: string }
-  | { type: "closed"; reason: string }
+  | { type: "closed"; reason: string; reason_code?: string }
   | { type: "error"; message: string };
 
 export async function createRemoteTicket(deviceId: string): Promise<RemoteTicketResponse> {

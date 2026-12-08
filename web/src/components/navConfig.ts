@@ -98,6 +98,38 @@ export const NAV_ITEMS: NavItem[] = [
   },
 ];
 
+export type NavNavigate = (
+  page: NavPageId,
+  params?: Record<string, string | null | undefined>,
+) => void;
+
+export const PAGE_TO_PATH: Record<NavPageId, string> = {
+  dashboard: "/",
+  devices: "/devices",
+  "address-books": "/address-books",
+  groups: "/groups",
+  strategies: "/strategies",
+  security: "/security",
+  users: "/users",
+  audits: "/audits",
+  system: "/system",
+  setup: "/setup",
+};
+
+export const PATH_TO_PAGE: Record<string, NavPageId> = {
+  "/": "dashboard",
+  "/dashboard": "dashboard",
+  "/devices": "devices",
+  "/address-books": "address-books",
+  "/groups": "groups",
+  "/strategies": "strategies",
+  "/security": "security",
+  "/users": "users",
+  "/audits": "audits",
+  "/system": "system",
+  "/setup": "setup",
+};
+
 export const PAGE_TITLE_KEYS: Record<
   NavPageId,
   { titleKey: TranslationKey; descKey: TranslationKey }
