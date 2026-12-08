@@ -38,13 +38,19 @@ pub fn test_config() -> Config {
         web_remote_enabled: true,
         web_remote_max_sessions: 32,
         remote_watermark: false,
+        master_key: String::new(),
+        metrics_token: String::new(),
+        metrics_public: false,
     }
 }
 
 pub async fn setup_app_with_config(cfg: Config) -> (Router, Store) {
+    let cipher = rustdeck::crypto::SecretCipher::from_master_key_str(&cfg.master_key)
+        .expect("parse test master_key");
     let store = Store::open(&cfg.effective_database_url())
         .await
-        .expect("open test sqlite store");
+        .expect("open test sqlite store")
+        .with_cipher(cipher);
     let _ = store
         .ensure_seed_admin("admin", "admin123456", "Administrator")
         .await

@@ -133,6 +133,8 @@ pub async fn overview(
             "audit_retention_days": state.config.audit_retention_days,
             "web_remote_enabled": state.config.web_remote_enabled
                 && !state.config.effective_web_remote_hbbs().is_empty(),
+            "encryption_at_rest": state.store.encryption_at_rest_enabled(),
+            "remote_watermark": state.config.remote_watermark,
         },
     })))
 }

@@ -1,5 +1,6 @@
 mod sync;
 
+use crate::crypto::PURPOSE_AB_PASSWORD;
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
     ab_peer, address_book, address_book_share, device, device_group, device_group_access, strategy,
@@ -459,9 +460,16 @@ impl Store {
                             .map(|s| s.trim().to_string())
                     })
                     .filter(|s| !s.is_empty());
+                let ab_default_pw = match ab_default_pw {
+                    Some(raw) => Some(self.cipher().decrypt(PURPOSE_AB_PASSWORD, &raw)?),
+                    None => None,
+                };
 
                 let candidate = if !peer.password.trim().is_empty() {
-                    Some(peer.password.trim().to_string())
+                    Some(
+                        self.cipher()
+                            .decrypt(PURPOSE_AB_PASSWORD, peer.password.trim())?,
+                    )
                 } else if !peer.hash.trim().is_empty() {
                     Some(peer.hash.trim().to_string())
                 } else {

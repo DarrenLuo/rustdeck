@@ -1,6 +1,7 @@
 pub mod peers;
 pub mod tags;
 
+use crate::crypto::{PURPOSE_AB_PASSWORD, SecretCipher};
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{ab_peer, address_book, address_book_share, user};
 use crate::store::users::User;
@@ -134,19 +135,40 @@ fn normalize_tags(tags: &[String]) -> Vec<String> {
     out
 }
 
-fn build_ab_info(default_password: &str) -> serde_json::Value {
+fn build_ab_info_encrypted(
+    default_password: &str,
+    cipher: &SecretCipher,
+) -> AppResult<serde_json::Value> {
     if default_password.is_empty() {
-        serde_json::json!({})
+        Ok(serde_json::json!({}))
     } else {
-        serde_json::json!({ "password": default_password })
+        let enc = cipher.encrypt(PURPOSE_AB_PASSWORD, default_password)?;
+        Ok(serde_json::json!({ "password": enc }))
     }
 }
 
-fn extract_default_password(info: &serde_json::Value) -> String {
-    info.get("password")
+fn decrypt_ab_info(
+    mut info: serde_json::Value,
+    cipher: &SecretCipher,
+) -> AppResult<(serde_json::Value, String)> {
+    let raw_pw = info
+        .get("password")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .to_string()
+        .to_string();
+    let plain_pw = if raw_pw.is_empty() {
+        String::new()
+    } else {
+        let dec = cipher.decrypt(PURPOSE_AB_PASSWORD, &raw_pw)?;
+        if let Some(obj) = info.as_object_mut() {
+            obj.insert(
+                "password".to_string(),
+                serde_json::Value::String(dec.clone()),
+            );
+        }
+        dec
+    };
+    Ok((info, plain_pw))
 }
 
 pub(super) async fn ab_exists_conn<C: ConnectionTrait>(db: &C, guid: &str) -> AppResult<bool> {
@@ -208,6 +230,7 @@ async fn hydrate_address_book<C: ConnectionTrait>(
     db: &C,
     model: address_book::Model,
     rule: i64,
+    cipher: &SecretCipher,
 ) -> AppResult<AddressBook> {
     let owner = user::Entity::find_by_id(model.owner_user_id)
         .one(db)
@@ -221,9 +244,9 @@ async fn hydrate_address_book<C: ConnectionTrait>(
         .await? as i64;
 
     let shares = list_ab_shares_conn(db, &model.guid).await?;
-    let info: serde_json::Value =
+    let raw_info: serde_json::Value =
         serde_json::from_str(&model.info).unwrap_or_else(|_| serde_json::json!({}));
-    let default_password = extract_default_password(&info);
+    let (info, default_password) = decrypt_ab_info(raw_info, cipher)?;
 
     Ok(AddressBook {
         guid: model.guid,
@@ -246,17 +269,19 @@ async fn get_address_book_conn<C: ConnectionTrait>(
     db: &C,
     guid: &str,
     rule: i64,
+    cipher: &SecretCipher,
 ) -> AppResult<AddressBook> {
     let model = address_book::Entity::find_by_id(guid.to_string())
         .one(db)
         .await?
         .ok_or_else(|| AppError::not_found("Address book not found"))?;
-    hydrate_address_book(db, model, rule).await
+    hydrate_address_book(db, model, rule, cipher).await
 }
 
 pub(crate) async fn ensure_personal_ab_conn<C: ConnectionTrait>(
     db: &C,
     user_id: i64,
+    cipher: &SecretCipher,
 ) -> AppResult<AddressBook> {
     let existing = address_book::Entity::find()
         .filter(address_book::Column::OwnerUserId.eq(user_id))
@@ -265,7 +290,7 @@ pub(crate) async fn ensure_personal_ab_conn<C: ConnectionTrait>(
         .await?;
 
     if let Some(model) = existing {
-        return hydrate_address_book(db, model, SHARE_RULE_FULL_CONTROL).await;
+        return hydrate_address_book(db, model, SHARE_RULE_FULL_CONTROL, cipher).await;
     }
 
     let guid = Uuid::new_v4().to_string();
@@ -283,12 +308,13 @@ pub(crate) async fn ensure_personal_ab_conn<C: ConnectionTrait>(
     .insert(db)
     .await?;
 
-    hydrate_address_book(db, created, SHARE_RULE_FULL_CONTROL).await
+    hydrate_address_book(db, created, SHARE_RULE_FULL_CONTROL, cipher).await
 }
 
 async fn list_shared_address_books_conn<C: ConnectionTrait>(
     db: &C,
     user: &User,
+    cipher: &SecretCipher,
 ) -> AppResult<Vec<AddressBook>> {
     if user.is_admin {
         let models = address_book::Entity::find()
@@ -300,7 +326,7 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
 
         let mut books = Vec::with_capacity(models.len());
         for model in models {
-            books.push(hydrate_address_book(db, model, SHARE_RULE_FULL_CONTROL).await?);
+            books.push(hydrate_address_book(db, model, SHARE_RULE_FULL_CONTROL, cipher).await?);
         }
         return Ok(books);
     }
@@ -339,7 +365,7 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
         } else {
             share_rule_map.get(&model.guid).copied().unwrap_or(0)
         };
-        books.push(hydrate_address_book(db, model, rule).await?);
+        books.push(hydrate_address_book(db, model, rule, cipher).await?);
     }
     Ok(books)
 }
@@ -396,11 +422,17 @@ async fn insert_ab_shares<C: ConnectionTrait>(
 
 impl Store {
     pub async fn ensure_personal_ab(&self, user_id: i64) -> AppResult<AddressBook> {
-        ensure_personal_ab_conn(self.db(), user_id).await
+        ensure_personal_ab_conn(self.db(), user_id, self.cipher()).await
     }
 
     pub async fn get_address_book_by_guid(&self, guid: &str) -> AppResult<AddressBook> {
-        get_address_book_conn(self.db(), guid.trim(), SHARE_RULE_FULL_CONTROL).await
+        get_address_book_conn(
+            self.db(),
+            guid.trim(),
+            SHARE_RULE_FULL_CONTROL,
+            self.cipher(),
+        )
+        .await
     }
 
     pub async fn list_ab_shares(&self, ab_guid: &str) -> AppResult<Vec<AddressBookShare>> {
@@ -413,7 +445,7 @@ impl Store {
         user: &User,
     ) -> AppResult<(AddressBook, i64)> {
         let guid = ab_guid.trim();
-        let mut ab = get_address_book_conn(self.db(), guid, 0).await?;
+        let mut ab = get_address_book_conn(self.db(), guid, 0, self.cipher()).await?;
 
         let rule = if ab.owner_id == user.id || (user.is_admin && !ab.is_personal) {
             SHARE_RULE_FULL_CONTROL
@@ -440,17 +472,17 @@ impl Store {
     }
 
     pub async fn list_shared_address_books(&self, user: &User) -> AppResult<Vec<AddressBook>> {
-        list_shared_address_books_conn(self.db(), user).await
+        list_shared_address_books_conn(self.db(), user, self.cipher()).await
     }
 
     pub async fn list_user_address_books_for_console(
         &self,
         user: &User,
     ) -> AppResult<Vec<AddressBook>> {
-        let personal = ensure_personal_ab_conn(self.db(), user.id).await?;
+        let personal = ensure_personal_ab_conn(self.db(), user.id, self.cipher()).await?;
         let mut books = Vec::new();
         books.push(personal);
-        books.extend(list_shared_address_books_conn(self.db(), user).await?);
+        books.extend(list_shared_address_books_conn(self.db(), user, self.cipher()).await?);
         Ok(books)
     }
 
@@ -468,7 +500,7 @@ impl Store {
         }
         let note = note.trim();
         let default_password = default_password.trim();
-        let info = build_ab_info(default_password);
+        let info = build_ab_info_encrypted(default_password, self.cipher())?;
         let info_str = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
         let guid = Uuid::new_v4().to_string();
         let now = now_ts();
@@ -488,7 +520,8 @@ impl Store {
         .await?;
 
         insert_ab_shares(&tx, &guid, owner_id, shares).await?;
-        let book = get_address_book_conn(&tx, &guid, SHARE_RULE_FULL_CONTROL).await?;
+        let book =
+            get_address_book_conn(&tx, &guid, SHARE_RULE_FULL_CONTROL, self.cipher()).await?;
         tx.commit().await?;
         Ok(book)
     }
@@ -508,7 +541,7 @@ impl Store {
         }
         let note = note.trim();
         let default_password = default_password.trim();
-        let info = build_ab_info(default_password);
+        let info = build_ab_info_encrypted(default_password, self.cipher())?;
         let info_str = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
         let now = now_ts();
 
@@ -540,7 +573,7 @@ impl Store {
             insert_ab_shares(&tx, guid, owner_id, share_list).await?;
         }
 
-        let book = get_address_book_conn(&tx, guid, SHARE_RULE_FULL_CONTROL).await?;
+        let book = get_address_book_conn(&tx, guid, SHARE_RULE_FULL_CONTROL, self.cipher()).await?;
         tx.commit().await?;
         Ok(book)
     }

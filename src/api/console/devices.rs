@@ -481,9 +481,255 @@ pub async fn wake_device(
 
     let (mac, target) =
         crate::wol::send_wol(&existing.mac_address, &existing.wol_broadcast).await?;
+    state.metrics.record_wol_sent();
     Ok(Json(json!({
         "ok": true,
         "mac_address": mac,
         "target": target,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct TimelineQuery {
+    #[serde(default)]
+    pub days: Option<i64>,
+}
+
+pub async fn device_timeline(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<TimelineQuery>,
+) -> AppResult<Json<Value>> {
+    let device_id = clean_device_id(&id);
+    let timeout = state.config.online_timeout();
+    if !session.user.is_admin {
+        let accessible = state
+            .store
+            .list_accessible_devices(&session.user, None, timeout)
+            .await?;
+        if !accessible.iter().any(|d| d.id == device_id) {
+            return Err(AppError::forbidden(
+                "You do not have permission to view this device's timeline",
+            ));
+        }
+    }
+    let timeline = state
+        .store
+        .get_device_timeline(&device_id, query.days.unwrap_or(7), timeout)
+        .await?;
+    Ok(Json(json!(timeline)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BatchDevicesRequest {
+    #[serde(default)]
+    device_ids: Vec<String>,
+    #[serde(default)]
+    action: String,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    group_id: Option<Option<i64>>,
+    #[serde(default, deserialize_with = "deserialize_double_option")]
+    strategy_id: Option<Option<i64>>,
+    #[serde(default)]
+    watch_offline: Option<bool>,
+    #[serde(default)]
+    status: Option<i64>,
+}
+
+const MAX_BATCH_DEVICES: usize = 200;
+
+pub async fn batch_devices(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    crate::api::ClientIp(client_ip): crate::api::ClientIp,
+    body: Bytes,
+) -> AppResult<Json<Value>> {
+    let req: BatchDevicesRequest = parse_json_body(&body)?;
+    let action = req.action.trim().to_ascii_lowercase();
+    if !matches!(
+        action.as_str(),
+        "assign_group" | "assign_strategy" | "set_watch_offline" | "set_status" | "wol" | "delete"
+    ) {
+        return Err(AppError::bad_request(
+            "Unsupported batch action (allowed: assign_group, assign_strategy, set_watch_offline, set_status, wol, delete)",
+        ));
+    }
+
+    // If authenticated via a PAT that only holds `devices:wol`, allow only the `wol` batch action.
+    if session.is_pat()
+        && !session.has_pat_scope(crate::store::SCOPE_DEVICES_WRITE)
+        && action != "wol"
+    {
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'devices:write' scope for this batch action",
+        ));
+    }
+
+    if matches!(
+        action.as_str(),
+        "assign_group" | "assign_strategy" | "set_status"
+    ) && !session.user.is_admin
+    {
+        return Err(AppError::forbidden(
+            "Admin permission required for this batch action",
+        ));
+    }
+
+    let mut seen = std::collections::HashSet::new();
+    let mut ids = Vec::new();
+    for raw in &req.device_ids {
+        let clean = clean_device_id(raw);
+        if !clean.is_empty() && seen.insert(clean.clone()) {
+            ids.push(clean);
+            if ids.len() >= MAX_BATCH_DEVICES {
+                break;
+            }
+        }
+    }
+    if ids.is_empty() {
+        return Err(AppError::bad_request("Select at least one valid device_id"));
+    }
+
+    let timeout = state.config.online_timeout();
+    let mut succeeded: Vec<String> = Vec::new();
+    let mut failed: Vec<Value> = Vec::new();
+
+    for device_id in ids {
+        let existing = match state
+            .store
+            .get_device_by_device_id(&device_id, timeout)
+            .await
+        {
+            Ok(d) => d,
+            Err(err) => {
+                failed.push(json!({ "device_id": device_id, "error": err.to_string() }));
+                continue;
+            }
+        };
+
+        let result: AppResult<()> = match action.as_str() {
+            "assign_group" => state
+                .store
+                .update_device(
+                    &device_id,
+                    UpdateDeviceInput {
+                        device_group_id: Some(req.group_id.flatten()),
+                        ..Default::default()
+                    },
+                    timeout,
+                )
+                .await
+                .map(|_| ()),
+            "assign_strategy" => state
+                .store
+                .update_device(
+                    &device_id,
+                    UpdateDeviceInput {
+                        strategy_id: Some(req.strategy_id.flatten()),
+                        ..Default::default()
+                    },
+                    timeout,
+                )
+                .await
+                .map(|_| ()),
+            "set_status" => {
+                let st = if req.status.unwrap_or(1) == 0 { 0 } else { 1 };
+                state
+                    .store
+                    .update_device(
+                        &device_id,
+                        UpdateDeviceInput {
+                            status: Some(st),
+                            ..Default::default()
+                        },
+                        timeout,
+                    )
+                    .await
+                    .map(|_| ())
+            }
+            "set_watch_offline" => {
+                if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+                    Err(AppError::forbidden(
+                        "You do not have permission to edit this device",
+                    ))
+                } else {
+                    state
+                        .store
+                        .update_device(
+                            &device_id,
+                            UpdateDeviceInput {
+                                watch_offline: Some(req.watch_offline.unwrap_or(true)),
+                                ..Default::default()
+                            },
+                            timeout,
+                        )
+                        .await
+                        .map(|_| ())
+                }
+            }
+            "wol" => {
+                let can_manage = state
+                    .store
+                    .can_user_manage_device(&session.user, &device_id)
+                    .await?;
+                if !can_manage {
+                    Err(AppError::forbidden(
+                        "You do not have permission to wake this device",
+                    ))
+                } else if existing.mac_address.trim().is_empty() {
+                    Err(AppError::bad_request("No MAC address configured"))
+                } else {
+                    crate::wol::send_wol(&existing.mac_address, &existing.wol_broadcast)
+                        .await
+                        .map(|_| {
+                            state.metrics.record_wol_sent();
+                        })
+                }
+            }
+            "delete" => {
+                if !session.user.is_admin && existing.user_id != Some(session.user.id) {
+                    Err(AppError::forbidden(
+                        "You do not have permission to delete this device",
+                    ))
+                } else {
+                    state.store.delete_device(&device_id).await
+                }
+            }
+            _ => unreachable!(),
+        };
+
+        match result {
+            Ok(()) => succeeded.push(device_id),
+            Err(err) => failed.push(json!({ "device_id": device_id, "error": err.to_string() })),
+        }
+    }
+
+    let _ = state
+        .store
+        .record_audit(crate::store::CreateAuditInput {
+            audit_type: "alarm".to_string(),
+            device_id: String::new(),
+            peer_id: session.user.username.clone(),
+            conn_id: 0,
+            session_id: 0,
+            action: format!("batch_{action}"),
+            ip: client_ip,
+            info: json!({
+                "action": action,
+                "succeeded_count": succeeded.len(),
+                "failed_count": failed.len(),
+                "succeeded": succeeded,
+            }),
+            note: String::new(),
+            nonce: String::new(),
+        })
+        .await;
+
+    Ok(Json(json!({
+        "ok": true,
+        "action": action,
+        "succeeded": succeeded,
+        "failed": failed,
     })))
 }

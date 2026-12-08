@@ -9,6 +9,7 @@ pub mod security;
 pub mod setup;
 pub mod shares;
 pub mod strategies;
+pub mod tokens;
 pub mod users;
 pub mod webhooks;
 
@@ -100,14 +101,25 @@ pub fn router() -> Router<AppState> {
             "/api/console/sessions/{id}",
             delete(security::revoke_session),
         )
+        // Scoped Personal Access Tokens (PATs)
+        .route(
+            "/api/console/tokens",
+            get(tokens::list_tokens).post(tokens::create_token),
+        )
+        .route("/api/console/tokens/{id}", delete(tokens::revoke_token))
         // Console Devices & Active Connections
         .route(
             "/api/console/devices",
             get(devices::list_devices).post(devices::create_device),
         )
+        .route("/api/console/devices/batch", post(devices::batch_devices))
         .route(
             "/api/console/devices/active-conns",
             get(devices::list_active_connections),
+        )
+        .route(
+            "/api/console/devices/{id}/timeline",
+            get(devices::device_timeline),
         )
         .route(
             "/api/console/devices/{id}",

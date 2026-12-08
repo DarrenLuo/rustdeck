@@ -1,5 +1,6 @@
 //! Persistence layer for OIDC / OAuth2 SSO providers and stable `(provider, subject) -> user` links.
 
+use crate::crypto::{PURPOSE_OIDC_CLIENT_SECRET, SecretCipher};
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{oidc_provider, oidc_user_link, user};
 use crate::store::users::User;
@@ -132,14 +133,18 @@ fn model_to_view(m: oidc_provider::Model) -> OidcProviderView {
     }
 }
 
-fn model_to_record(m: oidc_provider::Model) -> OidcProviderRecord {
-    OidcProviderRecord {
+fn model_to_record(
+    m: oidc_provider::Model,
+    cipher: &SecretCipher,
+) -> AppResult<OidcProviderRecord> {
+    let client_secret = cipher.decrypt(PURPOSE_OIDC_CLIENT_SECRET, &m.client_secret)?;
+    Ok(OidcProviderRecord {
         id: m.id,
         name: m.name,
         display_name: m.display_name,
         issuer: m.issuer,
         client_id: m.client_id,
-        client_secret: m.client_secret,
+        client_secret,
         auth_url: m.auth_url,
         token_url: m.token_url,
         userinfo_url: m.userinfo_url,
@@ -149,7 +154,7 @@ fn model_to_record(m: oidc_provider::Model) -> OidcProviderRecord {
         admin_group: m.admin_group,
         auto_create_users: m.auto_create_users != 0,
         enabled: m.enabled != 0,
-    }
+    })
 }
 
 fn sanitize_provider_slug(raw: &str) -> String {
@@ -257,7 +262,10 @@ impl Store {
             .filter(oidc_provider::Column::Name.eq(&slug))
             .one(self.db())
             .await?;
-        Ok(row.map(model_to_record))
+        match row {
+            Some(m) => Ok(Some(model_to_record(m, self.cipher())?)),
+            None => Ok(None),
+        }
     }
 
     pub async fn create_oidc_provider(
@@ -301,13 +309,18 @@ impl Store {
             }
         };
 
+        let raw_secret = input.client_secret.unwrap_or_default().trim().to_string();
+        let stored_secret = self
+            .cipher()
+            .encrypt(PURPOSE_OIDC_CLIENT_SECRET, &raw_secret)?;
+
         let created = oidc_provider::ActiveModel {
             id: NotSet,
             name: Set(slug),
             display_name: Set(display),
             issuer: Set(input.issuer.trim().trim_end_matches('/').to_string()),
             client_id: Set(client_id),
-            client_secret: Set(input.client_secret.unwrap_or_default().trim().to_string()),
+            client_secret: Set(stored_secret),
             auth_url: Set(input.auth_url.trim().to_string()),
             token_url: Set(input.token_url.trim().to_string()),
             userinfo_url: Set(input.userinfo_url.trim().to_string()),
@@ -382,7 +395,8 @@ impl Store {
         if let Some(secret) = input.client_secret {
             let trimmed = secret.trim();
             if !trimmed.is_empty() {
-                active.client_secret = Set(trimmed.to_string());
+                let encrypted = self.cipher().encrypt(PURPOSE_OIDC_CLIENT_SECRET, trimmed)?;
+                active.client_secret = Set(encrypted);
             }
         }
         active.auth_url = Set(input.auth_url.trim().to_string());

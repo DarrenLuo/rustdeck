@@ -21,6 +21,7 @@ import type {
   User,
 } from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
+import { PersonalAccessTokensSection } from "../components/security/PersonalAccessTokensSection";
 import {
   DisableTwoFaModal,
   EnableTwoFaModal,
@@ -379,6 +380,12 @@ export function SecurityPage({
           </table>
         </div>
       </section>
+
+      {/* Scoped Personal Access Tokens (PATs) */}
+      <PersonalAccessTokensSection
+        currentUser={currentUser}
+        refreshTick={refreshTick}
+      />
 
       <EnableTwoFaModal
         setupData={setupData}

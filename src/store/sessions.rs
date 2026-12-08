@@ -16,6 +16,23 @@ pub struct TokenSession {
     pub device_id: String,
     pub device_uuid: String,
     pub expires_at: i64,
+    /// `None` for normal interactive user sessions; `Some(scopes)` for scoped Personal Access Tokens.
+    pub pat_scopes: Option<HashSet<String>>,
+}
+
+impl TokenSession {
+    pub fn is_pat(&self) -> bool {
+        self.pat_scopes.is_some()
+    }
+
+    pub fn has_pat_scope(&self, scope: &str) -> bool {
+        match &self.pat_scopes {
+            None => true,
+            Some(scopes) => {
+                scopes.contains(scope) || (self.user.is_admin && scopes.contains("admin"))
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for TokenSession {
@@ -155,6 +172,7 @@ impl Store {
             device_id,
             device_uuid,
             expires_at,
+            pat_scopes: None,
         })
     }
 

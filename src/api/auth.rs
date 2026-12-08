@@ -273,6 +273,7 @@ pub async fn login(
         .login_limiter
         .check_allowed(&client_ip, &trimmed_username)
     {
+        state.metrics.record_login_rate_limited();
         record_login_audit(
             &state,
             &device_id,
@@ -329,6 +330,7 @@ pub async fn login(
     {
         Ok(u) => u,
         Err(AppError::Unauthorized(_)) => {
+            state.metrics.record_login_failure();
             state
                 .login_limiter
                 .record_failure(&client_ip, &trimmed_username);
@@ -475,6 +477,8 @@ async fn finish_login(
             "action": audit_action,
         }),
     );
+
+    state.metrics.record_login_success();
 
     Ok(Json(json!({
         "access_token": token,

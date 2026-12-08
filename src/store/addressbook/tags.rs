@@ -205,7 +205,7 @@ impl Store {
     ) -> AppResult<()> {
         let tx = self.db().begin().await?;
 
-        let ab = ensure_personal_ab_conn(&tx, user_id).await?;
+        let ab = ensure_personal_ab_conn(&tx, user_id, self.cipher()).await?;
         ab_peer::Entity::delete_many()
             .filter(ab_peer::Column::AbGuid.eq(&ab.guid))
             .exec(&tx)
@@ -240,7 +240,7 @@ impl Store {
 
         for peer in peers {
             if !clean_device_id(&peer.id).is_empty() {
-                upsert_ab_peer_conn(&tx, &ab.guid, peer).await?;
+                upsert_ab_peer_conn(&tx, &ab.guid, peer, self.cipher()).await?;
             }
         }
 

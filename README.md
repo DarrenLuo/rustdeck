@@ -52,7 +52,8 @@
 | **👥 细粒度群组角色与团队治理** | 设备群组支持为每名授权成员独立分配 **`view_only`（服务端强制只读观看）**、**`control`（标准远控）** 与 **`manage`（群组运维：含 WOL 唤醒、踢断会话与生成访客分享链接）** 三级细粒度角色；支持按群组或全局环境变量强制开启 Web 远控防泄密动态水印。 |
 | **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备；内置可选的纯 Rust **`hbbs` TCP `KeyExchange` 透明握手代理**（同时兼容 v0/v1 加密握手与匿名明文直通），彻底解决新版 1.4.x/1.5.x+ 客户端登录后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed` 的问题。 |
 | **📒 地址簿 v2/v1 与共享权限** | 完整实现现代地址簿 v2 协议并向后兼容老版 `/api/ab` 整包接口；支持登录自动收录个人地址簿（`RUSTDESK_AUTO_ADD_AB`）、别名、ARGB 配色标签、备注，以及多用户共享地址簿（**只读 / 读写 / 完全控制**）与设备群组跨用户授权。 |
-| **🛡️ TOTP 2FA、会话管理与防爆破** | 标准 RFC 6238 TOTP 双因素认证（支持原生客户端两步验证，签发 **8 组一次性恢复码**，控制台侧栏/顶栏/概览横幅多入口直达）；支持查看与一键踢出已登录终端会话；内置滑动窗口登录防爆破限流（单 IP 5 次/5 分钟、单账号 15 次/5 分钟）、未认证遥测防刷限流（120 次/分钟/IP）、设备 **UUID 防篡改校验**、安全响应头与可信反代开关。 |
+| **🛡️ TOTP 2FA、PAT 自动化令牌与静态加密** | 标准 RFC 6238 TOTP 双因素认证（支持原生客户端两步验证，签发 **8 组一次性恢复码**）；支持创建 **最小权限个人访问令牌 PAT（`rdk_pat_...`，SHA-256 哈希存储 + 路由级默认拒绝权限矩阵）** 用于自动化脚本与监控拉取；可选开启 **`RUSTDESK_MASTER_KEY` 静态密钥信封加密**（Blake2b-256 域分离 + XSalsa20-Poly1305 加密保护 2FA/Webhook/OIDC/地址簿密钥，支持 `rustdeck encrypt-secrets` 一键加密旧数据与轮换主密钥）；内置登录防爆破限流、设备 UUID 防篡改校验与活跃会话强踢。 |
+| **📊 Prometheus 指标、批量运维与在线率时间线** | 内置标准 **Prometheus `/metrics` 暴露端点**（默认鉴权：支持 `metrics:read` PAT、`RUSTDESK_METRICS_TOKEN` 或管理员令牌，暴露设备/在线/活跃连接/Web 远控/HTTP/登录/WOL 指标）；设备管理支持 **多选机群批量运维**（批量设群组/绑策略/开启离线告警/批量 WOL/批量删除）以及 **单设备 24h/7d/30d 在线率统计与状态跃迁时间线**。 |
 | **🎛️ Strategy 策略下发与活跃连接踢断** | 内置 **22 项**客户端配置策略模板，通过心跳按 `modified_at` 增量下发，支持按单设备或设备群组绑定（单设备策略优先于群组策略）并自动过滤客户端受保护项；心跳实时上报活跃远控连接 `conns`，可在控制台随时查看并一键发送 `disconnect` 强制断开指令。 |
 | **🔔 Webhook 6 渠道实时通知** | 支持 **通用 JSON (`generic`)**、**Bark**、**Telegram**、**飞书**、**钉钉**、**企业微信** 6 种渠道，覆盖远控连入、账号登录、防爆破限流、重点设备离线与恢复上线 5 类业务事件，支持控制台一键发送测试消息。 |
 | **⚡ WOL 局域网唤醒与离线关注** | 纯 Rust 实现 102 字节标准 UDP Magic Packet，支持多种 MAC 地址格式自动规范化与自定义定向广播地址，在设备列表一键唤醒休眠/关机主机；支持为重点设备开启「离线告警关注」，后台每 30 秒巡检状态变化并推送告警。 |
@@ -76,11 +77,11 @@
 | 页面模块 | 路由 | 主要功能 |
 | --- | --- | --- |
 | **总览仪表盘** | `/` | 设备在线/总数统计、当前数据库引擎（`SQLite`/`PostgreSQL`/`MySQL`）与安全状态徽章、实时活跃远控连接与一键强断、最近设备快捷连接 |
-| **设备管理** | `/devices` | 在线状态、OS/CPU/内存/版本号、一键认领未绑定设备、归属与群组/策略绑定、MAC 配置与 **WOL 一键唤醒**、重点设备离线关注、活跃连接踢断、**一次性/限时访客分享链接生成与吊销** |
+| **设备管理** | `/devices` | 在线状态、OS/CPU/内存/版本号、一键认领未绑定设备、归属与群组/策略绑定、MAC 配置与 **WOL 一键唤醒**、重点设备离线关注、活跃连接踢断、一次性访客分享链接、**多选批量运维与设备在线率时间线** |
 | **地址簿** | `/address-books` | 个人地址簿与共享地址簿（只读 / 读写 / 完全控制）、ARGB 彩色标签增删改与筛选、设备别名/备注/密码同步 |
 | **设备群组** | `/groups` | 跨成员细粒度角色授权（`view_only` / `control` / `manage`）、群组强制画布水印开关、群组默认策略绑定（单设备策略优先于群组策略） |
 | **策略模板** | `/strategies` | 22 项官方客户端安全与权限开关可视化配置（剪贴板/文件/终端/隐私模式/批准方式/自动断开/IP 与 ID 白名单），心跳自动增量下发 |
-| **安全与 2FA** | `/security` | TOTP 扫码绑定与关闭、8 组一次性恢复码下载、查看所有已登录终端会话并单个或批量踢出（管理员可切换查看全员会话） |
+| **安全与 2FA** | `/security` | TOTP 扫码绑定与关闭、8 组一次性恢复码下载、活跃终端会话查看与踢出、**最小权限个人访问令牌 (PAT) 创建与吊销** |
 | **用户管理** | `/users` | *(管理员)* 创建/编辑/停用账号、重置密码、角色管理、查看 2FA 状态与应急重置指定用户 2FA |
 | **系统与集成** | `/system` | *(管理员)* 6 渠道 Webhook 配置与测试发送、**OIDC / OAuth2 单点登录身份源管理**、全量 JSON 配置导出与幂等恢复导入、CLI 运维命令一键复制速查 |
 | **审计日志** | `/audits` | 服务端分页检索（支持登录/连接/文件/告警分类与关键词筛选）、JSON 详情查看、一键导出 UTF-8 BOM CSV |
@@ -154,7 +155,7 @@ flowchart LR
 | **群组与可访问设备** | `GET /api/device-group/accessible`、`GET /api/users`、`GET /api/peers` | 获取当前用户有权访问的设备群组、可见账号与分页设备列表 |
 | **地址簿 v2 & v1** | `POST /api/ab/{personal,settings,shared/profiles,peers}`、`POST /api/ab/tags/{guid}` | 现代地址簿 GUID、配置、共享权限、实时关联设备与 ARGB 标签 |
 | | `POST/PUT/DELETE /api/ab/peer/*` & `/api/ab/tag/*`、`GET/POST /api/ab` | 地址簿设备与标签增删改（v2）及旧版整包读写兼容（v1） |
-| **控制台与健康探针** | `GET /`、`GET /healthz`、`/api/console/*` | 嵌入式 React 19 SPA 控制台、健康检查探针，以及概览、设备/WOL/活跃踢出、地址簿、群组、策略、用户/2FA/会话、Webhook、JSON 备份恢复、分页审计与 CSV 导出接口 |
+| **控制台与健康探针** | `GET /`、`GET /healthz`、`GET /metrics`、`/api/console/*` | 嵌入式 React 19 SPA 控制台、健康检查探针、Prometheus 监控指标端点，以及概览、设备/批量运维/在线率时间线/WOL/活跃踢出、地址簿、群组、策略、用户/2FA/会话/PAT、Webhook、OIDC、JSON 备份恢复、分页审计与 CSV 导出接口 |
 
 ---
 
@@ -534,6 +535,10 @@ RustDeck 基于 **SeaORM** 异步存储层，开箱默认零配置嵌入式 **SQ
   --from sqlite://./data/rustdesk.db \
   --to mysql://rustdesk:password@127.0.0.1:3306/rustdesk \
   --clear-target
+
+# 4. 首次加密历史明文敏感字段，或将主密钥从旧密钥轮换至当前 RUSTDESK_MASTER_KEY
+./rustdeck encrypt-secrets --master-key <新64位Hex或Base64密钥>
+./rustdeck encrypt-secrets --old-key <旧密钥> --master-key <新密钥>
 ```
 
 Docker Compose 部署环境下可直接通过容器执行：
@@ -556,7 +561,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ 完整环境变量参考表
 
-所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **25 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **28 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -585,6 +590,9 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_WEB_REMOTE_MAX_SESSIONS` | `--web-remote-max-sessions` | `32` | 允许的最大并发 Web 远控会话数（最小 `1`，防止低配 NAS/VPS 资源过载） |
 | `RUSTDESK_REMOTE_WATERMARK` | `--remote-watermark` | `false` | 是否全局强制为所有 Web 远控会话叠加防篡改操作者/IP/时间戳水印（`true` / `false`；设为 `false` 时仍可按设备群组或分享链接单独启用） |
 | `RUSTDESK_HBBS_RELAY_UPSTREAM` | `--hbbs-relay-upstream` | `""` | 可选，Web 远控连入 `hbbr` 中继服务器的内网覆盖地址（如 `hbbr:21117` 或 `192.168.1.10:21117`）；解决容器内无 NAT 回环时无法直连公网中继域名的问题 |
+| `RUSTDESK_MASTER_KEY` | `--master-key` | `""` | 可选，32 字节主密钥（64 位十六进制或 Base64）；启用后以 XSalsa20-Poly1305 对数据库内的 2FA、Webhook、OIDC 与地址簿密码实施静态信封加密 |
+| `RUSTDESK_METRICS_TOKEN` | `--metrics-token` | `""` | 可选，Prometheus `/metrics` 抓取专用静态 Bearer 令牌（也可使用带 `metrics:read` 权限的 PAT） |
+| `RUSTDESK_METRICS_PUBLIC` | `--metrics-public` | `false` | 是否开放 `/metrics` 无鉴权访问（仅在隔离内网监控环境启用） |
 
 ### 日志与 Docker Compose 辅助环境变量
 

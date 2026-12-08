@@ -3,12 +3,16 @@ pub mod auth;
 pub mod console;
 pub mod device;
 pub mod group;
+pub mod metrics;
 pub mod oidc;
 
 use crate::{
     config::Config,
     error::{AppError, AppResult},
-    store::{Store, TokenSession, User},
+    store::{
+        PAT_PREFIX, SCOPE_ADMIN, SCOPE_AUDITS_READ, SCOPE_DEVICES_READ, SCOPE_DEVICES_WOL,
+        SCOPE_DEVICES_WRITE, SCOPE_SHARES_WRITE, Store, TokenSession, User,
+    },
 };
 use axum::{
     Json, Router,
@@ -339,6 +343,7 @@ pub struct AppState {
     pub setup_token: Arc<console::setup::SetupTokenGuard>,
     pub remote_manager: Arc<crate::remote::RemoteSessionManager>,
     pub oidc_flows: Arc<crate::oidc::OidcFlowManager>,
+    pub metrics: Arc<crate::metrics::MetricsRegistry>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -390,6 +395,120 @@ impl From<&User> for UserPayload {
 #[derive(Debug, Clone)]
 pub struct AuthSession(pub TokenSession);
 
+fn enforce_pat_route_scope(
+    session: &TokenSession,
+    method: &axum::http::Method,
+    path: &str,
+) -> AppResult<()> {
+    if !session.is_pat() {
+        return Ok(());
+    }
+
+    // PATs can NEVER modify passwords, 2FA settings, active sessions, or mint/revoke PATs
+    if path == "/api/logout"
+        || path == "/api/console/change-password"
+        || path.starts_with("/api/console/2fa")
+        || path.starts_with("/api/console/tokens")
+        || path.starts_with("/api/console/sessions")
+    {
+        return Err(AppError::forbidden(
+            "Personal Access Tokens cannot access account security or credential endpoints",
+        ));
+    }
+
+    if session.user.is_admin && session.has_pat_scope(SCOPE_ADMIN) {
+        return Ok(());
+    }
+
+    let is_get = *method == axum::http::Method::GET;
+    let is_post = *method == axum::http::Method::POST;
+    let is_put = *method == axum::http::Method::PUT;
+    let is_delete = *method == axum::http::Method::DELETE;
+
+    // 1. Read-only fleet & overview inspection
+    if is_get
+        && (path == "/api/console/overview"
+            || path == "/api/console/devices"
+            || path == "/api/console/devices/active-conns"
+            || path.ends_with("/timeline") && path.starts_with("/api/console/devices/")
+            || path == "/api/console/groups"
+            || path == "/api/console/strategies"
+            || path == "/api/peers"
+            || path == "/api/device-group/accessible"
+            || path == "/api/users")
+    {
+        if session.has_pat_scope(SCOPE_DEVICES_READ) || session.has_pat_scope(SCOPE_DEVICES_WRITE) {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'devices:read' scope",
+        ));
+    }
+
+    // 2. Wake-on-LAN
+    if is_post && path.starts_with("/api/console/devices/") && path.ends_with("/wol") {
+        if session.has_pat_scope(SCOPE_DEVICES_WOL) || session.has_pat_scope(SCOPE_DEVICES_WRITE) {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'devices:wol' or 'devices:write' scope",
+        ));
+    }
+
+    // 3. Batch operations (handler enforces finer check when only devices:wol is held)
+    if is_post && path == "/api/console/devices/batch" {
+        if session.has_pat_scope(SCOPE_DEVICES_WRITE) || session.has_pat_scope(SCOPE_DEVICES_WOL) {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'devices:write' (or 'devices:wol' for wake) scope",
+        ));
+    }
+
+    // 4. Guest share links
+    if (is_get && path == "/api/console/shares")
+        || (is_post && path.starts_with("/api/console/devices/") && path.ends_with("/shares"))
+        || (is_delete && path.starts_with("/api/console/shares/"))
+    {
+        if session.has_pat_scope(SCOPE_SHARES_WRITE) {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'shares:write' scope",
+        ));
+    }
+
+    // 5. Device mutations & live disconnect
+    if (is_post && path == "/api/console/devices")
+        || ((is_put || is_delete) && path.starts_with("/api/console/devices/"))
+        || (is_post
+            && path.starts_with("/api/console/devices/")
+            && (path.ends_with("/claim") || path.ends_with("/disconnect")))
+    {
+        if session.has_pat_scope(SCOPE_DEVICES_WRITE) {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'devices:write' scope",
+        ));
+    }
+
+    // 6. Audit logs read / CSV export
+    if is_get && (path == "/api/console/audits" || path == "/api/console/audits/export") {
+        if session.has_pat_scope(SCOPE_AUDITS_READ) {
+            return Ok(());
+        }
+        return Err(AppError::forbidden(
+            "Personal Access Token requires 'audits:read' scope",
+        ));
+    }
+
+    // Fail-closed for all other endpoints (address books, admin CRUD, Web Remote, etc.)
+    Err(AppError::forbidden(
+        "Personal Access Token lacks required permission scope for this endpoint",
+    ))
+}
+
 impl FromRequestParts<AppState> for AuthSession {
     type Rejection = AppError;
 
@@ -399,6 +518,18 @@ impl FromRequestParts<AppState> for AuthSession {
     ) -> Result<Self, Self::Rejection> {
         let token = extract_bearer_token(&parts.headers)
             .ok_or_else(|| AppError::unauthorized("Unauthorized"))?;
+
+        if token.starts_with(PAT_PREFIX) {
+            let client_ip = extract_client_ip_from_parts(parts, state.config.trust_proxy);
+            let session = match state.store.validate_api_token(token, &client_ip).await {
+                Ok(session) => session,
+                Err(AppError::Internal(msg)) => return Err(AppError::Internal(msg)),
+                Err(_) => return Err(AppError::unauthorized("Unauthorized")),
+            };
+            enforce_pat_route_scope(&session, &parts.method, parts.uri.path())?;
+            return Ok(AuthSession(session));
+        }
+
         let session = match state.store.validate_token(token).await {
             Ok(session) => session,
             Err(AppError::Internal(msg)) => return Err(AppError::Internal(msg)),
@@ -406,6 +537,16 @@ impl FromRequestParts<AppState> for AuthSession {
         };
         Ok(AuthSession(session))
     }
+}
+
+fn extract_client_ip_from_parts(parts: &Parts, trust_proxy: bool) -> String {
+    if trust_proxy && let Some(ip) = extract_header_ip(&parts.headers) {
+        return ip;
+    }
+    if let Some(connect_info) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
+        return connect_info.0.ip().to_string();
+    }
+    String::new()
 }
 
 /// Client IP extracted from optional reverse-proxy headers (only when `config.trust_proxy`
@@ -602,9 +743,17 @@ async fn healthz() -> impl IntoResponse {
     (StatusCode::OK, Json(json!({ "status": "ok" })))
 }
 
-async fn security_headers_middleware(request: Request, next: Next) -> Response {
+async fn security_headers_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    request: Request,
+    next: Next,
+) -> Response {
     let is_api = request.uri().path() == "/api" || request.uri().path().starts_with("/api/");
+    let is_metrics = request.uri().path() == "/metrics";
     let mut response = next.run(request).await;
+    if !is_metrics {
+        state.metrics.record_http_status(response.status().as_u16());
+    }
     let headers = response.headers_mut();
     headers.insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -619,7 +768,7 @@ async fn security_headers_middleware(request: Request, next: Next) -> Response {
         HeaderName::from_static("permissions-policy"),
         HeaderValue::from_static("camera=(), microphone=()"),
     );
-    if is_api && !headers.contains_key(header::CACHE_CONTROL) {
+    if (is_api || is_metrics) && !headers.contains_key(header::CACHE_CONTROL) {
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
@@ -661,9 +810,10 @@ pub fn router(state: AppState) -> Router {
     let max_body_bytes = state.config.max_body_bytes.max(65536);
 
     Router::new()
-        // Embedded Web Console & Health
+        // Embedded Web Console, Health & Prometheus Metrics
         .route("/", get(serve_index))
         .route("/healthz", get(healthz))
+        .route("/metrics", get(metrics::prometheus_metrics))
         // RustDesk Auth & OIDC SSO (Web + Native RustDesk clients)
         .route("/api/login-options", get(auth::login_options))
         .route("/api/login", post(auth::login))
@@ -717,7 +867,10 @@ pub fn router(state: AppState) -> Router {
         .fallback(serve_spa)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
-        .layer(middleware::from_fn(security_headers_middleware))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            security_headers_middleware,
+        ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<Body>| {
                 tracing::info_span!(

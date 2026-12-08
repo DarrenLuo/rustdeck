@@ -83,7 +83,7 @@ pub async fn sysinfo(
         .store
         .upsert_device_sysinfo(
             SysinfoUpsert {
-                device_id,
+                device_id: device_id.clone(),
                 uuid: req.uuid.unwrap_or_default(),
                 hostname: req.hostname.unwrap_or_default(),
                 os_username: req.username.unwrap_or_default(),
@@ -91,11 +91,18 @@ pub async fn sysinfo(
                 cpu: req.cpu.unwrap_or_default(),
                 memory: req.memory.unwrap_or_default(),
                 version: req.version.unwrap_or_default(),
-                ip: client_ip,
+                ip: client_ip.clone(),
             },
             state.config.allow_unbound_register,
         )
         .await?;
+
+    if accepted {
+        let _ = state
+            .store
+            .record_device_status_event(&device_id, true, &client_ip)
+            .await;
+    }
 
     let status_text = if accepted {
         "SYSINFO_UPDATED"
@@ -151,6 +158,10 @@ pub async fn heartbeat(
     };
 
     let conns = req.conns.unwrap_or_default();
+    let _ = state
+        .store
+        .record_device_status_event(&device_id, true, &client_ip)
+        .await;
     state.store.update_live_conns(&device_id, &conns);
     let disconnects = state.store.take_pending_disconnects(&device_id);
 

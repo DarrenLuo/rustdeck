@@ -64,6 +64,20 @@ impl Store {
         }
     }
 
+    pub(super) fn count_active_native_connections(
+        &self,
+        now: i64,
+        online_timeout: Duration,
+    ) -> u64 {
+        let timeout_secs = online_timeout.as_secs() as i64;
+        let rt = self.lock_runtime();
+        rt.active_conns
+            .values()
+            .filter(|entry| now.saturating_sub(entry.updated_at) <= timeout_secs)
+            .map(|entry| entry.conn_ids.len() as u64)
+            .sum()
+    }
+
     pub(super) fn clear_live_device_state(&self, clean_id: &str) {
         let mut rt = self.lock_runtime();
         rt.active_conns.remove(clean_id);

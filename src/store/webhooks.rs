@@ -1,3 +1,4 @@
+use crate::crypto::{PURPOSE_WEBHOOK_SECRET, SecretCipher};
 use crate::error::{AppError, AppResult};
 use crate::store::entities::webhook_config;
 use crate::store::{Store, now_ts};
@@ -100,19 +101,20 @@ pub(crate) fn validate_and_normalize_webhook(
     })
 }
 
-fn model_to_webhook(m: webhook_config::Model) -> WebhookConfig {
+fn model_to_webhook(m: webhook_config::Model, cipher: &SecretCipher) -> AppResult<WebhookConfig> {
     let events: Vec<String> = serde_json::from_str(&m.events_json).unwrap_or_default();
-    WebhookConfig {
+    let secret = cipher.decrypt(PURPOSE_WEBHOOK_SECRET, &m.secret)?;
+    Ok(WebhookConfig {
         id: m.id,
         name: m.name,
         provider: m.provider,
         url: m.url,
-        secret: m.secret,
+        secret,
         events,
         enabled: m.enabled != 0,
         created_at: m.created_at,
         updated_at: m.updated_at,
-    }
+    })
 }
 
 impl Store {
@@ -121,7 +123,10 @@ impl Store {
             .order_by_asc(webhook_config::Column::Id)
             .all(self.db())
             .await?;
-        Ok(models.into_iter().map(model_to_webhook).collect())
+        models
+            .into_iter()
+            .map(|m| model_to_webhook(m, self.cipher()))
+            .collect()
     }
 
     pub async fn get_webhook(&self, id: i64) -> AppResult<WebhookConfig> {
@@ -129,7 +134,7 @@ impl Store {
             .one(self.db())
             .await?
             .ok_or_else(|| AppError::not_found("Webhook not found"))?;
-        Ok(model_to_webhook(model))
+        model_to_webhook(model, self.cipher())
     }
 
     pub async fn create_webhook(&self, input: UpsertWebhookInput) -> AppResult<WebhookConfig> {
@@ -142,20 +147,23 @@ impl Store {
             input.enabled,
         )?;
         let now = now_ts();
+        let stored_secret = self
+            .cipher()
+            .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?;
 
         let active = webhook_config::ActiveModel {
             id: NotSet,
             name: Set(norm.name),
             provider: Set(norm.provider),
             url: Set(norm.url),
-            secret: Set(norm.secret),
+            secret: Set(stored_secret),
             events_json: Set(norm.events_json),
             enabled: Set(norm.enabled),
             created_at: Set(now),
             updated_at: Set(now),
         };
         let created = active.insert(self.db()).await?;
-        Ok(model_to_webhook(created))
+        model_to_webhook(created, self.cipher())
     }
 
     pub async fn update_webhook(
@@ -176,16 +184,19 @@ impl Store {
             .await?
             .ok_or_else(|| AppError::not_found("Webhook not found"))?;
 
+        let stored_secret = self
+            .cipher()
+            .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?;
         let mut active: webhook_config::ActiveModel = existing.into();
         active.name = Set(norm.name);
         active.provider = Set(norm.provider);
         active.url = Set(norm.url);
-        active.secret = Set(norm.secret);
+        active.secret = Set(stored_secret);
         active.events_json = Set(norm.events_json);
         active.enabled = Set(norm.enabled);
         active.updated_at = Set(now_ts());
         let updated = active.update(self.db()).await?;
-        Ok(model_to_webhook(updated))
+        model_to_webhook(updated, self.cipher())
     }
 
     pub async fn delete_webhook(&self, id: i64) -> AppResult<()> {
@@ -211,10 +222,13 @@ impl Store {
             .order_by_asc(webhook_config::Column::Id)
             .all(self.db())
             .await?;
-        Ok(models
-            .into_iter()
-            .map(model_to_webhook)
-            .filter(|wh| wh.events.iter().any(|e| e == event || e == "*"))
-            .collect())
+        let mut out = Vec::with_capacity(models.len());
+        for m in models {
+            let wh = model_to_webhook(m, self.cipher())?;
+            if wh.events.iter().any(|e| e == event || e == "*") {
+                out.push(wh);
+            }
+        }
+        Ok(out)
     }
 }

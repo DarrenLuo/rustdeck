@@ -2,6 +2,7 @@ use super::{
     AbPeer, AddABPeerInput, UpdateABPeerInput, ab_exists_conn, ensure_personal_ab_conn,
     normalize_tags,
 };
+use crate::crypto::{PURPOSE_AB_PASSWORD, SecretCipher};
 use crate::error::{AppError, AppResult};
 use crate::store::devices::Device;
 use crate::store::entities::{ab_peer, device};
@@ -37,6 +38,7 @@ pub(super) async fn upsert_ab_peer_conn<C: ConnectionTrait>(
     db: &C,
     ab_guid: &str,
     input: &AddABPeerInput,
+    cipher: &SecretCipher,
 ) -> AppResult<()> {
     let clean_id = clean_device_id(&input.id);
     if clean_id.is_empty() {
@@ -64,7 +66,11 @@ pub(super) async fn upsert_ab_peer_conn<C: ConnectionTrait>(
 
     if let Some(ex) = existing {
         let hash = non_empty_or(in_hash, &ex.hash);
-        let password = non_empty_or(in_password, &ex.password);
+        let password = if !in_password.is_empty() {
+            cipher.encrypt(PURPOSE_AB_PASSWORD, in_password)?
+        } else {
+            ex.password.clone()
+        };
         let username = non_empty_or(in_username, &ex.username);
         let hostname = non_empty_or(in_hostname, &ex.hostname);
         let platform = non_empty_or(&in_platform, &ex.platform);
@@ -99,11 +105,12 @@ pub(super) async fn upsert_ab_peer_conn<C: ConnectionTrait>(
         active.update(db).await?;
     } else {
         let tags_json = serde_json::to_string(&in_tags).unwrap_or_else(|_| "[]".to_string());
+        let stored_password = cipher.encrypt(PURPOSE_AB_PASSWORD, in_password)?;
         ab_peer::ActiveModel {
             ab_guid: Set(ab_guid.to_string()),
             peer_id: Set(clean_id),
             hash: Set(in_hash.to_string()),
-            password: Set(in_password.to_string()),
+            password: Set(stored_password),
             username: Set(in_username.to_string()),
             hostname: Set(in_hostname.to_string()),
             platform: Set(in_platform),
@@ -152,45 +159,41 @@ impl Store {
             .map(|d| (d.device_id.clone(), d))
             .collect();
 
-        let peers = peer_rows
-            .into_iter()
-            .map(|p| {
-                let dev = device_map.get(&p.peer_id);
-                let live_platform = match dev {
-                    Some(d) => {
-                        if !d.platform.trim().is_empty() {
-                            d.platform.trim().to_string()
-                        } else {
-                            normalize_platform(&d.os)
-                        }
+        let mut peers = Vec::with_capacity(peer_rows.len());
+        for p in peer_rows {
+            let dev = device_map.get(&p.peer_id);
+            let live_platform = match dev {
+                Some(d) => {
+                    if !d.platform.trim().is_empty() {
+                        d.platform.trim().to_string()
+                    } else {
+                        normalize_platform(&d.os)
                     }
-                    None => String::new(),
-                };
-                let stored_platform = normalize_peer_platform(&p.platform);
-
-                AbPeer {
-                    id: p.peer_id,
-                    hash: p.hash,
-                    password: p.password,
-                    username: non_empty_or(
-                        dev.map(|d| d.os_username.as_str()).unwrap_or(""),
-                        &p.username,
-                    ),
-                    hostname: non_empty_or(
-                        dev.map(|d| d.hostname.as_str()).unwrap_or(""),
-                        &p.hostname,
-                    ),
-                    platform: non_empty_or(&live_platform, &stored_platform),
-                    alias: p.alias,
-                    tags: serde_json::from_str(&p.tags_json).unwrap_or_default(),
-                    note: p.note,
-                    force_always_relay: relay_int_to_string(p.force_always_relay),
-                    rdp_port: p.rdp_port,
-                    rdp_username: p.rdp_username,
-                    same_server: dev.is_some(),
                 }
-            })
-            .collect();
+                None => String::new(),
+            };
+            let stored_platform = normalize_peer_platform(&p.platform);
+            let password = self.cipher().decrypt(PURPOSE_AB_PASSWORD, &p.password)?;
+
+            peers.push(AbPeer {
+                id: p.peer_id,
+                hash: p.hash,
+                password,
+                username: non_empty_or(
+                    dev.map(|d| d.os_username.as_str()).unwrap_or(""),
+                    &p.username,
+                ),
+                hostname: non_empty_or(dev.map(|d| d.hostname.as_str()).unwrap_or(""), &p.hostname),
+                platform: non_empty_or(&live_platform, &stored_platform),
+                alias: p.alias,
+                tags: serde_json::from_str(&p.tags_json).unwrap_or_default(),
+                note: p.note,
+                force_always_relay: relay_int_to_string(p.force_always_relay),
+                rdp_port: p.rdp_port,
+                rdp_username: p.rdp_username,
+                same_server: dev.is_some(),
+            });
+        }
 
         Ok(peers)
     }
@@ -201,7 +204,7 @@ impl Store {
         if !ab_exists_conn(&tx, ab_guid).await? {
             return Err(AppError::not_found("Address book not found"));
         }
-        upsert_ab_peer_conn(&tx, ab_guid, &input).await?;
+        upsert_ab_peer_conn(&tx, ab_guid, &input, self.cipher()).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -228,7 +231,7 @@ impl Store {
         let now = now_ts();
 
         let tx = self.db().begin().await?;
-        let ab = ensure_personal_ab_conn(&tx, user_id).await?;
+        let ab = ensure_personal_ab_conn(&tx, user_id, self.cipher()).await?;
 
         let existing = ab_peer::Entity::find()
             .filter(ab_peer::Column::AbGuid.eq(&ab.guid))
@@ -299,7 +302,7 @@ impl Store {
         let now = now_ts();
 
         let tx = self.db().begin().await?;
-        let ab = ensure_personal_ab_conn(&tx, user_id).await?;
+        let ab = ensure_personal_ab_conn(&tx, user_id, self.cipher()).await?;
 
         let existing = ab_peer::Entity::find()
             .filter(ab_peer::Column::AbGuid.eq(&ab.guid))
@@ -372,7 +375,8 @@ impl Store {
             active.hash = Set(hash);
         }
         if let Some(password) = input.password {
-            active.password = Set(password);
+            let stored = self.cipher().encrypt(PURPOSE_AB_PASSWORD, &password)?;
+            active.password = Set(stored);
         }
         if let Some(username) = input.username {
             active.username = Set(username);

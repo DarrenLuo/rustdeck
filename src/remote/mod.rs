@@ -12,7 +12,7 @@ use crate::store::{ActiveConnection, now_ts};
 use rand::RngCore;
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -102,6 +102,7 @@ pub struct RemoteSessionManager {
     semaphore: Arc<Semaphore>,
     max_sessions: usize,
     next_conn_id: AtomicI32,
+    total_started: AtomicU64,
     tickets: Mutex<HashMap<String, StoredTicket>>,
     active: Mutex<HashMap<i32, ActiveSessionEntry>>,
 }
@@ -113,6 +114,7 @@ impl RemoteSessionManager {
             semaphore: Arc::new(Semaphore::new(cap)),
             max_sessions: cap,
             next_conn_id: AtomicI32::new(-1),
+            total_started: AtomicU64::new(0),
             tickets: Mutex::new(HashMap::new()),
             active: Mutex::new(HashMap::new()),
         }
@@ -120,6 +122,18 @@ impl RemoteSessionManager {
 
     pub fn max_sessions(&self) -> usize {
         self.max_sessions
+    }
+
+    pub fn active_session_count(&self) -> usize {
+        let map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.len()
+    }
+
+    pub fn total_sessions_started(&self) -> u64 {
+        self.total_started.load(Ordering::Relaxed)
     }
 
     /// Issues a single-use, 30-second high-entropy WebSocket ticket.
@@ -279,6 +293,7 @@ impl RemoteSessionManager {
         share_id: Option<i64>,
     ) -> (i32, watch::Receiver<bool>) {
         let mut conn_id = self.next_conn_id.fetch_sub(1, Ordering::Relaxed);
+        self.total_started.fetch_add(1, Ordering::Relaxed);
         if conn_id >= 0 {
             self.next_conn_id.store(-2, Ordering::Relaxed);
             conn_id = -1;

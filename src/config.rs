@@ -172,6 +172,32 @@ pub struct Config {
         action = clap::ArgAction::Set
     )]
     pub remote_watermark: bool,
+
+    /// Optional 32-byte master key (64 hex chars or Base64) to encrypt sensitive database secrets at rest
+    #[arg(
+        long = "master-key",
+        env = "RUSTDESK_MASTER_KEY",
+        default_value = "",
+        global = true
+    )]
+    pub master_key: String,
+
+    /// Optional static Bearer token authorizing Prometheus `/metrics` scraping
+    #[arg(
+        long = "metrics-token",
+        env = "RUSTDESK_METRICS_TOKEN",
+        default_value = ""
+    )]
+    pub metrics_token: String,
+
+    /// Allow unauthenticated access to `/metrics` (only enable on isolated internal monitoring networks)
+    #[arg(
+        long = "metrics-public",
+        env = "RUSTDESK_METRICS_PUBLIC",
+        default_value_t = false,
+        action = clap::ArgAction::Set
+    )]
+    pub metrics_public: bool,
 }
 
 impl Config {

@@ -2,9 +2,11 @@ pub mod api;
 pub mod background;
 pub mod cli;
 pub mod config;
+pub mod crypto;
 pub mod env_loader;
 pub mod error;
 pub mod hbbs_proxy;
+pub mod metrics;
 pub mod notify;
 pub mod oidc;
 pub mod remote;
@@ -44,6 +46,7 @@ pub fn build_app_with_remote_manager(
         setup_token: Arc::new(api::console::setup::SetupTokenGuard::new(setup_token)),
         remote_manager,
         oidc_flows: Arc::new(oidc::OidcFlowManager::new()),
+        metrics: Arc::new(metrics::MetricsRegistry::new()),
     };
     api::router(state)
 }

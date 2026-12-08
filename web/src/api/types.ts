@@ -40,6 +40,8 @@ export interface ServerInfo {
   allow_unbound_register?: boolean;
   audit_retention_days?: number;
   web_remote_enabled?: boolean;
+  encryption_at_rest?: boolean;
+  remote_watermark?: boolean;
 }
 
 export interface OverviewStats {
@@ -380,4 +382,73 @@ export interface BackupImportCounts {
 export interface BackupImportResponse {
   ok: boolean;
   imported: BackupImportCounts;
+}
+
+export type PatScope =
+  | "devices:read"
+  | "devices:write"
+  | "devices:wol"
+  | "shares:write"
+  | "audits:read"
+  | "metrics:read"
+  | "admin";
+
+export interface ApiTokenView {
+  id: number;
+  user_id: number;
+  name: string;
+  token_prefix: string;
+  scopes: string[];
+  expires_at: number;
+  last_used_at: number;
+  last_used_ip: string;
+  revoked: boolean;
+  active: boolean;
+  created_at: number;
+}
+
+export interface CreatedApiTokenResponse {
+  token_info: ApiTokenView;
+  token: string;
+}
+
+export interface DeviceStatusEvent {
+  id: number;
+  status: "online" | "offline" | string;
+  ip: string;
+  recorded_at: number;
+}
+
+export interface TimelineBucket {
+  start_at: number;
+  end_at: number;
+  uptime_pct: number;
+  status: "online" | "partial" | "offline" | "unknown" | string;
+}
+
+export interface DeviceTimelineResponse {
+  device_id: string;
+  hostname: string;
+  current_online: boolean;
+  last_seen_at: number;
+  window_days: number;
+  uptime_pct_24h: number;
+  uptime_pct_window: number;
+  buckets: TimelineBucket[];
+  events: DeviceStatusEvent[];
+}
+
+export type BatchDevicesAction =
+  | "assign_group"
+  | "assign_strategy"
+  | "set_watch_offline"
+  | "set_status"
+  | "wol"
+  | "delete";
+
+export interface BatchDevicesResponse {
+  ok: boolean;
+  action: BatchDevicesAction;
+  succeeded: string[];
+  failed: Array<{ device_id: string; error: string }>;
 }

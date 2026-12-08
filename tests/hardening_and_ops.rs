@@ -1,0 +1,679 @@
+mod common;
+
+use axum::http::{Method, StatusCode};
+use common::{
+    delete_json, expect_ok_empty_json, expect_ok_json, get_json, login_as, post_json, post_sysinfo,
+    send_empty, setup_app_with_config, test_config,
+};
+use rustdeck::cli::run_encrypt_secrets;
+use rustdeck::crypto::{ENC_V1_PREFIX, SecretCipher};
+use rustdeck::store::{Store, UpsertOidcProviderInput, UpsertWebhookInput};
+use serde_json::json;
+
+// =============================================================================
+// 1. At-Rest Envelope Encryption (RUSTDESK_MASTER_KEY) & CLI Key Rotation
+// =============================================================================
+
+#[tokio::test]
+async fn test_envelope_encryption_at_rest_and_cli_key_rotation() {
+    let key1 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    let key2 = "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210";
+
+    // Start WITHOUT master key (legacy plaintext DB)
+    let cfg_plain = test_config();
+    let (app_plain, store_plain) = setup_app_with_config(cfg_plain).await;
+    let admin_token = login_as(&app_plain, "admin", "admin123456").await;
+
+    // Overview reports encryption_at_rest = false initially
+    let ov_plain = expect_ok_json(
+        &app_plain,
+        Method::GET,
+        "/api/console/overview",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(ov_plain["server_info"]["encryption_at_rest"], false);
+
+    // Seed secrets across all protected domains: Webhook, OIDC, AddressBook Peer, Shared AB, User TOTP
+    let wh = store_plain
+        .create_webhook(UpsertWebhookInput {
+            name: "AlertHook".to_string(),
+            provider: "generic".to_string(),
+            url: "https://hook.example.test/notify".to_string(),
+            secret: "wh_secret_plain_123".to_string(),
+            events: vec!["login_success".to_string()],
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let _oidc = store_plain
+        .create_oidc_provider(UpsertOidcProviderInput {
+            name: "idp1".to_string(),
+            display_name: "IdP One".to_string(),
+            issuer: "https://idp.example.test".to_string(),
+            client_id: "cid1".to_string(),
+            client_secret: Some("oidc_secret_plain_456".to_string()),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let ab = expect_ok_json(
+        &app_plain,
+        Method::POST,
+        "/api/ab/personal",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let ab_guid = ab["guid"].as_str().unwrap().to_string();
+    expect_ok_empty_json(
+        &app_plain,
+        Method::POST,
+        &format!("/api/ab/peer/add/{ab_guid}"),
+        Some(&admin_token),
+        Some(json!({ "id": "510001", "hostname": "ENC-PC", "password": "PeerSecret789" })),
+    )
+    .await;
+
+    let admin_user = store_plain
+        .get_user_by_username("admin")
+        .await
+        .unwrap()
+        .unwrap();
+    let shared_ab = store_plain
+        .create_shared_address_book(admin_user.id, "SharedVault", "", "SharedDefaultPwd", &[])
+        .await
+        .unwrap();
+    let totp_secret = rustdeck::totp::generate_secret();
+    store_plain
+        .start_totp_setup(admin_user.id, &totp_secret)
+        .await
+        .unwrap();
+    let now_u64 = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let totp_code = rustdeck::totp::generate_totp_at(&totp_secret, now_u64).unwrap();
+    store_plain
+        .confirm_totp_enable(admin_user.id, &totp_code)
+        .await
+        .unwrap();
+
+    // 1) Encrypt all legacy plaintext rows in-place using CLI helper (`old_key=""` -> `key1`)
+    let report1 = run_encrypt_secrets(&store_plain, "", key1).await.unwrap();
+    assert_eq!(report1.users_totp, 1);
+    assert_eq!(report1.webhooks, 1);
+    assert_eq!(report1.oidc_providers, 1);
+    assert_eq!(report1.address_books, 1);
+    assert_eq!(report1.ab_peers, 1);
+
+    // Reading with plaintext (disabled) cipher MUST fail loudly once encrypted!
+    assert!(
+        store_plain.get_webhook(wh.id).await.is_err(),
+        "reading encrypted webhook without RUSTDESK_MASTER_KEY must fail loudly"
+    );
+    assert!(
+        store_plain.get_oidc_provider_by_name("idp1").await.is_err(),
+        "reading encrypted OIDC secret without RUSTDESK_MASTER_KEY must fail loudly"
+    );
+
+    // Attach key1 cipher -> all 5 secrets decrypt seamlessly!
+    let store_k1 = store_plain
+        .clone()
+        .with_cipher(SecretCipher::from_master_key_str(key1).unwrap());
+    assert!(store_k1.encryption_at_rest_enabled());
+    assert_eq!(
+        store_k1.get_webhook(wh.id).await.unwrap().secret,
+        "wh_secret_plain_123"
+    );
+    assert_eq!(
+        store_k1
+            .get_oidc_provider_by_name("idp1")
+            .await
+            .unwrap()
+            .unwrap()
+            .client_secret,
+        "oidc_secret_plain_456"
+    );
+    let peers_k1 = store_k1.list_ab_peers(&ab_guid).await.unwrap();
+    assert_eq!(peers_k1[0].password, "PeerSecret789");
+    let shared_k1 = store_k1
+        .get_address_book_by_guid(&shared_ab.guid)
+        .await
+        .unwrap();
+    assert_eq!(shared_k1.default_password, "SharedDefaultPwd");
+    let code_now = rustdeck::totp::generate_totp_at(&totp_secret, now_u64).unwrap();
+    assert!(
+        store_k1
+            .verify_user_totp_or_recovery(admin_user.id, &code_now)
+            .await
+            .unwrap()
+    );
+
+    // Backup export decrypts secrets so JSON snapshot is portable!
+    let snapshot = store_k1.export_backup().await.unwrap();
+    assert_eq!(snapshot.webhooks[0].secret, "wh_secret_plain_123");
+    assert!(
+        !snapshot.webhooks[0].secret.starts_with(ENC_V1_PREFIX),
+        "exported backup must contain decrypted portable secrets"
+    );
+
+    // 2) Rotate key1 -> key2 via CLI helper
+    let report2 = run_encrypt_secrets(&store_plain, key1, key2).await.unwrap();
+    assert_eq!(report2.total(), 5);
+
+    // Old key1 must now fail to decrypt!
+    assert!(store_k1.get_webhook(wh.id).await.is_err());
+
+    // New key2 decrypts all secrets cleanly!
+    let store_k2 = store_plain
+        .clone()
+        .with_cipher(SecretCipher::from_master_key_str(key2).unwrap());
+    assert_eq!(
+        store_k2.get_webhook(wh.id).await.unwrap().secret,
+        "wh_secret_plain_123"
+    );
+    assert_eq!(
+        store_k2
+            .get_oidc_provider_by_name("idp1")
+            .await
+            .unwrap()
+            .unwrap()
+            .client_secret,
+        "oidc_secret_plain_456"
+    );
+
+    // Verify full app started with master_key reports encryption_at_rest = true
+    let mut cfg_enc = test_config();
+    cfg_enc.master_key = key1.to_string();
+    let (app_enc, _store_enc) = setup_app_with_config(cfg_enc).await;
+    let tok_enc = login_as(&app_enc, "admin", "admin123456").await;
+    let ov_enc = expect_ok_json(
+        &app_enc,
+        Method::GET,
+        "/api/console/overview",
+        Some(&tok_enc),
+        None,
+    )
+    .await;
+    assert_eq!(ov_enc["server_info"]["encryption_at_rest"], true);
+
+    // Ensure raw Store::open rejects malformed key via SecretCipher
+    assert!(SecretCipher::from_master_key_str("not-valid-key").is_err());
+    let _ = Store::open(":memory:").await.unwrap();
+}
+
+// =============================================================================
+// 2. Scoped Personal Access Tokens (PATs) Least-Privilege Matrix & Revocation
+// =============================================================================
+
+#[tokio::test]
+async fn test_scoped_pat_least_privilege_and_revocation() {
+    let cfg = test_config();
+    let (app, _store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // Create a non-admin user
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({ "username": "alice", "password": "Password123!", "is_admin": false })),
+    )
+    .await;
+    let alice_token = login_as(&app, "alice", "Password123!").await;
+
+    // Non-admin CANNOT mint `admin` or `metrics:read` PAT
+    for forbidden_scope in ["admin", "metrics:read"] {
+        let (st, _, _) = post_json(
+            &app,
+            "/api/console/tokens",
+            Some(&alice_token),
+            Some(json!({ "name": "Escalation", "scopes": [forbidden_scope] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // Seed device 500001 with MAC address
+    let (st, _) = post_sysinfo(
+        &app,
+        Some("application/json"),
+        json!({ "id": "500001", "uuid": "u-500001", "hostname": "LAB-01", "os": "Linux" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        "/api/console/devices/500001",
+        Some(&admin_token),
+        Some(json!({ "mac_address": "11:22:33:44:55:66", "wol_broadcast": "127.0.0.1:9" })),
+    )
+    .await;
+
+    // 1) Create read-only `devices:read` PAT
+    let created_ro = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/tokens",
+        Some(&admin_token),
+        Some(
+            json!({ "name": "ReadOnly Script", "scopes": ["devices:read"], "expires_in_days": 30 }),
+        ),
+    )
+    .await;
+    let ro_id = created_ro["token_info"]["id"].as_i64().unwrap();
+    let ro_pat = created_ro["token"].as_str().unwrap().to_string();
+    assert!(ro_pat.starts_with("rdk_pat_"));
+
+    // Read endpoints succeed
+    let devs = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices",
+        Some(&ro_pat),
+        None,
+    )
+    .await;
+    assert_eq!(devs["data"].as_array().unwrap().len(), 1);
+    let _ov = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&ro_pat),
+        None,
+    )
+    .await;
+
+    // Write / WOL / Security endpoints MUST fail with 403 Forbidden
+    let (st, _, _) = post_json(&app, "/api/console/devices/500001/wol", Some(&ro_pat), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = delete_json(&app, "/api/console/devices/500001", Some(&ro_pat), None).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    let (st, _, _) = get_json(&app, "/api/console/audits", Some(&ro_pat)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2) Even an `admin`-scoped PAT CANNOT touch password, 2FA, sessions, or PAT creation!
+    let created_adm = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/tokens",
+        Some(&admin_token),
+        Some(json!({ "name": "CI Admin", "scopes": ["admin"] })),
+    )
+    .await;
+    let adm_pat = created_adm["token"].as_str().unwrap().to_string();
+    for blocked in [
+        (Method::GET, "/api/console/tokens"),
+        (Method::GET, "/api/console/2fa/status"),
+        (Method::GET, "/api/console/sessions"),
+        (Method::POST, "/api/console/change-password"),
+    ] {
+        let (st, _, _) = common::send_json(&app, blocked.0, blocked.1, Some(&adm_pat), None).await;
+        assert_eq!(
+            st,
+            StatusCode::FORBIDDEN,
+            "PAT must NEVER access security endpoint {}",
+            blocked.1
+        );
+    }
+
+    // 3) `devices:wol`-only PAT can wake individually & via batch WOL, but CANNOT batch delete!
+    let created_wol = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/tokens",
+        Some(&admin_token),
+        Some(json!({ "name": "Nightly WOL", "scopes": ["devices:wol"] })),
+    )
+    .await;
+    let wol_pat = created_wol["token"].as_str().unwrap().to_string();
+    let wol_ok = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/500001/wol",
+        Some(&wol_pat),
+        None,
+    )
+    .await;
+    assert_eq!(wol_ok["ok"], true);
+
+    let batch_wol = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&wol_pat),
+        Some(json!({ "device_ids": ["500001"], "action": "wol" })),
+    )
+    .await;
+    assert_eq!(batch_wol["succeeded"], json!(["500001"]));
+
+    let (st, _, _) = post_json(
+        &app,
+        "/api/console/devices/batch",
+        Some(&wol_pat),
+        Some(json!({ "device_ids": ["500001"], "action": "delete" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4) Revoking a PAT immediately invalidates it (401 Unauthorized)
+    expect_ok_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/console/tokens/{ro_id}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    let (st, _, _) = get_json(&app, "/api/console/devices", Some(&ro_pat)).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+}
+
+// =============================================================================
+// 3. Prometheus /metrics Auth Gate & Exposition Counters
+// =============================================================================
+
+#[tokio::test]
+async fn test_prometheus_metrics_auth_and_counters() {
+    let mut cfg = test_config();
+    cfg.metrics_token = "prom-scrape-secret-xyz".to_string();
+    cfg.metrics_public = false;
+    let (app, _store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({ "username": "bob", "password": "Password123!", "is_admin": false })),
+    )
+    .await;
+    let bob_token = login_as(&app, "bob", "Password123!").await;
+
+    // 1) Unauthenticated -> 401
+    let (st, _, _) = send_empty(&app, Method::GET, "/metrics", None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2) Wrong static token -> 401
+    let (st, _, _) = send_empty(&app, Method::GET, "/metrics", Some("wrong-token")).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3) Non-admin interactive user -> 403
+    let (st, _, _) = send_empty(&app, Method::GET, "/metrics", Some(&bob_token)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4) devices:read-only PAT -> 403
+    let ro_pat = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/tokens",
+        Some(&admin_token),
+        Some(json!({ "name": "RO", "scopes": ["devices:read"] })),
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, _, _) = send_empty(&app, Method::GET, "/metrics", Some(&ro_pat)).await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 5) metrics:read PAT -> 200 OK with valid Prometheus format
+    let metrics_pat = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/tokens",
+        Some(&admin_token),
+        Some(json!({ "name": "Prom", "scopes": ["metrics:read"] })),
+    )
+    .await["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (st, hdrs, body) = send_empty(&app, Method::GET, "/metrics", Some(&metrics_pat)).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        hdrs.get("content-type")
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .contains("text/plain")
+    );
+    assert!(body.contains("rustdeck_build_info{"));
+    assert!(body.contains("rustdeck_users_total 2\n"));
+    assert!(body.contains("rustdeck_login_attempts_total{result=\"success\"} 2\n"));
+
+    // 6) Static RUSTDESK_METRICS_TOKEN -> 200 OK
+    let (st, _, body2) = send_empty(
+        &app,
+        Method::GET,
+        "/metrics",
+        Some("prom-scrape-secret-xyz"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(body2.contains("rustdeck_uptime_seconds "));
+
+    // 7) RUSTDESK_METRICS_PUBLIC=true allows unauthenticated scraping
+    let mut pub_cfg = test_config();
+    pub_cfg.metrics_public = true;
+    let (pub_app, _) = setup_app_with_config(pub_cfg).await;
+    let (st, _, _) = send_empty(&pub_app, Method::GET, "/metrics", None).await;
+    assert_eq!(st, StatusCode::OK);
+}
+
+// =============================================================================
+// 4. Fleet Batch Operations & Device Online/Offline Availability Timeline
+// =============================================================================
+
+#[tokio::test]
+async fn test_fleet_batch_operations_and_device_availability_timeline() {
+    let cfg = test_config();
+    let (app, store) = setup_app_with_config(cfg).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // Create non-admin user alice
+    let alice = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({ "username": "alice", "password": "Password123!", "is_admin": false })),
+    )
+    .await;
+    let alice_id = alice["id"].as_i64().unwrap();
+    let alice_token = login_as(&app, "alice", "Password123!").await;
+
+    // Register 3 devices via sysinfo (automatically records initial "online" timeline events!)
+    for (id, host) in [
+        ("600001", "NODE-A"),
+        ("600002", "NODE-B"),
+        ("600003", "NODE-C"),
+    ] {
+        let (st, _) = post_sysinfo(
+            &app,
+            Some("application/json"),
+            json!({ "id": id, "uuid": format!("u-{id}"), "hostname": host, "os": "Linux" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // Assign 600003 to alice, configure MAC only on 600001
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        "/api/console/devices/600003",
+        Some(&admin_token),
+        Some(json!({ "user_id": alice_id })),
+    )
+    .await;
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        "/api/console/devices/600001",
+        Some(&admin_token),
+        Some(json!({ "mac_address": "AA:BB:CC:11:22:33", "wol_broadcast": "127.0.0.1:9" })),
+    )
+    .await;
+
+    // Check device availability timeline
+    let tl1 = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices/600001/timeline?days=7",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(tl1["device_id"], "600001");
+    assert_eq!(tl1["current_online"], true);
+    assert_eq!(tl1["buckets"].as_array().unwrap().len(), 28);
+    assert_eq!(tl1["events"].as_array().unwrap().len(), 1);
+    assert_eq!(tl1["events"][0]["status"], "online");
+
+    // Duplicate "online" event is deduped; "offline" transition is recorded
+    store
+        .record_device_status_event("600001", true, "10.0.0.1")
+        .await
+        .unwrap();
+    store
+        .record_device_status_event("600001", false, "10.0.0.1")
+        .await
+        .unwrap();
+    let tl2 = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices/600001/timeline?days=1",
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert_eq!(tl2["buckets"].as_array().unwrap().len(), 24);
+    assert_eq!(tl2["events"].as_array().unwrap().len(), 2);
+
+    // Non-admin CANNOT view timeline of an inaccessible device
+    let (st, _, _) = get_json(
+        &app,
+        "/api/console/devices/600001/timeline",
+        Some(&alice_token),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    // Non-admin CAN view timeline of her own device
+    let alice_tl = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/devices/600003/timeline",
+        Some(&alice_token),
+        None,
+    )
+    .await;
+    assert_eq!(alice_tl["device_id"], "600003");
+
+    // Create a group & strategy for batch ops
+    let grp = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/groups",
+        Some(&admin_token),
+        Some(json!({ "name": "BatchGroup" })),
+    )
+    .await;
+    let grp_id = grp["id"].as_i64().unwrap();
+    let strat = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/strategies",
+        Some(&admin_token),
+        Some(json!({ "name": "BatchStrat", "config_options": { "enable-file-transfer": "N" } })),
+    )
+    .await;
+    let strat_id = strat["id"].as_i64().unwrap();
+
+    // Admin batch assign_group + assign_strategy + set_watch_offline + wol
+    let b_grp = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&admin_token),
+        Some(json!({
+            "device_ids": ["600001", "600002"],
+            "action": "assign_group",
+            "group_id": grp_id
+        })),
+    )
+    .await;
+    assert_eq!(b_grp["succeeded"].as_array().unwrap().len(), 2);
+
+    let b_strat = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&admin_token),
+        Some(json!({
+            "device_ids": ["600001", "600002"],
+            "action": "assign_strategy",
+            "strategy_id": strat_id
+        })),
+    )
+    .await;
+    assert_eq!(b_strat["succeeded"].as_array().unwrap().len(), 2);
+
+    let b_watch = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&admin_token),
+        Some(json!({
+            "device_ids": ["600001", "600002"],
+            "action": "set_watch_offline",
+            "watch_offline": true
+        })),
+    )
+    .await;
+    assert_eq!(b_watch["succeeded"].as_array().unwrap().len(), 2);
+
+    // Batch WOL: 600001 succeeds (has MAC), 600002 fails cleanly (no MAC)
+    let b_wol = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&admin_token),
+        Some(json!({
+            "device_ids": ["600001", "600002"],
+            "action": "wol"
+        })),
+    )
+    .await;
+    assert_eq!(b_wol["succeeded"], json!(["600001"]));
+    assert_eq!(b_wol["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(b_wol["failed"][0]["device_id"], "600002");
+
+    // Non-admin RBAC on batch: cannot assign_group (403); delete respects per-device ownership!
+    let (st, _, _) = post_json(
+        &app,
+        "/api/console/devices/batch",
+        Some(&alice_token),
+        Some(json!({ "device_ids": ["600003"], "action": "assign_group", "group_id": grp_id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let b_del = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&alice_token),
+        Some(json!({ "device_ids": ["600003", "600001"], "action": "delete" })),
+    )
+    .await;
+    assert_eq!(b_del["succeeded"], json!(["600003"]));
+    assert_eq!(b_del["failed"].as_array().unwrap().len(), 1);
+    assert_eq!(b_del["failed"][0]["device_id"], "600001");
+}

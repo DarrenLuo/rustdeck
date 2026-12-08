@@ -7,9 +7,11 @@ pub mod groups;
 pub mod live_conns;
 pub mod migration;
 pub mod oidc;
+pub mod pat;
 pub mod sessions;
 pub mod shares;
 pub mod strategies;
+pub mod timeline;
 pub mod two_fa;
 pub mod users;
 pub mod webhooks;
@@ -21,14 +23,17 @@ pub use devices::*;
 pub use groups::*;
 pub use live_conns::*;
 pub use oidc::*;
+pub use pat::*;
 pub use sessions::*;
 pub use shares::*;
 pub use strategies::*;
+pub use timeline::*;
 pub use two_fa::*;
 pub use users::*;
 pub use webhooks::*;
 
 use crate::config::normalize_database_url;
+use crate::crypto::SecretCipher;
 use crate::error::{AppError, AppResult};
 use live_conns::LiveRuntime;
 use migration::Migrator;
@@ -42,6 +47,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub struct Store {
     db: DatabaseConnection,
     runtime: Arc<Mutex<LiveRuntime>>,
+    cipher: Arc<SecretCipher>,
 }
 
 impl Store {
@@ -104,7 +110,21 @@ impl Store {
         Ok(Self {
             db,
             runtime: Arc::new(Mutex::new(LiveRuntime::default())),
+            cipher: Arc::new(SecretCipher::disabled()),
         })
+    }
+
+    pub fn with_cipher(mut self, cipher: SecretCipher) -> Self {
+        self.cipher = Arc::new(cipher);
+        self
+    }
+
+    pub fn cipher(&self) -> &SecretCipher {
+        &self.cipher
+    }
+
+    pub fn encryption_at_rest_enabled(&self) -> bool {
+        self.cipher.is_enabled()
     }
 
     pub(crate) fn db(&self) -> &DatabaseConnection {

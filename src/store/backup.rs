@@ -1,7 +1,12 @@
+use crate::crypto::{
+    PURPOSE_AB_PASSWORD, PURPOSE_OIDC_CLIENT_SECRET, PURPOSE_TOTP_SECRET, PURPOSE_WEBHOOK_SECRET,
+    SecretCipher,
+};
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
     ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
-    device_group_access, strategy, tfa_challenge, token, user, webhook_config,
+    device_group_access, device_status_event, oidc_provider, strategy, tfa_challenge, token, user,
+    webhook_config,
 };
 use crate::store::strategies::sanitize_strategy_options;
 use crate::store::webhooks::validate_and_normalize_webhook;
@@ -35,6 +40,21 @@ pub struct CleanupReport {
     pub expired_tokens: u64,
     pub expired_challenges: u64,
     pub old_audits: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReencryptReport {
+    pub users_totp: usize,
+    pub webhooks: usize,
+    pub oidc_providers: usize,
+    pub address_books: usize,
+    pub ab_peers: usize,
+}
+
+impl ReencryptReport {
+    pub fn total(&self) -> usize {
+        self.users_totp + self.webhooks + self.oidc_providers + self.address_books + self.ab_peers
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +254,10 @@ impl Store {
                 .filter(audit_log::Column::CreatedAt.lt(cutoff))
                 .exec(self.db())
                 .await?;
+            let _ = device_status_event::Entity::delete_many()
+                .filter(device_status_event::Column::RecordedAt.lt(cutoff))
+                .exec(self.db())
+                .await;
             aud_res.rows_affected
         } else {
             0
@@ -396,13 +420,14 @@ impl Store {
         let mut peers_by_ab: HashMap<String, Vec<BackupAbPeer>> = HashMap::new();
         for p in peer_rows {
             let tags: Vec<String> = serde_json::from_str(&p.tags_json).unwrap_or_default();
+            let plain_pw = self.cipher().decrypt(PURPOSE_AB_PASSWORD, &p.password)?;
             peers_by_ab
                 .entry(p.ab_guid)
                 .or_default()
                 .push(BackupAbPeer {
                     id: p.peer_id,
                     hash: p.hash,
-                    password: p.password,
+                    password: plain_pw,
                     username: p.username,
                     hostname: p.hostname,
                     platform: p.platform,
@@ -419,8 +444,16 @@ impl Store {
         for ab in ab_rows {
             let mut shares = shares_by_ab.remove(&ab.guid).unwrap_or_default();
             shares.sort_by(|a, b| a.username.cmp(&b.username));
-            let info: serde_json::Value =
+            let mut info: serde_json::Value =
                 serde_json::from_str(&ab.info).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(pw) = info.get("password").and_then(|v| v.as_str())
+                && !pw.is_empty()
+            {
+                let dec = self.cipher().decrypt(PURPOSE_AB_PASSWORD, pw)?;
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("password".to_string(), serde_json::Value::String(dec));
+                }
+            }
             address_books.push(BackupAddressBook {
                 name: ab.name,
                 owner_username: user_id_to_name
@@ -440,17 +473,18 @@ impl Store {
             .order_by_asc(webhook_config::Column::Id)
             .all(self.db())
             .await?;
-        let webhooks = webhook_rows
-            .into_iter()
-            .map(|w| BackupWebhook {
+        let mut webhooks = Vec::with_capacity(webhook_rows.len());
+        for w in webhook_rows {
+            let plain_secret = self.cipher().decrypt(PURPOSE_WEBHOOK_SECRET, &w.secret)?;
+            webhooks.push(BackupWebhook {
                 name: w.name,
                 provider: w.provider,
                 url: w.url,
-                secret: w.secret,
+                secret: plain_secret,
                 events: serde_json::from_str(&w.events_json).unwrap_or_default(),
                 enabled: w.enabled != 0,
-            })
-            .collect();
+            });
+        }
 
         Ok(BackupSnapshot {
             version: BACKUP_VERSION,
@@ -719,11 +753,19 @@ impl Store {
                 .copied()
                 .unwrap_or(actor_user_id);
             let note = ab.note.trim().to_string();
-            let info_val = if ab.info.is_object() {
+            let mut info_val = if ab.info.is_object() {
                 ab.info
             } else {
                 serde_json::json!({})
             };
+            if let Some(pw) = info_val.get("password").and_then(|v| v.as_str())
+                && !pw.trim().is_empty()
+            {
+                let enc = self.cipher().encrypt(PURPOSE_AB_PASSWORD, pw.trim())?;
+                if let Some(obj) = info_val.as_object_mut() {
+                    obj.insert("password".to_string(), serde_json::Value::String(enc));
+                }
+            }
             let info_str = serde_json::to_string(&info_val).unwrap_or_else(|_| "{}".to_string());
 
             let ab_guid = if ab.is_personal {
@@ -875,6 +917,9 @@ impl Store {
                 };
                 let relay_flag = if peer.force_always_relay { 1 } else { 0 };
 
+                let stored_pw = self
+                    .cipher()
+                    .encrypt(PURPOSE_AB_PASSWORD, peer.password.trim())?;
                 if let Some(existing_peer) = ab_peer::Entity::find()
                     .filter(ab_peer::Column::AbGuid.eq(&ab_guid))
                     .filter(ab_peer::Column::PeerId.eq(&clean_peer_id))
@@ -883,7 +928,7 @@ impl Store {
                 {
                     let mut active: ab_peer::ActiveModel = existing_peer.into();
                     active.hash = Set(peer.hash.trim().to_string());
-                    active.password = Set(peer.password.trim().to_string());
+                    active.password = Set(stored_pw);
                     active.username = Set(peer.username.trim().to_string());
                     active.hostname = Set(peer.hostname.trim().to_string());
                     active.platform = Set(norm_platform);
@@ -900,7 +945,7 @@ impl Store {
                         ab_guid: Set(ab_guid.clone()),
                         peer_id: Set(clean_peer_id),
                         hash: Set(peer.hash.trim().to_string()),
-                        password: Set(peer.password.trim().to_string()),
+                        password: Set(stored_pw),
                         username: Set(peer.username.trim().to_string()),
                         hostname: Set(peer.hostname.trim().to_string()),
                         platform: Set(norm_platform),
@@ -930,6 +975,9 @@ impl Store {
                 &wh.events,
                 wh.enabled,
             )?;
+            let stored_wh_secret = self
+                .cipher()
+                .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?;
             if let Some(existing) = webhook_config::Entity::find()
                 .filter(webhook_config::Column::Name.eq(&norm.name))
                 .one(&tx)
@@ -938,7 +986,7 @@ impl Store {
                 let mut active: webhook_config::ActiveModel = existing.into();
                 active.provider = Set(norm.provider);
                 active.url = Set(norm.url);
-                active.secret = Set(norm.secret);
+                active.secret = Set(stored_wh_secret);
                 active.events_json = Set(norm.events_json);
                 active.enabled = Set(norm.enabled);
                 active.updated_at = Set(now);
@@ -949,7 +997,7 @@ impl Store {
                     name: Set(norm.name),
                     provider: Set(norm.provider),
                     url: Set(norm.url),
-                    secret: Set(norm.secret),
+                    secret: Set(stored_wh_secret),
                     events_json: Set(norm.events_json),
                     enabled: Set(norm.enabled),
                     created_at: Set(now),
@@ -959,6 +1007,108 @@ impl Store {
                 .await?;
             }
             report.webhooks += 1;
+        }
+
+        tx.commit().await?;
+        Ok(report)
+    }
+
+    /// Re-encrypts all sensitive database columns in a single transaction:
+    /// decrypts each row using `old_cipher` (transparently passing through legacy plaintext)
+    /// and writes ciphertext encrypted with `new_cipher` (or plaintext if `new_cipher` is disabled).
+    pub async fn reencrypt_all_secrets(
+        &self,
+        old_cipher: &SecretCipher,
+        new_cipher: &SecretCipher,
+    ) -> AppResult<ReencryptReport> {
+        let mut report = ReencryptReport::default();
+        let tx = self.db().begin().await?;
+
+        // 1. Users TOTP secrets
+        let users = user::Entity::find().all(&tx).await?;
+        for u in users {
+            let mut changed = false;
+            let mut new_totp = u.totp_secret.clone();
+            let mut new_pending = u.totp_pending_secret.clone();
+            if !u.totp_secret.trim().is_empty() {
+                let plain = old_cipher.decrypt(PURPOSE_TOTP_SECRET, u.totp_secret.trim())?;
+                new_totp = new_cipher.encrypt(PURPOSE_TOTP_SECRET, &plain)?;
+                changed = true;
+            }
+            if !u.totp_pending_secret.trim().is_empty() {
+                let plain =
+                    old_cipher.decrypt(PURPOSE_TOTP_SECRET, u.totp_pending_secret.trim())?;
+                new_pending = new_cipher.encrypt(PURPOSE_TOTP_SECRET, &plain)?;
+                changed = true;
+            }
+            if changed {
+                let mut active: user::ActiveModel = u.into();
+                active.totp_secret = Set(new_totp);
+                active.totp_pending_secret = Set(new_pending);
+                active.update(&tx).await?;
+                report.users_totp += 1;
+            }
+        }
+
+        // 2. Webhook secrets
+        let webhooks = webhook_config::Entity::find().all(&tx).await?;
+        for w in webhooks {
+            if !w.secret.trim().is_empty() {
+                let plain = old_cipher.decrypt(PURPOSE_WEBHOOK_SECRET, w.secret.trim())?;
+                let next = new_cipher.encrypt(PURPOSE_WEBHOOK_SECRET, &plain)?;
+                let mut active: webhook_config::ActiveModel = w.into();
+                active.secret = Set(next);
+                active.update(&tx).await?;
+                report.webhooks += 1;
+            }
+        }
+
+        // 3. OIDC provider client secrets
+        let providers = oidc_provider::Entity::find().all(&tx).await?;
+        for p in providers {
+            if !p.client_secret.trim().is_empty() {
+                let plain =
+                    old_cipher.decrypt(PURPOSE_OIDC_CLIENT_SECRET, p.client_secret.trim())?;
+                let next = new_cipher.encrypt(PURPOSE_OIDC_CLIENT_SECRET, &plain)?;
+                let mut active: oidc_provider::ActiveModel = p.into();
+                active.client_secret = Set(next);
+                active.update(&tx).await?;
+                report.oidc_providers += 1;
+            }
+        }
+
+        // 4. Address book default passwords inside `info` JSON
+        let books = address_book::Entity::find().all(&tx).await?;
+        for b in books {
+            let mut info: serde_json::Value =
+                serde_json::from_str(&b.info).unwrap_or_else(|_| serde_json::json!({}));
+            if let Some(raw_pw) = info.get("password").and_then(|v| v.as_str())
+                && !raw_pw.trim().is_empty()
+            {
+                let plain = old_cipher.decrypt(PURPOSE_AB_PASSWORD, raw_pw.trim())?;
+                let next = new_cipher.encrypt(PURPOSE_AB_PASSWORD, &plain)?;
+                if let Some(obj) = info.as_object_mut() {
+                    obj.insert("password".to_string(), serde_json::Value::String(next));
+                }
+                let info_str = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
+                let mut active: address_book::ActiveModel = b.into();
+                active.info = Set(info_str);
+                active.update(&tx).await?;
+                report.address_books += 1;
+            }
+        }
+
+        // 5. Address book peer passwords
+        let peers = ab_peer::Entity::find().all(&tx).await?;
+        for p in peers {
+            if !p.password.trim().is_empty() {
+                let plain = old_cipher.decrypt(PURPOSE_AB_PASSWORD, p.password.trim())?;
+                let next = new_cipher.encrypt(PURPOSE_AB_PASSWORD, &plain)?;
+                let mut active: ab_peer::ActiveModel = p.into();
+                active.password = Set(next);
+                active.update(&tx).await?;
+                report.ab_peers += 1;
+            }
         }
 
         tx.commit().await?;

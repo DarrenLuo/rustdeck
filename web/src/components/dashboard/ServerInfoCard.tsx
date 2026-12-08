@@ -1,4 +1,4 @@
-import { Copy, Database, QrCode, ShieldCheck } from "lucide-react";
+import { Copy, Database, Lock, QrCode, ShieldCheck } from "lucide-react";
 import type { DbBackend, ServerInfo } from "../../api/types";
 import { useI18n } from "../../i18n";
 import type { NavPageId } from "../SidebarLayout";
@@ -97,6 +97,23 @@ export function ServerInfoCard({
                 {serverInfo.allow_unbound_register
                   ? t("dashboard.server.unboundAllow")
                   : t("dashboard.server.unboundDeny")}
+              </span>
+            </ToneBadge>
+          )}
+          {typeof serverInfo?.encryption_at_rest === "boolean" && (
+            <ToneBadge
+              tone={serverInfo.encryption_at_rest ? "emerald" : "slate"}
+              title={
+                serverInfo.encryption_at_rest
+                  ? t("dashboard.server.encryptionOnTip")
+                  : t("dashboard.server.encryptionOffTip")
+              }
+            >
+              <Lock className="h-3 w-3" />
+              <span>
+                {serverInfo.encryption_at_rest
+                  ? t("dashboard.server.encryptionOn")
+                  : t("dashboard.server.encryptionOff")}
               </span>
             </ToneBadge>
           )}

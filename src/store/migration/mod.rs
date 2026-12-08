@@ -2,6 +2,7 @@ pub mod legacy_sqlite;
 mod m20260101_000001_initial_schema;
 mod m20260102_000002_webhooks_and_wol;
 mod m20260103_000003_shares_oidc_and_roles;
+mod m20260104_000004_pat_and_device_events;
 
 use sea_orm_migration::prelude::*;
 
@@ -14,6 +15,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260101_000001_initial_schema::Migration),
             Box::new(m20260102_000002_webhooks_and_wol::Migration),
             Box::new(m20260103_000003_shares_oidc_and_roles::Migration),
+            Box::new(m20260104_000004_pat_and_device_events::Migration),
         ]
     }
 }
@@ -27,6 +29,9 @@ mod tests {
     use super::m20260103_000003_shares_oidc_and_roles::{
         alter_statements as v3_alter_statements, index_statements as v3_index_statements,
         table_statements as v3_table_statements,
+    };
+    use super::m20260104_000004_pat_and_device_events::{
+        index_statements as v4_index_statements, table_statements as v4_table_statements,
     };
     use sea_orm_migration::prelude::{MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder};
     use std::collections::HashSet;
@@ -49,10 +54,18 @@ mod tests {
             "expected 3 v3 migration tables (remote_shares, oidc_providers, oidc_user_links)"
         );
         tables.extend(v3_tables);
-        assert_eq!(tables.len(), 16, "expected 16 total schema tables");
+        let v4_tables = v4_table_statements();
+        assert_eq!(
+            v4_tables.len(),
+            2,
+            "expected 2 v4 migration tables (api_tokens, device_status_events)"
+        );
+        tables.extend(v4_tables);
+        assert_eq!(tables.len(), 18, "expected 18 total schema tables");
 
         let mut indexes = index_statements();
         indexes.extend(v3_index_statements().into_iter().map(|(_, _, s)| s));
+        indexes.extend(v4_index_statements().into_iter().map(|(_, _, s)| s));
         assert!(!indexes.is_empty(), "expected non-empty index list");
 
         // Track TEXT columns per table on MySQL so we can verify neither PRIMARY KEY,

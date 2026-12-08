@@ -1,5 +1,7 @@
 import { apiFetch } from "./client";
 import type {
+  ApiTokenView,
+  CreatedApiTokenResponse,
   SessionInfo,
   TwoFaEnableResponse,
   TwoFaSetupResponse,
@@ -52,4 +54,27 @@ export async function revokeOtherSessions(): Promise<{ revoked: number }> {
   return apiFetch<{ revoked: number }>("/api/console/sessions/revoke-others", {
     method: "POST",
   });
+}
+
+export async function listApiTokens(): Promise<ApiTokenView[]> {
+  const res = await apiFetch<{ data: ApiTokenView[] }>("/api/console/tokens");
+  return res.data ?? [];
+}
+
+export async function createApiToken(payload: {
+  name: string;
+  scopes: string[];
+  expires_in_days?: number;
+}): Promise<CreatedApiTokenResponse> {
+  return apiFetch<CreatedApiTokenResponse>("/api/console/tokens", {
+    method: "POST",
+    body: payload,
+  });
+}
+
+export async function revokeApiToken(id: number): Promise<{ ok: boolean }> {
+  return apiFetch<{ ok: boolean }>(
+    `/api/console/tokens/${encodeURIComponent(id)}`,
+    { method: "DELETE" },
+  );
 }

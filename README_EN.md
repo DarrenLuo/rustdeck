@@ -52,7 +52,8 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **👥 Fine-Grained Group Roles & Team Governance** | Assign per-member device group roles: **`view_only` (server-enforced read-only viewing)**, **`control` (full remote control)**, and **`manage` (group ops: WOL wake, session kick & guest share link creation)**; enforce dynamic anti-leak session watermarks per device group or globally via env var. |
 | **🔐 Native Client Login & Cross-Device Sync** | Full compatibility with official Windows / macOS / Linux / Android / iOS RustDesk client login and telemetry protocols (including native quirks such as omitted `Content-Type: application/json` headers); continuously records hostname, OS, CPU, memory, and online heartbeats so signing in on a new device syncs your fleet automatically; includes an optional pure-Rust **`hbbs` TCP `KeyExchange` transparent handshake proxy** (supporting v0/v1 encrypted handshakes and anonymous plaintext passthrough) to permanently resolve `Failed to secure tcp: deadline has elapsed` on signed-in 1.4.x/1.5.x+ clients against open-source `hbbs`. |
 | **📒 Address Book v2/v1 & Shared Permissions** | Complete modern Address Book v2 implementation plus backward-compatible legacy `/api/ab` snapshot endpoints; supports automatic enrollment into personal address books on login (`RUSTDESK_AUTO_ADD_AB`), aliases, ARGB colored tags, notes, multi-user shared address books (**Read-Only / Read-Write / Full Control**), and cross-user device group authorization. |
-| **🛡️ TOTP 2FA, Session Control & Brute-Force Defense** | Standard RFC 6238 TOTP two-factor authentication (works with native client 2-step verification, issues **8 single-use recovery codes**, directly accessible via the sidebar, top bar, and dashboard banner); inspect and revoke active sessions in one click; built-in sliding-window login rate limiting (5 attempts / 5 min per IP, 15 attempts / 5 min per account), unauthenticated telemetry rate limiting (120 req/min/IP), device **UUID anti-tampering validation**, security response headers, and trusted proxy support. |
+| **🛡️ TOTP 2FA, Scoped PATs & At-Rest Encryption** | Standard RFC 6238 TOTP two-factor authentication (native 2-step flow + **8 single-use recovery codes**); **scoped least-privilege Personal Access Tokens (`rdk_pat_...`, SHA-256 hashed + fail-closed route scope matrix)** for automation & monitoring; optional **`RUSTDESK_MASTER_KEY` at-rest envelope encryption** (domain-separated Blake2b-256 + XSalsa20-Poly1305 protecting TOTP, Webhook, OIDC, and Address Book secrets, with `rustdeck encrypt-secrets` for zero-downtime migration & key rotation); built-in brute-force rate limiting, UUID anti-tampering, and live session revocation. |
+| **📊 Prometheus Metrics, Batch Ops & Availability Timeline** | Built-in **Prometheus `/metrics` exposition endpoint** (auth-protected by default via `metrics:read` PAT, `RUSTDESK_METRICS_TOKEN`, or admin session; exports fleet, connection, Web Remote, HTTP, login, and WOL metrics); **multi-select fleet batch operations** (group assignment, policy binding, offline watch, batch WOL, batch delete) plus **per-device 24h / 7d / 30d uptime percentage & status transition timelines**. |
 | **🎛️ Policy Delivery (22 Options) & Live Session Kick** | Built-in **22-option** client policy templates delivered incrementally over heartbeats via `modified_at`, bindable per device or per device group (device-level overrides group-level) with automatic filtering of client-protected keys; heartbeats report live remote connections (`conns`) in real time so admins/owners can inspect sessions and issue one-click `disconnect` commands. |
 | **🔔 6-Channel Real-Time Webhooks** | Supports **Generic JSON (`generic`)**, **Bark**, **Telegram**, **Feishu (Lark)**, **DingTalk**, and **WeCom** across 5 event types (incoming remote connection, user login, brute-force rate limit, watched device offline, and device back online), with one-click test notifications in the console. |
 | **⚡ Wake-on-LAN (WOL) & Offline Watch** | Pure-Rust 102-byte standard UDP Magic Packet sender with automatic MAC normalization and customizable directed broadcast addresses to wake sleeping or powered-off hosts directly from the device list; enable **Offline Watch** on critical machines for 30-second background health polling and status-change alerts. |
@@ -76,11 +77,11 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | Page | Route | Capabilities |
 | --- | --- | --- |
 | **Dashboard** | `/` | Online/total device stats, active database engine (`SQLite`/`PostgreSQL`/`MySQL`) & security badges, live remote connections with one-click force disconnect, quick links to recent devices |
-| **Devices** | `/devices` | Online status, OS/CPU/RAM/version, one-click claim for unbound devices, owner/group/policy assignment, MAC config & **one-click WOL wake**, offline watch toggle, live connection kick, and **one-time / time-limited guest share link management** |
+| **Devices** | `/devices` | Online status, OS/CPU/RAM/version, one-click claim for unbound devices, owner/group/policy assignment, MAC config & **one-click WOL wake**, offline watch toggle, live connection kick, guest share links, **multi-select fleet batch ops & device uptime timelines** |
 | **Address Books** | `/address-books` | Personal & shared address books (Read-Only / Read-Write / Full Control), ARGB color tag CRUD & filtering, device alias/note/password sync |
 | **Device Groups** | `/groups` | Fine-grained per-member role assignment (`view_only` / `control` / `manage`), group-level session watermark enforcement, and default group policy binding |
 | **Policies (Strategies)** | `/strategies` | Visual editor for 22 official client security & permission options (clipboard, file transfer, terminal, privacy mode, approval mode, auto-disconnect, IP & ID allowlists), incrementally pushed over heartbeats |
-| **Security & 2FA** | `/security` | TOTP QR enrollment & deactivation, download 8 single-use recovery codes, inspect active terminal sessions and revoke individually or in bulk (admins can switch to all-user view) |
+| **Security & 2FA** | `/security` | TOTP QR enrollment & deactivation, 8 single-use recovery codes, active terminal session revocation, and **scoped Personal Access Token (PAT) management** |
 | **Users** | `/users` | *(Admin)* Create/edit/disable accounts, reset passwords, manage roles, view 2FA status, and perform emergency 2FA resets |
 | **System & Integrations** | `/system` | *(Admin)* Configure and test 6 Webhook channels, **manage OIDC / OAuth2 SSO providers**, export full JSON snapshots & perform idempotent restore imports, one-click copy CLI ops cheat sheet |
 | **Audit Logs** | `/audits` | Server-side paginated search (filter by login/connection/file/alarm type and keyword), JSON detail viewer, one-click UTF-8 BOM CSV export |
@@ -154,7 +155,7 @@ All native client endpoints handle protocol nuances faithfully, including omitte
 | **Groups & Accessible Peers** | `GET /api/device-group/accessible`, `GET /api/users`, `GET /api/peers` | Lists device groups accessible to the current user, visible accounts, and paginated peers |
 | **Address Book v2 & v1** | `POST /api/ab/{personal,settings,shared/profiles,peers}`, `POST /api/ab/tags/{guid}` | Modern Address Book GUID, settings, shared permissions, live peer listings, and ARGB tags |
 | | `POST/PUT/DELETE /api/ab/peer/*` & `/api/ab/tag/*`, `GET/POST /api/ab` | Address Book peer and tag CRUD (v2) plus legacy full-blob read/write compatibility (v1) |
-| **Console & Health** | `GET /`, `GET /healthz`, `/api/console/*` | Embedded React 19 SPA console, health check endpoint, and full management APIs (overview, devices/WOL/live kick, address books, groups, policies, users/2FA/sessions, webhooks, JSON backup/restore, paginated audits, and CSV export) |
+| **Console & Health** | `GET /`, `GET /healthz`, `GET /metrics`, `/api/console/*` | Embedded React 19 SPA console, health check probe, Prometheus metrics endpoint, and full management APIs (overview, devices/batch/timeline/WOL/live kick, address books, groups, policies, users/2FA/sessions/PATs, webhooks, OIDC, JSON backup/restore, paginated audits, and CSV export) |
 
 ---
 
@@ -534,6 +535,10 @@ All CLI subcommands follow `.env` auto-discovery and also accept explicit `--db`
   --from sqlite://./data/rustdesk.db \
   --to mysql://rustdesk:password@127.0.0.1:3306/rustdesk \
   --clear-target
+
+# 4. Encrypt legacy plaintext secrets in-place or rotate RUSTDESK_MASTER_KEY
+./rustdeck encrypt-secrets --master-key <new-64-hex-or-base64-key>
+./rustdeck encrypt-secrets --old-key <old-key> --master-key <new-key>
 ```
 
 In Docker Compose deployments, invoke directly inside the container:
@@ -556,7 +561,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ Complete Environment Variables Reference
 
-All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **25 core options** in `src/config.rs` (no default admin credentials exist in configuration):
+All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **28 core options** in `src/config.rs` (no default admin credentials exist in configuration):
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -585,6 +590,9 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_WEB_REMOTE_MAX_SESSIONS` | `--web-remote-max-sessions` | `32` | Maximum concurrent Web Remote Control sessions (minimum `1`, protecting low-power NAS/VPS hosts) |
 | `RUSTDESK_REMOTE_WATERMARK` | `--remote-watermark` | `false` | Globally enforce tamper-resistant operator/IP/timestamp session watermarks across all Web Remote sessions (`true` / `false`; when `false`, still configurable per device group or share link) |
 | `RUSTDESK_HBBS_RELAY_UPSTREAM` | `--hbbs-relay-upstream` | `""` | Optional internal `hbbr` relay address override for Web Remote (e.g. `hbbr:21117` or `192.168.1.10:21117`) when containers lack NAT hairpinning to public relay hostnames |
+| `RUSTDESK_MASTER_KEY` | `--master-key` | `""` | Optional 32-byte master key (64 hex chars or Base64) to envelope-encrypt TOTP, Webhook, OIDC, and Address Book secrets at rest using XSalsa20-Poly1305 |
+| `RUSTDESK_METRICS_TOKEN` | `--metrics-token` | `""` | Optional static Bearer token authorizing Prometheus `/metrics` scraping (alternatively use a PAT with `metrics:read` scope) |
+| `RUSTDESK_METRICS_PUBLIC` | `--metrics-public` | `false` | Allow unauthenticated access to `/metrics` (enable only on isolated internal monitoring networks) |
 
 ### Logging & Docker Compose Auxiliary Variables
 

@@ -3,10 +3,11 @@ use rustdeck::{
     api::console::setup::SetupTokenGuard,
     background, build_app_with_remote_manager,
     cli::{
-        Cli, CliCommand, run_healthcheck, run_init_admin, run_migrate_data, run_reset_2fa,
-        run_reset_password,
+        Cli, CliCommand, run_encrypt_secrets, run_healthcheck, run_init_admin, run_migrate_data,
+        run_reset_2fa, run_reset_password,
     },
     config::Config,
+    crypto::SecretCipher,
     env_loader, hbbs_proxy,
     remote::RemoteSessionManager,
     store::Store,
@@ -52,10 +53,12 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         return run_cli_command(cfg, cmd).await;
     }
 
+    let cipher = SecretCipher::from_master_key_str(&cfg.master_key)?;
     let db_url = cfg.effective_database_url();
     let redacted_db = Config::redact_database_url(&db_url);
-    let store =
-        Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections).await?;
+    let store = Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
+        .await?
+        .with_cipher(cipher);
 
     info!(
         addr = %cfg.addr,
@@ -67,6 +70,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         trust_proxy = cfg.trust_proxy,
         allow_unbound_register = cfg.allow_unbound_register,
         audit_retention_days = cfg.audit_retention_days,
+        encryption_at_rest = store.encryption_at_rest_enabled(),
         "Starting RustDeck"
     );
 
@@ -268,6 +272,22 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
         }
         CliCommand::Healthcheck { url, timeout_secs } => {
             run_healthcheck(&cfg.addr, url.as_deref(), timeout_secs).await?;
+        }
+        CliCommand::EncryptSecrets { old_key } => {
+            let db_url = cfg.effective_database_url();
+            let store =
+                Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
+                    .await?;
+            let report = run_encrypt_secrets(&store, &old_key, &cfg.master_key).await?;
+            println!(
+                "Re-encrypted {} secret record(s): users_totp={}, webhooks={}, oidc_providers={}, address_books={}, ab_peers={}",
+                report.total(),
+                report.users_totp,
+                report.webhooks,
+                report.oidc_providers,
+                report.address_books,
+                report.ab_peers
+            );
         }
     }
     Ok(())

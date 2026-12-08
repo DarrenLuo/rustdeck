@@ -1,3 +1,4 @@
+use crate::crypto::PURPOSE_TOTP_SECRET;
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{tfa_challenge, user};
 use crate::store::{Store, clean_device_id, now_ts};
@@ -62,7 +63,8 @@ impl Store {
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
         let mut active: user::ActiveModel = existing.into();
-        active.totp_pending_secret = Set(secret.to_string());
+        let stored_pending = self.cipher().encrypt(PURPOSE_TOTP_SECRET, secret)?;
+        active.totp_pending_secret = Set(stored_pending);
         active.updated_at = Set(now_ts());
         active.update(self.db()).await?;
         Ok(())
@@ -74,7 +76,12 @@ impl Store {
             .await?
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
-        let pending_secret = existing.totp_pending_secret.trim().to_string();
+        let raw_pending = existing.totp_pending_secret.trim();
+        let pending_secret = self
+            .cipher()
+            .decrypt(PURPOSE_TOTP_SECRET, raw_pending)?
+            .trim()
+            .to_string();
         if pending_secret.is_empty() {
             return Err(AppError::bad_request(
                 "No pending 2FA setup found, please start setup first",
@@ -112,8 +119,11 @@ impl Store {
             .await?
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
+        let stored_totp = self
+            .cipher()
+            .encrypt(PURPOSE_TOTP_SECRET, &pending_secret)?;
         let mut active: user::ActiveModel = latest.into();
-        active.totp_secret = Set(pending_secret);
+        active.totp_secret = Set(stored_totp);
         active.totp_pending_secret = Set(String::new());
         active.totp_enabled = Set(1);
         active.recovery_codes_json = Set(hashes_json);
@@ -134,7 +144,10 @@ impl Store {
             return Ok(false);
         }
 
-        if crate::totp::verify_totp(&model.totp_secret, code) {
+        let totp_secret = self
+            .cipher()
+            .decrypt(PURPOSE_TOTP_SECRET, model.totp_secret.trim())?;
+        if crate::totp::verify_totp(&totp_secret, code) {
             return Ok(true);
         }
 

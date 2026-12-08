@@ -1,5 +1,12 @@
 import { apiFetch } from "./client";
-import type { ActiveConnection, Device, WolResponse } from "./types";
+import type {
+  ActiveConnection,
+  BatchDevicesAction,
+  BatchDevicesResponse,
+  Device,
+  DeviceTimelineResponse,
+  WolResponse,
+} from "./types";
 
 export interface CreateDevicePayload {
   id: string;
@@ -103,4 +110,31 @@ export async function wakeDevice(id: string): Promise<WolResponse> {
     `/api/console/devices/${encodeURIComponent(id)}/wol`,
     { method: "POST" },
   );
+}
+
+export async function getDeviceTimeline(
+  id: string,
+  days = 7,
+): Promise<DeviceTimelineResponse> {
+  return apiFetch<DeviceTimelineResponse>(
+    `/api/console/devices/${encodeURIComponent(id)}/timeline?days=${encodeURIComponent(days)}`,
+  );
+}
+
+export interface BatchDevicesPayload {
+  device_ids: string[];
+  action: BatchDevicesAction;
+  group_id?: number | null;
+  strategy_id?: number | null;
+  watch_offline?: boolean;
+  status?: number;
+}
+
+export async function batchDevices(
+  payload: BatchDevicesPayload,
+): Promise<BatchDevicesResponse> {
+  return apiFetch<BatchDevicesResponse>("/api/console/devices/batch", {
+    method: "POST",
+    body: payload,
+  });
 }

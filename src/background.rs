@@ -60,7 +60,9 @@ pub fn spawn_background_tasks(
         }
     });
 
-    // Task 2: Watched device offline/online transition monitor every 30 seconds.
+    // Task 2: Fleet online/offline transition monitor every 30 seconds:
+    // - Records availability timeline events for all devices
+    // - Dispatches offline/online Webhooks for `watch_offline` devices
     let online_timeout = config.online_timeout();
     let watcher_handle = tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));
@@ -71,7 +73,7 @@ pub fn spawn_background_tasks(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    match store.list_watched_devices(online_timeout).await {
+                    match store.list_all_devices(online_timeout).await {
                         Ok(devices) => {
                             let mut seen_ids = HashSet::with_capacity(devices.len());
                             for dev in devices {
@@ -85,43 +87,56 @@ pub fn spawn_background_tasks(
                                 };
 
                                 if let Some(&prev_online) = was_online.get(&dev_id) {
-                                    if prev_online && !dev.online {
-                                        alerted_offline.insert(dev_id.clone());
-                                        notify::dispatch_event(
-                                            store.clone(),
-                                            notify::EVENT_DEVICE_OFFLINE,
-                                            format!("设备离线告警: {display}"),
-                                            format!(
-                                                "重点关注设备 {display} 已离线（最后 IP: {}）",
-                                                if dev.ip.is_empty() { "-" } else { &dev.ip }
-                                            ),
-                                            json!({
-                                                "device_id": dev_id,
-                                                "hostname": dev.hostname,
-                                                "ip": dev.ip,
-                                                "last_seen_at": dev.last_seen_at,
-                                            }),
-                                        );
-                                    } else if !prev_online
-                                        && dev.online
-                                        && alerted_offline.remove(&dev_id)
-                                    {
-                                        notify::dispatch_event(
-                                            store.clone(),
-                                            notify::EVENT_DEVICE_ONLINE,
-                                            format!("设备恢复上线: {display}"),
-                                            format!(
-                                                "重点关注设备 {display} 已恢复在线（IP: {}）",
-                                                if dev.ip.is_empty() { "-" } else { &dev.ip }
-                                            ),
-                                            json!({
-                                                "device_id": dev_id,
-                                                "hostname": dev.hostname,
-                                                "ip": dev.ip,
-                                                "last_seen_at": dev.last_seen_at,
-                                            }),
-                                        );
+                                    if prev_online != dev.online {
+                                        let _ = store
+                                            .record_device_status_event(&dev_id, dev.online, &dev.ip)
+                                            .await;
                                     }
+                                    if dev.watch_offline {
+                                        if prev_online && !dev.online {
+                                            alerted_offline.insert(dev_id.clone());
+                                            notify::dispatch_event(
+                                                store.clone(),
+                                                notify::EVENT_DEVICE_OFFLINE,
+                                                format!("设备离线告警: {display}"),
+                                                format!(
+                                                    "重点关注设备 {display} 已离线（最后 IP: {}）",
+                                                    if dev.ip.is_empty() { "-" } else { &dev.ip }
+                                                ),
+                                                json!({
+                                                    "device_id": dev_id,
+                                                    "hostname": dev.hostname,
+                                                    "ip": dev.ip,
+                                                    "last_seen_at": dev.last_seen_at,
+                                                }),
+                                            );
+                                        } else if !prev_online
+                                            && dev.online
+                                            && alerted_offline.remove(&dev_id)
+                                        {
+                                            notify::dispatch_event(
+                                                store.clone(),
+                                                notify::EVENT_DEVICE_ONLINE,
+                                                format!("设备恢复上线: {display}"),
+                                                format!(
+                                                    "重点关注设备 {display} 已恢复在线（IP: {}）",
+                                                    if dev.ip.is_empty() { "-" } else { &dev.ip }
+                                                ),
+                                                json!({
+                                                    "device_id": dev_id,
+                                                    "hostname": dev.hostname,
+                                                    "ip": dev.ip,
+                                                    "last_seen_at": dev.last_seen_at,
+                                                }),
+                                            );
+                                        }
+                                    } else {
+                                        alerted_offline.remove(&dev_id);
+                                    }
+                                } else if dev.last_seen_at > 0 {
+                                    let _ = store
+                                        .record_device_status_event(&dev_id, dev.online, &dev.ip)
+                                        .await;
                                 }
 
                                 was_online.insert(dev_id, dev.online);
@@ -131,7 +146,7 @@ pub fn spawn_background_tasks(
                             alerted_offline.retain(|id| seen_ids.contains(id));
                         }
                         Err(err) => {
-                            warn!(error = %err, "Failed to poll watched devices for offline alerts");
+                            warn!(error = %err, "Failed to poll devices for status timeline and offline alerts");
                         }
                     }
                 }

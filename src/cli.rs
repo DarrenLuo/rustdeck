@@ -1,4 +1,5 @@
 use crate::config::{Config, normalize_database_url};
+use crate::crypto::SecretCipher;
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
     ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
@@ -78,6 +79,13 @@ pub enum CliCommand {
         /// Request timeout in seconds
         #[arg(long, default_value_t = 3)]
         timeout_secs: u64,
+    },
+    /// Encrypt legacy plaintext secrets at rest or rotate RUSTDESK_MASTER_KEY in-place
+    #[command(name = "encrypt-secrets")]
+    EncryptSecrets {
+        /// Previous master key when rotating keys (omit when encrypting legacy plaintext rows for the first time)
+        #[arg(long = "old-key", default_value = "")]
+        old_key: String,
     },
 }
 
@@ -193,6 +201,22 @@ pub async fn run_healthcheck(
     }
 
     Ok(())
+}
+
+/// Encrypts all legacy plaintext secrets or rotates ciphertext from `old_key` to `new_key`.
+pub async fn run_encrypt_secrets(
+    store: &Store,
+    old_key: &str,
+    new_key: &str,
+) -> AppResult<crate::store::ReencryptReport> {
+    let old_cipher = SecretCipher::from_master_key_str(old_key).map_err(AppError::bad_request)?;
+    let new_cipher = SecretCipher::from_master_key_str(new_key).map_err(AppError::bad_request)?;
+    if !new_cipher.is_enabled() && !old_cipher.is_enabled() {
+        return Err(AppError::bad_request(
+            "Set RUSTDESK_MASTER_KEY (--master-key) to encrypt secrets, or pass --old-key to decrypt back to plaintext",
+        ));
+    }
+    store.reencrypt_all_secrets(&old_cipher, &new_cipher).await
 }
 
 /// Creates the initial administrator account when the database has no users yet.

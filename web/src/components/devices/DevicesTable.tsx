@@ -1,4 +1,5 @@
 import {
+  Activity,
   BellRing,
   BookPlus,
   Copy,
@@ -37,11 +38,15 @@ interface DevicesTableProps {
   groupMap: Map<number, DeviceGroup>;
   wakingId: string | null;
   webRemoteEnabled?: boolean;
+  selectedIds: Set<string>;
+  onToggleSelect: (id: string) => void;
+  onToggleSelectAll: () => void;
   onCopyId: (id: string) => void;
   onClaim: (dev: Device) => void;
   onWake: (dev: Device) => void;
   onOpenAb: (dev: Device) => void;
   onOpenShare: (dev: Device) => void;
+  onOpenTimeline: (dev: Device) => void;
   onOpenEdit: (dev: Device) => void;
   onOpenConns: (dev: Device) => void;
   onDelete: (dev: Device) => void;
@@ -54,22 +59,37 @@ export function DevicesTable({
   groupMap,
   wakingId,
   webRemoteEnabled = true,
+  selectedIds,
+  onToggleSelect,
+  onToggleSelectAll,
   onCopyId,
   onClaim,
   onWake,
   onOpenAb,
   onOpenShare,
+  onOpenTimeline,
   onOpenEdit,
   onOpenConns,
   onDelete,
 }: DevicesTableProps) {
   const { t } = useI18n();
+  const allSelected =
+    devices.length > 0 && devices.every((d) => selectedIds.has(d.id));
   return (
     <div className="overflow-hidden rounded-2xl border border-slate-800/90 bg-slate-900/75">
       <div className="overflow-x-auto">
         <table className="w-full border-collapse text-left text-sm">
           <thead>
             <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
+              <th className="w-10 px-3 py-3 text-center">
+                <input
+                  type="checkbox"
+                  checked={allSelected}
+                  onChange={onToggleSelectAll}
+                  aria-label={t("devices.batch.selectAll")}
+                  className="h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
+                />
+              </th>
               <th className="px-4 py-3">{t("devices.table.colStatusId")}</th>
               <th className="px-4 py-3">{t("devices.table.colHostHw")}</th>
               <th className="px-4 py-3">{t("devices.table.colOwnership")}</th>
@@ -80,7 +100,7 @@ export function DevicesTable({
           <tbody className="divide-y divide-slate-800/70">
             {devices.length === 0 ? (
               <tr>
-                <td colSpan={5} className="px-4 py-12 text-center text-sm text-slate-500">
+                <td colSpan={6} className="px-4 py-12 text-center text-sm text-slate-500">
                   {t("devices.table.empty")}
                 </td>
               </tr>
@@ -105,7 +125,21 @@ export function DevicesTable({
                 );
 
                 return (
-                  <tr key={dev.id} className="transition hover:bg-slate-800/30">
+                  <tr
+                    key={dev.id}
+                    className={`transition hover:bg-slate-800/30 ${
+                      selectedIds.has(dev.id) ? "bg-blue-600/8" : ""
+                    }`}
+                  >
+                    <td className="w-10 px-3 py-3.5 text-center align-top">
+                      <input
+                        type="checkbox"
+                        checked={selectedIds.has(dev.id)}
+                        onChange={() => onToggleSelect(dev.id)}
+                        aria-label={dev.hostname || dev.id}
+                        className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
+                      />
+                    </td>
                     <td className="px-4 py-3.5 align-top">
                       <div className="flex items-center gap-2">
                         <OnlineDot online={dev.online} showLabel />
@@ -303,6 +337,15 @@ export function DevicesTable({
                             <span>{t("devices.action.claim")}</span>
                           </button>
                         )}
+
+                        <button
+                          type="button"
+                          onClick={() => onOpenTimeline(dev)}
+                          className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-emerald-300 transition hover:bg-slate-700 hover:text-emerald-200"
+                          title={t("devices.timeline.actionTitle")}
+                        >
+                          <Activity className="h-3.5 w-3.5" />
+                        </button>
 
                         <button
                           type="button"
