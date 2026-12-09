@@ -16,8 +16,43 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  gate:
+    name: Check Build Trigger Scope
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      should_build: ${{ steps.scope.outputs.should_build }}
+    steps:
+      - name: Checkout repository
+        if: github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/')
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+
+      - name: Decide whether Docker build is needed
+        id: scope
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] || [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || true)"
+          if [ -z "$CHANGED" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          NON_DOC="$(echo "$CHANGED" | grep -Ev '^(docs/|assets/|deploy/|README\.md$|README_EN\.md$|\.github/workflows/pages\.yml$)' || true)"
+          if [ -n "$NON_DOC" ]; then
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "Docs/website-only change on main — skipping Docker build."
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+          fi
+
   verify:
     name: Verify Tag, Lint & Tests
+    needs: gate
+    if: needs.gate.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:

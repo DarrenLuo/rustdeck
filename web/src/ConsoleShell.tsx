@@ -9,8 +9,9 @@ import {
   setUnauthorizedHandler,
 } from "./api/client";
 import { listActiveConns, listDevices } from "./api/devices";
+import { subscribeConsoleEvents } from "./api/events";
 import { listGroups } from "./api/groups";
-import { getOverview } from "./api/overview";
+import { checkForUpdates, getOverview } from "./api/overview";
 import { listStrategies } from "./api/strategies";
 import type {
   ActiveConnection,
@@ -19,6 +20,7 @@ import type {
   DeviceGroup,
   OverviewResponse,
   Strategy,
+  UpdateCheckResponse,
   User,
 } from "./api/types";
 import { listUsers } from "./api/users";
@@ -131,6 +133,9 @@ export default function ConsoleShell() {
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateCheckResponse | null>(null);
+  const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
   const [activeConns, setActiveConns] = useState<ActiveConnection[]>([]);
   const [addressBooks, setAddressBooks] = useState<AddressBook[]>([]);
@@ -146,6 +151,8 @@ export default function ConsoleShell() {
     setUser(null);
     setInitialDataLoaded(false);
     setOverview(null);
+    setUpdateInfo(null);
+    setSseConnected(false);
     setDevices([]);
     setActiveConns([]);
     setAddressBooks([]);
@@ -354,14 +361,40 @@ export default function ConsoleShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [user, cmdPaletteOpen]);
 
-  // 15s auto-refresh loop + immediate silent refresh when returning to tab after >15s
+  // Real-time SSE event stream (instant updates on device/session/relay changes)
+  useEffect(() => {
+    if (!user || !autoRefresh) {
+      setSseConnected(false);
+      return;
+    }
+    let debounceTimer: number | null = null;
+    const unsubscribe = subscribeConsoleEvents({
+      onStatusChange: (connected) => setSseConnected(connected),
+      onEvent: (kind) => {
+        if (kind === "hello") return;
+        if (document.visibilityState !== "visible") return;
+        if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+        debounceTimer = window.setTimeout(() => {
+          debounceTimer = null;
+          void fetchAllData("silent");
+        }, 250);
+      },
+    });
+    return () => {
+      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      unsubscribe();
+    };
+  }, [user, autoRefresh, fetchAllData]);
+
+  // Safety background poll (60s when SSE is live, 15s fallback when disconnected) + tab resume refresh
   useEffect(() => {
     if (!user || !autoRefresh) return;
+    const intervalMs = sseConnected ? 60_000 : 15_000;
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
         void fetchAllData("silent");
       }
-    }, 15_000);
+    }, intervalMs);
     const onVisibility = () => {
       if (
         document.visibilityState === "visible" &&
@@ -375,7 +408,46 @@ export default function ConsoleShell() {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [user, autoRefresh, fetchAllData]);
+  }, [user, autoRefresh, sseConnected, fetchAllData]);
+
+  // Optional non-blocking admin check for newer GitHub releases
+  const handleCheckUpdates = useCallback(async (force = false) => {
+    setCheckingUpdates(true);
+    try {
+      const info = await checkForUpdates(force);
+      setUpdateInfo(info);
+      if (force) {
+        if (!info.enabled) {
+          showToastRef.current(tRef.current("dashboard.update.disabledToast"), "info");
+        } else if (info.offline) {
+          showToastRef.current(tRef.current("dashboard.update.offlineToast"), "warning");
+        } else if (info.update_available && info.latest_version) {
+          showToastRef.current(
+            tRef.current("dashboard.update.availableToast", {
+              version: `v${info.latest_version}`,
+            }),
+            "info",
+          );
+        } else {
+          showToastRef.current(tRef.current("dashboard.update.upToDateToast"), "success");
+        }
+      }
+    } catch {
+      if (force) {
+        showToastRef.current(tRef.current("dashboard.update.offlineToast"), "warning");
+      }
+    } finally {
+      setCheckingUpdates(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!user?.is_admin) {
+      setUpdateInfo(null);
+      return;
+    }
+    void handleCheckUpdates(false);
+  }, [user?.id, user?.is_admin, handleCheckUpdates]);
 
   const effectivePage: NavPageId =
     user && (activePage === "users" || activePage === "system") && !user.is_admin
@@ -502,6 +574,9 @@ export default function ConsoleShell() {
           {effectivePage === "dashboard" && (
             <DashboardPage
               overview={overview}
+              updateInfo={updateInfo}
+              checkingUpdates={checkingUpdates}
+              onCheckUpdates={() => void handleCheckUpdates(true)}
               devices={devices}
               activeConns={activeConns}
               initialLoading={!initialDataLoaded}

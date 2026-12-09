@@ -1,0 +1,65 @@
+# =============================================================================
+# RustDeck All-in-One + Caddy Automatic HTTPS Reverse Proxy
+#
+# Usage:
+#   1. Copy deploy/Caddyfile.example -> deploy/Caddyfile and replace remote.example.com
+#   2. Point DNS A/AAAA record for remote.example.com to your server
+#   3. Run: docker compose -f deploy/docker-compose.caddy.yml up -d
+# =============================================================================
+
+services:
+  rustdeck:
+    image: ghcr.io/darrenluo/rustdeck:latest
+    container_name: rustdeck
+    restart: unless-stopped
+    user: "${RUSTDESK_UID:-10001}:${RUSTDESK_GID:-10001}"
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "21114"
+    ports:
+      # Signaling & Relay use raw RustDesk wire protocols (NOT proxied through HTTP/Caddy)
+      - "21115:21115"
+      - "21116:21116"
+      - "21116:21116/udp"
+      - "21117:21117"
+    volumes:
+      - ../data:/data
+    environment:
+      RUSTDESK_API_ADDR: "0.0.0.0:21114"
+      RUSTDESK_API_DB: "/data/rustdesk.db"
+      RUSTDESK_ID_SERVER: "${RUSTDESK_ID_SERVER:-remote.example.com}"
+      RUSTDESK_RELAY_SERVER: "${RUSTDESK_RELAY_SERVER:-remote.example.com}"
+      RUSTDESK_RENDEZVOUS_ENABLED: "true"
+      RUSTDESK_RENDEZVOUS_ADDR: "0.0.0.0:21116"
+      RUSTDESK_RENDEZVOUS_KEY_FILE: "/data/id_ed25519"
+      RUSTDESK_RENDEZVOUS_REQUIRE_KEY: "true"
+      RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
+      RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
+      RUSTDESK_TRUST_PROXY: "true"
+      RUSTDESK_WEB_REMOTE_ENABLED: "true"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rustdeck", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: rustdeck-caddy
+    restart: unless-stopped
+    depends_on:
+      rustdeck:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

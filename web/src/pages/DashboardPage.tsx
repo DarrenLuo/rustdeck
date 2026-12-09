@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import {
   Activity,
   ArrowRight,
+  ArrowUpCircle,
   BookUser,
   ExternalLink,
   FolderKanban,
@@ -16,7 +17,12 @@ import {
 } from "lucide-react";
 import { disconnectConn } from "../api/devices";
 import { openWebRemoteTab } from "../api/remote";
-import type { ActiveConnection, Device, OverviewResponse } from "../api/types";
+import type {
+  ActiveConnection,
+  Device,
+  OverviewResponse,
+  UpdateCheckResponse,
+} from "../api/types";
 import { useConfirm } from "../components/ConfirmDialog";
 import { CopyableValue } from "../components/CopyableValue";
 import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
@@ -36,9 +42,13 @@ import {
 import { readSessionStorage, writeSessionStorage } from "../utils/storage";
 
 const TWO_FA_BANNER_KEY = "rustdeck_2fa_banner_dismissed";
+const UPDATE_BANNER_KEY = "rustdeck_update_banner_dismissed_ver";
 
 interface DashboardPageProps {
   overview: OverviewResponse | null;
+  updateInfo?: UpdateCheckResponse | null;
+  checkingUpdates?: boolean;
+  onCheckUpdates?: () => void;
   devices: Device[];
   activeConns: ActiveConnection[];
   initialLoading?: boolean;
@@ -59,6 +69,9 @@ function stableOnlineCompare(a: Device, b: Device): number {
 
 export function DashboardPage({
   overview,
+  updateInfo,
+  checkingUpdates = false,
+  onCheckUpdates,
   devices,
   activeConns,
   initialLoading = false,
@@ -71,6 +84,9 @@ export function DashboardPage({
   const [bannerDismissed, setBannerDismissed] = useState<boolean>(() =>
     readSessionStorage(TWO_FA_BANNER_KEY, false),
   );
+  const [dismissedUpdateVer, setDismissedUpdateVer] = useState<string>(() =>
+    readSessionStorage(UPDATE_BANNER_KEY, ""),
+  );
   const [disconnectingKeys, setDisconnectingKeys] = useState<Set<string>>(() => new Set());
   const [queuedKeys, setQueuedKeys] = useState<Set<string>>(() => new Set());
   const [, setDurationTick] = useState(0);
@@ -80,6 +96,11 @@ export function DashboardPage({
   const isAdmin = Boolean(overview?.user?.is_admin);
   const showTwoFaBanner =
     Boolean(overview?.user) && !overview?.user?.totp_enabled && !bannerDismissed;
+  const showUpdateBanner =
+    isAdmin &&
+    Boolean(updateInfo?.update_available) &&
+    Boolean(updateInfo?.latest_version) &&
+    dismissedUpdateVer !== updateInfo?.latest_version;
 
   // Keep live session durations ticking every 5s while sessions exist
   useEffect(() => {
@@ -233,8 +254,47 @@ export function DashboardPage({
     writeSessionStorage(TWO_FA_BANNER_KEY, true);
   };
 
+  const dismissUpdateBanner = () => {
+    const ver = updateInfo?.latest_version || "";
+    setDismissedUpdateVer(ver);
+    writeSessionStorage(UPDATE_BANNER_KEY, ver);
+  };
+
   return (
     <div className="space-y-6">
+      {showUpdateBanner && updateInfo?.latest_version && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-cyan-500/35 bg-cyan-500/10 px-4 py-3 text-sm text-cyan-100">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <ArrowUpCircle className="h-4 w-4 shrink-0 text-cyan-400" aria-hidden="true" />
+            <span className="leading-relaxed">
+              {t("dashboard.update.bannerText", {
+                latest: `v${updateInfo.latest_version}`,
+                current: `v${updateInfo.current_version}`,
+              })}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <a
+              href={updateInfo.release_url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1 rounded-lg bg-cyan-500/25 px-3 py-1.5 text-xs font-semibold text-cyan-100 ring-1 ring-inset ring-cyan-400/40 transition hover:bg-cyan-500/35"
+            >
+              <span>{t("dashboard.update.viewRelease")}</span>
+              <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+            </a>
+            <button
+              type="button"
+              onClick={dismissUpdateBanner}
+              className="flex h-7 w-7 items-center justify-center rounded-lg text-cyan-300/80 transition hover:bg-cyan-500/20 hover:text-cyan-100"
+              aria-label={t("dashboard.twoFaBanner.dismiss")}
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+      )}
+
       {showTwoFaBanner && (
         <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-500/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-200">
           <div className="flex min-w-0 items-center gap-2.5">
@@ -540,7 +600,14 @@ export function DashboardPage({
           )}
         </section>
 
-        <ServerInfoCard serverInfo={serverInfo} onNavigate={onNavigate} />
+        <ServerInfoCard
+          serverInfo={serverInfo}
+          isAdmin={isAdmin}
+          updateInfo={updateInfo}
+          checkingUpdates={checkingUpdates}
+          onCheckUpdates={onCheckUpdates}
+          onNavigate={onNavigate}
+        />
       </div>
     </div>
   );

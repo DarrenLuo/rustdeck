@@ -7,8 +7,9 @@ use crate::{
     error::{AppError, AppResult},
     notify,
     remote::{
-        RemoteTicketPayload,
+        RemoteSessionMode, RemoteTicketPayload,
         peer_session::{BridgeSessionParams, RemoteNetworkTarget, run_web_remote_bridge},
+        terminal_session::{TerminalSessionParams, run_web_terminal_bridge},
     },
     store::{CreateAuditInput, clean_device_id},
 };
@@ -27,6 +28,8 @@ use tracing::{info, warn};
 struct CreateTicketRequest {
     #[serde(default)]
     device_id: String,
+    #[serde(default)]
+    mode: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -76,6 +79,17 @@ pub async fn create_ticket(
             AppError::forbidden("You do not have permission to remotely control this device")
         })?;
 
+    let session_mode = if req.mode.trim().eq_ignore_ascii_case("terminal") {
+        if access.read_only {
+            return Err(AppError::forbidden(
+                "Remote Terminal requires control permission (not available for view-only access)",
+            ));
+        }
+        RemoteSessionMode::Terminal
+    } else {
+        RemoteSessionMode::Desktop
+    };
+
     let has_saved_password = access
         .saved_password
         .as_deref()
@@ -109,11 +123,13 @@ pub async fn create_ticket(
             watermark_text: watermark_text.clone(),
             expires_at: None,
             share_id: None,
+            session_mode,
         })
         .map_err(AppError::too_many_requests)?;
 
     Ok(Json(json!({
         "ticket": ticket,
+        "mode": session_mode.as_str(),
         "device_id": device_id,
         "hostname": access.hostname,
         "platform": access.platform,
@@ -276,7 +292,8 @@ pub async fn remote_ws(
         .max_message_size(4 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
-            let (session_guard, kick_rx) = state.remote_manager.register_active_guard(
+            let is_terminal = payload.session_mode == RemoteSessionMode::Terminal;
+            let (session_guard, kick_rx) = state.remote_manager.register_active_guard_with_mode(
                 payload.device_id.clone(),
                 payload.device_hostname.clone(),
                 payload.user_id,
@@ -284,12 +301,23 @@ pub async fn remote_ws(
                 payload.client_ip.clone(),
                 payload.share_id,
                 payload.read_only,
+                payload.session_mode,
             );
+            state.events.emit("conns");
             let conn_id = session_guard.conn_id();
             let start_action = if payload.share_id.is_some() {
                 "web_share_start"
+            } else if is_terminal {
+                "web_terminal_start"
             } else {
                 "web_remote_start"
+            };
+            let source_label = if payload.share_id.is_some() {
+                "guest_share"
+            } else if is_terminal {
+                "web_terminal"
+            } else {
+                "web_remote"
             };
 
             // Audit session start + optional webhook alert
@@ -308,7 +336,7 @@ pub async fn remote_ws(
                     action: start_action.to_string(),
                     ip: payload.client_ip.clone(),
                     info: json!({
-                        "source": if payload.share_id.is_some() { "guest_share" } else { "web_remote" },
+                        "source": source_label,
                         "username": payload.username,
                         "hostname": payload.device_hostname,
                         "read_only": payload.read_only,
@@ -322,10 +350,19 @@ pub async fn remote_ws(
             notify::dispatch_event(
                 state.store.clone(),
                 notify::EVENT_CONN_INCOMING,
-                format!("Web Remote Control: {}", payload.device_id),
+                if is_terminal {
+                    format!("Web Remote Terminal: {}", payload.device_id)
+                } else {
+                    format!("Web Remote Control: {}", payload.device_id)
+                },
                 format!(
-                    "User '{}' started a Web Remote session to '{}' ({}) from {}",
+                    "User '{}' started a {} session to '{}' ({}) from {}",
                     payload.username,
+                    if is_terminal {
+                        "Web Terminal"
+                    } else {
+                        "Web Remote"
+                    },
                     if payload.device_hostname.is_empty() {
                         &payload.device_id
                     } else {
@@ -335,7 +372,7 @@ pub async fn remote_ws(
                     payload.client_ip
                 ),
                 json!({
-                    "source": "web_remote",
+                    "source": source_label,
                     "device_id": payload.device_id,
                     "hostname": payload.device_hostname,
                     "username": payload.username,
@@ -343,44 +380,65 @@ pub async fn remote_ws(
                 }),
             );
 
-            let params = BridgeSessionParams {
-                peer_id: payload.device_id.clone(),
-                viewer_user_id: payload.user_id,
-                viewer_username: payload.username.clone(),
-                viewer_display_name: payload.display_name.clone(),
-                client_ip: payload.client_ip.clone(),
-                conn_id,
-                saved_password: payload.saved_password.clone(),
-                read_only: payload.read_only,
-                allow_file_transfer: payload.allow_file_transfer,
-                watermark_text: payload.watermark_text.clone(),
-                expires_at: payload.expires_at,
-                network,
-                store: Some(state.store.clone()),
+            let result = if is_terminal {
+                let tparams = TerminalSessionParams {
+                    peer_id: payload.device_id.clone(),
+                    viewer_user_id: payload.user_id,
+                    viewer_username: payload.username.clone(),
+                    viewer_display_name: payload.display_name.clone(),
+                    conn_id,
+                    saved_password: payload.saved_password.clone(),
+                    network,
+                    store: Some(state.store.clone()),
+                    manager: std::sync::Arc::clone(&state.remote_manager),
+                };
+                run_web_terminal_bridge(socket, tparams, kick_rx).await
+            } else {
+                let params = BridgeSessionParams {
+                    peer_id: payload.device_id.clone(),
+                    viewer_user_id: payload.user_id,
+                    viewer_username: payload.username.clone(),
+                    viewer_display_name: payload.display_name.clone(),
+                    client_ip: payload.client_ip.clone(),
+                    conn_id,
+                    saved_password: payload.saved_password.clone(),
+                    read_only: payload.read_only,
+                    allow_file_transfer: payload.allow_file_transfer,
+                    watermark_text: payload.watermark_text.clone(),
+                    expires_at: payload.expires_at,
+                    network,
+                    store: Some(state.store.clone()),
+                    manager: Some(std::sync::Arc::clone(&state.remote_manager)),
+                };
+                run_web_remote_bridge(socket, params, kick_rx).await
             };
-
-            let result = run_web_remote_bridge(socket, params, kick_rx).await;
             drop(session_guard);
+            state.events.emit("conns");
 
             let (action, detail) = match &result {
                 Ok(outcome) => {
                     info!(
                         device_id = %payload.device_id,
                         viewer = %payload.username,
+                        mode = payload.session_mode.as_str(),
                         transport = %outcome.transport,
+                        route_reason = %outcome.route_reason,
                         reason = %outcome.close_reason,
-                        "Web Remote Control session ended"
+                        "Web Remote session ended"
                     );
                     (
                         if payload.share_id.is_some() {
                             "web_share_close"
+                        } else if is_terminal {
+                            "web_terminal_close"
                         } else {
                             "web_remote_close"
                         },
                         json!({
-                            "source": if payload.share_id.is_some() { "guest_share" } else { "web_remote" },
+                            "source": source_label,
                             "username": payload.username,
                             "transport": outcome.transport,
+                            "route_reason": outcome.route_reason,
                             "hostname": outcome.peer_hostname,
                             "reason": outcome.close_reason,
                             "share_id": payload.share_id,
@@ -391,13 +449,18 @@ pub async fn remote_ws(
                     warn!(
                         device_id = %payload.device_id,
                         viewer = %payload.username,
+                        mode = payload.session_mode.as_str(),
                         error = %err,
-                        "Web Remote Control session error"
+                        "Web Remote session error"
                     );
                     (
-                        "web_remote_error",
+                        if is_terminal {
+                            "web_terminal_error"
+                        } else {
+                            "web_remote_error"
+                        },
                         json!({
-                            "source": "web_remote",
+                            "source": source_label,
                             "username": payload.username,
                             "error": err,
                         }),

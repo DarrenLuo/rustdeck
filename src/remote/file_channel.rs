@@ -195,7 +195,7 @@ async fn run_file_channel(
         return;
     }
 
-    let (mut peer_reader, mut peer_writer, transport) =
+    let (mut peer_reader, mut peer_writer, transport, _route_reason) =
         match establish_and_handshake_peer_quiet(&cfg.peer_id, &cfg.network).await {
             Ok(ok) => ok,
             Err(err) => {
@@ -292,6 +292,7 @@ async fn run_file_channel(
             dir: cfg.initial_path.clone(),
             show_hidden: cfg.include_hidden,
         }),
+        terminal: None,
     });
 
     if let Err(err) = peer_writer.send_raw(&login_req).await {

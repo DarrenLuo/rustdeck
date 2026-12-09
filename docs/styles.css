@@ -1430,6 +1430,87 @@ button {
   color: var(--text-muted);
 }
 
+/* ---------- Real Console Screenshots Gallery ---------- */
+.screens-shell {
+  border-radius: var(--radius-xl);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-card);
+  padding: 20px;
+}
+
+@media (min-width: 768px) {
+  .screens-shell {
+    padding: 28px;
+  }
+}
+
+.screen-panel[hidden] {
+  display: none;
+}
+
+.screen-frame {
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  border: 1px solid var(--border-strong);
+  background: #0b1220;
+  box-shadow: var(--shadow-mockup);
+}
+
+.screen-frame img {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.screen-caption {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 14px;
+  color: var(--text-secondary);
+}
+
+.screen-caption strong {
+  color: var(--text-primary);
+}
+
+.deploy-links {
+  margin-top: 14px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.deploy-link-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 36px;
+  padding: 6px 14px;
+  border-radius: 999px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-strong);
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  transition: border-color 160ms var(--ease), color 160ms var(--ease), background-color 160ms var(--ease);
+}
+
+.deploy-link-pill:hover {
+  border-color: var(--accent-sky);
+  color: var(--accent-sky);
+}
+
+.deploy-link-pill svg {
+  width: 15px;
+  height: 15px;
+  flex-shrink: 0;
+}
+
 /* ---------- Quick Start / Deploy Section ---------- */
 .deploy-shell {
   border-radius: var(--radius-xl);

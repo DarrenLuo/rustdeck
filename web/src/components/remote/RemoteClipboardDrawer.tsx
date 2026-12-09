@@ -1,8 +1,19 @@
-import { Check, Clipboard as ClipboardIcon, Copy, Send, Trash2, X } from "lucide-react";
+import { useRef, type ChangeEvent, type ClipboardEvent } from "react";
+import {
+  Check,
+  Clipboard as ClipboardIcon,
+  Copy,
+  Download,
+  Image as ImageIcon,
+  Send,
+  Trash2,
+  X,
+} from "lucide-react";
 import { useI18n } from "../../i18n";
 
 interface RemoteClipboardDrawerProps {
   remoteClipboard: string;
+  remoteClipboardImage?: string | null;
   localClipboardDraft: string;
   copiedRemoteClip: boolean;
   secureContext: boolean;
@@ -10,11 +21,14 @@ interface RemoteClipboardDrawerProps {
   onCopyRemote: () => void;
   onReadLocal: () => void;
   onPush: () => void;
+  onPushImage?: (file: Blob) => void;
+  onClearRemoteImage?: () => void;
   onClose: () => void;
 }
 
 export function RemoteClipboardDrawer({
   remoteClipboard,
+  remoteClipboardImage = null,
   localClipboardDraft,
   copiedRemoteClip,
   secureContext,
@@ -22,18 +36,43 @@ export function RemoteClipboardDrawer({
   onCopyRemote,
   onReadLocal,
   onPush,
+  onPushImage,
+  onClearRemoteImage,
   onClose,
 }: RemoteClipboardDrawerProps) {
   const { t } = useI18n();
+  const imgInputRef = useRef<HTMLInputElement | null>(null);
   const canReadLocal =
     secureContext &&
     typeof navigator !== "undefined" &&
     Boolean(navigator.clipboard?.readText);
 
+  const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
+    if (!onPushImage || !e.clipboardData?.items) return;
+    for (const item of Array.from(e.clipboardData.items)) {
+      if (item.type.startsWith("image/")) {
+        const file = item.getAsFile();
+        if (file) {
+          e.preventDefault();
+          onPushImage(file);
+          return;
+        }
+      }
+    }
+  };
+
+  const handlePickImage = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (file && onPushImage) {
+      onPushImage(file);
+    }
+  };
+
   return (
     <aside
       aria-label={t("remote.clipboard.title")}
-      className="fixed top-16 right-4 z-40 w-[350px] max-w-[92vw] rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl select-text"
+      className="fixed top-16 right-4 z-40 w-[360px] max-w-[92vw] rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl select-text"
     >
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
@@ -77,6 +116,42 @@ export function RemoteClipboardDrawer({
           </div>
         </div>
 
+        {remoteClipboardImage && (
+          <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
+            <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
+              <span className="inline-flex items-center gap-1">
+                <ImageIcon className="h-3 w-3 text-cyan-400" />
+                <span>{t("remote.clipboard.remoteImageLabel")}</span>
+              </span>
+              <div className="flex items-center gap-1">
+                <a
+                  href={`data:image/png;base64,${remoteClipboardImage}`}
+                  download="remote-clipboard.png"
+                  className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-cyan-300 hover:bg-slate-800"
+                >
+                  <Download className="h-3 w-3" />
+                  <span>PNG</span>
+                </a>
+                {onClearRemoteImage && (
+                  <button
+                    type="button"
+                    onClick={onClearRemoteImage}
+                    aria-label={t("remote.clipboard.clear")}
+                    className="rounded-md p-0.5 text-slate-400 hover:bg-slate-800 hover:text-slate-200"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
+            </div>
+            <img
+              src={`data:image/png;base64,${remoteClipboardImage}`}
+              alt={t("remote.clipboard.remoteImageLabel")}
+              className="max-h-28 w-full rounded-lg border border-slate-800 bg-slate-900 object-contain"
+            />
+          </div>
+        )}
+
         <div>
           <div className="mb-1 flex items-center justify-between gap-2 text-xs text-slate-400">
             <span>{t("remote.clipboard.sendLabel")}</span>
@@ -111,6 +186,7 @@ export function RemoteClipboardDrawer({
             rows={3}
             value={localClipboardDraft}
             onChange={(e) => onChangeLocalDraft(e.target.value)}
+            onPaste={handlePaste}
             onKeyDown={(e) => {
               if ((e.ctrlKey || e.metaKey) && e.key === "Enter" && localClipboardDraft) {
                 e.preventDefault();
@@ -120,10 +196,32 @@ export function RemoteClipboardDrawer({
             placeholder={t("remote.clipboard.sendPlaceholder")}
             className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none"
           />
-          <div className="mt-1 flex items-center justify-between gap-2">
-            <span className="text-[10px] text-slate-500">
-              {t("remote.clipboard.shortcutHint")}
-            </span>
+          <div className="mt-1.5 flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              {onPushImage && (
+                <>
+                  <input
+                    ref={imgInputRef}
+                    type="file"
+                    accept="image/*"
+                    onChange={handlePickImage}
+                    className="hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => imgInputRef.current?.click()}
+                    title={t("remote.clipboard.sendImageTip")}
+                    className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5 text-cyan-400" />
+                    <span>{t("remote.clipboard.sendImage")}</span>
+                  </button>
+                </>
+              )}
+              <span className="text-[10px] text-slate-500">
+                {t("remote.clipboard.shortcutHint")}
+              </span>
+            </div>
             <button
               type="button"
               disabled={!localClipboardDraft}

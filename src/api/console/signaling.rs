@@ -150,6 +150,7 @@ pub async fn update_relay(
             nonce: String::new(),
         })
         .await;
+    state.events.emit("relays");
     Ok(Json(updated))
 }
 
@@ -226,6 +227,7 @@ pub async fn probe_relay(
             nonce: String::new(),
         })
         .await;
+    state.events.emit("relays");
     Ok(Json(updated))
 }
 
@@ -244,6 +246,8 @@ pub async fn kick_relay_stream(
     let Some(kicked_info) = relay.kick_stream(&uuid).await else {
         return Err(AppError::not_found("Active relay stream not found"));
     };
+    state.events.emit("relays");
+    state.events.emit("conns");
     let _ = state
         .store
         .record_audit(CreateAuditInput {

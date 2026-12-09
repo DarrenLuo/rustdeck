@@ -4,6 +4,8 @@
 # Frontend dependencies & build outputs
 web/node_modules/
 web/dist/
+web/test-results/
+web/playwright-report/
 
 # Runtime database & hbbs/hbbr persistent data
 /data

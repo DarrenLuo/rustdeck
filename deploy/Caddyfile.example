@@ -1,0 +1,26 @@
+# Replace `remote.example.com` with your real domain.
+# Caddy automatically handles HTTPS certificates, WebSocket upgrades (/api/console/remote/ws),
+# and Server-Sent Events streaming (/api/console/events) with zero extra tuning.
+
+remote.example.com {
+	encode zstd gzip
+
+	reverse_proxy rustdeck:21114 {
+		# Flush SSE (/api/console/events) immediately without response buffering
+		flush_interval -1
+	}
+}
+
+# ---------------------------------------------------------------------------
+# Home broadband without ports 80 / 443 (e.g. custom HTTPS port 8443 + Cloudflare DNS-01):
+# Build Caddy with github.com/caddy-dns/cloudflare and use:
+#
+# remote.example.com:8443 {
+# 	tls {
+# 		dns cloudflare {env.CF_API_TOKEN}
+# 	}
+# 	reverse_proxy rustdeck:21114 {
+# 		flush_interval -1
+# 	}
+# }
+# ---------------------------------------------------------------------------

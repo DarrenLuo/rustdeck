@@ -69,6 +69,7 @@ pub struct PeerInfo {
     pub sas_enabled: bool,
     pub version: String,
     pub privacy_mode_supported: bool,
+    pub terminal_supported: bool,
     pub encoding: SupportedEncoding,
 }
 
@@ -115,6 +116,7 @@ pub struct PeerLoginRequest {
     pub session_id: u64,
     pub option: OptionConfig,
     pub file_transfer: Option<FileTransferInit>,
+    pub terminal: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -135,12 +137,44 @@ pub struct PeerKeyEvent {
     pub mode: i32,
 }
 
+pub const CLIPBOARD_FORMAT_TEXT: i32 = 0;
+pub const CLIPBOARD_FORMAT_IMAGE_RGBA: i32 = 21;
+pub const CLIPBOARD_FORMAT_IMAGE_PNG: i32 = 22;
+
 #[derive(Debug, Clone)]
 pub struct ClipboardPayload {
     pub compress: bool,
     pub content: Vec<u8>,
-    /// 0=Text, 1=Rtf, 2=Html, ...
+    pub width: i32,
+    pub height: i32,
+    /// 0=Text, 1=Rtf, 2=Html, 21=ImageRgba, 22=ImagePng, ...
     pub format: i32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerTerminalResponse {
+    Opened {
+        terminal_id: i32,
+        success: bool,
+        message: String,
+        pid: u32,
+        service_id: String,
+        persistent_sessions: Vec<i32>,
+        replay_terminal_output: bool,
+    },
+    Data {
+        terminal_id: i32,
+        data: Vec<u8>,
+        compressed: bool,
+    },
+    Closed {
+        terminal_id: i32,
+        exit_code: i32,
+    },
+    Error {
+        terminal_id: i32,
+        message: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -245,6 +279,7 @@ pub enum PeerMessage {
     Clipboard(ClipboardPayload),
     MultiClipboards(Vec<ClipboardPayload>),
     FileResponse(PeerFileResponse),
+    TerminalResponse(PeerTerminalResponse),
     TestDelay {
         time: i64,
         from_client: bool,
@@ -641,6 +676,11 @@ pub fn encode_login_request(req: &PeerLoginRequest) -> Vec<u8> {
         }
         // Always emit field 7 even when empty so the peer activates FileTransfer mode.
         encode_bytes_field(7, &ft_body, &mut body);
+    } else if let Some(ref service_id) = req.terminal {
+        let mut term_body = Vec::with_capacity(service_id.len() + 4);
+        encode_string_field(1, service_id, &mut term_body);
+        // Always emit field 16 even when empty so the peer activates Terminal mode.
+        encode_bytes_field(16, &term_body, &mut body);
     }
     if req.session_id != 0 {
         encode_varint_field(10, req.session_id, &mut body);
@@ -711,6 +751,78 @@ pub fn encode_clipboard_text(text: &str) -> Vec<u8> {
     encode_bytes_field(2, text.as_bytes(), &mut body);
     let mut msg = Vec::with_capacity(body.len() + 4);
     encode_bytes_field(16, &body, &mut msg);
+    msg
+}
+
+pub fn encode_clipboard_image_png(png_bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(png_bytes.len() + 12);
+    encode_bytes_field(2, png_bytes, &mut body);
+    encode_varint_field(5, CLIPBOARD_FORMAT_IMAGE_PNG as u64, &mut body);
+    let mut msg = Vec::with_capacity(body.len() + 6);
+    encode_bytes_field(16, &body, &mut msg);
+    msg
+}
+
+pub fn encode_terminal_open(terminal_id: i32, rows: u32, cols: u32) -> Vec<u8> {
+    let mut open = Vec::with_capacity(18);
+    if terminal_id != 0 {
+        encode_varint_field(1, terminal_id as u32 as u64, &mut open);
+    }
+    if rows != 0 {
+        encode_varint_field(2, u64::from(rows), &mut open);
+    }
+    if cols != 0 {
+        encode_varint_field(3, u64::from(cols), &mut open);
+    }
+    let mut action = Vec::with_capacity(open.len() + 4);
+    encode_bytes_field(1, &open, &mut action);
+    let mut msg = Vec::with_capacity(action.len() + 4);
+    encode_bytes_field(31, &action, &mut msg);
+    msg
+}
+
+pub fn encode_terminal_data(terminal_id: i32, data: &[u8]) -> Vec<u8> {
+    let mut td = Vec::with_capacity(data.len() + 12);
+    if terminal_id != 0 {
+        encode_varint_field(1, terminal_id as u32 as u64, &mut td);
+    }
+    if !data.is_empty() {
+        encode_bytes_field(2, data, &mut td);
+    }
+    let mut action = Vec::with_capacity(td.len() + 4);
+    encode_bytes_field(2, &td, &mut action);
+    let mut msg = Vec::with_capacity(action.len() + 4);
+    encode_bytes_field(31, &action, &mut msg);
+    msg
+}
+
+pub fn encode_terminal_resize(terminal_id: i32, rows: u32, cols: u32) -> Vec<u8> {
+    let mut rs = Vec::with_capacity(18);
+    if terminal_id != 0 {
+        encode_varint_field(1, terminal_id as u32 as u64, &mut rs);
+    }
+    if rows != 0 {
+        encode_varint_field(2, u64::from(rows), &mut rs);
+    }
+    if cols != 0 {
+        encode_varint_field(3, u64::from(cols), &mut rs);
+    }
+    let mut action = Vec::with_capacity(rs.len() + 4);
+    encode_bytes_field(3, &rs, &mut action);
+    let mut msg = Vec::with_capacity(action.len() + 4);
+    encode_bytes_field(31, &action, &mut msg);
+    msg
+}
+
+pub fn encode_terminal_close(terminal_id: i32) -> Vec<u8> {
+    let mut cl = Vec::with_capacity(8);
+    if terminal_id != 0 {
+        encode_varint_field(1, terminal_id as u32 as u64, &mut cl);
+    }
+    let mut action = Vec::with_capacity(cl.len() + 4);
+    encode_bytes_field(4, &cl, &mut action);
+    let mut msg = Vec::with_capacity(action.len() + 4);
+    encode_bytes_field(31, &action, &mut msg);
     msg
 }
 
@@ -1162,6 +1274,13 @@ pub fn decode_peer_message(frame: &[u8]) -> Result<PeerMessage, String> {
                 }
                 return Ok(PeerMessage::MultiClipboards(list));
             }
+            (32, 2) => {
+                let body = decode_bytes(frame, &mut pos)?;
+                return match decode_terminal_response(body)? {
+                    Some(tr) => Ok(PeerMessage::TerminalResponse(tr)),
+                    None => Ok(PeerMessage::Ignored),
+                };
+            }
             _ => skip_wire_field(wt, frame, &mut pos)?,
         }
     }
@@ -1279,6 +1398,8 @@ fn decode_peer_info(body: &[u8]) -> Result<PeerInfo, String> {
                     let (ff, fwt) = decode_tag(fbytes, &mut fpos)?;
                     if ff == 1 && fwt == 0 {
                         pi.privacy_mode_supported = decode_varint(fbytes, &mut fpos)? != 0;
+                    } else if ff == 2 && fwt == 0 {
+                        pi.terminal_supported = decode_varint(fbytes, &mut fpos)? != 0;
                     } else {
                         skip_wire_field(fwt, fbytes, &mut fpos)?;
                     }
@@ -1346,12 +1467,16 @@ fn decode_clipboard_body(body: &[u8]) -> Result<ClipboardPayload, String> {
     let mut pos = 0usize;
     let mut compress = false;
     let mut content = Vec::new();
+    let mut width = 0i32;
+    let mut height = 0i32;
     let mut format = 0i32;
     while pos < body.len() {
         let (f, wt) = decode_tag(body, &mut pos)?;
         match (f, wt) {
             (1, 0) => compress = decode_varint(body, &mut pos)? != 0,
             (2, 2) => content = decode_bytes(body, &mut pos)?.to_vec(),
+            (3, 0) => width = decode_varint(body, &mut pos)? as i32,
+            (4, 0) => height = decode_varint(body, &mut pos)? as i32,
             (5, 0) => format = decode_varint(body, &mut pos)? as i32,
             _ => skip_wire_field(wt, body, &mut pos)?,
         }
@@ -1359,8 +1484,120 @@ fn decode_clipboard_body(body: &[u8]) -> Result<ClipboardPayload, String> {
     Ok(ClipboardPayload {
         compress,
         content,
+        width,
+        height,
         format,
     })
+}
+
+fn decode_terminal_response(body: &[u8]) -> Result<Option<PeerTerminalResponse>, String> {
+    let mut pos = 0usize;
+    while pos < body.len() {
+        let (f, wt) = decode_tag(body, &mut pos)?;
+        match (f, wt) {
+            (1, 2) => {
+                let obytes = decode_bytes(body, &mut pos)?;
+                let mut opos = 0usize;
+                let mut terminal_id = 0i32;
+                let mut success = false;
+                let mut message = String::new();
+                let mut pid = 0u32;
+                let mut service_id = String::new();
+                let mut persistent_sessions = Vec::new();
+                let mut replay_terminal_output = false;
+                while opos < obytes.len() {
+                    let (of, owt) = decode_tag(obytes, &mut opos)?;
+                    match (of, owt) {
+                        (1, 0) => terminal_id = decode_varint(obytes, &mut opos)? as i32,
+                        (2, 0) => success = decode_varint(obytes, &mut opos)? != 0,
+                        (3, 2) => message = decode_string(obytes, &mut opos)?,
+                        (4, 0) => pid = decode_varint(obytes, &mut opos)? as u32,
+                        (5, 2) => service_id = decode_string(obytes, &mut opos)?,
+                        (6, 0) => {
+                            persistent_sessions.push(decode_varint(obytes, &mut opos)? as i32)
+                        }
+                        (6, 2) => {
+                            let packed = decode_bytes(obytes, &mut opos)?;
+                            let mut ppos = 0usize;
+                            while ppos < packed.len() {
+                                persistent_sessions.push(decode_varint(packed, &mut ppos)? as i32);
+                            }
+                        }
+                        (7, 0) => replay_terminal_output = decode_varint(obytes, &mut opos)? != 0,
+                        _ => skip_wire_field(owt, obytes, &mut opos)?,
+                    }
+                }
+                return Ok(Some(PeerTerminalResponse::Opened {
+                    terminal_id,
+                    success,
+                    message,
+                    pid,
+                    service_id,
+                    persistent_sessions,
+                    replay_terminal_output,
+                }));
+            }
+            (2, 2) => {
+                let dbytes = decode_bytes(body, &mut pos)?;
+                let mut dpos = 0usize;
+                let mut terminal_id = 0i32;
+                let mut data = Vec::new();
+                let mut compressed = false;
+                while dpos < dbytes.len() {
+                    let (df, dwt) = decode_tag(dbytes, &mut dpos)?;
+                    match (df, dwt) {
+                        (1, 0) => terminal_id = decode_varint(dbytes, &mut dpos)? as i32,
+                        (2, 2) => data = decode_bytes(dbytes, &mut dpos)?.to_vec(),
+                        (3, 0) => compressed = decode_varint(dbytes, &mut dpos)? != 0,
+                        _ => skip_wire_field(dwt, dbytes, &mut dpos)?,
+                    }
+                }
+                return Ok(Some(PeerTerminalResponse::Data {
+                    terminal_id,
+                    data,
+                    compressed,
+                }));
+            }
+            (3, 2) => {
+                let cbytes = decode_bytes(body, &mut pos)?;
+                let mut cpos = 0usize;
+                let mut terminal_id = 0i32;
+                let mut exit_code = 0i32;
+                while cpos < cbytes.len() {
+                    let (cf, cwt) = decode_tag(cbytes, &mut cpos)?;
+                    match (cf, cwt) {
+                        (1, 0) => terminal_id = decode_varint(cbytes, &mut cpos)? as i32,
+                        (2, 0) => exit_code = decode_varint(cbytes, &mut cpos)? as i32,
+                        _ => skip_wire_field(cwt, cbytes, &mut cpos)?,
+                    }
+                }
+                return Ok(Some(PeerTerminalResponse::Closed {
+                    terminal_id,
+                    exit_code,
+                }));
+            }
+            (4, 2) => {
+                let ebytes = decode_bytes(body, &mut pos)?;
+                let mut epos = 0usize;
+                let mut terminal_id = 0i32;
+                let mut message = String::new();
+                while epos < ebytes.len() {
+                    let (ef, ewt) = decode_tag(ebytes, &mut epos)?;
+                    match (ef, ewt) {
+                        (1, 0) => terminal_id = decode_varint(ebytes, &mut epos)? as i32,
+                        (2, 2) => message = decode_string(ebytes, &mut epos)?,
+                        _ => skip_wire_field(ewt, ebytes, &mut epos)?,
+                    }
+                }
+                return Ok(Some(PeerTerminalResponse::Error {
+                    terminal_id,
+                    message,
+                }));
+            }
+            _ => skip_wire_field(wt, body, &mut pos)?,
+        }
+    }
+    Ok(None)
 }
 
 fn decode_misc(body: &[u8]) -> Result<PeerMisc, String> {
@@ -1939,7 +2176,62 @@ mod tests {
                 dir: String::new(),
                 show_hidden: false,
             }),
+            terminal: None,
         });
         assert!(!lr.is_empty());
+    }
+
+    #[test]
+    fn round_trips_terminal_messages_and_clipboard_png() {
+        let login = encode_login_request(&PeerLoginRequest {
+            username: "123456789".to_string(),
+            password: vec![9, 8, 7],
+            my_id: "rustdeck-term".to_string(),
+            my_name: "Ops".to_string(),
+            my_platform: "Web".to_string(),
+            version: "1.4.0".to_string(),
+            session_id: 42,
+            option: OptionConfig::default(),
+            file_transfer: None,
+            terminal: Some(String::new()),
+        });
+        assert!(!login.is_empty());
+        assert!(!encode_terminal_open(0, 24, 80).is_empty());
+        assert!(!encode_terminal_data(0, b"ls -la\n").is_empty());
+        assert!(!encode_terminal_resize(0, 40, 120).is_empty());
+        assert!(!encode_terminal_close(0).is_empty());
+
+        let mut opened = Vec::new();
+        encode_varint_field(1, 0, &mut opened);
+        encode_bool_field(2, true, &mut opened);
+        encode_string_field(3, "ok", &mut opened);
+        encode_varint_field(4, 4321, &mut opened);
+        let mut tr = Vec::new();
+        encode_bytes_field(1, &opened, &mut tr);
+        let mut msg = Vec::new();
+        encode_bytes_field(32, &tr, &mut msg);
+        match decode_peer_message(&msg).unwrap() {
+            PeerMessage::TerminalResponse(PeerTerminalResponse::Opened {
+                terminal_id,
+                success,
+                pid,
+                ..
+            }) => {
+                assert_eq!(terminal_id, 0);
+                assert!(success);
+                assert_eq!(pid, 4321);
+            }
+            other => panic!("unexpected terminal response: {other:?}"),
+        }
+
+        let png_bytes = b"\x89PNG\r\n\x1a\nfake";
+        let cb_msg = encode_clipboard_image_png(png_bytes);
+        match decode_peer_message(&cb_msg).unwrap() {
+            PeerMessage::Clipboard(cb) => {
+                assert_eq!(cb.format, CLIPBOARD_FORMAT_IMAGE_PNG);
+                assert_eq!(cb.content, png_bytes);
+            }
+            other => panic!("unexpected clipboard response: {other:?}"),
+        }
     }
 }

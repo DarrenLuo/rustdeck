@@ -32,6 +32,7 @@ pub struct LiveConnMeta {
     pub peer_ip: String,
     pub conn_type: String,
     pub transport: String,
+    pub route_reason: String,
     pub read_only: bool,
     pub started_at: i64,
     pub updated_at: i64,
@@ -62,6 +63,7 @@ pub struct ActiveConnection {
     pub peer_ip: String,
     pub conn_type: String,
     pub transport: String,
+    pub route_reason: String,
     pub read_only: bool,
     pub started_at: i64,
     pub last_heartbeat_at: i64,
@@ -163,6 +165,9 @@ impl Store {
         if !update.transport.is_empty() {
             entry.transport = update.transport;
         }
+        if !update.route_reason.is_empty() {
+            entry.route_reason = update.route_reason;
+        }
         if update.read_only {
             entry.read_only = true;
         }
@@ -198,11 +203,12 @@ impl Store {
     }
 
     /// Updates in-memory live active connection IDs reported by a device heartbeat.
+    /// Returns `true` when the set of active connection IDs actually changed.
     /// Bounded O(min(N, 64)) deduplication prevents O(N^2) CPU or memory exhaustion.
-    pub fn update_live_conns(&self, device_id: &str, conns: &[i32]) {
+    pub fn update_live_conns(&self, device_id: &str, conns: &[i32]) -> bool {
         let clean_id = clean_device_id(device_id);
         if clean_id.is_empty() {
-            return;
+            return false;
         }
         let mut seen = HashSet::with_capacity(conns.len().min(MAX_CONNS_PER_DEVICE));
         let mut unique = Vec::with_capacity(conns.len().min(MAX_CONNS_PER_DEVICE));
@@ -217,43 +223,47 @@ impl Store {
         let now = now_ts();
         let mut rt = self.lock_runtime();
         if unique.is_empty() {
-            rt.active_conns.remove(&clean_id);
-        } else {
-            if !rt.active_conns.contains_key(&clean_id)
-                && rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES
-            {
-                rt.active_conns.retain(|_, entry| {
-                    now.saturating_sub(entry.updated_at) <= LIVE_STALE_EVICT_SECS
-                });
-                if rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES
-                    && let Some(oldest_key) = rt
-                        .active_conns
-                        .iter()
-                        .min_by_key(|(_, e)| e.updated_at)
-                        .map(|(k, _)| k.clone())
-                {
-                    rt.active_conns.remove(&oldest_key);
-                }
-            }
-            let prev_first_seen = rt
-                .active_conns
-                .get(&clean_id)
-                .map(|e| e.first_seen.clone())
-                .unwrap_or_default();
-            let mut first_seen = HashMap::with_capacity(unique.len());
-            for &cid in &unique {
-                let ts = prev_first_seen.get(&cid).copied().unwrap_or(now);
-                first_seen.insert(cid, ts);
-            }
-            rt.active_conns.insert(
-                clean_id,
-                LiveDeviceConns {
-                    conn_ids: unique,
-                    first_seen,
-                    updated_at: now,
-                },
-            );
+            return rt.active_conns.remove(&clean_id).is_some();
         }
+        let changed = rt
+            .active_conns
+            .get(&clean_id)
+            .map(|e| e.conn_ids != unique)
+            .unwrap_or(true);
+        if !rt.active_conns.contains_key(&clean_id)
+            && rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES
+        {
+            rt.active_conns
+                .retain(|_, entry| now.saturating_sub(entry.updated_at) <= LIVE_STALE_EVICT_SECS);
+            if rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES
+                && let Some(oldest_key) = rt
+                    .active_conns
+                    .iter()
+                    .min_by_key(|(_, e)| e.updated_at)
+                    .map(|(k, _)| k.clone())
+            {
+                rt.active_conns.remove(&oldest_key);
+            }
+        }
+        let prev_first_seen = rt
+            .active_conns
+            .get(&clean_id)
+            .map(|e| e.first_seen.clone())
+            .unwrap_or_default();
+        let mut first_seen = HashMap::with_capacity(unique.len());
+        for &cid in &unique {
+            let ts = prev_first_seen.get(&cid).copied().unwrap_or(now);
+            first_seen.insert(cid, ts);
+        }
+        rt.active_conns.insert(
+            clean_id,
+            LiveDeviceConns {
+                conn_ids: unique,
+                first_seen,
+                updated_at: now,
+            },
+        );
+        changed
     }
 
     /// Queues a connection ID to be forcibly disconnected on the device's next heartbeat.
@@ -477,6 +487,12 @@ impl Store {
                     .unwrap_or("")
                     .trim()
                     .to_string();
+                let info_route_reason = parsed_info
+                    .get("route_reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let info_read_only = parsed_info
                     .get("read_only")
                     .and_then(|v| v.as_bool())
@@ -514,6 +530,9 @@ impl Store {
                 }
                 if entry.transport.is_empty() && !info_transport.is_empty() {
                     entry.transport = info_transport;
+                }
+                if entry.route_reason.is_empty() && !info_route_reason.is_empty() {
+                    entry.route_reason = info_route_reason;
                 }
                 if info_read_only {
                     entry.read_only = true;
@@ -555,6 +574,9 @@ impl Store {
                     if merged.transport.is_empty() {
                         merged.transport = db_meta.transport.clone();
                     }
+                    if merged.route_reason.is_empty() {
+                        merged.route_reason = db_meta.route_reason.clone();
+                    }
                     merged.read_only |= db_meta.read_only;
                     if merged.started_at <= 0 {
                         merged.started_at = db_meta.started_at;
@@ -577,6 +599,7 @@ impl Store {
                     peer_ip: merged.peer_ip,
                     conn_type: merged.conn_type,
                     transport: merged.transport,
+                    route_reason: merged.route_reason,
                     read_only: merged.read_only,
                     started_at,
                     last_heartbeat_at,

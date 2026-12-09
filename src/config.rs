@@ -347,6 +347,15 @@ pub struct Config {
         default_value = ""
     )]
     pub builtin_relay_public_host: String,
+
+    /// Allow the admin console to check GitHub Releases for newer RustDeck versions (disable on air-gapped LANs)
+    #[arg(
+        long = "update-check",
+        env = "RUSTDESK_UPDATE_CHECK",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub update_check: bool,
 }
 
 impl Config {

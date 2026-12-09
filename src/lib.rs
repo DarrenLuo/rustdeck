@@ -5,6 +5,7 @@ pub mod config;
 pub mod crypto;
 pub mod env_loader;
 pub mod error;
+pub mod events;
 pub mod hbbs_proxy;
 pub mod metrics;
 pub mod notify;
@@ -60,6 +61,8 @@ pub fn build_app_with_services(
         remote_manager,
         oidc_flows: Arc::new(oidc::OidcFlowManager::new()),
         metrics: Arc::new(metrics::MetricsRegistry::new()),
+        events: Arc::new(events::ConsoleEventHub::new()),
+        update_checker: Arc::new(api::console::update_check::UpdateChecker::new()),
         rendezvous,
         builtin_relay,
     };

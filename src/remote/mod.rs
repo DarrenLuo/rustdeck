@@ -6,6 +6,7 @@
 
 pub mod file_channel;
 pub mod peer_session;
+pub mod terminal_session;
 pub mod wire;
 
 use crate::store::{ActiveConnection, now_ts};
@@ -22,6 +23,22 @@ const MAX_PENDING_TICKETS: usize = 1024;
 const MAX_PENDING_TICKETS_PER_USER: usize = 8;
 const MAX_SESSIONS_PER_NON_ADMIN: usize = 4;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RemoteSessionMode {
+    #[default]
+    Desktop,
+    Terminal,
+}
+
+impl RemoteSessionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Desktop => "remote",
+            Self::Terminal => "terminal",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RemoteTicketPayload {
     pub user_id: i64,
@@ -37,6 +54,7 @@ pub struct RemoteTicketPayload {
     pub watermark_text: Option<String>,
     pub expires_at: Option<i64>,
     pub share_id: Option<i64>,
+    pub session_mode: RemoteSessionMode,
 }
 
 impl fmt::Debug for RemoteTicketPayload {
@@ -94,6 +112,9 @@ struct ActiveSessionEntry {
     viewer_ip: String,
     share_id: Option<i64>,
     read_only: bool,
+    session_mode: RemoteSessionMode,
+    transport: String,
+    route_reason: String,
     started_at: i64,
     kick_tx: watch::Sender<bool>,
 }
@@ -289,6 +310,48 @@ impl RemoteSessionManager {
     }
 
     #[allow(clippy::too_many_arguments)]
+    pub fn register_active_guard_with_mode(
+        self: &Arc<Self>,
+        device_id: String,
+        device_hostname: String,
+        viewer_user_id: i64,
+        viewer_username: String,
+        viewer_ip: String,
+        share_id: Option<i64>,
+        read_only: bool,
+        session_mode: RemoteSessionMode,
+    ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
+        let (conn_id, kick_rx) = self.register_active_with_share_mode(
+            device_id,
+            device_hostname,
+            viewer_user_id,
+            viewer_username,
+            viewer_ip,
+            share_id,
+            read_only,
+            session_mode,
+        );
+        (
+            ActiveSessionGuard {
+                manager: Arc::clone(self),
+                conn_id,
+            },
+            kick_rx,
+        )
+    }
+
+    pub fn update_session_route(&self, conn_id: i32, transport: &str, route_reason: &str) {
+        let mut map = self
+            .active
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(entry) = map.get_mut(&conn_id) {
+            entry.transport = transport.to_string();
+            entry.route_reason = route_reason.to_string();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     pub fn register_active_with_share(
         &self,
         device_id: String,
@@ -298,6 +361,30 @@ impl RemoteSessionManager {
         viewer_ip: String,
         share_id: Option<i64>,
         read_only: bool,
+    ) -> (i32, watch::Receiver<bool>) {
+        self.register_active_with_share_mode(
+            device_id,
+            device_hostname,
+            viewer_user_id,
+            viewer_username,
+            viewer_ip,
+            share_id,
+            read_only,
+            RemoteSessionMode::Desktop,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn register_active_with_share_mode(
+        &self,
+        device_id: String,
+        device_hostname: String,
+        viewer_user_id: i64,
+        viewer_username: String,
+        viewer_ip: String,
+        share_id: Option<i64>,
+        read_only: bool,
+        session_mode: RemoteSessionMode,
     ) -> (i32, watch::Receiver<bool>) {
         let mut conn_id = self.next_conn_id.fetch_sub(1, Ordering::Relaxed);
         self.total_started.fetch_add(1, Ordering::Relaxed);
@@ -321,6 +408,9 @@ impl RemoteSessionManager {
                 viewer_ip,
                 share_id,
                 read_only,
+                session_mode,
+                transport: "web_remote".to_string(),
+                route_reason: String::new(),
                 started_at: now_ts(),
                 kick_tx,
             },
@@ -442,10 +532,17 @@ impl RemoteSessionManager {
                     peer_ip: e.viewer_ip.clone(),
                     conn_type: if is_share {
                         "guest_share".to_string()
+                    } else if e.session_mode == RemoteSessionMode::Terminal {
+                        "web_terminal".to_string()
                     } else {
                         "web_remote".to_string()
                     },
-                    transport: "web_remote".to_string(),
+                    transport: if e.transport.is_empty() {
+                        "web_remote".to_string()
+                    } else {
+                        e.transport.clone()
+                    },
+                    route_reason: e.route_reason.clone(),
                     read_only: e.read_only,
                     started_at: e.started_at,
                     last_heartbeat_at: now,
@@ -481,6 +578,7 @@ mod tests {
             watermark_text: None,
             expires_at: None,
             share_id: None,
+            session_mode: RemoteSessionMode::Desktop,
         }
     }
 

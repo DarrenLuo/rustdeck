@@ -102,6 +102,7 @@ pub async fn sysinfo(
             .store
             .record_device_status_event(&device_id, true, &client_ip)
             .await;
+        state.events.emit("devices");
     }
 
     let status_text = if accepted {
@@ -158,11 +159,17 @@ pub async fn heartbeat(
     };
 
     let conns = req.conns.unwrap_or_default();
-    let _ = state
+    if state
         .store
         .record_device_status_event(&device_id, true, &client_ip)
-        .await;
-    state.store.update_live_conns(&device_id, &conns);
+        .await
+        .unwrap_or(false)
+    {
+        state.events.emit("devices");
+    }
+    if state.store.update_live_conns(&device_id, &conns) {
+        state.events.emit("conns");
+    }
     let disconnects = state.store.take_pending_disconnects(&device_id);
 
     let mut resp = serde_json::Map::new();
@@ -311,6 +318,7 @@ async fn record_audit_event(
 
     let mut controller_user = String::new();
     let mut transport = String::new();
+    let mut route_reason = String::new();
     let mut read_only = false;
 
     if audit_type == "conn" {
@@ -327,6 +335,7 @@ async fn record_audit_event(
                 ip = ctx.controller_ip;
             }
             transport = ctx.transport;
+            route_reason = ctx.route_reason;
             read_only = ctx.read_only;
         }
 
@@ -366,6 +375,9 @@ async fn record_audit_event(
                     if transport.is_empty() {
                         transport = prev.transport;
                     }
+                    if route_reason.is_empty() {
+                        route_reason = prev.route_reason;
+                    }
                     read_only |= prev.read_only;
                 }
             } else {
@@ -388,6 +400,7 @@ async fn record_audit_event(
                         peer_ip: update_ip,
                         conn_type: conn_type.clone(),
                         transport: transport.clone(),
+                        route_reason: route_reason.clone(),
                         read_only,
                         started_at: crate::store::now_ts(),
                         updated_at: crate::store::now_ts(),
@@ -404,6 +417,9 @@ async fn record_audit_event(
                 }
                 if transport.is_empty() && !merged.transport.is_empty() {
                     transport = merged.transport;
+                }
+                if route_reason.is_empty() && !merged.route_reason.is_empty() {
+                    route_reason = merged.route_reason;
                 }
                 read_only |= merged.read_only;
             }
@@ -422,6 +438,9 @@ async fn record_audit_event(
             }
             if !transport.is_empty() {
                 obj.insert("transport".to_string(), json!(transport));
+            }
+            if !route_reason.is_empty() {
+                obj.insert("route_reason".to_string(), json!(route_reason));
             }
             if read_only {
                 obj.insert("read_only".to_string(), json!(true));
@@ -490,6 +509,11 @@ async fn record_audit_event(
             nonce,
         })
         .await?;
+
+    state.events.emit("audits");
+    if audit_type == "conn" {
+        state.events.emit("conns");
+    }
 
     if should_notify_conn {
         let display_dev = if notify_device_id.is_empty() {

@@ -435,6 +435,7 @@ pub async fn disconnect_device_conn(
             }
         }
         state.remote_manager.kick_session(&device_id, req.conn_id);
+        state.events.emit("conns");
         return Ok(Json(json!({ "ok": true })));
     }
 
@@ -454,6 +455,7 @@ pub async fn disconnect_device_conn(
     }
 
     state.store.queue_disconnect(&device_id, req.conn_id);
+    state.events.emit("conns");
     Ok(Json(json!({ "ok": true })))
 }
 

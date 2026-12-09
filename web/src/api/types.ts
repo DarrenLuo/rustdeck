@@ -66,6 +66,16 @@ export interface OverviewResponse {
   server_info: ServerInfo;
 }
 
+export interface UpdateCheckResponse {
+  enabled: boolean;
+  current_version: string;
+  latest_version: string | null;
+  update_available: boolean;
+  release_url: string;
+  checked_at: number;
+  offline: boolean;
+}
+
 export interface ClientConfigRequest {
   host: string;
   relay: string;
@@ -128,6 +138,7 @@ export interface ActiveConnection {
   peer_ip: string;
   conn_type?: string;
   transport?: string;
+  route_reason?: string;
   read_only?: boolean;
   started_at: number;
   last_heartbeat_at: number;

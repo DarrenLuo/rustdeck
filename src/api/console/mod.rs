@@ -2,6 +2,7 @@ pub mod addressbook;
 pub mod audits;
 pub mod backup;
 pub mod devices;
+pub mod events;
 pub mod groups;
 pub mod overview;
 pub mod remote;
@@ -11,6 +12,7 @@ pub mod shares;
 pub mod signaling;
 pub mod strategies;
 pub mod tokens;
+pub mod update_check;
 pub mod users;
 pub mod webhooks;
 
@@ -60,8 +62,10 @@ pub fn router() -> Router<AppState> {
         // First-Run Initial Setup (public only while database has no users)
         .route("/api/console/setup/status", get(setup::setup_status))
         .route("/api/console/setup/init", post(setup::setup_init))
-        // Overview, Client Setup & Password
+        // Overview, Real-Time SSE, Update Check, Client Setup & Password
         .route("/api/console/overview", get(overview::overview))
+        .route("/api/console/events", get(events::stream_events))
+        .route("/api/console/update-check", get(update_check::check_update))
         .route("/api/console/client-config", post(overview::client_config))
         .route(
             "/api/console/change-password",

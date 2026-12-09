@@ -51,6 +51,7 @@ export interface RemotePeerInfo {
   sas_enabled: boolean;
   version: string;
   privacy_mode_supported: boolean;
+  terminal_supported?: boolean;
   encoding: {
     h264: boolean;
     h265: boolean;
@@ -78,7 +79,12 @@ export interface RemoteFileEntry {
 }
 
 export type RemoteServerEvent =
-  | { type: "status"; stage: "connecting" | "handshaking"; transport?: "direct" | "relay" }
+  | {
+      type: "status";
+      stage: "connecting" | "handshaking";
+      transport?: "direct" | "relay";
+      route_reason?: string;
+    }
   | {
       type: "auth_required";
       reason: "password_needed" | "wrong_password";
@@ -90,6 +96,7 @@ export type RemoteServerEvent =
   | {
       type: "ready";
       transport: "direct" | "relay";
+      route_reason?: string;
       peer_info: RemotePeerInfo;
       password_saved?: boolean;
       read_only?: boolean;
@@ -101,6 +108,7 @@ export type RemoteServerEvent =
   | { type: "display_changed"; display: SwitchDisplayPayload }
   | { type: "audio_format"; sample_rate: number; channels: number }
   | { type: "clipboard"; text: string }
+  | { type: "clipboard_image"; png_b64: string; width?: number; height?: number }
   | { type: "cursor_id"; id: string }
   | { type: "cursor_pos"; x: number; y: number }
   | { type: "rtt"; rtt_ms: number }
@@ -128,10 +136,13 @@ export type RemoteServerEvent =
   | { type: "closed"; reason: string; reason_code?: string }
   | { type: "error"; message: string };
 
-export async function createRemoteTicket(deviceId: string): Promise<RemoteTicketResponse> {
+export async function createRemoteTicket(
+  deviceId: string,
+  mode: "remote" | "terminal" = "remote",
+): Promise<RemoteTicketResponse> {
   return apiFetch<RemoteTicketResponse>("/api/console/remote/ticket", {
     method: "POST",
-    body: { device_id: deviceId },
+    body: mode === "terminal" ? { device_id: deviceId, mode: "terminal" } : { device_id: deviceId },
   });
 }
 
@@ -144,6 +155,12 @@ export function openWebRemoteTab(deviceId: string): void {
   const clean = deviceId.replace(/\s+/g, "");
   if (!clean) return;
   window.open(`/remote/${encodeURIComponent(clean)}`, "_blank", "noopener");
+}
+
+export function openWebTerminalTab(deviceId: string): void {
+  const clean = deviceId.replace(/\s+/g, "");
+  if (!clean) return;
+  window.open(`/terminal/${encodeURIComponent(clean)}`, "_blank", "noopener");
 }
 
 export interface CreateSharePayload {

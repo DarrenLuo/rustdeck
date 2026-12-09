@@ -305,6 +305,7 @@ pub async fn public_share_ticket(
             watermark_text: watermark_text.clone(),
             expires_at: Some(grant.expires_at),
             share_id: Some(grant.share_id),
+            session_mode: crate::remote::RemoteSessionMode::Desktop,
         })
         .map_err(AppError::too_many_requests)?;
 

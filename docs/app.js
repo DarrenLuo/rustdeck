@@ -23,6 +23,7 @@
         "RustDeck 是 Apache-2.0 开源、轻量、单二进制的 RustDesk 自托管控制平面、内置净室信令与中继服务器，集成免客户端 Web 远程控制、OIDC SSO、TOTP 2FA、地址簿与多数据库支持。",
       "nav.skip": "跳至正文内容",
       "nav.features": "核心特性",
+      "nav.screenshots": "界面实景",
       "nav.architecture": "系统架构",
       "nav.compare": "能力对比",
       "nav.deploy": "快速部署",
@@ -78,9 +79,9 @@
       "feat.1.title": "内置净室信令引擎 & 零信任 ACL",
       "feat.1.desc":
         "单二进制完整接管 21115/21116，原生支持 v0/v1 KeyExchange 加密握手、真源 IP 跨公网 TCP/UDP 打洞、WebRTC ICE 与在线绿点；支持三级零信任 ACL，并对官方桌面端下发服务端强制只读掩码。复用旧 hbbs 私钥即可零重配迁移。",
-      "feat.2.title": "免客户端浏览器 Web 远程控制",
+      "feat.2.title": "免客户端浏览器远控 & 原生远程终端",
       "feat.2.desc":
-        "复用 21114 端口直连官方未修改桌面端，后端纯 Rust 零转码 E2EE 桥接；前端双轨硬解（HTTPS 走 WebCodecs GPU，内网 HTTP 自动降级 Live WebM MSE），集成流式文件传输、Opus 音频、隐私屏、移动端触控板与访客免登限时分享。",
+        "复用 21114 端口直连官方未修改桌面端，后端纯 Rust 零转码 E2EE 桥接；双轨硬解（WebCodecs GPU / Live WebM MSE），内置原生浏览器远程终端（/terminal/:id）、画布拖拽上传、双向 PNG 图像剪贴板、Opus 音频、隐私屏与限时访客分享。",
       "feat.3.title": "多 hbbr 中继池 & 内置中继",
       "feat.3.desc":
         "控制台集中管理多台外部 hbbr 节点，支持 30 秒后台 RTT 探活、Split-Horizon CIDR 内外网分流与群组专属中继绑定；同时内置可选的 21117 净室轻量中继，支持流量监控与一键强踢活跃流。",
@@ -90,9 +91,21 @@
       "feat.5.title": "地址簿、群组角色与 22 项策略",
       "feat.5.desc":
         "完整兼容地址簿 v2/v1、彩色标签与共享权限；支持 view_only / control / manage 细粒度群组角色与动态防泄密水印；内置 22 项客户端策略模板心跳增量下发、批量运维、设备在线率时间线与纯 Rust WOL 唤醒。",
-      "feat.6.title": "可观测性、审计与安全运维闭环",
+      "feat.6.title": "SSE 实时推送、链路诊断与一键部署",
       "feat.6.desc":
-        "内置鉴权保护的 Prometheus /metrics 指标、6 渠道 Webhook 实时告警（Bark / Telegram / 飞书 / 钉钉 / 企微 / 通用 JSON）、游标分页 UTF-8 BOM CSV 审计导出、全量 JSON 配置快照备份以及手机扫码快速导入向导。",
+        "内置 SSE 实时事件流、直连/中继原因透视诊断、Prometheus /metrics、6 渠道 Webhook、UTF-8 BOM CSV 审计导出、JSON 备份恢复、可选版本更新检测，以及 Windows/macOS/Linux 静默批量部署脚本与手机扫码向导。",
+      "screens.kicker": "Live Interface",
+      "screens.title": "真实运行界面截图（深 / 浅双主题）",
+      "screens.subtitle":
+        "以下全部界面截取自真实运行的 RustDeck v1.0.0 单二进制嵌入式 Web 控制台，无任何外部 CDN 依赖。",
+      "screens.tabDashDark": "总览仪表盘（深色）",
+      "screens.tabDashLight": "总览仪表盘（浅色）",
+      "screens.tabDevices": "设备机群管理",
+      "screens.tabSetup": "客户端接入 & 扫码",
+      "screens.capDashDark": "总览仪表盘深色主题：实时 SSE 连接状态、链路诊断标签、运行版本徽章与更新检测。",
+      "screens.capDashLight": "总览仪表盘浅色主题：无闪烁三态主题切换（浅色 / 深色 / 跟随系统），支持中英文一键切换。",
+      "screens.capDevices": "设备机群管理：在线优先 A–Z 确定性稳定排序、Web 远控与浏览器远程终端入口、批量运维与 WOL 一键唤醒。",
+      "screens.capSetup": "客户端接入向导：一键生成配置串、Windows/macOS/Linux 静默部署脚本，以及离线高对比度 SVG 二维码。",
       "arch.kicker": "Flexible Topology",
       "arch.title": "三种部署形态，按需平滑演进",
       "arch.subtitle": "从一台 NAS 的单容器全栈，到跨地域高并发多中继池，无需重构客户端即可随时切换。",
@@ -147,7 +160,9 @@
       "deploy.tabTruenas": "TrueNAS / 非 root",
       "deploy.tabBinary": "预编译单二进制",
       "deploy.setupTip":
-        "部署完成后打开 Web 控制台「客户端接入」页面，可一键生成 Windows / macOS / Linux 配置串、免配置安装包名，以及供 Android / iOS 手机端直接扫码导入的高对比度 SVG 二维码。",
+        "部署完成后打开 Web 控制台「客户端接入」页面，可一键生成 Windows / macOS / Linux 静默批量部署脚本与配置串，以及供 Android / iOS 手机端直接扫码导入的高对比度 SVG 二维码。",
+      "deploy.linkHttps": "HomeLab HTTPS 反代实战指南（含非 80/443 DNS-01）",
+      "deploy.linkTemplates": "TrueNAS SCALE / Caddy / 1Panel 编排模板",
       "faq.title": "常见问题解答",
       "faq.q1": "从现有的开源 hbbs 迁移到 RustDeck 内置信令，客户端需要重新配置吗？",
       "faq.a1":
@@ -172,6 +187,8 @@
       "footer.colDocs": "文档与资源",
       "footer.readmeZh": "中文完整文档 (README)",
       "footer.readmeEn": "English Documentation",
+      "footer.httpsGuide": "HTTPS 反向代理实战指南",
+      "footer.deployTemplates": "TrueNAS / Caddy / 1Panel 模板",
       "footer.releases": "版本发布与二进制下载",
       "footer.colCommunity": "社区与开源",
       "footer.issues": "问题反馈 (Issues)",
@@ -188,6 +205,7 @@
         "Apache-2.0 clean-room, single-binary RustDesk self-hosted control plane with built-in signaling/relay, browser GPU Web Remote, OIDC SSO, TOTP 2FA, Address Book v2 & SQLite/PostgreSQL/MySQL.",
       "nav.skip": "Skip to main content",
       "nav.features": "Features",
+      "nav.screenshots": "Screenshots",
       "nav.architecture": "Architecture",
       "nav.compare": "Comparison",
       "nav.deploy": "Quick Start",
@@ -243,9 +261,9 @@
       "feat.1.title": "Built-In Clean-Room Signaling & Zero-Trust ACL",
       "feat.1.desc":
         "Natively serves 21115/21116 with v0/v1 KeyExchange handshakes, true-source-IP TCP/UDP hole punching, WebRTC ICE, and online green-dot bitmaps. Enforces 3-tier signaling ACLs and injects server-authoritative read-only masks into unmodified desktop clients.",
-      "feat.2.title": "Clientless Browser Web Remote Control",
+      "feat.2.title": "Clientless Web Remote & Native Browser Terminal",
       "feat.2.desc":
-        "Connect straight to unmodified desktop clients over port 21114 with zero-transcode Rust E2EE bridging. Dual-track hardware decoding (WebCodecs GPU over HTTPS, Live WebM MSE over plain LAN HTTP), streaming file transfer, Opus audio, privacy mode & timed guest shares.",
+        "Connect straight to unmodified desktop clients over port 21114 with zero-transcode Rust E2EE bridging. Dual-track decoding (WebCodecs GPU / Live WebM MSE), native browser Remote Terminal (/terminal/:id), drag-drop file upload, PNG image clipboard, Opus audio & timed guest shares.",
       "feat.3.title": "Multi-hbbr Relay Pool & Built-In Relay",
       "feat.3.desc":
         "Manage multiple external hbbr nodes from the console with 30s TCP RTT probing, Split-Horizon CIDR routing, and per-group relay pinning — or toggle the optional built-in :21117 clean-room relay for single-container deployment with live stream kick.",
@@ -255,9 +273,21 @@
       "feat.5.title": "Address Books, Group Roles & 22 Policies",
       "feat.5.desc":
         "Full Address Book v2/v1 sync with ARGB tags and shared permissions; fine-grained view_only / control / manage group roles with tamper-resistant session watermarks; 22 heartbeat-pushed client policies, batch fleet ops, uptime timelines & Wake-on-LAN.",
-      "feat.6.title": "Observability, Audits & Ops Automation",
+      "feat.6.title": "SSE Live Push, Route Diagnostics & Fleet Scripts",
       "feat.6.desc":
-        "Auth-protected Prometheus /metrics endpoint, 6-channel real-time Webhooks (Generic, Bark, Telegram, Feishu, DingTalk, WeCom), keyset-paginated UTF-8 BOM CSV audit exports, full JSON configuration backups & mobile QR onboarding wizard.",
+        "Real-time SSE event streaming, direct vs. relay route diagnostics, Prometheus /metrics, 6-channel Webhooks, UTF-8 BOM CSV exports, JSON backup/restore, optional update checks, plus Windows/macOS/Linux silent provisioning scripts & mobile QR wizard.",
+      "screens.kicker": "Live Interface",
+      "screens.title": "Authentic Console Screenshots (Dark & Light)",
+      "screens.subtitle":
+        "Captured directly from a live RustDeck v1.0.0 single-binary embedded Web Console with zero external CDN dependencies.",
+      "screens.tabDashDark": "Dashboard (Dark)",
+      "screens.tabDashLight": "Dashboard (Light)",
+      "screens.tabDevices": "Fleet Devices",
+      "screens.tabSetup": "Client Setup & QR",
+      "screens.capDashDark": "Dashboard in dark mode: real-time SSE status, route diagnostics pills, running version badge & update checker.",
+      "screens.capDashLight": "Dashboard in light mode: zero-flash three-state theme (Light / Dark / System) and instant zh-CN / English switching.",
+      "screens.capDevices": "Fleet Devices: deterministic online-first A–Z sorting, Web Remote & Browser Terminal actions, batch ops & one-click WOL.",
+      "screens.capSetup": "Client Setup wizard: one-click config strings, silent Windows/macOS/Linux provisioning scripts & offline SVG QR code.",
       "arch.kicker": "Flexible Topology",
       "arch.title": "Three Deployment Topologies, Seamless Growth",
       "arch.subtitle":
@@ -314,7 +344,9 @@
       "deploy.tabTruenas": "TrueNAS / Non-Root",
       "deploy.tabBinary": "Prebuilt Single Binary",
       "deploy.setupTip":
-        "Once running, open the built-in Client Setup wizard in the Web Console to generate one-click Windows/macOS/Linux config strings, zero-config installer names, and offline SVG QR codes for Android/iOS.",
+        "Once running, open the built-in Client Setup wizard in the Web Console to generate silent Windows/macOS/Linux fleet provisioning scripts, config strings, and offline SVG QR codes for Android/iOS.",
+      "deploy.linkHttps": "HomeLab HTTPS Reverse Proxy Guide (incl. Non-443 DNS-01)",
+      "deploy.linkTemplates": "TrueNAS SCALE / Caddy / 1Panel Compose Templates",
       "faq.title": "Frequently Asked Questions",
       "faq.q1": "Do I need to reconfigure clients when migrating from an existing hbbs server?",
       "faq.a1":
@@ -341,6 +373,8 @@
       "footer.colDocs": "Documentation",
       "footer.readmeZh": "Chinese Guide (README)",
       "footer.readmeEn": "English Documentation",
+      "footer.httpsGuide": "HTTPS Reverse Proxy Guide",
+      "footer.deployTemplates": "TrueNAS / Caddy / 1Panel Templates",
       "footer.releases": "Releases & Binaries",
       "footer.colCommunity": "Community & Open Source",
       "footer.issues": "Issue Tracker",

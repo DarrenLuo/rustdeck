@@ -3,8 +3,22 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "deploy/**"
+      - "README.md"
+      - "README_EN.md"
+      - ".github/workflows/pages.yml"
   pull_request:
     branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "deploy/**"
+      - "README.md"
+      - "README_EN.md"
+      - ".github/workflows/pages.yml"
   workflow_dispatch:
 
 permissions:
@@ -79,6 +93,141 @@ jobs:
 
       - name: Run unit and integration tests
         run: cargo test --locked
+
+  postgres-compat:
+    name: PostgreSQL 16 Compatibility
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: rustdesk
+          POSTGRES_PASSWORD: ci_test_password
+          POSTGRES_DB: rustdesk
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U rustdesk -d rustdesk"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built web/dist for rust-embed
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full-stack integration suite against PostgreSQL 16
+        env:
+          RUSTDESK_TEST_DATABASE_URL: postgres://rustdesk:ci_test_password@127.0.0.1:5432/rustdesk
+        run: cargo test --locked --test multi_db_compat -- --nocapture
+
+  mysql-compat:
+    name: MySQL 8.4 Compatibility
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    services:
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ROOT_PASSWORD: ci_root_password
+          MYSQL_DATABASE: rustdesk
+          MYSQL_USER: rustdesk
+          MYSQL_PASSWORD: ci_test_password
+        ports:
+          - 3306:3306
+        options: >-
+          --health-cmd="mysqladmin ping -h 127.0.0.1 -uroot -pci_root_password"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built web/dist for rust-embed
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run full-stack integration suite against MySQL 8.4
+        env:
+          RUSTDESK_TEST_DATABASE_URL: mysql://rustdesk:ci_test_password@127.0.0.1:3306/rustdesk
+        run: cargo test --locked --test multi_db_compat -- --nocapture
+
+  e2e:
+    name: Playwright E2E Smoke
+    needs: frontend
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Download built web/dist for rust-embed
+        uses: actions/download-artifact@v8
+        with:
+          name: web-dist
+          path: web/dist
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Setup Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build rustdeck binary
+        run: cargo build --locked --bin rustdeck
+
+      - name: Install Playwright Chromium
+        working-directory: web
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Run Playwright smoke tests against live rustdeck server
+        run: |
+          DB_PATH="/tmp/rustdeck-e2e.db"
+          rm -f "$DB_PATH"
+          ./target/debug/rustdeck --db "$DB_PATH" init-admin --user admin --password "AdminPass123456!"
+          RUSTDESK_UPDATE_CHECK=false ./target/debug/rustdeck --db "$DB_PATH" --addr 127.0.0.1:21114 &
+          SERVER_PID=$!
+          trap 'kill $SERVER_PID 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:21114/healthz >/dev/null 2>&1; then
+              break
+            fi
+            sleep 0.5
+          done
+          cd web
+          RUSTDECK_E2E_BASE_URL="http://127.0.0.1:21114" npm run test:e2e
 
   docker:
     name: Docker Build & Smoke Test

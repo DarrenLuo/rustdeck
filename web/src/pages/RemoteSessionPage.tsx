@@ -4,14 +4,16 @@ import {
   useMemo,
   useRef,
   useState,
+  type DragEvent as ReactDragEvent,
   type FormEvent,
   type PointerEvent as ReactPointerEvent,
 } from "react";
-import { Keyboard, ShieldAlert, X } from "lucide-react";
+import { Keyboard, ShieldAlert, Upload, X } from "lucide-react";
 import { ApiError, getStoredToken } from "../api/client";
 import {
   buildRemoteWsUrl,
   createRemoteTicket,
+  openWebTerminalTab,
   type RemoteDisplayInfo,
   type RemoteFileEntry,
   type RemotePeerInfo,
@@ -218,6 +220,9 @@ export default function RemoteSessionPage({
     () => guestTicket?.expires_at ?? null,
   );
   const [remoteClipboard, setRemoteClipboard] = useState("");
+  const [remoteClipboardImage, setRemoteClipboardImage] = useState<string | null>(null);
+  const [routeReason, setRouteReason] = useState("");
+  const [canvasDragging, setCanvasDragging] = useState(false);
   const [localClipboardDraft, setLocalClipboardDraft] = useState("");
   const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
   const [activeCursorCss, setActiveCursorCss] = useState<string>("default");
@@ -235,6 +240,8 @@ export default function RemoteSessionPage({
   const downloadBuffersRef = useRef<Map<number, ActiveDownloadState>>(new Map());
   const uploadRuntimeRef = useRef<Map<number, ActiveUploadState>>(new Map());
   const pendingFileRefreshJobsRef = useRef<Set<number>>(new Set());
+  const pendingCanvasDropFilesRef = useRef<File[]>([]);
+  const canvasDragDepthRef = useRef(0);
   const fileCurrentPathRef = useRef(fileCurrentPath);
   const fileIncludeHiddenRef = useRef(fileIncludeHidden);
   const wasReadyRef = useRef(false);
@@ -783,6 +790,7 @@ export default function RemoteSessionPage({
         switch (msg.type) {
           case "status":
             if (msg.transport) setTransport(msg.transport);
+            if (msg.route_reason) setRouteReason(msg.route_reason);
             setStage(msg.stage === "handshaking" ? "handshaking" : "connecting");
             break;
           case "auth_required":
@@ -820,6 +828,7 @@ export default function RemoteSessionPage({
             setAuth2faCode("");
             setShowPassword(false);
             setTransport(msg.transport);
+            setRouteReason(msg.route_reason ?? "");
             setPeerInfo(msg.peer_info);
             const isRo =
               typeof msg.read_only === "boolean" ? msg.read_only : readOnlyRef.current;
@@ -934,6 +943,12 @@ export default function RemoteSessionPage({
             }
             if (window.isSecureContext && navigator.clipboard?.writeText) {
               void navigator.clipboard.writeText(msg.text).catch(() => {});
+            }
+            break;
+          case "clipboard_image":
+            setRemoteClipboardImage(msg.png_b64);
+            if (!clipboardOpenRef.current) {
+              setClipboardUnread(true);
             }
             break;
           case "cursor_id": {
@@ -1997,6 +2012,160 @@ export default function RemoteSessionPage({
     showToast(t("remote.clipboard.sentToast"), "success");
   };
 
+  const handlePushClipboardImage = useCallback(
+    async (blob: Blob) => {
+      if (readOnlyRef.current) return;
+      try {
+        let pngBlob = blob;
+        if (blob.type !== "image/png") {
+          const bitmap = await createImageBitmap(blob);
+          const off = document.createElement("canvas");
+          off.width = bitmap.width;
+          off.height = bitmap.height;
+          const ctx = off.getContext("2d");
+          if (ctx) {
+            ctx.drawImage(bitmap, 0, 0);
+            const converted = await new Promise<Blob | null>((resolve) =>
+              off.toBlob(resolve, "image/png"),
+            );
+            if (converted) pngBlob = converted;
+          }
+          bitmap.close();
+        }
+        if (pngBlob.size > 4 * 1024 * 1024) {
+          showToastRef.current(tRef.current("remote.clipboard.imageTooLarge"), "warning");
+          return;
+        }
+        const buf = await pngBlob.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let binary = "";
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        sendWsJson({ type: "clipboard_image", png_b64: btoa(binary) });
+        showToastRef.current(tRef.current("remote.clipboard.imageSentToast"), "success");
+      } catch {
+        showToastRef.current(tRef.current("remote.clipboard.readFailed"), "warning");
+      }
+    },
+    [sendWsJson],
+  );
+
+  // Global image Ctrl+V / Cmd+V paste onto remote clipboard when focused on canvas
+  useEffect(() => {
+    if (stage !== "ready" || readOnly) return;
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.type.startsWith("image/")) {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            void handlePushClipboardImage(file);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [stage, readOnly, handlePushClipboardImage]);
+
+  // Flush queued canvas-dropped files once the streaming file channel is ready & directory loaded
+  useEffect(() => {
+    if (
+      fileChannelState !== "ready" ||
+      fileLoadingDir ||
+      pendingCanvasDropFilesRef.current.length === 0
+    ) {
+      return;
+    }
+    const queued = pendingCanvasDropFilesRef.current.splice(0);
+    void handleFileUpload(queued);
+  }, [fileChannelState, fileLoadingDir, handleFileUpload]);
+
+  const handleCanvasDragEnter = (e: ReactDragEvent<HTMLElement>) => {
+    if (stage !== "ready" || readOnly || !allowFileTransfer || filesOpen) return;
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    canvasDragDepthRef.current += 1;
+    setCanvasDragging(true);
+  };
+
+  const handleCanvasDragOver = (e: ReactDragEvent<HTMLElement>) => {
+    if (stage !== "ready" || readOnly || !allowFileTransfer || filesOpen) return;
+    if (!e.dataTransfer.types.includes("Files")) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = "copy";
+  };
+
+  const handleCanvasDragLeave = (e: ReactDragEvent<HTMLElement>) => {
+    if (!canvasDragging) return;
+    e.preventDefault();
+    canvasDragDepthRef.current = Math.max(0, canvasDragDepthRef.current - 1);
+    if (canvasDragDepthRef.current === 0) {
+      setCanvasDragging(false);
+    }
+  };
+
+  const handleCanvasDrop = (e: ReactDragEvent<HTMLElement>) => {
+    if (stage !== "ready" || readOnly || !allowFileTransfer || filesOpen) return;
+    e.preventDefault();
+    canvasDragDepthRef.current = 0;
+    setCanvasDragging(false);
+
+    const items = Array.from(e.dataTransfer.items ?? []);
+    let skippedDir = false;
+    const files: File[] = [];
+    if (items.length > 0) {
+      for (const item of items) {
+        if (item.kind !== "file") continue;
+        const entry = (
+          item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }
+        ).webkitGetAsEntry?.();
+        if (entry?.isDirectory) {
+          skippedDir = true;
+          continue;
+        }
+        const f = item.getAsFile();
+        if (f) files.push(f);
+      }
+    } else {
+      files.push(...Array.from(e.dataTransfer.files ?? []));
+    }
+    if (skippedDir) {
+      showToast(t("remote.files.folderDropUnsupported"), "warning");
+    }
+    if (files.length === 0) return;
+
+    setClipboardOpen(false);
+    setFilesOpen(true);
+    if (fileChannelState === "ready" && !fileLoadingDir) {
+      void handleFileUpload(files);
+    } else {
+      pendingCanvasDropFilesRef.current.push(...files);
+      if (fileChannelState === "idle" || fileChannelState === "closed" || fileChannelState === "error") {
+        setFileChannelError("");
+        setFileChannelState("connecting");
+        sendWsJson({
+          type: "file_open",
+          path: fileCurrentPathRef.current,
+          include_hidden: fileIncludeHiddenRef.current,
+        });
+      }
+    }
+  };
+
   const handleReadLocalClipboard = async () => {
     if (!navigator.clipboard?.readText) {
       showToast(t("remote.clipboard.readNeedsHttps"), "warning");
@@ -2080,6 +2249,7 @@ export default function RemoteSessionPage({
         displayName={displayName}
         normalizedId={normalizedId}
         transport={transport}
+        routeReason={routeReason}
         decoderMode={decoderMode}
         probeInfo={probeInfo}
         targetPlatform={targetPlatform}
@@ -2106,6 +2276,7 @@ export default function RemoteSessionPage({
         audioEnabled={audioEnabled}
         privacySupported={Boolean(peerInfo?.privacy_mode_supported)}
         privacyModeOn={privacyModeOn}
+        terminalSupported={Boolean(peerInfo?.terminal_supported)}
         touchpadMode={touchpadMode}
         mobileBarOpen={mobileBarOpen}
         zoomScale={zoomScale}
@@ -2150,6 +2321,7 @@ export default function RemoteSessionPage({
         onToggleAudio={() => void handleToggleAudio()}
         onToggleFiles={handleToggleFiles}
         onTogglePrivacyMode={handleTogglePrivacyMode}
+        onOpenTerminal={() => openWebTerminalTab(normalizedId)}
         onToggleTouchpadMode={handleToggleTouchpadMode}
         onToggleMobileBar={() => setMobileBarOpen((v) => !v)}
         onResetZoom={() => setZoomScale(1)}
@@ -2241,10 +2413,11 @@ export default function RemoteSessionPage({
           </div>
         )}
 
-      {/* Bidirectional Text Clipboard Drawer */}
+      {/* Bidirectional Text & Image Clipboard Drawer */}
       {stage === "ready" && clipboardOpen && (
         <RemoteClipboardDrawer
           remoteClipboard={remoteClipboard}
+          remoteClipboardImage={remoteClipboardImage}
           localClipboardDraft={localClipboardDraft}
           copiedRemoteClip={copiedRemoteClip}
           secureContext={secureContext}
@@ -2252,6 +2425,8 @@ export default function RemoteSessionPage({
           onCopyRemote={() => void handleCopyRemoteClipboard()}
           onReadLocal={() => void handleReadLocalClipboard()}
           onPush={handlePushClipboard}
+          onPushImage={(blob) => void handlePushClipboardImage(blob)}
+          onClearRemoteImage={() => setRemoteClipboardImage(null)}
           onClose={() => setClipboardOpen(false)}
         />
       )}
@@ -2295,12 +2470,29 @@ export default function RemoteSessionPage({
 
       {/* Video Render Surface */}
       <main
+        onDragEnter={handleCanvasDragEnter}
+        onDragOver={handleCanvasDragOver}
+        onDragLeave={handleCanvasDragLeave}
+        onDrop={handleCanvasDrop}
         className={`relative flex flex-1 ${
           scaleMode === "actual"
             ? "overflow-auto bg-black"
             : "items-center justify-center overflow-hidden bg-black"
         }`}
       >
+        {canvasDragging && (
+          <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center bg-blue-950/60 backdrop-blur-xs">
+            <div className="rounded-2xl border-2 border-dashed border-blue-400/80 bg-slate-900/90 px-8 py-6 text-center shadow-2xl">
+              <Upload className="mx-auto h-8 w-8 text-blue-400" />
+              <p className="mt-2.5 text-sm font-semibold text-slate-100">
+                {t("remote.canvas.dropTitle")}
+              </p>
+              <p className="mt-1 text-xs text-slate-400">
+                {t("remote.canvas.dropHint")}
+              </p>
+            </div>
+          </div>
+        )}
         {decoderMode === "webcodecs" ? (
           <canvas
             ref={canvasRef}

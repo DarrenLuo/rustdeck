@@ -344,6 +344,8 @@ pub struct AppState {
     pub remote_manager: Arc<crate::remote::RemoteSessionManager>,
     pub oidc_flows: Arc<crate::oidc::OidcFlowManager>,
     pub metrics: Arc<crate::metrics::MetricsRegistry>,
+    pub events: Arc<crate::events::ConsoleEventHub>,
+    pub update_checker: Arc<console::update_check::UpdateChecker>,
     pub rendezvous: Option<crate::rendezvous::RendezvousHandle>,
     pub builtin_relay: Option<crate::relay::BuiltinRelayHandle>,
 }
@@ -430,6 +432,7 @@ fn enforce_pat_route_scope(
     // 1. Read-only fleet & overview inspection
     if is_get
         && (path == "/api/console/overview"
+            || path == "/api/console/events"
             || path == "/api/console/devices"
             || path == "/api/console/devices/active-conns"
             || path.ends_with("/timeline") && path.starts_with("/api/console/devices/")

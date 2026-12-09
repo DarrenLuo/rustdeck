@@ -1,5 +1,5 @@
-import { Database, Globe, Lock, QrCode, Radio, ShieldCheck } from "lucide-react";
-import type { DbBackend, ServerInfo } from "../../api/types";
+import { Database, Globe, Lock, QrCode, Radio, RefreshCw, ShieldCheck } from "lucide-react";
+import type { DbBackend, ServerInfo, UpdateCheckResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
 import { CopyableValue } from "../CopyableValue";
 import type { NavNavigate } from "../SidebarLayout";
@@ -7,6 +7,10 @@ import { ToneBadge, type BadgeTone } from "../StatusBadge";
 
 interface ServerInfoCardProps {
   serverInfo?: ServerInfo;
+  isAdmin?: boolean;
+  updateInfo?: UpdateCheckResponse | null;
+  checkingUpdates?: boolean;
+  onCheckUpdates?: () => void;
   onNavigate: NavNavigate;
 }
 
@@ -16,7 +20,14 @@ const DB_ENGINE_META: Record<DbBackend, { label: string; tone: BadgeTone }> = {
   mysql: { label: "MySQL", tone: "amber" },
 };
 
-export function ServerInfoCard({ serverInfo, onNavigate }: ServerInfoCardProps) {
+export function ServerInfoCard({
+  serverInfo,
+  isAdmin = false,
+  updateInfo,
+  checkingUpdates = false,
+  onCheckUpdates,
+  onNavigate,
+}: ServerInfoCardProps) {
   const { t } = useI18n();
   const dbMeta = serverInfo?.db_backend
     ? DB_ENGINE_META[serverInfo.db_backend] ?? {
@@ -156,11 +167,39 @@ export function ServerInfoCard({ serverInfo, onNavigate }: ServerInfoCardProps) 
           {versionText && (
             <div className="flex items-center justify-between gap-2">
               <span className="text-slate-400">{t("dashboard.server.version")}</span>
-              <CopyableValue
-                value={versionText}
-                label={t("dashboard.server.version")}
-                className="font-semibold text-cyan-300"
-              />
+              <div className="flex items-center gap-1.5">
+                <CopyableValue
+                  value={versionText}
+                  label={t("dashboard.server.version")}
+                  className="font-semibold text-cyan-300"
+                />
+                {updateInfo?.update_available && updateInfo.latest_version && (
+                  <a
+                    href={updateInfo.release_url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="rounded-full bg-cyan-500/20 px-1.5 py-0.5 text-[10px] font-semibold text-cyan-300 ring-1 ring-inset ring-cyan-400/35 hover:bg-cyan-500/30"
+                    title={t("dashboard.update.viewRelease")}
+                  >
+                    → v{updateInfo.latest_version}
+                  </a>
+                )}
+                {isAdmin && onCheckUpdates && (
+                  <button
+                    type="button"
+                    onClick={onCheckUpdates}
+                    disabled={checkingUpdates}
+                    title={t("dashboard.update.checkNow")}
+                    aria-label={t("dashboard.update.checkNow")}
+                    className="flex h-6 w-6 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-800 hover:text-slate-200 disabled:opacity-50"
+                  >
+                    <RefreshCw
+                      className={`h-3 w-3 ${checkingUpdates ? "animate-spin text-cyan-400" : ""}`}
+                      aria-hidden="true"
+                    />
+                  </button>
+                )}
+              </div>
             </div>
           )}
           <div className="flex items-center justify-between gap-2">

@@ -268,6 +268,13 @@ export const ops = {
   "setup.platform.macPermAfter": " 权限。",
   "setup.platform.linuxCliBadge": "命令行部署",
   "setup.platform.copyLinuxCmdLabel": "Linux 终端配置命令",
+  "setup.provision.title": "一键静默批量装机脚本",
+  "setup.provision.badge": "批量部署",
+  "setup.provision.desc": "自动检测并安装官方 RustDesk 客户端、写入自建服务器配置并重启后台服务（可选在本地脚本内附带无人值守密码，密码仅在浏览器本地拼接，绝不上传服务端）。",
+  "setup.provision.autoInstallLabel": "若未安装客户端则自动下载安装",
+  "setup.provision.passwordPlaceholder": "可选：预设无人值守永久密码（仅本地生成）",
+  "setup.provision.downloadBtn": "下载脚本",
+  "setup.provision.copyLabel": "静默装机脚本",
 
   // Client Setup: Mobile QR Card
   "setup.mobile.title": "手机端扫码导入 (Android / iOS)",

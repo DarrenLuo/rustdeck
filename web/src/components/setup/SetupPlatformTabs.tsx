@@ -1,9 +1,129 @@
-import { useRef, type KeyboardEvent } from "react";
-import { Apple, Copy, Monitor, Shield, Terminal } from "lucide-react";
+import { useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { Apple, Copy, Download, Monitor, Shield, Terminal } from "lucide-react";
 import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
 import type { DesktopOs } from "../../utils/format";
+import { PasswordInput } from "../PasswordInput";
 import { ToneBadge } from "../StatusBadge";
+
+function escapePsSingle(val: string): string {
+  return val.replace(/'/g, "''");
+}
+
+function escapeShSingle(val: string): string {
+  return val.replace(/'/g, `'\\''`);
+}
+
+function buildProvisioningScript(
+  platform: DesktopOs,
+  config: ClientConfigResponse,
+  opts: { autoInstall: boolean; permanentPassword: string },
+): { filename: string; title: string; content: string } {
+  const cfg = config.config_string;
+  const pw = opts.permanentPassword;
+
+  if (platform === "windows") {
+    const lines = [
+      "# RustDeck Silent Fleet Provisioning Script (Windows PowerShell Admin)",
+      "$ErrorActionPreference = 'Stop'",
+      `$ConfigStr = '${escapePsSingle(cfg)}'`,
+      "$Exe = Join-Path $env:ProgramFiles 'RustDesk\\rustdesk.exe'",
+    ];
+    if (opts.autoInstall) {
+      lines.push(
+        "if (-not (Test-Path $Exe)) {",
+        "  Write-Host 'Installing RustDesk via winget...'",
+        "  winget install --id RustDesk.RustDesk --silent --accept-package-agreements --accept-source-agreements",
+        "}",
+      );
+    }
+    lines.push(
+      "if (-not (Test-Path $Exe)) { throw 'RustDesk executable not found at Program Files\\RustDesk\\rustdesk.exe' }",
+      "& $Exe --config $ConfigStr",
+    );
+    if (pw) {
+      lines.push(`& $Exe --password '${escapePsSingle(pw)}'`);
+    }
+    lines.push(
+      "Restart-Service -Name 'RustDesk' -ErrorAction SilentlyContinue",
+      "Write-Host 'RustDesk provisioned for RustDeck.'",
+    );
+    return {
+      filename: "rustdeck-provision-windows.ps1",
+      title: "PowerShell Provisioning Script (.ps1)",
+      content: lines.join("\n"),
+    };
+  }
+
+  if (platform === "macos") {
+    const lines = [
+      "#!/usr/bin/env bash",
+      "# RustDeck Silent Fleet Provisioning Script (macOS)",
+      "set -euo pipefail",
+      `CONFIG_STR='${escapeShSingle(cfg)}'`,
+      'APP_BIN="/Applications/RustDesk.app/Contents/MacOS/RustDesk"',
+    ];
+    if (opts.autoInstall) {
+      lines.push(
+        'if [ ! -x "$APP_BIN" ]; then',
+        '  echo "Installing RustDesk via Homebrew Cask..."',
+        "  brew install --cask rustdesk",
+        "fi",
+      );
+    }
+    lines.push('"$APP_BIN" --config "$CONFIG_STR"');
+    if (pw) {
+      lines.push(`sudo "$APP_BIN" --password '${escapeShSingle(pw)}'`);
+    }
+    lines.push('echo "RustDesk provisioned for RustDeck."');
+    return {
+      filename: "rustdeck-provision-macos.sh",
+      title: "macOS Provisioning Script (.sh)",
+      content: lines.join("\n"),
+    };
+  }
+
+  const lines = [
+    "#!/usr/bin/env bash",
+    "# RustDeck Silent Fleet Provisioning Script (Linux)",
+    "set -euo pipefail",
+    `CONFIG_STR='${escapeShSingle(cfg)}'`,
+  ];
+  if (opts.autoInstall) {
+    lines.push(
+      "if ! command -v rustdesk >/dev/null 2>&1; then",
+      '  echo "RustDesk not found — fetching latest release package..."',
+      '  ARCH="$(uname -m)"',
+      '  case "$ARCH" in x86_64) RARCH="x86_64" ;; aarch64|arm64) RARCH="aarch64" ;; *) echo "Unsupported arch: $ARCH"; exit 1 ;; esac',
+      '  TAG="$(curl -fsSL https://api.github.com/repos/rustdesk/rustdesk/releases/latest | sed -n \'s/.*"tag_name":[[:space:]]*"\\([^"]*\\)".*/\\1/p\' | head -n1)"',
+      "  if command -v apt-get >/dev/null 2>&1; then",
+      '    curl -fsSL -o /tmp/rustdesk.deb "https://github.com/rustdesk/rustdesk/releases/download/${TAG}/rustdesk-${TAG}-${RARCH}.deb"',
+      "    sudo apt-get update -qq && sudo apt-get install -y /tmp/rustdesk.deb",
+      "    rm -f /tmp/rustdesk.deb",
+      "  elif command -v dnf >/dev/null 2>&1; then",
+      '    curl -fsSL -o /tmp/rustdesk.rpm "https://github.com/rustdesk/rustdesk/releases/download/${TAG}/rustdesk-${TAG}-0.${RARCH}.rpm"',
+      "    sudo dnf install -y /tmp/rustdesk.rpm",
+      "    rm -f /tmp/rustdesk.rpm",
+      "  else",
+      '    echo "Install rustdesk package manually for this distribution." && exit 1',
+      "  fi",
+      "fi",
+    );
+  }
+  lines.push('rustdesk --config "$CONFIG_STR"');
+  if (pw) {
+    lines.push(`sudo rustdesk --password '${escapeShSingle(pw)}'`);
+  }
+  lines.push(
+    "sudo systemctl restart rustdesk 2>/dev/null || true",
+    'echo "RustDesk provisioned for RustDeck."',
+  );
+  return {
+    filename: "rustdeck-provision-linux.sh",
+    title: "Linux Provisioning Script (.sh)",
+    content: lines.join("\n"),
+  };
+}
 
 interface SetupPlatformTabsProps {
   platform: DesktopOs;
@@ -60,6 +180,29 @@ export function SetupPlatformTabs({
 }: SetupPlatformTabsProps) {
   const { t } = useI18n();
   const ready = Boolean(config?.config_string);
+  const [autoInstall, setAutoInstall] = useState(true);
+  const [permanentPassword, setPermanentPassword] = useState("");
+
+  const provisioning = useMemo(() => {
+    if (!config?.config_string) return null;
+    return buildProvisioningScript(platform, config, {
+      autoInstall,
+      permanentPassword,
+    });
+  }, [platform, config, autoInstall, permanentPassword]);
+
+  const handleDownloadScript = () => {
+    if (!provisioning) return;
+    const blob = new Blob([`${provisioning.content}\n`], {
+      type: "text/plain;charset=utf-8",
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = provisioning.filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const tabs: Array<{ id: DesktopOs; label: string; Icon: typeof Monitor }> = [
     { id: "windows", label: "Windows", Icon: Monitor },
@@ -287,6 +430,61 @@ export function SetupPlatformTabs({
             />
           </div>
         )}
+
+        {/* Silent Fleet Provisioning Script Generator (Windows / macOS / Linux) */}
+        <div className="space-y-3 rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <h3 className="text-sm font-semibold text-slate-100">
+                {t("setup.provision.title")}
+              </h3>
+              <ToneBadge tone="cyan">{t("setup.provision.badge")}</ToneBadge>
+            </div>
+            <button
+              type="button"
+              disabled={!provisioning}
+              onClick={handleDownloadScript}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
+            >
+              <Download className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("setup.provision.downloadBtn")}</span>
+            </button>
+          </div>
+          <p className="text-xs leading-5 text-slate-400">
+            {t("setup.provision.desc")}
+          </p>
+
+          <div className="grid gap-3 sm:grid-cols-2">
+            <label className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-200">
+              <input
+                type="checkbox"
+                checked={autoInstall}
+                onChange={(e) => setAutoInstall(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-cyan-500"
+              />
+              <span>{t("setup.provision.autoInstallLabel")}</span>
+            </label>
+            <div>
+              <PasswordInput
+                value={permanentPassword}
+                onChange={(e) => setPermanentPassword(e.target.value)}
+                placeholder={t("setup.provision.passwordPlaceholder")}
+                aria-label={t("setup.provision.passwordPlaceholder")}
+                autoComplete="new-password"
+              />
+            </div>
+          </div>
+
+          <CodeBlock
+            title={provisioning?.title ?? t("setup.provision.title")}
+            value={provisioning?.content ?? ""}
+            ready={Boolean(provisioning)}
+            onCopy={() =>
+              provisioning &&
+              onCopy(provisioning.content, t("setup.provision.copyLabel"))
+            }
+          />
+        </div>
       </div>
     </section>
   );

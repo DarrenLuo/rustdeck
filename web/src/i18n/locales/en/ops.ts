@@ -270,6 +270,13 @@ export const ops: Record<keyof typeof zhOps, string> = {
   "setup.platform.macPermAfter": " permissions.",
   "setup.platform.linuxCliBadge": "CLI Deploy",
   "setup.platform.copyLinuxCmdLabel": "Linux shell command",
+  "setup.provision.title": "Silent Fleet Provisioning Script",
+  "setup.provision.badge": "Batch Deploy",
+  "setup.provision.desc": "Automatically installs RustDesk if missing, applies your server config, and restarts the daemon. Any optional permanent password stays strictly client-side in your browser and is never sent to the server.",
+  "setup.provision.autoInstallLabel": "Auto-install RustDesk if not present",
+  "setup.provision.passwordPlaceholder": "Optional: unattended password (local-only)",
+  "setup.provision.downloadBtn": "Download Script",
+  "setup.provision.copyLabel": "provisioning script",
 
   // Client Setup: Mobile QR Card
   "setup.mobile.title": "Mobile QR Setup (Android / iOS)",

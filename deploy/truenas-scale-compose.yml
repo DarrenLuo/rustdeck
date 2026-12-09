@@ -1,0 +1,54 @@
+# =============================================================================
+# RustDeck All-in-One Template for TrueNAS SCALE (Apps -> Discover -> Install via YAML)
+#
+# Usage:
+#   1. Create a host dataset (e.g. /mnt/tank/apps/rustdeck) owned by apps:apps (568:568)
+#   2. Replace YOUR_DOMAIN_OR_IP and /mnt/tank/apps/rustdeck below
+#   3. Deploy as a Custom App in TrueNAS SCALE
+#   4. Check container logs for the one-time first-run Setup Token, then open
+#      http://<truenas-ip>:21114 (or your HTTPS reverse proxy URL)
+# =============================================================================
+
+services:
+  rustdeck:
+    image: ghcr.io/darrenluo/rustdeck:latest
+    container_name: rustdeck
+    restart: unless-stopped
+    # Matches TrueNAS SCALE built-in `apps` user (568:568) for zero permission friction
+    user: "568:568"
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "21114:21114"      # Web Console, API & Browser Web Remote / Terminal
+      - "21115:21115"      # NAT Type Test & Online Green-Dot Status
+      - "21116:21116"      # Built-in Signaling TCP (v0/v1 KeyExchange, Punch Hole, ACL)
+      - "21116:21116/udp"  # Built-in Signaling UDP (Registration, Heartbeat, UDP Punch)
+      - "21117:21117"      # Built-in Clean-Room Relay TCP
+    volumes:
+      - /mnt/tank/apps/rustdeck:/data
+    environment:
+      RUSTDESK_API_ADDR: "0.0.0.0:21114"
+      RUSTDESK_API_DB: "/data/rustdesk.db"
+      # Replace with your public domain or DDNS hostname (without https://)
+      RUSTDESK_ID_SERVER: "remote.example.com"
+      RUSTDESK_RELAY_SERVER: "remote.example.com"
+      # Enable built-in clean-room signaling & relay (replaces external hbbs/hbbr)
+      RUSTDESK_RENDEZVOUS_ENABLED: "true"
+      RUSTDESK_RENDEZVOUS_ADDR: "0.0.0.0:21116"
+      RUSTDESK_RENDEZVOUS_KEY_FILE: "/data/id_ed25519"
+      RUSTDESK_RENDEZVOUS_REQUIRE_KEY: "true"
+      RUSTDESK_RENDEZVOUS_ACL_MODE: "permissive"
+      # Optional: list your home LAN subnet(s) for Split-Horizon direct/relay routing
+      RUSTDESK_RENDEZVOUS_LAN_CIDRS: "192.168.0.0/16,10.0.0.0/8"
+      RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
+      RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
+      # Set to true when serving port 21114 behind Nginx Proxy Manager / Caddy
+      RUSTDESK_TRUST_PROXY: "true"
+      RUSTDESK_WEB_REMOTE_ENABLED: "true"
+      RUSTDESK_UPDATE_CHECK: "true"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rustdeck", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s

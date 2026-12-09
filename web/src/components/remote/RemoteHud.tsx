@@ -23,13 +23,14 @@ import {
   PowerOff,
   RefreshCw,
   SlidersHorizontal,
+  Terminal as TerminalIcon,
   Volume2,
   VolumeX,
   Wifi,
   ZoomIn,
 } from "lucide-react";
 import type { RemoteDisplayInfo, RemoteQuality } from "../../api/remote";
-import { useI18n } from "../../i18n";
+import { useI18n, type TranslationKey } from "../../i18n";
 import type {
   DecodedVideoStats,
   DecoderMode,
@@ -61,6 +62,7 @@ interface RemoteHudProps {
   displayName: string;
   normalizedId: string;
   transport: "direct" | "relay" | null;
+  routeReason?: string;
   decoderMode: DecoderMode;
   probeInfo: DecoderProbeResult | null;
   targetPlatform: TargetPlatform;
@@ -87,6 +89,7 @@ interface RemoteHudProps {
   audioEnabled: boolean;
   privacySupported: boolean;
   privacyModeOn: boolean;
+  terminalSupported?: boolean;
   touchpadMode: boolean;
   mobileBarOpen: boolean;
   zoomScale: number;
@@ -110,6 +113,7 @@ interface RemoteHudProps {
   onToggleAudio: () => void;
   onToggleFiles: () => void;
   onTogglePrivacyMode: () => void;
+  onOpenTerminal?: () => void;
   onToggleTouchpadMode: () => void;
   onToggleMobileBar: () => void;
   onResetZoom: () => void;
@@ -125,6 +129,7 @@ export function RemoteHud({
   displayName,
   normalizedId,
   transport,
+  routeReason = "",
   decoderMode,
   probeInfo,
   targetPlatform,
@@ -151,6 +156,7 @@ export function RemoteHud({
   audioEnabled,
   privacySupported,
   privacyModeOn,
+  terminalSupported = false,
   touchpadMode,
   mobileBarOpen,
   zoomScale,
@@ -174,6 +180,7 @@ export function RemoteHud({
   onToggleAudio,
   onToggleFiles,
   onTogglePrivacyMode,
+  onOpenTerminal,
   onToggleTouchpadMode,
   onToggleMobileBar,
   onResetZoom,
@@ -460,6 +467,29 @@ export function RemoteHud({
                       {rttMs !== null ? ` (${rttMs}ms)` : ""}
                     </dd>
                   </div>
+                  {routeReason && (
+                    <div className="flex items-center justify-between gap-2">
+                      <dt className="text-slate-400">
+                        {t("remote.hud.diagRouteReason")}
+                      </dt>
+                      <dd
+                        className={
+                          routeReason === "web_lan_direct"
+                            ? "text-emerald-300"
+                            : "text-amber-300"
+                        }
+                      >
+                        {(() => {
+                          const map: Record<string, TranslationKey> = {
+                            web_lan_direct: "dashboard.activeConns.reason.web_lan_direct",
+                            web_lan_fallback: "dashboard.activeConns.reason.web_lan_fallback",
+                            web_relay: "dashboard.activeConns.reason.web_relay",
+                          };
+                          return map[routeReason] ? t(map[routeReason]) : routeReason;
+                        })()}
+                      </dd>
+                    </div>
+                  )}
                   <div className="flex items-center justify-between gap-2">
                     <dt className="text-slate-400">
                       {t("remote.hud.diagAudio")}
@@ -862,6 +892,19 @@ export function RemoteHud({
             {hasActiveFileTransfer && (
               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 animate-pulse rounded-full bg-blue-400" />
             )}
+          </button>
+        )}
+
+        {/* Open Native Remote Terminal Tab */}
+        {stage === "ready" && !readOnly && !isGuest && terminalSupported && onOpenTerminal && (
+          <button
+            type="button"
+            onClick={onOpenTerminal}
+            aria-label={t("remote.hud.openTerminal")}
+            className="hidden shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-emerald-300 transition hover:bg-slate-700 hover:text-emerald-200 sm:inline-flex"
+            title={t("remote.hud.openTerminal")}
+          >
+            <TerminalIcon className="h-3.5 w-3.5" />
           </button>
         )}
 

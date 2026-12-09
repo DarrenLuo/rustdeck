@@ -50,7 +50,7 @@
 | --- | --- |
 | **📡 内置净室信令引擎 & 零信任信令 ACL** | **100% Apache-2.0 独立净室实现**（可选开启 `RUSTDESK_RENDEZVOUS_ENABLED=true`，单二进制完全替代外部 `hbbs`）：原生支持 **`21116/tcp+udp` & `21115/tcp`**、v0/v1 **`KeyExchange`** 加密握手与匿名明文双模直通、UDP/TCP 双轨注册与 `UUID_MISMATCH` 防冒充、**真源 IP 跨公网 IPv4 TCP 与防反射验证 UDP 打洞**、局域网 `LocalAddr` 直连、IPv6、双向 WebRTC SDP/ICE、三端口 NAT 探测与 `21115` 在线状态绿点位图；支持 **`permissive` / `authenticated` / `strict`** 三级信令层零信任 ACL（硬拦截已禁用设备、IP 黑白名单、RBAC 鉴权，并**对已登录的 `view_only` 群组成员向官方未修改桌面客户端注入 2-bit `ControlPermissions` 服务端强制只读掩码**）；指向原有 `hbbs` 的 `id_ed25519` 私钥即可**零重配平滑迁移**。 |
 | **🌐 多 `hbbr` 中继池、智能路由 & 内置中继** | 支持在 Web 控制台管理多台外部 `hbbr` 中继节点（带 30 秒后台 TCP 探活与 RTT 测速、控制台手动探活）、按 **Split-Horizon CIDR 内外网分流**、**设备群组绑定专属中继**与确定性加权粘性调度（保障 `REPORTED_RELAYS` 一致性）；同时内置可选的轻量净室中继转发引擎（`RUSTDESK_BUILTIN_RELAY_ENABLED=true`，监听 `21117/tcp`，单容器实现全栈自托管），支持 Key 校验、UUID 30 秒配对、双向原始 TCP 转发、Prometheus 流量指标与控制台一键强踢活跃中继流。 |
-| **🖥️ 浏览器内置 Web 远程控制** | **100% Apache-2.0 独立净室实现**，复用 `21114` 端口，无需在被控电脑安装任何额外软件，直接互操作官方未修改桌面客户端（Windows / macOS / Linux）；后端纯 Rust 轻量加密桥接（**零视频/音频转码**，每路约 1–2 MB 内存 / <1% CPU，局域网直连优先、自动回退 `hbbr` 中继）；前端按需懒加载，**双轨硬件解码**（HTTPS / localhost 启用超低延迟 **WebCodecs GPU 硬解**，普通内网 HTTP 自动切换纯前端 **Live WebM MSE 硬解**）；支持 **按需流式文件传输**（零落盘 + 文件审计）、**按需 Opus 音频透传**、**远端隐私屏切换**、**断线指数退避自动重连**、**仅存 32 字节预哈希的免密记忆**、**移动端触控板模式与快捷按键条**、**服务端强制只读观看模式 & 防篡改动态水印**、**一次性/限时访客免登分享链接（`/share/:token`，支持访问口令、次数上限、到期自动断开与吊销即时踢断）**、多显示器切换、画质调节、物理扫描码 & 本地 IME 输入、双向文本剪贴板、点击同意 / 2FA 与管理员实时强断。 |
+| **🖥️ 浏览器内置 Web 远程控制 & 远程终端** | **100% Apache-2.0 独立净室实现**，复用 `21114` 端口，无需在被控电脑安装任何额外软件，直接互操作官方未修改桌面客户端（Windows / macOS / Linux）；后端纯 Rust 轻量加密桥接（**零视频/音频转码**，每路约 1–2 MB 内存 / <1% CPU，局域网直连优先、自动回退 `hbbr` 中继并记录 **`route_reason` 链路诊断原因**）；前端按需懒加载，**双轨硬件解码**（HTTPS / localhost 启用超低延迟 **WebCodecs GPU 硬解**，普通内网 HTTP 自动切换纯前端 **Live WebM MSE 硬解**）；支持 **原生浏览器远程终端 (`/terminal/:id`，全双工 `@xterm/xterm` PTY 桥接)**、**画布拖拽文件直传** & **按需流式文件传输**（零落盘 + 文件审计）、**双向文本与 PNG 图像剪贴板**、**按需 Opus 音频透传**、**远端隐私屏切换**、**断线指数退避自动重连**、**仅存 32 字节预哈希的免密记忆**、**移动端触控板模式与快捷按键条**、**服务端强制只读观看模式 & 防篡改动态水印**、**一次性/限时访客免登分享链接（`/share/:token`，支持访问口令、次数上限、到期自动断开与吊销即时踢断）**、多显示器切换、画质调节、物理扫描码 & 本地 IME 输入、点击同意 / 2FA 与管理员实时强断。 |
 | **🔑 OIDC / OAuth2 企业单点登录 (SSO)** | 零重启控制台可视化配置，支持标准 **OIDC Discovery**（Authentik、Keycloak、Authelia、Pocket ID、Casdoor、Azure AD、Google）与纯 OAuth2 手动端点（如 GitHub）；全流程 **PKCE (`S256`)** 保护、**JIT 自动建号**、**`admin_group` 管理员组权限动态同步**与 `(provider, sub)` 稳定绑定（用户名冲突绝不劫持未绑定的本地账号）；**同时支持 Web 控制台一键 SSO 与官方原生 RustDesk 桌面/移动端客户端 SSO 登录**。 |
 | **👥 细粒度群组角色与团队治理** | 设备群组支持为每名授权成员独立分配 **`view_only`（服务端强制只读观看）**、**`control`（标准远控）** 与 **`manage`（群组运维：含 WOL 唤醒、踢断会话与生成访客分享链接）** 三级细粒度角色；支持按群组或全局环境变量强制开启 Web 远控防泄密动态水印。 |
 | **🔐 原生客户端登录与跨机同步** | 完整兼容 Windows / macOS / Linux / Android / iOS 官方 RustDesk 客户端登录与遥测协议（兼容无 `Content-Type: application/json` 请求头等原生细节）；后台持续上报主机名、OS、CPU、内存与在线心跳，换机登录即可自动同步名下设备；内置可选的纯 Rust **`hbbs` TCP `KeyExchange` 透明握手代理**（同时兼容 v0/v1 加密握手与匿名明文直通），彻底解决新版 1.4.x/1.5.x+ 客户端登录后连接开源 `hbbs` 报 `Failed to secure tcp: deadline has elapsed` 的问题。 |
@@ -61,8 +61,8 @@
 | **🔔 Webhook 6 渠道实时通知** | 支持 **通用 JSON (`generic`)**、**Bark**、**Telegram**、**飞书**、**钉钉**、**企业微信** 6 种渠道，覆盖远控连入、账号登录、防爆破限流、重点设备离线与恢复上线 5 类业务事件，支持控制台一键发送测试消息。 |
 | **⚡ WOL 局域网唤醒与离线关注** | 纯 Rust 实现 102 字节标准 UDP Magic Packet，支持多种 MAC 地址格式自动规范化与自定义定向广播地址，在设备列表一键唤醒休眠/关机主机；支持为重点设备开启「离线告警关注」，后台每 30 秒巡检状态变化并推送告警。 |
 | **📦 JSON 备份恢复 & CSV 审计导出** | 管理员可一键导出/导入全量配置 JSON 快照（含中继池节点、策略、群组与成员角色/水印、设备与 WOL 配置、地址簿/标签、Webhook，**绝不含用户密码哈希、TOTP 密钥或 Token**；导出快照包含解密后的地址簿保存密码与 Webhook Secret，请加密保管；导入自动幂等 Upsert）；审计日志记录登录、远控连接、文件传输与安全告警，支持数据库级分页筛选与 **UTF-8 BOM CSV** 导出（Excel 打开不乱码）。 |
-| **📲 多端接入向导 & 手机扫码导入** | Web 控制台内置交互式「客户端接入」向导，即时生成 Windows / macOS / Linux 一键导入配置串、`rustdesk--<config>.exe` 免配置安装包名与 `--config` 命令，并由服务端离线渲染高对比度 **`config=` SVG 二维码**供 Android / iOS 扫码导入。 |
-| **🎨 现代离线 Web 控制台体验** | 编译期通过 `rust-embed` 内嵌 React 19 SPA（零 CDN 依赖，支持离线内网秒开）；提供 **中/英文多语言切换（支持浏览器语言自动探测与可扩展词典）**、无闪烁 **浅色 / 深色 / 跟随系统** 三态主题切换与 **`Ctrl+K` / `⌘K` 全局命令面板**（快速跳转页面、搜索设备或复制 ID）。 |
+| **📲 多端接入向导、静默部署脚本 & 扫码导入** | Web 控制台内置交互式「客户端接入」向导，即时生成 Windows / macOS / Linux 一键导入配置串、`rustdesk--<config>.exe` 免配置安装包名、`--config` 命令、**Windows (`.ps1`) / macOS (`.sh`) / Linux (`.sh`) 静默批量部署脚本**（支持自动下载安装与仅本地拼接的可选无人值守密码，一键复制或下载），以及由服务端离线渲染的高对比度 **`config=` SVG 二维码**供 Android / iOS 扫码导入。 |
+| **🎨 现代离线 Web 控制台 & SSE 实时推送** | 编译期通过 `rust-embed` 内嵌 React 19 SPA（零 CDN 依赖，支持离线内网秒开）；内置 **SSE 实时事件推送 (`/api/console/events`)**、**在线优先 A–Z 确定性稳定排序**、**直连/中继原因透视徽章**、侧栏/总览版本展示与可选的 **GitHub Release 新版本检测 (`RUSTDESK_UPDATE_CHECK`)**；提供 **中/英文多语言切换**、无闪烁 **浅色 / 深色 / 跟随系统** 三态主题切换与 **`Ctrl+K` / `⌘K` 全局命令面板**。 |
 | **🗄️ 多数据库支持 & 单二进制部署** | 基于 SeaORM 异步存储层，默认零配置嵌入式 **SQLite (WAL)**，无缝支持 **PostgreSQL** 与 **MySQL / MariaDB**；首次启动自动建表与跨方言迁移，旧版 SQLite 自动无损升级，并内置 `migrate-data` 一键跨库迁移工具。 |
 
 ---
@@ -74,8 +74,14 @@
 
 - **中/英文多语言切换（支持浏览器语言自动探测与可扩展词典）**：支持 **简体中文 / English** 一键无刷新切换（登录页与顶栏均有语言切换器），首次访问自动探测浏览器语言并持久化偏好，采用强类型可扩展词典结构。
 - **三态无闪烁自适应主题**：支持 **浅色 / 深色 / 跟随系统** 一键切换（登录页右上角与顶栏均有切换器），通过渲染前脚本避免白屏闪烁，二维码区域双主题下锁定纯白底确保手机秒扫。
+- **SSE 实时刷新 & 确定性稳定排序**：通过 `/api/console/events` 实时推送设备上下线与会话变动，设备/地址簿/用户/群组/策略等列表默认按「在线优先 + A–Z」稳定排序，彻底杜绝刷新跳动；管理员可在总览页一键检测新版本发布（支持离线环境关闭）。
 - **`Ctrl+K` / `⌘K` 全局命令面板**：随时呼出快速跳转全部页面、按主机名或 RustDesk ID 模糊搜索设备并一键复制 ID、切换主题、修改密码或复制 API 地址。
-- **2FA 多入口直达**：左侧菜单「安全与 2FA」、顶栏右侧常驻「未开启 2FA / 2FA 已保护」状态胶囊、总览仪表盘未开启提醒横幅，3 处直达 TOTP 绑定与 8 组恢复码管理。
+
+| 总览仪表盘（深色主题） | 总览仪表盘（浅色主题） |
+| :---: | :---: |
+| ![Dashboard Dark](docs/screenshots/dashboard-dark.png) | ![Dashboard Light](docs/screenshots/dashboard-light.png) |
+| **设备机群管理（在线优先 · 稳定排序）** | **客户端接入向导 & 离线 SVG 二维码** |
+| ![Devices Fleet](docs/screenshots/devices-dark.png) | ![Client Setup Wizard](docs/screenshots/setup-dark.png) |
 
 | 页面模块 | 路由 | 主要功能 |
 | --- | --- | --- |
@@ -88,8 +94,8 @@
 | **用户管理** | `/users` | *(管理员)* 创建/编辑/停用账号、重置密码、角色管理、查看 2FA 状态与应急重置指定用户 2FA |
 | **系统与集成** | `/system` | *(管理员)* **内置信令/中继实时状态、活跃中继流查看与一键强踢、多 `hbbr` 中继节点池 CRUD 与手动探活**、6 渠道 Webhook 配置与测试发送、**OIDC / OAuth2 单点登录身份源管理**、全量 JSON 配置导出与幂等恢复导入、CLI 运维命令一键复制速查 |
 | **审计日志** | `/audits` | 服务端分页检索（支持登录/连接/文件/告警分类与关键词筛选）、JSON 详情查看、一键导出 UTF-8 BOM CSV |
-| **Web 远程控制** | `/remote/:id`、`/share/:token` | 独立沉浸式全屏远控与免登访客分享入口（按需懒加载）：双轨 GPU 解码（WebCodecs / Live WebM MSE）、按需流式文件传输、Opus 音频、隐私屏、断线重连、移动端触控板模式、服务端只读模式与防篡改动态水印、到期倒计时与吊销即时踢断 |
-| **客户端接入** | `/setup` | 交互式配置生成器，一键生成 Windows / macOS / Linux 配置串、`rustdesk--<config>.exe`、`--config` 命令与手机端 `config=` SVG 二维码 |
+| **Web 远控、远程终端 & 访客分享** | `/remote/:id`、`/terminal/:id`、`/share/:token` | 独立沉浸式全屏桌面远控、**原生浏览器远程终端 (`@xterm/xterm`)** 与免登访客分享入口（按需懒加载）：双轨 GPU 解码（WebCodecs / Live WebM MSE）、**画布拖拽上传** & 流式文件传输、**双向 PNG 图像剪贴板**、Opus 音频、隐私屏、链路诊断、断线重连、移动端触控板模式、服务端只读模式与防篡改动态水印 |
+| **客户端接入** | `/setup` | 交互式配置生成器，一键生成 Windows / macOS / Linux 配置串、**静默批量部署脚本 (`.ps1`/`.sh`)**、`rustdesk--<config>.exe`、`--config` 命令与手机端 `config=` SVG 二维码 |
 
 ---
 
@@ -420,6 +426,9 @@ cargo test --locked
 
 ### HTTPS 反向代理配置（Caddy & Nginx）
 
+> [!TIP]
+> **HomeLab / 家庭宽带（无 80/443 端口）与一键模板**：详见完整专题指南 **[HomeLab HTTPS 反向代理实战指南 (`docs/https-reverse-proxy.md`)](./docs/https-reverse-proxy.md)**（涵盖 Cloudflare DNS-01 证书申请、Nginx Proxy Manager Plus、Caddy、群晖 DSM、1Panel 以及 WebSocket/SSE 禁用缓冲配置），开箱即用的编排模板位于 **[`deploy/`](./deploy/)** 目录（含 TrueNAS SCALE、Caddy 一体化与 1Panel 模板）。
+
 > [!WARNING]
 > **避坑提示：官方客户端 `:21114` HTTPS 端口剥离规则**
 >
@@ -596,7 +605,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ 完整环境变量参考表
 
-所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **41 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **42 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -641,6 +650,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_MASTER_KEY` | `--master-key` | `""` | 可选，32 字节主密钥（64 位十六进制或 Base64）；启用后以 XSalsa20-Poly1305 对数据库内的 2FA、Webhook、OIDC 与地址簿密码实施静态信封加密 |
 | `RUSTDESK_METRICS_TOKEN` | `--metrics-token` | `""` | 可选，Prometheus `/metrics` 抓取专用静态 Bearer 令牌（也可使用带 `metrics:read` 权限的 PAT） |
 | `RUSTDESK_METRICS_PUBLIC` | `--metrics-public` | `false` | 是否开放 `/metrics` 无鉴权访问（仅在隔离内网监控环境启用） |
+| `RUSTDESK_UPDATE_CHECK` | `--update-check` | `true` | 是否允许后端为管理员检测 GitHub Releases 新版本（纯内网/离线环境可设为 `false` 彻底关闭外联请求） |
 
 ### 日志与 Docker Compose 辅助环境变量
 
@@ -664,9 +674,10 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 rustdeck/
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml              # PR/Push 自动前端构建、Rust fmt/clippy/test 与 Docker 冒烟测试
+│   │   ├── ci.yml              # PR/Push 前端构建、Rust fmt/clippy/test、PostgreSQL 16 + MySQL 8.4 真库兼容、Playwright E2E 与 Docker 冒烟测试
+│   │   ├── pages.yml           # 自动部署 docs/ 中英文 GitHub Pages 官网
 │   │   ├── release.yml         # 打 v* 标签自动构建 5 平台单二进制 + SHA256SUMS 并发布 Release
-│   │   └── docker.yml          # 多架构 (amd64/arm64) 原生构建并发布至 GHCR
+│   │   └── docker.yml          # 多架构 (amd64/arm64) 原生构建并发布至 GHCR（纯文档变更自动跳过）
 │   ├── ISSUE_TEMPLATE/         # Bug 反馈与功能建议表单模板
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── dependabot.yml          # Cargo / npm / Docker / Actions 每月自动依赖更新
@@ -678,17 +689,20 @@ rustdeck/
 │   ├── banner.svg              # RustDeck 仓库头图横幅
 │   ├── social-preview.svg      # Social Preview 矢量源文件 (1280×640)
 │   └── social-preview.png      # GitHub Social Preview 预览图 (1280×640)
+├── deploy/                     # TrueNAS SCALE / Caddy HTTPS / 1Panel 开箱即用编排模板
+├── docs/                       # GitHub Pages 双语官网、真实高清截图与 HomeLab HTTPS 反代实战指南
 ├── Cargo.toml                  # Rust Crate 清单（包名与二进制名：rustdeck，协议：Apache-2.0）
 ├── src/
 │   ├── main.rs                 # 启动入口（加载 .env、分派 CLI 子命令或启动服务与后台巡检）
 │   ├── lib.rs                  # 应用装配入口 build_app()
 │   ├── env_loader.rs           # 零依赖 .env 自动探测与解析器
 │   ├── config.rs               # clap CLI 参数与全量环境变量定义（含内置信令与内置中继配置）
+│   ├── events.rs               # RBAC 安全的控制台 SSE 广播总线
 │   ├── cli.rs                  # CLI 运维子命令（init-admin / reset-password / reset-2fa / encrypt-secrets / migrate-data / healthcheck）
 │   ├── hbbs_proxy.rs           # 纯 Rust KeyExchange（v0/v1）双向加密流原语与外挂 hbbs 透明代理
 │   ├── rendezvous/             # 净室 Apache-2.0 内置信令引擎（线缆编解码、Ed25519 密钥、ACL/只读权限注入、粘性路由、21115/21116 服务）
 │   ├── relay/                  # 净室 Apache-2.0 内置轻量中继引擎（21117/tcp 配对转发、字节指标、活跃流踢断）
-│   ├── remote/                 # 净室 Apache-2.0 Web 远控后端引擎（Protobuf 编解码、NaCl E2EE、hbbs/hbbr 桥接与会话限流）
+│   ├── remote/                 # 净室 Apache-2.0 Web 远控 & 远程终端后端引擎（Protobuf 编解码、NaCl E2EE、PTY 桥接与会话限流）
 │   ├── wol.rs                  # 纯 Rust Wake-on-LAN MAC 校验与 Magic Packet 发送
 │   ├── notify.rs               # 异步 6 渠道 Webhook 通知派发器
 │   ├── background.rs           # 后台定时任务（过期记录清理 + 重点设备离线/恢复巡检）
@@ -719,14 +733,15 @@ rustdeck/
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4 控制台前端
 │   ├── index.html              # 含无闪烁主题初始化脚本与内联 RustDeck SVG Favicon
 │   ├── vite.config.ts          # 开发代理配置（/api、/healthz -> 127.0.0.1:21114）
+│   ├── e2e/                    # Playwright 浏览器端到端冒烟测试套件
 │   └── src/
-│       ├── api/                # 强类型 REST API 封装
+│       ├── api/                # 强类型 REST API 与 SSE 事件流封装
 │       ├── components/         # RustDeckLogo、ThemeProvider、CommandPalette、Modal 等组件
 │       ├── i18n/               # 强类型多语言词典（简体中文 / English）与语言切换上下文
-│       ├── pages/              # 10 个控制台业务页面 + FirstRunSetupPage / LoginPage / GuestSharePage + 懒加载独立全屏 RemoteSessionPage
+│       ├── pages/              # 10 个控制台业务页面 + FirstRunSetupPage / LoginPage / GuestSharePage + 懒加载 RemoteSessionPage & TerminalSessionPage
 │       ├── remote/             # 双轨浏览器硬件解码器（WebCodecs / Live WebM MSE）与键鼠/IME 输入映射器
 │       └── utils/              # 格式化、安全 SVG 渲染与 22 项策略元数据
-├── tests/                      # 按领域拆分的 10 套完整集成测试（含端到端内置信令/ACL/中继、Web 远控加密桥接与 RBAC 验证）
+├── tests/                      # 按领域拆分的 11 套完整集成测试（含端到端内置信令/ACL/中继、Web 远控、SSE/终端 RBAC 与 PostgreSQL/MySQL 多库兼容验证）
 ├── Dockerfile                  # 三阶段生产镜像构建（Node 22 -> Rust -> Debian 精简运行）
 ├── docker-compose.yml          # Standalone / full / postgres / mysql 编排模板
 ├── docker-compose.builtin.yml  # 单容器内置全栈（API + 内置信令 + 内置中继）Docker Compose Overlay

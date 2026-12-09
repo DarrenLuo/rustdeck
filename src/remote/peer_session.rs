@@ -12,11 +12,12 @@ use crate::remote::file_channel::{
     FileChannelConfig, FileChannelHandle, FileCmd, MAX_UPLOAD_CHUNK_BYTES,
 };
 use crate::remote::wire::{
-    ClipboardPayload, OptionConfig, PeerInfo, PeerKeyEvent, PeerKeyUnion, PeerLoginOutcome,
-    PeerLoginRequest, PeerMessage, PeerMisc, RendezvousResponse, SupportedDecoding,
-    compute_peer_prehash, decode_addr_mangle, decode_peer_message, decode_rendezvous_response,
-    decompress_zstd_bounded, encode_auth_2fa, encode_clipboard_text, encode_empty_message,
-    encode_key_event, encode_login_request, encode_misc_capture_displays_set, encode_misc_option,
+    CLIPBOARD_FORMAT_IMAGE_PNG, CLIPBOARD_FORMAT_TEXT, ClipboardPayload, OptionConfig, PeerInfo,
+    PeerKeyEvent, PeerKeyUnion, PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc,
+    RendezvousResponse, SupportedDecoding, compute_peer_prehash, decode_addr_mangle,
+    decode_peer_message, decode_rendezvous_response, decompress_zstd_bounded, encode_auth_2fa,
+    encode_clipboard_image_png, encode_clipboard_text, encode_empty_message, encode_key_event,
+    encode_login_request, encode_misc_capture_displays_set, encode_misc_option,
     encode_misc_refresh_video, encode_misc_switch_display, encode_misc_toggle_privacy_mode,
     encode_mouse_event, encode_public_key_msg, encode_punch_hole_request_with_token,
     encode_request_relay, encode_request_relay_with_token, encode_test_delay, hash_peer_password,
@@ -55,6 +56,7 @@ const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_PEER_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_CURSOR_DECOMPRESSED: usize = 1024 * 1024;
 const MAX_CLIPBOARD_DECOMPRESSED: usize = 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const WS_CTRL_QUEUE: usize = 64;
 const WS_FILE_QUEUE: usize = 16;
 const WS_VIDEO_QUEUE: usize = 48;
@@ -132,6 +134,7 @@ pub struct BridgeSessionParams {
     pub expires_at: Option<i64>,
     pub network: RemoteNetworkTarget,
     pub store: Option<Store>,
+    pub manager: Option<std::sync::Arc<crate::remote::RemoteSessionManager>>,
 }
 
 impl fmt::Debug for BridgeSessionParams {
@@ -158,6 +161,7 @@ impl fmt::Debug for BridgeSessionParams {
 #[derive(Debug, Clone)]
 pub struct SessionOutcome {
     pub transport: String,
+    pub route_reason: String,
     pub peer_hostname: String,
     pub close_reason: String,
 }
@@ -218,6 +222,9 @@ enum BrowserCmd {
     },
     Clipboard {
         text: String,
+    },
+    ClipboardImage {
+        png_b64: String,
     },
     SwitchDisplay {
         display: i32,
@@ -330,6 +337,10 @@ impl fmt::Debug for BrowserCmd {
             Self::Clipboard { text } => f
                 .debug_struct("Clipboard")
                 .field("len", &text.len())
+                .finish(),
+            Self::ClipboardImage { png_b64 } => f
+                .debug_struct("ClipboardImage")
+                .field("b64_len", &png_b64.len())
                 .finish(),
             Self::SwitchDisplay { display } => f
                 .debug_struct("SwitchDisplay")
@@ -841,7 +852,7 @@ async fn establish_and_handshake_peer_inner(
     peer_id: &str,
     network: &RemoteNetworkTarget,
     mut ws: Option<&mut WebSocket>,
-) -> Result<(PeerReader, PeerWriter, &'static str), String> {
+) -> Result<(PeerReader, PeerWriter, &'static str, &'static str), String> {
     let hbbs_addr = ensure_host_port(&network.hbbs_addr, 21116);
     if hbbs_addr.is_empty() {
         return Err(
@@ -874,10 +885,12 @@ async fn establish_and_handshake_peer_inner(
             }
 
             // Fast LAN direct attempt when hbbs reports both endpoints share a LAN
+            let mut attempted_lan = false;
             if is_local
                 && let Some(lan_addr) = decode_addr_mangle(&socket_addr)
                 && is_safe_lan_addr(lan_addr)
             {
+                attempted_lan = true;
                 debug!(peer_id = %peer_id, lan_addr = %lan_addr, "Attempting fast LAN direct connection");
                 if let Ok(Ok(stream)) =
                     tokio::time::timeout(LAN_DIRECT_TIMEOUT, TcpStream::connect(lan_addr)).await
@@ -889,13 +902,16 @@ async fn establish_and_handshake_peer_inner(
                             json!({
                                 "type": "status",
                                 "stage": "handshaking",
-                                "transport": "direct"
+                                "transport": "direct",
+                                "route_reason": "web_lan_direct"
                             }),
                         )
                         .await;
                     }
                     match handshake_peer_e2ee(stream, peer_id, &pk, &network.server_pub_key).await {
-                        Ok((reader, writer)) => return Ok((reader, writer, "direct")),
+                        Ok((reader, writer)) => {
+                            return Ok((reader, writer, "direct", "web_lan_direct"));
+                        }
                         Err(err) => {
                             warn!(
                                 peer_id = %peer_id,
@@ -908,6 +924,11 @@ async fn establish_and_handshake_peer_inner(
                 }
             }
 
+            let relay_reason = if attempted_lan {
+                "web_lan_fallback"
+            } else {
+                "web_relay"
+            };
             let (relay_stream, signed_pk) =
                 connect_via_hbbr(&hbbs_addr, peer_id, &relay_server, network, pk).await?;
             if let Some(ref mut sock) = ws {
@@ -916,7 +937,8 @@ async fn establish_and_handshake_peer_inner(
                     json!({
                         "type": "status",
                         "stage": "handshaking",
-                        "transport": "relay"
+                        "transport": "relay",
+                        "route_reason": relay_reason
                     }),
                 )
                 .await;
@@ -924,7 +946,7 @@ async fn establish_and_handshake_peer_inner(
             let (reader, writer) =
                 handshake_peer_e2ee(relay_stream, peer_id, &signed_pk, &network.server_pub_key)
                     .await?;
-            Ok((reader, writer, "relay"))
+            Ok((reader, writer, "relay", relay_reason))
         }
         RendezvousResponse::RelayResponse {
             uuid,
@@ -951,31 +973,32 @@ async fn establish_and_handshake_peer_inner(
                     json!({
                         "type": "status",
                         "stage": "handshaking",
-                        "transport": "relay"
+                        "transport": "relay",
+                        "route_reason": "web_relay"
                     }),
                 )
                 .await;
             }
             let (reader, writer) =
                 handshake_peer_e2ee(stream, peer_id, &pk, &network.server_pub_key).await?;
-            Ok((reader, writer, "relay"))
+            Ok((reader, writer, "relay", "web_relay"))
         }
         other => Err(format!("Unexpected hbbs response: {other:?}")),
     }
 }
 
-async fn establish_and_handshake_peer(
+pub(crate) async fn establish_and_handshake_peer(
     peer_id: &str,
     network: &RemoteNetworkTarget,
     ws: &mut WebSocket,
-) -> Result<(PeerReader, PeerWriter, &'static str), String> {
+) -> Result<(PeerReader, PeerWriter, &'static str, &'static str), String> {
     establish_and_handshake_peer_inner(peer_id, network, Some(ws)).await
 }
 
 pub(crate) async fn establish_and_handshake_peer_quiet(
     peer_id: &str,
     network: &RemoteNetworkTarget,
-) -> Result<(PeerReader, PeerWriter, &'static str), String> {
+) -> Result<(PeerReader, PeerWriter, &'static str, &'static str), String> {
     establish_and_handshake_peer_inner(peer_id, network, None).await
 }
 
@@ -1112,7 +1135,7 @@ async fn handshake_peer_e2ee(
     ))
 }
 
-async fn send_ws_json(ws: &mut WebSocket, val: serde_json::Value) {
+pub(crate) async fn send_ws_json(ws: &mut WebSocket, val: serde_json::Value) {
     let _ = ws.send(WsMessage::Text(val.to_string().into())).await;
 }
 
@@ -1149,6 +1172,7 @@ pub async fn run_web_remote_bridge(
         Ok(Ok(Some(BrowserCmd::Disconnect))) | Ok(Ok(None)) => {
             return Ok(SessionOutcome {
                 transport: "none".to_string(),
+                route_reason: String::new(),
                 peer_hostname: String::new(),
                 close_reason: "Client closed before handshake".to_string(),
             });
@@ -1172,7 +1196,7 @@ pub async fn run_web_remote_bridge(
     send_ws_json(&mut ws, json!({ "type": "status", "stage": "connecting" })).await;
 
     // 2 & 3. Establish transport (LAN direct with automatic hbbr failover) + fail-closed NaCl E2EE
-    let (mut peer_reader, mut peer_writer, transport) =
+    let (mut peer_reader, mut peer_writer, transport, route_reason) =
         match establish_and_handshake_peer(&params.peer_id, &params.network, &mut ws).await {
             Ok(res) => res,
             Err(err) => {
@@ -1180,6 +1204,9 @@ pub async fn run_web_remote_bridge(
                 return Err(err);
             }
         };
+    if let Some(ref mgr) = params.manager {
+        mgr.update_session_route(params.conn_id, transport, route_reason);
+    }
 
     // 4. Receive peer's Hash { salt, challenge }
     let (salt, challenge) = loop {
@@ -1246,6 +1273,7 @@ pub async fn run_web_remote_bridge(
             session_id,
             option: login_option.clone(),
             file_transfer: None,
+            terminal: None,
         })
     };
 
@@ -1336,6 +1364,7 @@ pub async fn run_web_remote_bridge(
             .await;
             return Ok(SessionOutcome {
                 transport: transport.to_string(),
+                route_reason: route_reason.to_string(),
                 peer_hostname: String::new(),
                 close_reason: "Disconnected by administrator".to_string(),
             });
@@ -1355,6 +1384,7 @@ pub async fn run_web_remote_bridge(
                     .await;
                     return Ok(SessionOutcome {
                         transport: transport.to_string(),
+                        route_reason: route_reason.to_string(),
                         peer_hostname: String::new(),
                         close_reason: "Disconnected by administrator".to_string(),
                     });
@@ -1370,6 +1400,7 @@ pub async fn run_web_remote_bridge(
                 if ws.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
                     return Ok(SessionOutcome {
                         transport: transport.to_string(),
+                        route_reason: route_reason.to_string(),
                         peer_hostname: String::new(),
                         close_reason: "Browser closed during authentication".to_string(),
                     });
@@ -1380,6 +1411,7 @@ pub async fn run_web_remote_bridge(
                     Ok(Some(BrowserCmd::Disconnect)) | Ok(None) => {
                         return Ok(SessionOutcome {
                             transport: transport.to_string(),
+                            route_reason: route_reason.to_string(),
                             peer_hostname: String::new(),
                             close_reason: "Cancelled by user during authentication".to_string(),
                         });
@@ -1508,6 +1540,7 @@ pub async fn run_web_remote_bridge(
                         send_ws_json(&mut ws, json!({ "type": "closed", "reason": reason })).await;
                         return Ok(SessionOutcome {
                             transport: transport.to_string(),
+                            route_reason: route_reason.to_string(),
                             peer_hostname: String::new(),
                             close_reason: reason,
                         });
@@ -1578,6 +1611,7 @@ pub async fn run_web_remote_bridge(
         json!({
             "type": "ready",
             "transport": transport,
+            "route_reason": route_reason,
             "peer_info": peer_info,
             "password_saved": password_saved,
             "read_only": params.read_only,
@@ -2062,6 +2096,22 @@ pub async fn run_web_remote_bridge(
                                     let _ = peer_ctrl_tx.send(encode_clipboard_text(&text)).await;
                                 }
                             }
+                            Ok(BrowserCmd::ClipboardImage { png_b64 }) => {
+                                if params.read_only {
+                                    continue;
+                                }
+                                // Reject oversize base64 before decoding to protect bridge memory
+                                if png_b64.len() <= (MAX_CLIPBOARD_IMAGE_BYTES * 4 / 3) + 16
+                                    && let Ok(png_bytes) = BASE64_STANDARD.decode(png_b64.trim())
+                                    && png_bytes.len() >= 8
+                                    && png_bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
+                                    && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+                                {
+                                    let _ = peer_ctrl_tx
+                                        .send(encode_clipboard_image_png(&png_bytes))
+                                        .await;
+                                }
+                            }
                             Ok(BrowserCmd::SwitchDisplay { display }) => {
                                 if display >= 0 {
                                     let _ = peer_ctrl_tx.send(encode_misc_switch_display(display)).await;
@@ -2268,6 +2318,7 @@ pub async fn run_web_remote_bridge(
 
     Ok(SessionOutcome {
         transport: transport.to_string(),
+        route_reason: route_reason.to_string(),
         peer_hostname,
         close_reason: final_reason,
     })
@@ -2290,8 +2341,37 @@ fn peer_version_at_least(version: &str, min_major: u32, min_minor: u32, min_patc
 }
 
 fn forward_clipboard_to_browser(cb: &ClipboardPayload, ws_tx: &mpsc::Sender<WsMessage>) {
+    if cb.content.is_empty() {
+        return;
+    }
+    if cb.format == CLIPBOARD_FORMAT_IMAGE_PNG {
+        let raw = if cb.compress || looks_like_zstd(&cb.content) {
+            match decompress_zstd_bounded(&cb.content, MAX_CLIPBOARD_IMAGE_BYTES) {
+                Ok(d) => d,
+                Err(_) => return,
+            }
+        } else if cb.content.len() <= MAX_CLIPBOARD_IMAGE_BYTES {
+            cb.content.clone()
+        } else {
+            return;
+        };
+        if raw.starts_with(b"\x89PNG\r\n\x1a\n") {
+            let png_b64 = BASE64_STANDARD.encode(&raw);
+            let _ = ws_tx.try_send(WsMessage::Text(
+                json!({
+                    "type": "clipboard_image",
+                    "png_b64": png_b64,
+                    "width": cb.width,
+                    "height": cb.height,
+                })
+                .to_string()
+                .into(),
+            ));
+        }
+        return;
+    }
     // format 0 = plain UTF-8 text
-    if cb.format != 0 || cb.content.is_empty() {
+    if cb.format != CLIPBOARD_FORMAT_TEXT {
         return;
     }
     let raw = if cb.compress || looks_like_zstd(&cb.content) {

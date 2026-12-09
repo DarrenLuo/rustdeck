@@ -17,11 +17,12 @@ import {
   QrCode,
   RotateCcw,
   SlidersHorizontal,
+  Terminal as TerminalIcon,
   Trash2,
   UserCheck,
   User as UserIcon,
 } from "lucide-react";
-import { openWebRemoteTab } from "../../api/remote";
+import { openWebRemoteTab, openWebTerminalTab } from "../../api/remote";
 import type {
   ActiveConnection,
   Device,
@@ -263,6 +264,20 @@ export function DevicesTable({
               >
                 <PowerOff className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{t("devices.table.manageConns", { count: liveCount })}</span>
+              </button>
+            )}
+            {webRemoteEnabled && canOperate && dev.online && (
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  setOpenMenuId(null);
+                  openWebTerminalTab(dev.id);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-2 text-emerald-300 transition hover:bg-slate-800"
+              >
+                <TerminalIcon className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{t("remote.terminal.openAction")}</span>
               </button>
             )}
             {webRemoteEnabled && canOperate && (

@@ -1,0 +1,44 @@
+# =============================================================================
+# RustDeck All-in-One Compose Template for 1Panel / CasaOS / Unraid / Dockge
+#
+# Notes:
+#   - Ensure `./data` is writable by UID:GID 10001:10001 (or set RUSTDESK_UID/GID)
+#   - After first launch, view container logs for the one-time Setup Token
+# =============================================================================
+
+services:
+  rustdeck:
+    image: ghcr.io/darrenluo/rustdeck:latest
+    container_name: rustdeck
+    restart: unless-stopped
+    user: "${RUSTDESK_UID:-10001}:${RUSTDESK_GID:-10001}"
+    security_opt:
+      - no-new-privileges:true
+    ports:
+      - "${RUSTDESK_API_HOST_PORT:-21114}:21114"
+      - "${RUSTDESK_NAT_HOST_PORT:-21115}:21115"
+      - "${RUSTDESK_RENDEZVOUS_HOST_PORT:-21116}:21116"
+      - "${RUSTDESK_RENDEZVOUS_HOST_PORT:-21116}:21116/udp"
+      - "${RUSTDESK_RELAY_HOST_PORT:-21117}:21117"
+    volumes:
+      - ./data:/data
+    environment:
+      RUSTDESK_API_ADDR: "0.0.0.0:21114"
+      RUSTDESK_API_DB: "/data/rustdesk.db"
+      RUSTDESK_ID_SERVER: "${RUSTDESK_ID_SERVER:-}"
+      RUSTDESK_RELAY_SERVER: "${RUSTDESK_RELAY_SERVER:-}"
+      RUSTDESK_RENDEZVOUS_ENABLED: "true"
+      RUSTDESK_RENDEZVOUS_ADDR: "0.0.0.0:21116"
+      RUSTDESK_RENDEZVOUS_KEY_FILE: "/data/id_ed25519"
+      RUSTDESK_RENDEZVOUS_REQUIRE_KEY: "true"
+      RUSTDESK_RENDEZVOUS_ACL_MODE: "permissive"
+      RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
+      RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
+      RUSTDESK_TRUST_PROXY: "${RUSTDESK_TRUST_PROXY:-true}"
+      RUSTDESK_WEB_REMOTE_ENABLED: "true"
+      RUSTDESK_UPDATE_CHECK: "true"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/rustdeck", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

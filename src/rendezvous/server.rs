@@ -193,6 +193,7 @@ pub struct ConnAuditContext {
     pub controller_username: Option<String>,
     pub controller_ip: String,
     pub transport: String,
+    pub route_reason: String,
     pub read_only: bool,
     pub created_at: Instant,
 }
@@ -1426,6 +1427,7 @@ async fn handle_punch_hole_request(
             controller_username,
             ctrl_addr.ip(),
             "lan",
+            "lan_direct",
             control_permissions.is_some(),
         )
         .await;
@@ -1438,12 +1440,19 @@ async fn handle_punch_hole_request(
         });
         send_to_peer(core, &peer_transport, frame).await;
     } else {
-        let transport_label = if effective_force_relay {
+        let (transport_label, route_reason) = if effective_force_relay {
             core.counters.punch_relay.fetch_add(1, Ordering::Relaxed);
-            "relay"
+            let reason = if core.policy.always_relay {
+                "server_always_relay"
+            } else if req.force_relay {
+                "client_force_relay"
+            } else {
+                "split_horizon_lan_wan"
+            };
+            ("relay", reason)
         } else {
             core.counters.punch_ok.fetch_add(1, Ordering::Relaxed);
-            "p2p"
+            ("p2p", "p2p_punch")
         };
         let audit_ref = issue_conn_audit_ref(
             core,
@@ -1451,6 +1460,7 @@ async fn handle_punch_hole_request(
             controller_username,
             ctrl_addr.ip(),
             transport_label,
+            route_reason,
             control_permissions.is_some(),
         )
         .await;
@@ -1790,12 +1800,18 @@ async fn handle_request_relay(
 
     let effective_secure = req.secure || core.policy.require_key || peer_has_pk;
 
+    let relay_reason = if core.policy.always_relay {
+        "server_always_relay"
+    } else {
+        "relay_fallback"
+    };
     let audit_ref = issue_conn_audit_ref(
         core,
         &req.id,
         controller_username,
         ctrl_addr.ip(),
         "relay",
+        relay_reason,
         control_permissions.is_some(),
     )
     .await;
@@ -1973,6 +1989,7 @@ async fn issue_conn_audit_ref(
     controller_username: Option<String>,
     controller_ip: IpAddr,
     transport: &str,
+    route_reason: &str,
     read_only: bool,
 ) -> String {
     let mut raw = [0u8; 16];
@@ -1997,6 +2014,7 @@ async fn issue_conn_audit_ref(
             controller_username,
             controller_ip: unmap_ipv4(controller_ip).to_string(),
             transport: transport.to_string(),
+            route_reason: route_reason.to_string(),
             read_only,
             created_at: Instant::now(),
         },

@@ -1,0 +1,240 @@
+//! Optional admin-only release update checker (`GET /api/console/update-check`).
+//!
+//! Fetches the latest GitHub Release tag on the backend (preserving strict browser
+//! `connect-src 'self'` CSP), caches results for 6 hours, honors `RUSTDESK_UPDATE_CHECK=false`
+//! for air-gapped environments, and fails silently when offline.
+
+use super::require_admin;
+use crate::{
+    api::{AppState, AuthSession},
+    error::AppResult,
+    store::now_ts,
+};
+use axum::{
+    Json,
+    extract::{Query, State},
+};
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use tokio::sync::Mutex;
+
+const GITHUB_LATEST_RELEASE_URL: &str =
+    "https://api.github.com/repos/DarrenLuo/rustdeck/releases/latest";
+const RELEASE_CACHE_TTL: Duration = Duration::from_secs(6 * 3600);
+const FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckResponse {
+    pub enabled: bool,
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub update_available: bool,
+    pub release_url: String,
+    pub checked_at: i64,
+    pub offline: bool,
+}
+
+#[derive(Debug, Default)]
+pub struct UpdateChecker {
+    cache: Mutex<Option<(Instant, UpdateCheckResponse)>>,
+}
+
+impl UpdateChecker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub async fn check(&self, enabled: bool, force: bool) -> UpdateCheckResponse {
+        let current = env!("CARGO_PKG_VERSION").to_string();
+        let fallback_url = "https://github.com/DarrenLuo/rustdeck/releases".to_string();
+        if !enabled {
+            return UpdateCheckResponse {
+                enabled: false,
+                current_version: current,
+                latest_version: None,
+                update_available: false,
+                release_url: fallback_url,
+                checked_at: now_ts(),
+                offline: false,
+            };
+        }
+
+        {
+            let guard = self.cache.lock().await;
+            if let Some((fetched_at, ref resp)) = *guard {
+                let ttl = if force {
+                    FORCE_REFRESH_COOLDOWN
+                } else {
+                    RELEASE_CACHE_TTL
+                };
+                if fetched_at.elapsed() < ttl {
+                    return resp.clone();
+                }
+            }
+        }
+
+        let fetched = fetch_latest_release(&current, &fallback_url).await;
+        let mut guard = self.cache.lock().await;
+        *guard = Some((Instant::now(), fetched.clone()));
+        fetched
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct GithubLatestRelease {
+    #[serde(default)]
+    tag_name: String,
+    #[serde(default)]
+    html_url: String,
+}
+
+/// Parses a `vX.Y.Z` / `X.Y.Z` semver prefix into `(major, minor, patch)`.
+pub(crate) fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?.trim();
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts
+        .next()
+        .and_then(|p| p.parse::<u64>().ok())
+        .unwrap_or(0);
+    Some((major, minor, patch))
+}
+
+pub(crate) fn is_newer_version(current: &str, candidate: &str) -> bool {
+    match (parse_semver_triple(current), parse_semver_triple(candidate)) {
+        (Some(cur), Some(cand)) => cand > cur,
+        _ => false,
+    }
+}
+
+async fn fetch_latest_release(current: &str, fallback_url: &str) -> UpdateCheckResponse {
+    let now = now_ts();
+    let client = match reqwest::Client::builder()
+        .timeout(HTTP_TIMEOUT)
+        .user_agent(format!("RustDeck/{current}"))
+        .build()
+    {
+        Ok(c) => c,
+        Err(_) => {
+            return UpdateCheckResponse {
+                enabled: true,
+                current_version: current.to_string(),
+                latest_version: None,
+                update_available: false,
+                release_url: fallback_url.to_string(),
+                checked_at: now,
+                offline: true,
+            };
+        }
+    };
+
+    let Ok(resp) = client
+        .get(GITHUB_LATEST_RELEASE_URL)
+        .header("Accept", "application/vnd.github+json")
+        .send()
+        .await
+    else {
+        return UpdateCheckResponse {
+            enabled: true,
+            current_version: current.to_string(),
+            latest_version: None,
+            update_available: false,
+            release_url: fallback_url.to_string(),
+            checked_at: now,
+            offline: true,
+        };
+    };
+
+    if !resp.status().is_success() {
+        return UpdateCheckResponse {
+            enabled: true,
+            current_version: current.to_string(),
+            latest_version: None,
+            update_available: false,
+            release_url: fallback_url.to_string(),
+            checked_at: now,
+            offline: true,
+        };
+    }
+
+    let Ok(release) = resp.json::<GithubLatestRelease>().await else {
+        return UpdateCheckResponse {
+            enabled: true,
+            current_version: current.to_string(),
+            latest_version: None,
+            update_available: false,
+            release_url: fallback_url.to_string(),
+            checked_at: now,
+            offline: true,
+        };
+    };
+
+    let latest_clean = release
+        .tag_name
+        .trim()
+        .trim_start_matches(['v', 'V'])
+        .to_string();
+    let release_url = if release.html_url.starts_with("https://github.com/") {
+        release.html_url
+    } else {
+        fallback_url.to_string()
+    };
+    let update_available = !latest_clean.is_empty() && is_newer_version(current, &latest_clean);
+
+    UpdateCheckResponse {
+        enabled: true,
+        current_version: current.to_string(),
+        latest_version: if latest_clean.is_empty() {
+            None
+        } else {
+            Some(latest_clean)
+        },
+        update_available,
+        release_url,
+        checked_at: now,
+        offline: false,
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct UpdateCheckQuery {
+    #[serde(default)]
+    pub force: Option<String>,
+}
+
+pub async fn check_update(
+    State(state): State<AppState>,
+    AuthSession(session): AuthSession,
+    Query(query): Query<UpdateCheckQuery>,
+) -> AppResult<Json<UpdateCheckResponse>> {
+    require_admin(&session)?;
+    let force = query
+        .force
+        .as_deref()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let result = state
+        .update_checker
+        .check(state.config.update_check, force)
+        .await;
+    Ok(Json(result))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compares_semver_versions_cleanly() {
+        assert_eq!(parse_semver_triple("v1.0.0"), Some((1, 0, 0)));
+        assert_eq!(parse_semver_triple("0.9.0-rc.1"), Some((0, 9, 0)));
+        assert!(is_newer_version("0.9.0", "v1.0.0"));
+        assert!(is_newer_version("1.0.0", "1.0.1"));
+        assert!(is_newer_version("1.0.9", "1.1.0"));
+        assert!(!is_newer_version("1.0.0", "v1.0.0"));
+        assert!(!is_newer_version("1.0.0", "0.9.9"));
+        assert!(!is_newer_version("1.0.0", "not-a-version"));
+    }
+}

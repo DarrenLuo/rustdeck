@@ -50,7 +50,7 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | --- | --- |
 | **📡 Built-In Clean-Room Signaling Engine & Zero-Trust ACL** | **100% clean-room Apache-2.0 implementation** (opt-in via `RUSTDESK_RENDEZVOUS_ENABLED=true`, replacing external `hbbs` inside a single binary): natively serves **`21116/tcp+udp` & `21115/tcp`**, v0/v1 **`KeyExchange`** encrypted handshakes + anonymous plaintext passthrough, UDP & persistent TCP registration with `UUID_MISMATCH` protection, **true-source-IP cross-WAN IPv4 TCP & verified anti-reflection UDP hole-punching**, LAN `LocalAddr`, IPv6, bidirectional WebRTC SDP/ICE, 3-port NAT detection, and `21115` online green-dot bitmaps; enforces **`permissive` / `authenticated` / `strict`** signaling-level zero-trust ACLs (hard-blocks disabled devices, IP allowlist/denylist, RBAC validation, and **injects server-authoritative 2-bit `ControlPermissions` read-only masks directly into unmodified official desktop clients for signed-in `view_only` group members across all ACL modes**); point `RUSTDESK_RENDEZVOUS_KEY_FILE` at an existing `hbbs` `id_ed25519` key for **zero-reconfiguration migration**. |
 | **🌐 Multi-`hbbr` Relay Pool, Smart Routing & Built-In Relay** | Manage multiple external `hbbr` relay nodes from the Web Console (with 30-second background TCP health/RTT prober & on-demand manual probes), supporting **Split-Horizon CIDR routing**, **per-device-group preferred relay pinning**, and deterministic weighted sticky selection (preserving `REPORTED_RELAYS` consistency); also includes an optional lightweight clean-room built-in relay engine (`RUSTDESK_BUILTIN_RELAY_ENABLED=true` on `21117/tcp` for single-container all-in-one deployment) with key validation, 30-second UUID pairing, raw bidirectional TCP forwarding, Prometheus byte/stream metrics, and live admin stream kick. |
-| **🖥️ Built-In Browser Web Remote Control** | **100% clean-room Apache-2.0 implementation** reusing port `21114`, interoperating directly with unmodified official RustDesk desktop clients (Windows / macOS / Linux) with zero extra software on remote PCs; lightweight pure-Rust backend bridge (**zero video/audio transcoding**, ~1–2 MB RAM / <1% CPU per session, LAN direct first with automatic `hbbr` relay fallback); lazy-loaded frontend chunk with **dual-track hardware decoding** (ultra-low-latency **WebCodecs GPU** over HTTPS / localhost, automatic **Live WebM MSE GPU** over plain HTTP LAN); includes **on-demand streaming File Transfer** (zero server disk staging & file audits), **on-demand Opus audio passthrough**, **remote Privacy Mode toggle**, **exponential-backoff auto-reconnect**, **prehash-only Remember Password**, **Mobile/Tablet Touchpad Mode & quick-key strip**, **server-enforced Read-Only mode & tamper-resistant dynamic session watermark**, **one-time / time-limited Guest Share Links (`/share/:token`, with optional passcode, max-use limits, expiry auto-disconnect & instant live revoke kick)**, multi-monitor switching, quality presets, physical scancode & local IME input, bidirectional text clipboard, click-to-accept / 2FA, and live admin kick. |
+| **🖥️ Built-In Browser Web Remote & Remote Terminal** | **100% clean-room Apache-2.0 implementation** reusing port `21114`, interoperating directly with unmodified official RustDesk desktop clients (Windows / macOS / Linux) with zero extra software on remote PCs; lightweight pure-Rust backend bridge (**zero video/audio transcoding**, ~1–2 MB RAM / <1% CPU per session, LAN direct first with automatic `hbbr` relay fallback and **`route_reason` diagnostics**); lazy-loaded frontend chunks with **dual-track hardware decoding** (ultra-low-latency **WebCodecs GPU** over HTTPS / localhost, automatic **Live WebM MSE GPU** over plain HTTP LAN); includes **native Browser Remote Terminal (`/terminal/:id`, full-duplex `@xterm/xterm` PTY bridge)**, **canvas drag-drop file upload** & **on-demand streaming File Transfer** (zero server disk staging & file audits), **bidirectional text & PNG image clipboard**, **on-demand Opus audio passthrough**, **remote Privacy Mode toggle**, **exponential-backoff auto-reconnect**, **prehash-only Remember Password**, **Mobile/Tablet Touchpad Mode & quick-key strip**, **server-enforced Read-Only mode & tamper-resistant dynamic session watermark**, **one-time / time-limited Guest Share Links (`/share/:token`, with optional passcode, max-use limits, expiry auto-disconnect & instant live revoke kick)**, multi-monitor switching, quality presets, physical scancode & local IME input, click-to-accept / 2FA, and live admin kick. |
 | **🔑 OIDC / OAuth2 Enterprise SSO** | Zero-restart Admin UI supporting standard **OIDC Discovery** (Authentik, Keycloak, Authelia, Pocket ID, Casdoor, Azure AD, Google) and manual OAuth2 endpoints (e.g. GitHub); **PKCE (`S256`)** enforcement, **JIT user provisioning**, dynamic **`admin_group` role synchronization**, and stable `(provider, sub)` identity binding (username collisions never hijack unlinked local accounts); works seamlessly for **both the Web Console AND official native RustDesk desktop/mobile clients**. |
 | **👥 Fine-Grained Group Roles & Team Governance** | Assign per-member device group roles: **`view_only` (server-enforced read-only viewing)**, **`control` (full remote control)**, and **`manage` (group ops: WOL wake, session kick & guest share link creation)**; enforce dynamic anti-leak session watermarks per device group or globally via env var. |
 | **🔐 Native Client Login & Cross-Device Sync** | Full compatibility with official Windows / macOS / Linux / Android / iOS RustDesk client login and telemetry protocols (including native quirks such as omitted `Content-Type: application/json` headers); continuously records hostname, OS, CPU, memory, and online heartbeats so signing in on a new device syncs your fleet automatically; includes an optional pure-Rust **`hbbs` TCP `KeyExchange` transparent handshake proxy** (supporting v0/v1 encrypted handshakes and anonymous plaintext passthrough) to permanently resolve `Failed to secure tcp: deadline has elapsed` on signed-in 1.4.x/1.5.x+ clients against open-source `hbbs`. |
@@ -61,8 +61,8 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **🔔 6-Channel Real-Time Webhooks** | Supports **Generic JSON (`generic`)**, **Bark**, **Telegram**, **Feishu (Lark)**, **DingTalk**, and **WeCom** across 5 event types (incoming remote connection, user login, brute-force rate limit, watched device offline, and device back online), with one-click test notifications in the console. |
 | **⚡ Wake-on-LAN (WOL) & Offline Watch** | Pure-Rust 102-byte standard UDP Magic Packet sender with automatic MAC normalization and customizable directed broadcast addresses to wake sleeping or powered-off hosts directly from the device list; enable **Offline Watch** on critical machines for 30-second background health polling and status-change alerts. |
 | **📦 JSON Backup/Restore & CSV Audit Export** | Admins can export and import full JSON configuration snapshots (relay pool nodes, policies, groups with member roles & watermark flags, devices & WOL settings, address books/tags, webhooks—**never user password hashes, TOTP secrets, or tokens**; exported JSON contains decrypted address-book passwords & webhook secrets and should be stored encrypted; imports use idempotent transactional upsert); audit logs capture logins, remote connections, file transfers, and security alarms with database-level pagination, filtering, and **UTF-8 BOM CSV** export (opens cleanly in Excel without garbled characters). |
-| **📲 Multi-Platform Setup Wizard & Mobile QR Import** | Built-in interactive **Client Setup** wizard instantly generates Windows / macOS / Linux one-click config strings, zero-config `rustdesk--<config>.exe` installer filenames, and `--config` CLI commands, alongside server-rendered offline high-contrast **`config=` SVG QR codes** for Android / iOS scanning. |
-| **🎨 Modern Offline Web Console Experience** | Compile-time embedded React 19 SPA via `rust-embed` (zero CDN dependencies, instant loading on air-gapped networks); includes a **Multilingual Web Console (`简体中文 / English` with browser auto-detection & extensible typed i18n)**, zero-flash **Light / Dark / System** three-state theming, and a **`Ctrl+K` / `⌘K` global Command Palette** (jump between pages, search devices, or copy IDs). |
+| **📲 Multi-Platform Setup Wizard, Provisioning Scripts & QR Import** | Built-in interactive **Client Setup** wizard instantly generates Windows / macOS / Linux one-click config strings, zero-config `rustdesk--<config>.exe` installer filenames, `--config` CLI commands, **silent fleet provisioning scripts (Windows `.ps1` / macOS `.sh` / Linux `.sh` with auto-install & local-only unattended password)**, and server-rendered offline high-contrast **`config=` SVG QR codes** for Android / iOS scanning. |
+| **🎨 Modern Offline Web Console & SSE Live Push** | Compile-time embedded React 19 SPA via `rust-embed` (zero CDN dependencies, instant loading on air-gapped networks); includes **real-time SSE event streaming (`/api/console/events`)**, **deterministic online-first A–Z sorting**, **direct vs. relay route diagnostics**, running version display & optional **GitHub Releases update checker (`RUSTDESK_UPDATE_CHECK`)**, **Multilingual UI (`简体中文 / English`)**, zero-flash **Light / Dark / System** theming, and a **`Ctrl+K` / `⌘K` Command Palette**. |
 | **🗄️ Multi-Database & Single-Binary / Multi-Arch Docker** | Async SeaORM storage layer with zero-config embedded **SQLite (WAL)** by default and native **PostgreSQL** & **MySQL / MariaDB** support; automatic schema creation and cross-dialect migrations on startup, lossless auto-upgrade for legacy SQLite databases, built-in `migrate-data` cross-DB migration CLI, plus prebuilt single binaries and multi-arch (`amd64`/`arm64`) Docker images on GHCR. |
 
 ---
@@ -74,8 +74,14 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 
 - **Multilingual UI (`简体中文 / English`)**: Switch seamlessly between Simplified Chinese and English without reloading (available on both the login page and top bar); automatically detects your browser language on first visit, persists preferences locally, and uses an extensible strongly typed i18n dictionary.
 - **Zero-Flash Three-State Theme**: Toggle **Light / Dark / System** with one click (available on the login screen and top bar); a pre-render inline script prevents white flashes, while QR code areas stay locked on pure white across themes for reliable mobile scanning.
+- **SSE Live Updates & Deterministic Sorting**: Real-time device status and session updates stream over `/api/console/events`; fleet tables default to stable online-first A–Z ordering so rows never jump on refresh; admins get an optional GitHub Releases update checker (can be disabled for air-gapped networks).
 - **`Ctrl+K` / `⌘K` Global Command Palette**: Summon from anywhere to jump to any page, fuzzy-search devices by hostname or RustDesk ID and copy IDs in one click, toggle themes, change your password, or copy the API URL.
-- **Multi-Entry 2FA Access**: Reach TOTP enrollment and your 8 recovery codes directly from 3 entry points—the **Security & 2FA** sidebar link, the persistent **2FA Off / 2FA Protected** top-bar pill, and the dashboard reminder banner.
+
+| Dashboard (Dark Theme) | Dashboard (Light Theme) |
+| :---: | :---: |
+| ![Dashboard Dark](docs/screenshots/dashboard-dark.png) | ![Dashboard Light](docs/screenshots/dashboard-light.png) |
+| **Fleet Devices (Online-First Stable Sort)** | **Client Setup Wizard & Offline SVG QR** |
+| ![Devices Fleet](docs/screenshots/devices-dark.png) | ![Client Setup Wizard](docs/screenshots/setup-dark.png) |
 
 | Page | Route | Capabilities |
 | --- | --- | --- |
@@ -88,8 +94,8 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **Users** | `/users` | *(Admin)* Create/edit/disable accounts, reset passwords, manage roles, view 2FA status, and perform emergency 2FA resets |
 | **System & Integrations** | `/system` | *(Admin)* **Live built-in Signaling & Relay status, active relay stream monitoring with one-click Kick, multi-`hbbr` Relay Pool CRUD & manual probe**, 6 Webhook channels, **OIDC / OAuth2 SSO providers**, full JSON snapshots & idempotent restore imports, one-click copy CLI ops cheat sheet |
 | **Audit Logs** | `/audits` | Server-side paginated search (filter by login/connection/file/alarm type and keyword), JSON detail viewer, one-click UTF-8 BOM CSV export |
-| **Web Remote & Guest Share** | `/remote/:id`, `/share/:token` | Standalone full-screen viewport & no-login guest share entry (lazy-loaded): dual-track GPU decoding (WebCodecs / Live WebM MSE), streaming File Transfer, Opus audio, Privacy Mode, auto-reconnect, Mobile Touchpad Mode, server-enforced Read-Only mode & dynamic session watermark, expiry countdown & live revoke kick |
-| **Client Setup** | `/setup` | Interactive configuration generator for Windows / macOS / Linux config strings, `rustdesk--<config>.exe` filenames, `--config` commands, and mobile `config=` SVG QR codes |
+| **Web Remote, Terminal & Share** | `/remote/:id`, `/terminal/:id`, `/share/:token` | Standalone full-screen desktop control, **native Browser Remote Terminal (`@xterm/xterm`)** & no-login guest share entry (lazy-loaded): dual-track GPU decoding (WebCodecs / Live WebM MSE), **canvas drag-drop upload** & streaming File Transfer, **bidirectional PNG image clipboard**, Opus audio, Privacy Mode, route diagnostics, auto-reconnect, Mobile Touchpad Mode, server-enforced Read-Only mode & dynamic watermark |
+| **Client Setup** | `/setup` | Interactive configuration generator for Windows / macOS / Linux config strings, **silent fleet provisioning scripts (`.ps1`/`.sh`)**, `rustdesk--<config>.exe` filenames, `--config` commands, and mobile `config=` SVG QR codes |
 
 ---
 
@@ -420,6 +426,9 @@ Set `RUSTDESK_ID_SERVER`, `RUSTDESK_RELAY_SERVER`, and `RUSTDESK_KEY` in `.env` 
 
 ### HTTPS Reverse Proxy Configuration (Caddy & Nginx)
 
+> [!TIP]
+> **HomeLab / Residential Broadband (No Port 80/443) & Ready-to-Use Templates**: See the dedicated **[HomeLab HTTPS Reverse Proxy Guide (`docs/https-reverse-proxy.md`)](./docs/https-reverse-proxy.md)** (covering Cloudflare DNS-01 certificates, Nginx Proxy Manager Plus, Caddy, Synology DSM, 1Panel, and WebSocket/SSE unbuffered proxy tuning) and ready-to-deploy templates under **[`deploy/`](./deploy/)** (TrueNAS SCALE, Caddy All-in-One, and 1Panel).
+
 > [!WARNING]
 > **Gotcha: Official Client `:21114` HTTPS Port-Stripping Rule**
 >
@@ -596,7 +605,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ Complete Environment Variables Reference
 
-All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **41 core options** in `src/config.rs` (no default admin credentials exist in configuration):
+All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **42 core options** in `src/config.rs` (no default admin credentials exist in configuration):
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -641,6 +650,7 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_MASTER_KEY` | `--master-key` | `""` | Optional 32-byte master key (64 hex chars or Base64) to envelope-encrypt TOTP, Webhook, OIDC, and Address Book secrets at rest using XSalsa20-Poly1305 |
 | `RUSTDESK_METRICS_TOKEN` | `--metrics-token` | `""` | Optional static Bearer token authorizing Prometheus `/metrics` scraping (alternatively use a PAT with `metrics:read` scope) |
 | `RUSTDESK_METRICS_PUBLIC` | `--metrics-public` | `false` | Allow unauthenticated access to `/metrics` (enable only on isolated internal monitoring networks) |
+| `RUSTDESK_UPDATE_CHECK` | `--update-check` | `true` | Allow the backend to check GitHub Releases for newer versions for admins (set `false` on air-gapped networks to disable outbound checks) |
 
 ### Logging & Docker Compose Auxiliary Variables
 
@@ -664,9 +674,10 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 rustdeck/
 ├── .github/
 │   ├── workflows/
-│   │   ├── ci.yml              # PR/Push frontend build, Rust fmt/clippy/test & Docker smoke test
+│   │   ├── ci.yml              # PR/Push frontend build, Rust fmt/clippy/test, real PostgreSQL 16 + MySQL 8.4 compat, Playwright E2E & Docker smoke test
+│   │   ├── pages.yml           # Auto-deploy bilingual docs/ site to GitHub Pages
 │   │   ├── release.yml         # v* tag builds 5-platform single binaries + SHA256SUMS to GitHub Releases
-│   │   └── docker.yml          # Multi-arch (amd64/arm64) native build & publish to GHCR
+│   │   └── docker.yml          # Multi-arch (amd64/arm64) native build & publish to GHCR (auto-skips docs-only pushes)
 │   ├── ISSUE_TEMPLATE/         # Bug report & feature request forms
 │   ├── PULL_REQUEST_TEMPLATE.md
 │   └── dependabot.yml          # Monthly Cargo / npm / Docker / Actions dependency updates
@@ -678,17 +689,20 @@ rustdeck/
 │   ├── banner.svg              # Repository hero banner
 │   ├── social-preview.svg      # Social Preview vector source (1280×640)
 │   └── social-preview.png      # GitHub Social Preview image (1280×640)
+├── deploy/                     # Ready-to-use TrueNAS SCALE / Caddy HTTPS / 1Panel Compose templates
+├── docs/                       # Bilingual GitHub Pages site, live screenshots & HomeLab HTTPS proxy guide
 ├── Cargo.toml                  # Rust crate manifest (package & binary: rustdeck, license: Apache-2.0)
 ├── src/
 │   ├── main.rs                 # Entry point (.env loader, CLI subcommand dispatch, server & background tasks)
 │   ├── lib.rs                  # App assembly entry build_app()
 │   ├── env_loader.rs           # Zero-dependency .env auto-discovery & parser
 │   ├── config.rs               # clap CLI flags & full environment variable definitions (including built-in signaling & relay)
+│   ├── events.rs               # RBAC-safe Console SSE broadcast hub
 │   ├── cli.rs                  # CLI ops subcommands (init-admin / reset-password / reset-2fa / encrypt-secrets / migrate-data / healthcheck)
 │   ├── hbbs_proxy.rs           # Pure-Rust KeyExchange (v0/v1) stream primitives & optional external-hbbs proxy
 │   ├── rendezvous/             # Clean-room Apache-2.0 built-in signaling engine (wire codec, Ed25519 keys, ACL/read-only mask, sticky routing, 21115/21116 servers)
 │   ├── relay/                  # Clean-room Apache-2.0 built-in lightweight relay engine (21117/tcp pairing/forwarding, byte metrics, live kick)
-│   ├── remote/                 # Clean-room Apache-2.0 Web Remote backend (Protobuf wire codec, NaCl E2EE, hbbs/hbbr bridge & session limits)
+│   ├── remote/                 # Clean-room Apache-2.0 Web Remote & Remote Terminal backend (Protobuf wire codec, NaCl E2EE, PTY bridge & session limits)
 │   ├── wol.rs                  # Pure-Rust Wake-on-LAN MAC validation & Magic Packet sender
 │   ├── notify.rs               # Async 6-channel Webhook dispatcher
 │   ├── background.rs           # Periodic jobs (expiry cleanup + watched device offline/online polling)
@@ -719,14 +733,15 @@ rustdeck/
 ├── web/                        # React 19 + TypeScript + Vite + Tailwind CSS v4 Web Console
 │   ├── index.html              # Zero-flash theme bootstrap script & inline RustDeck SVG favicon
 │   ├── vite.config.ts          # Dev proxy config (/api, /healthz -> 127.0.0.1:21114)
+│   ├── e2e/                    # Playwright end-to-end browser smoke test suite
 │   └── src/
-│       ├── api/                # Strongly typed REST API client
+│       ├── api/                # Strongly typed REST API & SSE client
 │       ├── components/         # RustDeckLogo, ThemeProvider, CommandPalette, Modal, etc.
 │       ├── i18n/               # Strongly typed multilingual dictionaries (zh-CN / en-US) & language provider
-│       ├── pages/              # 10 console feature pages + FirstRunSetupPage / LoginPage / GuestSharePage + lazy-loaded full-screen RemoteSessionPage
+│       ├── pages/              # 10 console feature pages + FirstRunSetupPage / LoginPage / GuestSharePage + lazy-loaded RemoteSessionPage & TerminalSessionPage
 │       ├── remote/             # Dual-track GPU decoder (WebCodecs / Live WebM MSE) & keyboard/mouse/IME mapper
 │       └── utils/              # Formatting, safe SVG rendering & 22-option policy metadata
-├── tests/                      # 10 domain-split integration test suites (including E2E built-in signaling/ACL/relay, Web Remote & RBAC tests)
+├── tests/                      # 11 domain-split integration test suites (incl. E2E built-in signaling/ACL/relay, Web Remote, SSE/Terminal RBAC & PostgreSQL/MySQL compat)
 ├── Dockerfile                  # 3-stage production image build (Node 22 -> Rust -> slim Debian runtime)
 ├── docker-compose.yml          # Standalone / full / postgres / mysql Compose templates
 ├── docker-compose.builtin.yml  # Single-container All-in-One (API + Built-in Signaling + Built-in Relay) Compose overlay

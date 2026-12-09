@@ -96,10 +96,10 @@ impl Store {
         device_id: &str,
         online: bool,
         ip: &str,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         let clean_id = clean_device_id(device_id);
         if clean_id.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
         let next_status = if online { "online" } else { "offline" };
 
@@ -114,7 +114,7 @@ impl Store {
             .as_ref()
             .is_some_and(|m| m.status.eq_ignore_ascii_case(next_status))
         {
-            return Ok(());
+            return Ok(false);
         }
 
         let ip_clean: String = ip.trim().chars().take(120).collect();
@@ -127,7 +127,7 @@ impl Store {
         }
         .insert(self.db())
         .await?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn get_device_timeline(

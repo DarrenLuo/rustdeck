@@ -54,6 +54,7 @@ pub fn test_config() -> Config {
         builtin_relay_enabled: false,
         builtin_relay_addr: "127.0.0.1:21117".to_string(),
         builtin_relay_public_host: String::new(),
+        update_check: false,
     }
 }
 
