@@ -33,7 +33,7 @@ export const security = {
   "strategies.fieldNamePlaceholder": "例如 高安全生产策略 / 仅查看巡检",
   "strategies.fieldNote": "备注说明",
   "strategies.fieldNotePlaceholder": "描述适用场景与限制要点",
-  "strategies.sectionPermissions": "基础权限开关 (13 项)",
+  "strategies.sectionPermissions": "基础权限开关 (14 项)",
   "strategies.resetPermissions": "全部重置为沿用",
   "strategies.triDefault": "沿用",
   "strategies.triAllow": "允许",
@@ -44,11 +44,17 @@ export const security = {
     "保存后所有绑定设备将在下次心跳（3–15 秒）自动拉取同步；ID/中继/API 服务器地址与公钥 (Key) 等受客户端安全规则保护，不会被策略修改。",
   "strategies.errNameRequired": "请输入策略名称",
   "strategies.errTimeoutPositiveInt": "空闲自动断开超时必须为正整数分钟",
+  "strategies.errIdleHeartbeatRange":
+    "空闲 API 心跳间隔必须为 15–300 之间的整数秒（RustDesk 1.5.4+）",
+  "strategies.hintDrmCaptureRestart":
+    "提示：修改 Linux DRM 屏幕采集 (allow-drm-capture，RustDesk 1.5.4+) 会触发 Linux 客户端后台服务重启并短暂断开当前活跃会话。",
+  "strategies.warnIdleHeartbeatTimeout":
+    "注意：当前服务端心跳超时 RUSTDESK_ONLINE_TIMEOUT_SECS 为 {timeout} 秒。若空闲心跳设为 {interval} 秒，空闲设备将被控制台误判离线；建议控制在 ≤ {recommended} 秒，或同步调大服务端 RUSTDESK_ONLINE_TIMEOUT_SECS。",
   "strategies.updatedToast": "策略已更新，绑定设备将在下次心跳同步",
   "strategies.createdToast": "策略模板已创建",
   "strategies.saveFailed": "保存失败",
 
-  // Strategies — 22 Official RustDesk Strategy Options
+  // Strategies — 24 Official RustDesk Strategy Options
   "strategies.opt.enableClipboard": "剪贴板",
   "strategies.opt.enableFileTransfer": "文件传输",
   "strategies.opt.enableAudio": "音频传输",
@@ -62,6 +68,7 @@ export const security = {
   "strategies.opt.enablePrivacyMode": "隐私模式",
   "strategies.opt.enableCamera": "摄像头",
   "strategies.opt.allowRemoteConfigModification": "远程改配置",
+  "strategies.opt.allowDrmCapture": "Linux DRM 采集 (1.5.4+)",
   "strategies.opt.accessMode": "访问模式",
   "strategies.opt.approveMode": "连接审批方式",
   "strategies.opt.verificationMethod": "密码认证方式",
@@ -70,6 +77,8 @@ export const security = {
   "strategies.opt.allowRemoveWallpaper": "连接时移除壁纸",
   "strategies.opt.autoDisconnectTimeout": "空闲自动断开超时（分钟）",
   "strategies.opt.autoDisconnectTimeoutPlaceholder": "留空沿用默认，例如 15",
+  "strategies.opt.idleHeartbeatInterval": "空闲 API 心跳间隔（秒，1.5.4+）",
+  "strategies.opt.idleHeartbeatIntervalPlaceholder": "留空默认 15 秒，范围 15–300",
   "strategies.opt.whitelist": "IP 白名单 (whitelist)",
   "strategies.opt.whitelistPlaceholder": "例如 192.168.1.0/24, 10.0.0.5",
   "strategies.opt.idWhitelist": "允许连接的 ID 白名单 (id-whitelist)",
@@ -95,6 +104,8 @@ export const security = {
   "strategies.rule.deny": "禁止 {label}",
   "strategies.rule.timeoutLabel": "空闲断开超时",
   "strategies.rule.timeoutText": "空闲断开: {minutes} 分钟",
+  "strategies.rule.idleHeartbeatLabel": "空闲心跳间隔",
+  "strategies.rule.idleHeartbeatText": "空闲心跳: {seconds} 秒",
   "strategies.rule.ipWhitelistLabel": "IP 白名单",
   "strategies.rule.ipWhitelistText": "IP 白名单 ({count})",
   "strategies.rule.idWhitelistLabel": "ID 白名单",

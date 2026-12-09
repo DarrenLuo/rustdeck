@@ -324,9 +324,14 @@ mod tests {
         raw.insert("enable-clipboard".to_string(), "N".to_string());
         raw.insert("allow-auto-disconnect".to_string(), "Y".to_string());
         raw.insert("auto-disconnect-timeout".to_string(), "15".to_string());
+        raw.insert("allow-drm-capture".to_string(), "Y".to_string());
+        raw.insert(
+            "api-idle-heartbeat-interval-seconds".to_string(),
+            "60".to_string(),
+        );
 
         let clean = sanitize_strategy_options(&raw);
-        assert_eq!(clean.len(), 3);
+        assert_eq!(clean.len(), 5);
         assert_eq!(clean.get("enable-clipboard").map(String::as_str), Some("N"));
         assert_eq!(
             clean.get("allow-auto-disconnect").map(String::as_str),
@@ -335,6 +340,16 @@ mod tests {
         assert_eq!(
             clean.get("auto-disconnect-timeout").map(String::as_str),
             Some("15")
+        );
+        assert_eq!(
+            clean.get("allow-drm-capture").map(String::as_str),
+            Some("Y")
+        );
+        assert_eq!(
+            clean
+                .get("api-idle-heartbeat-interval-seconds")
+                .map(String::as_str),
+            Some("60")
         );
         for &blocked in BLOCKED_CONFIG_OPTIONS {
             assert!(!clean.contains_key(blocked));

@@ -38,7 +38,7 @@ export interface StrategyRuleDescription {
   tone: RuleTone;
 }
 
-/** 13 official permission switches (tri-state: "" = client default, "Y" = allow, "N" = deny) */
+/** 14 official permission switches (tri-state: "" = client default, "Y" = allow, "N" = deny) */
 export const STRATEGY_PERMISSION_FIELDS: StrategyPermissionField[] = [
   { key: "enable-clipboard", labelKey: "strategies.opt.enableClipboard" },
   { key: "enable-file-transfer", labelKey: "strategies.opt.enableFileTransfer" },
@@ -56,6 +56,7 @@ export const STRATEGY_PERMISSION_FIELDS: StrategyPermissionField[] = [
     key: "allow-remote-config-modification",
     labelKey: "strategies.opt.allowRemoteConfigModification",
   },
+  { key: "allow-drm-capture", labelKey: "strategies.opt.allowDrmCapture" },
 ];
 
 /** 6 official access & authentication select controls */
@@ -121,11 +122,18 @@ export const STRATEGY_ACCESS_SELECTS: StrategySelectField[] = [
   },
 ];
 
-/** 1 timeout + 2 whitelist keys (completes all 22 official RustDesk strategy keys) */
+/** 2 numeric fields + 2 whitelist keys (completes all 24 official RustDesk strategy keys) */
 export const STRATEGY_TIMEOUT_FIELD: StrategyTextField = {
   key: "auto-disconnect-timeout",
   labelKey: "strategies.opt.autoDisconnectTimeout",
   placeholderKey: "strategies.opt.autoDisconnectTimeoutPlaceholder",
+  kind: "number",
+};
+
+export const STRATEGY_IDLE_HEARTBEAT_FIELD: StrategyTextField = {
+  key: "api-idle-heartbeat-interval-seconds",
+  labelKey: "strategies.opt.idleHeartbeatInterval",
+  placeholderKey: "strategies.opt.idleHeartbeatIntervalPlaceholder",
   kind: "number",
 };
 
@@ -217,6 +225,20 @@ export function describeStrategyOptions(
       value: timeoutVal,
       text: t("strategies.rule.timeoutText", { minutes: timeoutVal }),
       tone: "amber",
+    });
+  }
+
+  const idleHeartbeatVal = String(
+    opts[STRATEGY_IDLE_HEARTBEAT_FIELD.key] ?? "",
+  ).trim();
+  if (idleHeartbeatVal) {
+    seen.add(STRATEGY_IDLE_HEARTBEAT_FIELD.key);
+    items.push({
+      key: STRATEGY_IDLE_HEARTBEAT_FIELD.key,
+      label: t("strategies.rule.idleHeartbeatLabel"),
+      value: idleHeartbeatVal,
+      text: t("strategies.rule.idleHeartbeatText", { seconds: idleHeartbeatVal }),
+      tone: "blue",
     });
   }
 

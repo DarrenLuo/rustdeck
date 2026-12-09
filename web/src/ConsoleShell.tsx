@@ -626,6 +626,7 @@ export default function ConsoleShell() {
             <StrategiesPage
               currentUser={user}
               strategies={strategies}
+              onlineTimeoutSecs={overview?.server_info?.online_timeout_secs}
               onRefresh={() => fetchAllData("mutation")}
             />
           )}

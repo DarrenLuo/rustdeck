@@ -37,7 +37,7 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.fieldNamePlaceholder": "e.g. Strict Production / View-Only Audit",
   "strategies.fieldNote": "Notes",
   "strategies.fieldNotePlaceholder": "Describe intended scenarios and key restrictions",
-  "strategies.sectionPermissions": "Permission Switches (13)",
+  "strategies.sectionPermissions": "Permission Switches (14)",
   "strategies.resetPermissions": "Reset All to Default",
   "strategies.triDefault": "Default",
   "strategies.triAllow": "Allow",
@@ -49,11 +49,17 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.errNameRequired": "Please enter a policy name",
   "strategies.errTimeoutPositiveInt":
     "Idle auto-disconnect timeout must be a positive whole number of minutes",
+  "strategies.errIdleHeartbeatRange":
+    "Idle API heartbeat interval must be a whole number between 15 and 300 seconds (RustDesk 1.5.4+)",
+  "strategies.hintDrmCaptureRestart":
+    "Note: Toggling Linux DRM screen capture (allow-drm-capture, RustDesk 1.5.4+) restarts the Linux background client service and disconnects active remote sessions.",
+  "strategies.warnIdleHeartbeatTimeout":
+    "Warning: Current server RUSTDESK_ONLINE_TIMEOUT_SECS is {timeout}s. Setting idle heartbeat to {interval}s will cause idle devices to appear offline; keep it <= {recommended}s or raise RUSTDESK_ONLINE_TIMEOUT_SECS accordingly.",
   "strategies.updatedToast": "Policy updated; bound devices will sync on next heartbeat",
   "strategies.createdToast": "Policy template created",
   "strategies.saveFailed": "Failed to save policy",
 
-  // Strategies — 22 Official RustDesk Strategy Options
+  // Strategies — 24 Official RustDesk Strategy Options
   "strategies.opt.enableClipboard": "Clipboard",
   "strategies.opt.enableFileTransfer": "File Transfer",
   "strategies.opt.enableAudio": "Audio",
@@ -67,6 +73,7 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.opt.enablePrivacyMode": "Privacy Mode",
   "strategies.opt.enableCamera": "Camera",
   "strategies.opt.allowRemoteConfigModification": "Remote Config Edit",
+  "strategies.opt.allowDrmCapture": "Linux DRM Capture (1.5.4+)",
   "strategies.opt.accessMode": "Access Mode",
   "strategies.opt.approveMode": "Approval Mode",
   "strategies.opt.verificationMethod": "Password Mode",
@@ -75,6 +82,8 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.opt.allowRemoveWallpaper": "Remove Wallpaper on Connect",
   "strategies.opt.autoDisconnectTimeout": "Idle Auto-Disconnect Timeout (min)",
   "strategies.opt.autoDisconnectTimeoutPlaceholder": "Leave empty for default, e.g. 15",
+  "strategies.opt.idleHeartbeatInterval": "Idle API Heartbeat Interval (sec, 1.5.4+)",
+  "strategies.opt.idleHeartbeatIntervalPlaceholder": "Default 15s, range 15–300",
   "strategies.opt.whitelist": "IP Allowlist (whitelist)",
   "strategies.opt.whitelistPlaceholder": "e.g. 192.168.1.0/24, 10.0.0.5",
   "strategies.opt.idWhitelist": "Allowed ID Allowlist (id-whitelist)",
@@ -100,6 +109,8 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.rule.deny": "Deny {label}",
   "strategies.rule.timeoutLabel": "Idle Timeout",
   "strategies.rule.timeoutText": "Idle Timeout: {minutes} min",
+  "strategies.rule.idleHeartbeatLabel": "Idle Heartbeat",
+  "strategies.rule.idleHeartbeatText": "Idle Heartbeat: {seconds}s",
   "strategies.rule.ipWhitelistLabel": "IP Allowlist",
   "strategies.rule.ipWhitelistText": "IP Allowlist ({count})",
   "strategies.rule.idWhitelistLabel": "ID Allowlist",

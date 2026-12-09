@@ -835,7 +835,10 @@ async fn test_v090_stable_device_ordering_version_and_audit_filters_export() {
         admin_overview["server_info"]["version"],
         env!("CARGO_PKG_VERSION")
     );
-    assert_eq!(admin_overview["server_info"]["version"], "1.0.0");
+    assert_eq!(
+        admin_overview["server_info"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
     assert_eq!(admin_overview["stats"]["total_devices"], 4);
     assert_eq!(admin_overview["stats"]["online_devices"], 4);
     assert_eq!(admin_overview["stats"]["total_users"], 2);

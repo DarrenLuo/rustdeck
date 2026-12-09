@@ -1,5 +1,14 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Globe, Info, Loader2, Lock, RotateCcw, Save, Shield } from "lucide-react";
+import {
+  AlertTriangle,
+  Globe,
+  Info,
+  Loader2,
+  Lock,
+  RotateCcw,
+  Save,
+  Shield,
+} from "lucide-react";
 import { createStrategy, updateStrategy } from "../../api/strategies";
 import type { Strategy } from "../../api/types";
 import { useI18n } from "../../i18n";
@@ -7,6 +16,7 @@ import { formatTime } from "../../utils/format";
 import {
   describeStrategyOptions,
   STRATEGY_ACCESS_SELECTS,
+  STRATEGY_IDLE_HEARTBEAT_FIELD,
   STRATEGY_PERMISSION_FIELDS,
   STRATEGY_TIMEOUT_FIELD,
   STRATEGY_WHITELIST_FIELDS,
@@ -101,6 +111,7 @@ export function StrategyDetailModal({
 interface StrategyFormModalProps {
   open: boolean;
   editing: Strategy | null;
+  onlineTimeoutSecs?: number;
   onClose: () => void;
   onSuccess: () => Promise<void>;
 }
@@ -108,6 +119,7 @@ interface StrategyFormModalProps {
 export function StrategyFormModal({
   open,
   editing,
+  onlineTimeoutSecs,
   onClose,
   onSuccess,
 }: StrategyFormModalProps) {
@@ -175,6 +187,16 @@ export function StrategyFormModal({
         return;
       }
       cleanOptions[STRATEGY_TIMEOUT_FIELD.key] = String(num);
+    }
+
+    const idleHbRaw = (options[STRATEGY_IDLE_HEARTBEAT_FIELD.key] ?? "").trim();
+    if (idleHbRaw !== "") {
+      const num = Number(idleHbRaw);
+      if (!Number.isInteger(num) || num < 15 || num > 300) {
+        setFormError(t("strategies.errIdleHeartbeatRange"));
+        return;
+      }
+      cleanOptions[STRATEGY_IDLE_HEARTBEAT_FIELD.key] = String(num);
     }
 
     for (const wl of STRATEGY_WHITELIST_FIELDS) {
@@ -361,6 +383,13 @@ export function StrategyFormModal({
               );
             })}
           </div>
+          {(options["allow-drm-capture"] === "Y" ||
+            options["allow-drm-capture"] === "N") && (
+            <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-5 text-amber-200">
+              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+              <span>{t("strategies.hintDrmCaptureRestart")}</span>
+            </div>
+          )}
         </section>
 
         {/* Section 2: Access & Auth */}
@@ -406,7 +435,53 @@ export function StrategyFormModal({
                 className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-blue-500"
               />
             </label>
+
+            <label className="block">
+              <span className="mb-1 block text-xs text-slate-300">
+                {t(STRATEGY_IDLE_HEARTBEAT_FIELD.labelKey)}
+              </span>
+              <input
+                type="number"
+                min={15}
+                max={300}
+                step={1}
+                value={options[STRATEGY_IDLE_HEARTBEAT_FIELD.key] ?? ""}
+                onChange={(e) =>
+                  setOpt(STRATEGY_IDLE_HEARTBEAT_FIELD.key, e.target.value)
+                }
+                placeholder={t(STRATEGY_IDLE_HEARTBEAT_FIELD.placeholderKey)}
+                className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-blue-500"
+              />
+            </label>
           </div>
+          {(() => {
+            const raw = (options[STRATEGY_IDLE_HEARTBEAT_FIELD.key] ?? "").trim();
+            const val = Number(raw);
+            if (
+              raw !== "" &&
+              Number.isFinite(val) &&
+              val >= 15 &&
+              onlineTimeoutSecs &&
+              val * 1.5 > onlineTimeoutSecs
+            ) {
+              return (
+                <div className="flex items-start gap-2 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[11px] leading-5 text-amber-200">
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-400" />
+                  <span>
+                    {t("strategies.warnIdleHeartbeatTimeout", {
+                      interval: Math.trunc(val),
+                      timeout: onlineTimeoutSecs,
+                      recommended: Math.max(
+                        15,
+                        Math.floor(onlineTimeoutSecs / 2),
+                      ),
+                    })}
+                  </span>
+                </div>
+              );
+            }
+            return null;
+          })()}
         </section>
 
         {/* Section 3: Whitelists */}

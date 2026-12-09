@@ -29,6 +29,7 @@ import { describeStrategyOptions } from "../utils/strategyCatalog";
 interface StrategiesPageProps {
   currentUser: User;
   strategies: Strategy[];
+  onlineTimeoutSecs?: number;
   onRefresh: () => Promise<void>;
 }
 
@@ -37,6 +38,7 @@ type StrategySortKey = "name" | "devices" | "updatedAt";
 export function StrategiesPage({
   currentUser,
   strategies,
+  onlineTimeoutSecs,
   onRefresh,
 }: StrategiesPageProps) {
   const { t } = useI18n();
@@ -292,6 +294,7 @@ export function StrategiesPage({
       <StrategyFormModal
         open={formOpen}
         editing={editing}
+        onlineTimeoutSecs={onlineTimeoutSecs}
         onClose={() => setFormOpen(false)}
         onSuccess={onRefresh}
       />

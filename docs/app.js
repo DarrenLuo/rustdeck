@@ -88,9 +88,9 @@
       "feat.4.title": "OIDC SSO、TOTP 2FA 与静态加密",
       "feat.4.desc":
         "支持 OIDC Discovery 与 OAuth2（PKCE S256），同时打通 Web 控制台与官方原生客户端单点登录；内置 RFC 6238 TOTP 2FA、8 组恢复码、最小权限 PAT 令牌以及基于 MASTER_KEY 的 XSalsa20-Poly1305 静态信封加密。",
-      "feat.5.title": "地址簿、群组角色与 22 项策略",
+      "feat.5.title": "地址簿、群组角色与 24 项策略",
       "feat.5.desc":
-        "完整兼容地址簿 v2/v1、彩色标签与共享权限；支持 view_only / control / manage 细粒度群组角色与动态防泄密水印；内置 22 项客户端策略模板心跳增量下发、批量运维、设备在线率时间线与纯 Rust WOL 唤醒。",
+        "完整兼容地址簿 v2/v1、彩色标签与共享权限；支持 view_only / control / manage 细粒度群组角色与动态防泄密水印；内置 24 项客户端策略模板心跳增量下发、批量运维、设备在线率时间线与纯 Rust WOL 唤醒。",
       "feat.6.title": "SSE 实时推送、链路诊断与一键部署",
       "feat.6.desc":
         "内置 SSE 实时事件流、直连/中继原因透视诊断、Prometheus /metrics、6 渠道 Webhook、UTF-8 BOM CSV 审计导出、JSON 备份恢复、可选版本更新检测，以及 Windows/macOS/Linux 静默批量部署脚本与手机扫码向导。",
@@ -147,7 +147,7 @@
       "compare.r4Cap": "免客户端浏览器远控",
       "compare.r4Rd": "WebCodecs GPU / Live WebM MSE 双轨硬解 + 访客限时分享",
       "compare.r5Cap": "策略管控、审计与告警",
-      "compare.r5Rd": "22 项策略下发、活跃会话强踢、6 渠道 Webhook、CSV 审计",
+      "compare.r5Rd": "24 项策略下发、活跃会话强踢、6 渠道 Webhook、CSV 审计",
       "compare.r6Cap": "开源协议与合规性",
       "compare.r6Base": "AGPL-3.0",
       "compare.r6Rd": "Apache License 2.0（100% 净室独立实现）",
@@ -270,9 +270,9 @@
       "feat.4.title": "OIDC SSO, TOTP 2FA & At-Rest Encryption",
       "feat.4.desc":
         "Zero-restart OIDC Discovery & OAuth2 (PKCE S256) working across both the Web Console and official native desktop/mobile clients. Includes RFC 6238 TOTP 2FA with 8 recovery codes, scoped PATs, and MASTER_KEY XSalsa20-Poly1305 envelope encryption.",
-      "feat.5.title": "Address Books, Group Roles & 22 Policies",
+      "feat.5.title": "Address Books, Group Roles & 24 Policies",
       "feat.5.desc":
-        "Full Address Book v2/v1 sync with ARGB tags and shared permissions; fine-grained view_only / control / manage group roles with tamper-resistant session watermarks; 22 heartbeat-pushed client policies, batch fleet ops, uptime timelines & Wake-on-LAN.",
+        "Full Address Book v2/v1 sync with ARGB tags and shared permissions; fine-grained view_only / control / manage group roles with tamper-resistant session watermarks; 24 heartbeat-pushed client policies, batch fleet ops, uptime timelines & Wake-on-LAN.",
       "feat.6.title": "SSE Live Push, Route Diagnostics & Fleet Scripts",
       "feat.6.desc":
         "Real-time SSE event streaming, direct vs. relay route diagnostics, Prometheus /metrics, 6-channel Webhooks, UTF-8 BOM CSV exports, JSON backup/restore, optional update checks, plus Windows/macOS/Linux silent provisioning scripts & mobile QR wizard.",
@@ -331,7 +331,7 @@
       "compare.r4Cap": "Clientless Browser Web Remote",
       "compare.r4Rd": "Dual-track WebCodecs GPU / Live WebM MSE + timed guest share links",
       "compare.r5Cap": "Policies, Audits & Alerting",
-      "compare.r5Rd": "22 heartbeat policies, live kick, 6 Webhook channels & CSV exports",
+      "compare.r5Rd": "24 heartbeat policies, live kick, 6 Webhook channels & CSV exports",
       "compare.r6Cap": "License & Clean-Room Status",
       "compare.r6Base": "AGPL-3.0",
       "compare.r6Rd": "Apache License 2.0 (100% clean-room implementation)",
