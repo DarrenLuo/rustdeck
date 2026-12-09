@@ -26,9 +26,50 @@ test.describe("RustDeck Console E2E Smoke", () => {
     await expect(page.locator("aside")).toBeVisible();
     await expect(page.locator("body")).toContainText(/v\d+\.\d+\.\d+/);
 
-    // Navigate to Devices page & confirm stable A-Z ordering if seeded devices exist
-    await page.goto("/devices");
-    await expect(page.locator("main")).toBeVisible();
+    // Navigate to Devices page & verify 1-row quick actions + unclipped portal overflow menu
+    const token = await page.evaluate(() => localStorage.getItem("rd_console_token") || "");
+    expect(token.length).toBeGreaterThan(10);
+    const e2eDevId = "999888777";
+    const createRes = await page.request.post("/api/console/devices", {
+      headers: { Authorization: `Bearer ${token}` },
+      data: { id: e2eDevId, hostname: "e2e-portal-check", platform: "Linux" },
+    });
+    expect(createRes.ok()).toBeTruthy();
+    try {
+      await page.goto(`/devices?q=${e2eDevId}`);
+      await expect(page.locator("main")).toBeVisible();
+      const desktopRow = page.locator("table tbody tr").first();
+      await expect(desktopRow).toBeVisible();
+
+      // Quick actions (native connect + edit) should be exposed inline alongside primary button
+      await expect(desktopRow.locator('a[href^="rustdesk://"]')).toBeVisible();
+      await expect(
+        desktopRow.locator('button[aria-label="编辑设备"], button[aria-label="Edit Device"]'),
+      ).toBeVisible();
+
+      // Open overflow menu on a 1-row table and verify it renders unclipped via portal
+      const trigger = desktopRow.locator('button[aria-haspopup="menu"]');
+      await trigger.click();
+      const menu = page.locator('[role="menu"]');
+      await expect(menu).toBeVisible();
+      const tableBox = await page.locator("table").boundingBox();
+      const menuBox = await menu.boundingBox();
+      expect(tableBox).not.toBeNull();
+      expect(menuBox).not.toBeNull();
+      if (tableBox && menuBox) {
+        expect(menuBox.height).toBeGreaterThan(100);
+        // Menu must extend cleanly beyond the single-row table rather than being clipped inside it
+        expect(menuBox.y + menuBox.height).toBeGreaterThan(tableBox.y + tableBox.height);
+      }
+      await page.keyboard.press("Escape");
+      await expect(menu).toBeHidden();
+    } finally {
+      if (token) {
+        await page.request.delete(`/api/console/devices/${e2eDevId}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+      }
+    }
 
     // Navigate to Client Setup page & verify silent provisioning script generator
     await page.goto("/setup");

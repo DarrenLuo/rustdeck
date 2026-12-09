@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Activity,
   BellRing,
@@ -114,8 +115,22 @@ export function DevicesTable({
   onOpenAdd,
 }: DevicesTableProps) {
   const { t } = useI18n();
-  const [openMenuId, setOpenMenuId] = useState<string | null>(null);
+  const [menuState, setMenuState] = useState<{
+    devId: string;
+    rect: { top: number; bottom: number; left: number; right: number };
+  } | null>(null);
+  const [menuPos, setMenuPos] = useState<{
+    top?: number;
+    bottom?: number;
+    left: number;
+    maxHeight: number;
+  } | null>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
+
+  const openMenuId = menuState?.devId ?? null;
+  const closeMenu = () => setMenuState(null);
 
   const selectedVisibleCount = devices.filter((d) => selectedIds.has(d.id)).length;
   const allSelected = devices.length > 0 && selectedVisibleCount === devices.length;
@@ -127,28 +142,106 @@ export function DevicesTable({
     }
   }, [someSelected]);
 
+  useLayoutEffect(() => {
+    if (!menuState) {
+      setMenuPos(null);
+      return;
+    }
+    const margin = 12;
+    const gap = 6;
+    const menuWidth = menuRef.current?.offsetWidth || 224;
+    const menuHeight = menuRef.current?.offsetHeight || 280;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+
+    const left = Math.max(
+      margin,
+      Math.min(menuState.rect.right - menuWidth, vw - menuWidth - margin),
+    );
+    const spaceBelow = vh - menuState.rect.bottom - margin;
+    const spaceAbove = menuState.rect.top - margin;
+
+    if (spaceBelow >= menuHeight + gap || spaceBelow >= spaceAbove) {
+      setMenuPos({
+        top: menuState.rect.bottom + gap,
+        left,
+        maxHeight: Math.max(120, spaceBelow - gap),
+      });
+    } else {
+      setMenuPos({
+        bottom: vh - menuState.rect.top + gap,
+        left,
+        maxHeight: Math.max(120, spaceAbove - gap),
+      });
+    }
+  }, [menuState]);
+
   useEffect(() => {
-    if (!openMenuId) return;
-    const onDocClick = () => setOpenMenuId(null);
+    if (!menuState) return;
+    const onPointerDown = (e: PointerEvent) => {
+      const target = e.target as Node | null;
+      if (target && menuRef.current?.contains(target)) return;
+      if (target && triggerRef.current?.contains(target)) return;
+      setMenuState(null);
+    };
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpenMenuId(null);
+      if (e.key === "Escape") {
+        setMenuState(null);
+        triggerRef.current?.focus();
+      }
     };
-    window.addEventListener("click", onDocClick);
+    const onScrollOrResize = (e: Event) => {
+      const target = e.target as Node | null;
+      if (target && menuRef.current?.contains(target)) return;
+      setMenuState(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
     window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("resize", onScrollOrResize);
+    window.addEventListener("scroll", onScrollOrResize, true);
     return () => {
-      window.removeEventListener("click", onDocClick);
+      document.removeEventListener("pointerdown", onPointerDown, true);
       window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("resize", onScrollOrResize);
+      window.removeEventListener("scroll", onScrollOrResize, true);
     };
-  }, [openMenuId]);
+  }, [menuState]);
+
+  const getDevicePerms = (dev: Device) => {
+    const canManage = currentUser.is_admin || dev.user_id === currentUser.id;
+    const devGroup = dev.device_group_id
+      ? groupMap.get(dev.device_group_id)
+      : undefined;
+    const isGroupManager = Boolean(
+      devGroup?.members?.some(
+        (m) => m.user_id === currentUser.id && m.role === "manage",
+      ),
+    );
+    const canOperate = canManage || isGroupManager;
+    const devLiveConns = activeConns.filter((c) => c.device_id === dev.id);
+    const liveCount = Math.max(dev.active_conn_count, devLiveConns.length);
+    return { canManage, devGroup, canOperate, devLiveConns, liveCount };
+  };
+
+  const getPrimaryActionKind = (
+    dev: Device,
+    canOperate: boolean,
+  ): "claim" | "wake" | "webRemote" | "connect" => {
+    if (dev.user_id === null) return "claim";
+    if (!dev.online && canOperate && Boolean(dev.mac_address)) return "wake";
+    if (webRemoteEnabled) return "webRemote";
+    return "connect";
+  };
 
   const renderPrimaryAction = (dev: Device, canOperate: boolean) => {
-    if (dev.user_id === null) {
+    const kind = getPrimaryActionKind(dev, canOperate);
+    if (kind === "claim") {
       return (
         <button
           type="button"
           disabled={claimingId === dev.id}
           onClick={() => onClaim(dev)}
-          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+          className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
           title={t("devices.action.claimTitle")}
         >
           {claimingId === dev.id ? (
@@ -161,13 +254,13 @@ export function DevicesTable({
       );
     }
 
-    if (!dev.online && canOperate && Boolean(dev.mac_address)) {
+    if (kind === "wake") {
       return (
         <button
           type="button"
           disabled={wakingId === dev.id}
           onClick={() => onWake(dev)}
-          className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
+          className="inline-flex items-center gap-1 whitespace-nowrap rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-2.5 py-1.5 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500/20 disabled:opacity-50"
           title={t("devices.action.wakeTitle", { mac: dev.mac_address })}
         >
           {wakingId === dev.id ? (
@@ -181,13 +274,13 @@ export function DevicesTable({
     }
 
     const muted = !dev.online || dev.status === 0;
-    if (webRemoteEnabled) {
+    if (kind === "webRemote") {
       return (
         <button
           type="button"
           disabled={dev.status === 0}
           onClick={() => openWebRemoteTab(dev.id)}
-          className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+          className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
             muted
               ? "border-slate-700 bg-slate-800/70 text-slate-300 hover:bg-slate-700"
               : "border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
@@ -203,7 +296,7 @@ export function DevicesTable({
     return (
       <a
         href={connectUrl(dev.id)}
-        className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
           muted
             ? "border border-slate-700 bg-slate-800/70 text-slate-300 hover:bg-slate-700"
             : "bg-blue-600/90 text-white hover:bg-blue-700"
@@ -216,168 +309,293 @@ export function DevicesTable({
     );
   };
 
-  const renderOverflowMenu = (
+  const renderDesktopQuickActions = (
     dev: Device,
     canManage: boolean,
     canOperate: boolean,
-    liveCount: number,
   ) => {
+    const primaryKind = getPrimaryActionKind(dev, canOperate);
+    const iconBtnBase =
+      "h-8 w-8 items-center justify-center rounded-lg border border-slate-700/80 bg-slate-800/70 text-slate-300 transition";
+    return (
+      <>
+        {primaryKind !== "webRemote" &&
+          webRemoteEnabled &&
+          dev.online &&
+          dev.status !== 0 && (
+            <button
+              type="button"
+              onClick={() => openWebRemoteTab(dev.id)}
+              aria-label={t("remote.action.webControl")}
+              title={t("remote.action.webControlTitle")}
+              className={`inline-flex ${iconBtnBase} hover:border-cyan-500/45 hover:bg-cyan-500/15 hover:text-cyan-200`}
+            >
+              <MonitorPlay className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          )}
+        {webRemoteEnabled && canOperate && dev.online && dev.status !== 0 && (
+          <button
+            type="button"
+            onClick={() => openWebTerminalTab(dev.id)}
+            aria-label={t("remote.terminal.openAction")}
+            title={t("remote.terminal.openAction")}
+            className={`inline-flex ${iconBtnBase} hover:border-emerald-500/45 hover:bg-emerald-500/15 hover:text-emerald-300`}
+          >
+            <TerminalIcon className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+        {primaryKind !== "connect" && (
+          <a
+            href={connectUrl(dev.id)}
+            aria-label={t("devices.action.connectTitle")}
+            title={t("devices.action.connectTitle")}
+            className={`inline-flex ${iconBtnBase} hover:border-blue-500/45 hover:bg-blue-500/15 hover:text-blue-300`}
+          >
+            <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
+          </a>
+        )}
+        {webRemoteEnabled && canOperate && dev.status !== 0 && (
+          <button
+            type="button"
+            onClick={() => onOpenShare(dev)}
+            aria-label={t("devices.share.actionTitle")}
+            title={t("devices.share.actionTitle")}
+            className={`hidden lg:inline-flex ${iconBtnBase} hover:border-violet-500/45 hover:bg-violet-500/15 hover:text-violet-300`}
+          >
+            <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+        {canManage && (
+          <button
+            type="button"
+            onClick={() => onOpenEdit(dev)}
+            aria-label={t("devices.action.editTitle")}
+            title={t("devices.action.editTitle")}
+            className={`inline-flex ${iconBtnBase} hover:border-slate-500 hover:bg-slate-700 hover:text-slate-100`}
+          >
+            <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
+      </>
+    );
+  };
+
+  const renderOverflowTrigger = (dev: Device) => {
     const isOpen = openMenuId === dev.id;
     return (
-      <div className="relative" onClick={(e) => e.stopPropagation()}>
+      <button
+        type="button"
+        onClick={(e) => {
+          e.stopPropagation();
+          if (isOpen) {
+            setMenuState(null);
+            return;
+          }
+          const r = e.currentTarget.getBoundingClientRect();
+          triggerRef.current = e.currentTarget;
+          setMenuState({
+            devId: dev.id,
+            rect: { top: r.top, bottom: r.bottom, left: r.left, right: r.right },
+          });
+        }}
+        aria-label={t("devices.table.moreActions")}
+        aria-expanded={isOpen}
+        aria-haspopup="menu"
+        title={t("devices.table.moreActions")}
+        className={`flex h-8 w-8 items-center justify-center rounded-lg border transition ${
+          isOpen
+            ? "border-blue-500/60 bg-blue-500/15 text-blue-300"
+            : "border-slate-700/80 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+        }`}
+      >
+        <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+      </button>
+    );
+  };
+
+  const renderPortalMenu = () => {
+    if (!menuState || typeof document === "undefined") return null;
+    const dev = devices.find((d) => d.id === menuState.devId);
+    if (!dev) return null;
+    const { canManage, canOperate, liveCount } = getDevicePerms(dev);
+    const primaryKind = getPrimaryActionKind(dev, canOperate);
+
+    const style: React.CSSProperties = menuPos
+      ? {
+          position: "fixed",
+          left: menuPos.left,
+          top: menuPos.top,
+          bottom: menuPos.bottom,
+          maxHeight: menuPos.maxHeight,
+        }
+      : {
+          position: "fixed",
+          left: Math.max(12, menuState.rect.right - 224),
+          top: menuState.rect.bottom + 6,
+          visibility: "hidden",
+        };
+
+    return createPortal(
+      <div
+        ref={menuRef}
+        role="menu"
+        style={style}
+        className="z-50 w-56 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-left text-xs shadow-2xl shadow-black/40"
+      >
+        {/* Mobile-only or compact-breakpoint shortcuts that are inline buttons on wider screens */}
+        {primaryKind !== "webRemote" &&
+          webRemoteEnabled &&
+          dev.online &&
+          dev.status !== 0 && (
+            <button
+              type="button"
+              role="menuitem"
+              onClick={() => {
+                closeMenu();
+                openWebRemoteTab(dev.id);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-2 text-cyan-300 transition hover:bg-slate-800 md:hidden"
+            >
+              <MonitorPlay className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("remote.action.webControl")}</span>
+            </button>
+          )}
+        {primaryKind !== "connect" && (
+          <a
+            role="menuitem"
+            href={connectUrl(dev.id)}
+            onClick={closeMenu}
+            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 md:hidden"
+          >
+            <ExternalLink className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
+            <span>{t("devices.action.connect")}</span>
+          </a>
+        )}
+        {webRemoteEnabled && canOperate && dev.online && dev.status !== 0 && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              closeMenu();
+              openWebTerminalTab(dev.id);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-2 text-emerald-300 transition hover:bg-slate-800 md:hidden"
+          >
+            <TerminalIcon className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t("remote.terminal.openAction")}</span>
+          </button>
+        )}
+        {webRemoteEnabled && canOperate && dev.status !== 0 && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              closeMenu();
+              onOpenShare(dev);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 lg:hidden"
+          >
+            <Link2 className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
+            <span>{t("devices.share.actionTitle")}</span>
+          </button>
+        )}
+        {liveCount > 0 && (
+          <button
+            type="button"
+            role="menuitem"
+            onClick={() => {
+              closeMenu();
+              onOpenConns(dev);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-2 text-cyan-300 transition hover:bg-slate-800"
+          >
+            <PowerOff className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t("devices.table.manageConns", { count: liveCount })}</span>
+          </button>
+        )}
+        {canOperate && Boolean(dev.mac_address) && dev.online && (
+          <button
+            type="button"
+            role="menuitem"
+            disabled={wakingId === dev.id}
+            onClick={() => {
+              closeMenu();
+              onWake(dev);
+            }}
+            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
+          >
+            <Power className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
+            <span>{t("devices.action.wake")}</span>
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => setOpenMenuId(isOpen ? null : dev.id)}
-          aria-label={t("devices.table.moreActions")}
-          aria-expanded={isOpen}
-          aria-haspopup="menu"
-          className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-700 bg-slate-800/80 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
+          role="menuitem"
+          onClick={() => {
+            closeMenu();
+            onOpenTimeline(dev);
+          }}
+          className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 transition hover:bg-slate-800"
         >
-          <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
+          <Activity className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
+          <span>{t("devices.timeline.actionTitle")}</span>
         </button>
-
-        {isOpen && (
-          <div
-            role="menu"
-            className="absolute right-0 z-30 mt-1.5 w-52 overflow-hidden rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-left text-xs shadow-2xl shadow-black/60"
-          >
-            {webRemoteEnabled && (
-              <a
-                role="menuitem"
-                href={connectUrl(dev.id)}
-                onClick={() => setOpenMenuId(null)}
-                className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
-              >
-                <ExternalLink className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-                <span>{t("devices.action.connect")}</span>
-              </a>
-            )}
-            {liveCount > 0 && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpenMenuId(null);
-                  onOpenConns(dev);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-cyan-300 transition hover:bg-slate-800"
-              >
-                <PowerOff className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t("devices.table.manageConns", { count: liveCount })}</span>
-              </button>
-            )}
-            {webRemoteEnabled && canOperate && dev.online && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpenMenuId(null);
-                  openWebTerminalTab(dev.id);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-emerald-300 transition hover:bg-slate-800"
-              >
-                <TerminalIcon className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>{t("remote.terminal.openAction")}</span>
-              </button>
-            )}
-            {webRemoteEnabled && canOperate && (
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setOpenMenuId(null);
-                  onOpenShare(dev);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
-              >
-                <Link2 className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
-                <span>{t("devices.share.actionTitle")}</span>
-              </button>
-            )}
-            {canOperate && Boolean(dev.mac_address) && dev.online && (
-              <button
-                type="button"
-                role="menuitem"
-                disabled={wakingId === dev.id}
-                onClick={() => {
-                  setOpenMenuId(null);
-                  onWake(dev);
-                }}
-                className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Power className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-                <span>{t("devices.action.wake")}</span>
-              </button>
-            )}
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            closeMenu();
+            onViewAudits(dev);
+          }}
+          className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
+        >
+          <FileSearch className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+          <span>{t("devices.table.viewAudits")}</span>
+        </button>
+        <button
+          type="button"
+          role="menuitem"
+          onClick={() => {
+            closeMenu();
+            onOpenAb(dev);
+          }}
+          className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
+        >
+          <BookPlus className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+          <span>{t("devices.addToAb.title")}</span>
+        </button>
+        {canManage && (
+          <>
+            <div className="my-1 border-t border-slate-800" />
             <button
               type="button"
               role="menuitem"
               onClick={() => {
-                setOpenMenuId(null);
-                onOpenTimeline(dev);
+                closeMenu();
+                onOpenEdit(dev);
               }}
-              className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
+              className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 md:hidden"
             >
-              <Activity className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-              <span>{t("devices.timeline.actionTitle")}</span>
+              <Pencil className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
+              <span>{t("devices.action.editTitle")}</span>
             </button>
             <button
               type="button"
               role="menuitem"
+              disabled={deletingId === dev.id}
               onClick={() => {
-                setOpenMenuId(null);
-                onViewAudits(dev);
+                closeMenu();
+                onDelete(dev);
               }}
-              className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
+              className="flex w-full items-center gap-2 px-3 py-2 text-rose-300 transition hover:bg-rose-500/15 disabled:opacity-50"
             >
-              <FileSearch className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-              <span>{t("devices.table.viewAudits")}</span>
+              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>{t("devices.delete.confirmTitle")}</span>
             </button>
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                setOpenMenuId(null);
-                onOpenAb(dev);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
-            >
-              <BookPlus className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-              <span>{t("devices.addToAb.title")}</span>
-            </button>
-            {canManage && (
-              <>
-                <div className="my-1 border-t border-slate-800" />
-                <button
-                  type="button"
-                  role="menuitem"
-                  onClick={() => {
-                    setOpenMenuId(null);
-                    onOpenEdit(dev);
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
-                >
-                  <Pencil className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-                  <span>{t("devices.action.editTitle")}</span>
-                </button>
-                <button
-                  type="button"
-                  role="menuitem"
-                  disabled={deletingId === dev.id}
-                  onClick={() => {
-                    setOpenMenuId(null);
-                    onDelete(dev);
-                  }}
-                  className="flex w-full items-center gap-2 px-3 py-2 text-rose-300 transition hover:bg-rose-500/15 disabled:opacity-50"
-                >
-                  <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                  <span>{t("devices.delete.confirmTitle")}</span>
-                </button>
-              </>
-            )}
-          </div>
+          </>
         )}
-      </div>
+      </div>,
+      document.body,
     );
   };
 
@@ -513,7 +731,7 @@ export function DevicesTable({
 
                     <div className="flex shrink-0 items-center gap-1.5">
                       {renderPrimaryAction(dev, canOperate)}
-                      {renderOverflowMenu(dev, canManage, canOperate, liveCount)}
+                      {renderOverflowTrigger(dev)}
                     </div>
                   </div>
 
@@ -823,9 +1041,10 @@ export function DevicesTable({
                       </td>
 
                       <td className="px-4 py-3.5 align-top">
-                        <div className="flex items-center justify-end gap-1.5">
+                        <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
                           {renderPrimaryAction(dev, canOperate)}
-                          {renderOverflowMenu(dev, canManage, canOperate, liveCount)}
+                          {renderDesktopQuickActions(dev, canManage, canOperate)}
+                          {renderOverflowTrigger(dev)}
                         </div>
                       </td>
                     </tr>
@@ -836,6 +1055,7 @@ export function DevicesTable({
           </div>
         </>
       )}
+      {renderPortalMenu()}
     </div>
   );
 }
