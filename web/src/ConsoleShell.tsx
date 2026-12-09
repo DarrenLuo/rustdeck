@@ -1,4 +1,5 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 import { Loader2 } from "lucide-react";
 import { listAddressBooks } from "./api/addressbook";
 import { getSetupStatus, logout } from "./api/auth";
@@ -193,12 +194,41 @@ export default function ConsoleShell() {
     const queryStr = qs.toString();
     const targetUrl = queryStr ? `${basePath}?${queryStr}` : basePath;
     const currentUrl = `${window.location.pathname}${window.location.search}`;
+    const isCrossPage = resolvePageFromPath(window.location.pathname) !== page;
     if (currentUrl !== targetUrl) {
       window.history.pushState(null, "", targetUrl);
     }
-    setActivePage(page);
-    setNavSeq((s) => s + 1);
-    window.scrollTo({ top: 0 });
+
+    const commitUpdate = () => {
+      setActivePage(page);
+      setNavSeq((s) => s + 1);
+    };
+
+    const focusMain = () => {
+      window.scrollTo({ top: 0 });
+      if (isCrossPage) {
+        document.getElementById("main-content")?.focus({ preventScroll: true });
+      }
+    };
+
+    const reducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    const startViewTransition = (
+      document as Document & {
+        startViewTransition?: (cb: () => void) => { finished: Promise<void> };
+      }
+    ).startViewTransition;
+
+    if (isCrossPage && typeof startViewTransition === "function" && !reducedMotion) {
+      const vt = startViewTransition.call(document, () => {
+        flushSync(commitUpdate);
+      });
+      vt.finished.finally(focusMain);
+    } else {
+      commitUpdate();
+      focusMain();
+    }
   }, []);
 
   const toggleAutoRefresh = useCallback(() => {
@@ -558,6 +588,7 @@ export default function ConsoleShell() {
         activePage={effectivePage}
         onNavigate={navigate}
         autoRefresh={autoRefresh}
+        sseConnected={sseConnected}
         onToggleAutoRefresh={toggleAutoRefresh}
         refreshing={manualRefreshing}
         onManualRefresh={() => void fetchAllData("manual")}

@@ -179,7 +179,7 @@ export function GroupsPage({
         .toLowerCase()
         .includes(kw);
     });
-    return [...list].sort((a, b) => {
+    return list.toSorted((a, b) => {
       if (sortBy === "devices") {
         const diff = b.device_count - a.device_count;
         if (diff !== 0) return diff;

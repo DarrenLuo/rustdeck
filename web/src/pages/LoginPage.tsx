@@ -149,7 +149,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
           </p>
         </div>
 
-        <div className="rounded-2xl border border-slate-800/90 bg-slate-900/85 p-6 shadow-2xl shadow-black/50 backdrop-blur-md">
+        <div className="surface-elevated rounded-2xl border border-slate-800/90 bg-slate-900/88 p-6 backdrop-blur-md">
           {!pending2fa ? (
             <form onSubmit={handlePasswordSubmit} className="space-y-4">
               <div>
@@ -208,7 +208,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               <button
                 type="submit"
                 disabled={submitting}
-                className="flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white shadow-lg shadow-blue-600/20 transition hover:bg-blue-700 disabled:opacity-50"
+                className="btn-brand-primary flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition disabled:opacity-50"
               >
                 {submitting ? (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />

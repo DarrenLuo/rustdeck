@@ -337,7 +337,7 @@ export function DashboardPage({
               key={card.key}
               type="button"
               onClick={() => onNavigate(card.page, card.params)}
-              className="group flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/75 p-4 text-left transition hover:border-slate-700 hover:bg-slate-900"
+              className="kpi-card group flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/80 p-4 text-left hover:bg-slate-900"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="truncate text-xs font-medium text-slate-400">

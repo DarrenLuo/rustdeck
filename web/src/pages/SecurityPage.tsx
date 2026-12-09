@@ -211,7 +211,7 @@ export function SecurityPage({
         .toLowerCase()
         .includes(kw);
     });
-    return [...list].sort((a, b) => {
+    return list.toSorted((a, b) => {
       if (a.is_current !== b.is_current) return a.is_current ? -1 : 1;
       let diff = 0;
       if (sessionSort === "lastUsed") {

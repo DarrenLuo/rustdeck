@@ -153,7 +153,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
               onMouseLeave={() => resumeTimer(toast.id)}
               onFocus={() => pauseTimer(toast.id)}
               onBlur={() => resumeTimer(toast.id)}
-              className={`animate-toast-in pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-3 shadow-2xl shadow-black/50 backdrop-blur-md ${border}`}
+              className={`animate-toast-in surface-elevated pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-3 backdrop-blur-md ${border}`}
             >
               <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${iconColor}`} aria-hidden="true" />
               <p className="min-w-0 flex-1 text-sm leading-5 text-slate-100">

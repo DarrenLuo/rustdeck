@@ -25,6 +25,7 @@ interface SortHeaderProps<K extends string> {
   onSort: (key: K) => void;
   className?: string;
   align?: "left" | "right";
+  compact?: boolean;
 }
 
 export function SortHeader<K extends string>({
@@ -34,6 +35,7 @@ export function SortHeader<K extends string>({
   onSort,
   className = "",
   align = "left",
+  compact = false,
 }: SortHeaderProps<K>) {
   const active = current.key === sortKey;
   const ariaSort = active
@@ -46,7 +48,7 @@ export function SortHeader<K extends string>({
     <th
       scope="col"
       aria-sort={ariaSort}
-      className={`px-4 py-3 font-medium ${align === "right" ? "text-right" : "text-left"} ${className}`}
+      className={`${compact ? "px-3" : "px-4"} py-3 font-medium ${align === "right" ? "text-right" : "text-left"} ${className}`}
     >
       <button
         type="button"

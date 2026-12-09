@@ -135,8 +135,7 @@ export function RemoteFileDrawer({
     const kw = filterText.trim().toLowerCase();
     return entries
       .filter((e) => (!kw ? true : e.name.toLowerCase().includes(kw)))
-      .slice()
-      .sort((a, b) => {
+      .toSorted((a, b) => {
         const aDir = isDirEntry(a) ? 0 : 1;
         const bDir = isDirEntry(b) ? 0 : 1;
         if (aDir !== bDir) return aDir - bDir;

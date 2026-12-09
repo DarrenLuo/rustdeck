@@ -189,8 +189,8 @@ export function CommandPalette({
       });
     }
 
-    const matchedDevices = [...devices]
-      .sort(stableCompareDevices)
+    const matchedDevices = devices
+      .toSorted(stableCompareDevices)
       .filter((dev) => {
         if (!kw) return true;
         const cleanId = cleanDeviceId(dev.id).toLowerCase();
@@ -499,7 +499,7 @@ export function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-label={t("cmd.ariaLabel")}
-        className="animate-modal-in flex max-h-[76dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900 shadow-2xl shadow-black/60"
+        className="animate-modal-in surface-elevated flex max-h-[76dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900"
       >
         <div className="flex items-center gap-2.5 border-b border-slate-800 px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />

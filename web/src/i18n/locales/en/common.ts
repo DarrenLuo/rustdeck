@@ -3,7 +3,7 @@ import type { common as zhCommon } from "../zh-CN/common";
 export const common: Record<keyof typeof zhCommon, string> = {
   // Brand & global
   "brand.tagline": "Open-Source Self-Hosted Control Plane for RustDesk",
-  "brand.sidebarSubtitle": "Open Console for RustDesk",
+  "brand.sidebarSubtitle": "Self-Hosted Console",
   "brand.documentTitle": "RustDeck — Self-Hosted Console",
 
   // Common actions & states
@@ -154,8 +154,10 @@ export const common: Record<keyof typeof zhCommon, string> = {
   "sidebar.twoFaOffTitle": "TOTP 2FA is not enabled. Click to set it up now.",
   "sidebar.copyOriginTitle": "Click to copy API Server URL",
   "sidebar.copiedOrigin": "Copied API URL: {origin}",
-  "sidebar.autoRefreshTitle": "Toggle 15s auto-refresh",
+  "sidebar.autoRefreshTitle": "Toggle auto-sync (uses real-time SSE when connected)",
   "sidebar.autoRefreshLabel": "15s Auto",
+  "sidebar.liveSyncLabel": "Live Sync",
+  "sidebar.liveSyncTitle": "Connected to live SSE stream; click to toggle auto-sync",
   "sidebar.autoRefreshShort": "Auto",
   "sidebar.manualRefreshTitle": "Refresh data now",
 

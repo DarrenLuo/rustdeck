@@ -266,7 +266,7 @@ export function ServerInfoCard({
       <button
         type="button"
         onClick={() => onNavigate("setup")}
-        className="mt-5 flex w-full items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-medium text-white transition hover:bg-blue-700"
+        className="btn-brand-primary mt-5 flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition"
       >
         <QrCode className="h-4 w-4" aria-hidden="true" />
         <span>{t("dashboard.server.goSetup")}</span>

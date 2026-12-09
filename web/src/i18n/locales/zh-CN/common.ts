@@ -1,7 +1,7 @@
 export const common = {
   // Brand & global
   "brand.tagline": "开源自托管 RustDesk 控制平面",
-  "brand.sidebarSubtitle": "Open Console for RustDesk",
+  "brand.sidebarSubtitle": "自托管控制平面",
   "brand.documentTitle": "RustDeck — 自托管控制台",
 
   // Common actions & states
@@ -152,8 +152,10 @@ export const common = {
   "sidebar.twoFaOffTitle": "尚未启用 TOTP 2FA，点击立即前往开启",
   "sidebar.copyOriginTitle": "点击复制 API Server 地址",
   "sidebar.copiedOrigin": "已复制 API 地址：{origin}",
-  "sidebar.autoRefreshTitle": "开启/关闭 15 秒自动刷新",
+  "sidebar.autoRefreshTitle": "开启/关闭自动刷新（优先使用 SSE 实时推送）",
   "sidebar.autoRefreshLabel": "15s 自动刷新",
+  "sidebar.liveSyncLabel": "实时同步",
+  "sidebar.liveSyncTitle": "已连接 SSE 实时推送流，点击切换自动同步开关",
   "sidebar.autoRefreshShort": "自动",
   "sidebar.manualRefreshTitle": "立即刷新数据",
 

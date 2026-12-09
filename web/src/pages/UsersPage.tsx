@@ -68,7 +68,7 @@ export function UsersPage({ currentUser, users, onRefresh }: UsersPageProps) {
         .includes(kw);
     });
     const dirMul = sort.dir === "asc" ? 1 : -1;
-    return [...list].sort((a, b) => {
+    return list.toSorted((a, b) => {
       let cmp = 0;
       if (sort.key === "role") {
         cmp = Number(b.is_admin) - Number(a.is_admin);

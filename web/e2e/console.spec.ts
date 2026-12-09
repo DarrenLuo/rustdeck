@@ -63,6 +63,13 @@ test.describe("RustDeck Console E2E Smoke", () => {
       }
       await page.keyboard.press("Escape");
       await expect(menu).toBeHidden();
+
+      // Open Add Device modal (native <dialog> top-layer) and verify Escape exit transition closes cleanly
+      await page.locator('button:has-text("手动添加设备"), button:has-text("Add Device")').first().click();
+      const nativeDialog = page.locator("dialog[open]").first();
+      await expect(nativeDialog).toBeVisible();
+      await page.keyboard.press("Escape");
+      await expect(nativeDialog).toBeHidden();
     } finally {
       if (token) {
         await page.request.delete(`/api/console/devices/${e2eDevId}`, {

@@ -124,6 +124,7 @@ export function DevicesTable({
     bottom?: number;
     left: number;
     maxHeight: number;
+    openUp: boolean;
   } | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -166,12 +167,14 @@ export function DevicesTable({
         top: menuState.rect.bottom + gap,
         left,
         maxHeight: Math.max(120, spaceBelow - gap),
+        openUp: false,
       });
     } else {
       setMenuPos({
         bottom: vh - menuState.rect.top + gap,
         left,
         maxHeight: Math.max(120, spaceAbove - gap),
+        openUp: true,
       });
     }
   }, [menuState]);
@@ -280,7 +283,7 @@ export function DevicesTable({
           type="button"
           disabled={dev.status === 0}
           onClick={() => openWebRemoteTab(dev.id)}
-          className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2.5 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
+          className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg border px-2 py-1.5 text-xs font-medium transition disabled:cursor-not-allowed disabled:opacity-45 ${
             muted
               ? "border-slate-700 bg-slate-800/70 text-slate-300 hover:bg-slate-700"
               : "border-cyan-500/40 bg-cyan-500/15 text-cyan-200 hover:bg-cyan-500/25"
@@ -296,7 +299,7 @@ export function DevicesTable({
     return (
       <a
         href={connectUrl(dev.id)}
-        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
+        className={`inline-flex items-center gap-1 whitespace-nowrap rounded-lg px-2 py-1.5 text-xs font-medium transition ${
           muted
             ? "border border-slate-700 bg-slate-800/70 text-slate-300 hover:bg-slate-700"
             : "bg-blue-600/90 text-white hover:bg-blue-700"
@@ -360,7 +363,7 @@ export function DevicesTable({
             onClick={() => onOpenShare(dev)}
             aria-label={t("devices.share.actionTitle")}
             title={t("devices.share.actionTitle")}
-            className={`hidden lg:inline-flex ${iconBtnBase} hover:border-violet-500/45 hover:bg-violet-500/15 hover:text-violet-300`}
+            className={`hidden xl:inline-flex ${iconBtnBase} hover:border-violet-500/45 hover:bg-violet-500/15 hover:text-violet-300`}
           >
             <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
           </button>
@@ -427,6 +430,7 @@ export function DevicesTable({
           top: menuPos.top,
           bottom: menuPos.bottom,
           maxHeight: menuPos.maxHeight,
+          transformOrigin: menuPos.openUp ? "bottom right" : "top right",
         }
       : {
           position: "fixed",
@@ -440,7 +444,9 @@ export function DevicesTable({
         ref={menuRef}
         role="menu"
         style={style}
-        className="z-50 w-56 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-left text-xs shadow-2xl shadow-black/40"
+        className={`surface-elevated z-50 w-56 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-left text-xs ${
+          menuPos ? "animate-menu-in" : ""
+        }`}
       >
         {/* Mobile-only or compact-breakpoint shortcuts that are inline buttons on wider screens */}
         {primaryKind !== "webRemote" &&
@@ -493,7 +499,7 @@ export function DevicesTable({
               closeMenu();
               onOpenShare(dev);
             }}
-            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 lg:hidden"
+            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 xl:hidden"
           >
             <Link2 className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
             <span>{t("devices.share.actionTitle")}</span>
@@ -777,7 +783,7 @@ export function DevicesTable({
             <table className="w-full border-collapse text-left text-sm">
               <thead>
                 <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
-                  <th className="w-10 px-3 py-3 text-center">
+                  <th className="w-9 px-2.5 py-3 text-center">
                     <input
                       ref={selectAllRef}
                       type="checkbox"
@@ -792,26 +798,30 @@ export function DevicesTable({
                     sortKey="online_name"
                     current={sort}
                     onSort={onSort}
+                    compact
                   />
                   <SortHeader
                     label={t("devices.table.colHostHw")}
                     sortKey="hostname"
                     current={sort}
                     onSort={onSort}
+                    compact
                   />
                   <SortHeader
                     label={t("devices.table.colOwnership")}
                     sortKey="owner"
                     current={sort}
                     onSort={onSort}
+                    compact
                   />
                   <SortHeader
                     label={t("devices.table.colNetwork")}
                     sortKey="last_seen"
                     current={sort}
                     onSort={onSort}
+                    compact
                   />
-                  <th scope="col" className="px-4 py-3 text-right">
+                  <th scope="col" className="px-3 py-3 text-right">
                     {t("devices.table.colActions")}
                   </th>
                 </tr>
@@ -857,7 +867,7 @@ export function DevicesTable({
                         selectedIds.has(dev.id) ? "bg-blue-600/8" : ""
                       }`}
                     >
-                      <td className="w-10 px-3 py-3.5 text-center align-top">
+                      <td className="w-9 px-2.5 py-3.5 text-center align-top">
                         <input
                           type="checkbox"
                           checked={selectedIds.has(dev.id)}
@@ -866,7 +876,7 @@ export function DevicesTable({
                           className="mt-0.5 h-4 w-4 rounded border-slate-700 bg-slate-950 text-blue-600"
                         />
                       </td>
-                      <td className="px-4 py-3.5 align-top">
+                      <td className="px-3 py-3.5 align-top">
                         <div className="flex items-center gap-2">
                           <OnlineDot online={dev.online} showLabel />
                           {dev.status === 0 && (
@@ -889,7 +899,7 @@ export function DevicesTable({
                             type="button"
                             onClick={() => onOpenConns(dev)}
                             title={`${livePillText} — ${t("devices.table.manageConns", { count: liveCount })}`}
-                            className="mt-1.5 inline-flex max-w-[230px] items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-0.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/25"
+                            className="mt-1.5 inline-flex max-w-[172px] items-center gap-1.5 rounded-full border border-cyan-500/40 bg-cyan-500/15 px-2 py-0.5 text-xs font-medium text-cyan-300 transition hover:bg-cyan-500/25"
                           >
                             <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-cyan-400 animate-live-dot" />
                             <span className="truncate">{livePillText}</span>
@@ -897,8 +907,8 @@ export function DevicesTable({
                         )}
                       </td>
 
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="flex flex-wrap items-center gap-2">
+                      <td className="px-3 py-3.5 align-top">
+                        <div className="flex flex-wrap items-center gap-1.5">
                           <span className="font-medium text-slate-100">
                             {dev.hostname || t("common.unnamedDevice")}
                           </span>
@@ -921,7 +931,7 @@ export function DevicesTable({
                         <div className="mt-1 space-y-0.5 text-xs text-slate-400">
                           {(dev.cpu || dev.memory) && (
                             <div
-                              className="max-w-xs truncate"
+                              className="max-w-[215px] truncate"
                               title={`${dev.cpu} ${dev.memory}`}
                             >
                               {[dev.cpu, dev.memory].filter(Boolean).join(" · ")}
@@ -934,7 +944,7 @@ export function DevicesTable({
                           )}
                           {dev.note && (
                             <div
-                              className="line-clamp-2 max-w-xs text-slate-500"
+                              className="line-clamp-2 max-w-[215px] text-slate-500"
                               title={dev.note}
                             >
                               {t("devices.table.note", { note: dev.note })}
@@ -943,7 +953,7 @@ export function DevicesTable({
                         </div>
                       </td>
 
-                      <td className="px-4 py-3.5 align-top">
+                      <td className="px-3 py-3.5 align-top">
                         <div className="flex flex-wrap gap-1.5">
                           {dev.user_name ? (
                             <ToneBadge tone="blue">
@@ -1010,7 +1020,7 @@ export function DevicesTable({
                         </div>
                       </td>
 
-                      <td className="px-4 py-3.5 align-top text-xs">
+                      <td className="px-3 py-3.5 align-top text-xs">
                         <div>
                           <CopyableValue value={dev.ip} className="text-slate-200" />
                         </div>
@@ -1040,8 +1050,8 @@ export function DevicesTable({
                         </div>
                       </td>
 
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="flex items-center justify-end gap-1.5 whitespace-nowrap">
+                      <td className="px-3 py-3.5 align-top">
+                        <div className="flex items-center justify-end gap-1 whitespace-nowrap">
                           {renderPrimaryAction(dev, canOperate)}
                           {renderDesktopQuickActions(dev, canManage, canOperate)}
                           {renderOverflowTrigger(dev)}

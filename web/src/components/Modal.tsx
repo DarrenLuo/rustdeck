@@ -1,16 +1,15 @@
-import { useEffect, useId, useRef, type ReactNode, type RefObject } from "react";
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 import { useI18n } from "../i18n";
-import {
-  getFocusableElements,
-  isTopOverlay,
-  lockBodyScroll,
-  popOverlay,
-  pushOverlay,
-  trapFocusKeyDown,
-  unlockBodyScroll,
-} from "./overlayManager";
+import { popOverlay, pushOverlay } from "./overlayManager";
 
 export type ModalSize = "sm" | "md" | "lg" | "xl";
 
@@ -37,6 +36,52 @@ const SIZE_CLASSES: Record<ModalSize, string> = {
   xl: "max-w-4xl",
 };
 
+let cachedDisplayTransitionSupport: boolean | undefined;
+
+function canTransitionDisplay(): boolean {
+  if (cachedDisplayTransitionSupport !== undefined) {
+    return cachedDisplayTransitionSupport;
+  }
+  if (
+    typeof window === "undefined" ||
+    !window.CSS?.supports?.("transition-behavior", "allow-discrete") ||
+    !document.body
+  ) {
+    return false;
+  }
+  const probe = document.createElement("div");
+  probe.style.cssText =
+    "transition: display 1s allow-discrete !important; display: block;";
+  document.body.appendChild(probe);
+  window.getComputedStyle(probe).display;
+  probe.style.display = "none";
+  cachedDisplayTransitionSupport =
+    window.getComputedStyle(probe).display === "block";
+  probe.remove();
+  return cachedDisplayTransitionSupport;
+}
+
+function supportsTopLayerExit(): boolean {
+  return (
+    typeof window !== "undefined" &&
+    Boolean(window.CSS?.supports?.("overlay", "auto")) &&
+    canTransitionDisplay()
+  );
+}
+
+function isOutsideRect(
+  e: PointerEvent,
+  el: HTMLElement,
+): boolean {
+  const r = el.getBoundingClientRect();
+  return (
+    e.clientX < r.left ||
+    e.clientX > r.right ||
+    e.clientY < r.top ||
+    e.clientY > r.bottom
+  );
+}
+
 export function Modal({
   open,
   onClose,
@@ -47,7 +92,6 @@ export function Modal({
   children,
   closeOnBackdrop = true,
   closeOnEscape = true,
-  zIndexClass = "z-50",
   role = "dialog",
   descriptionId,
   initialFocusRef,
@@ -55,100 +99,154 @@ export function Modal({
   const { t } = useI18n();
   const titleId = useId();
   const subtitleId = useId();
-  const panelRef = useRef<HTMLDivElement>(null);
-  const backdropMouseDownRef = useRef(false);
+  const [rendered, setRendered] = useState(open);
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const onCloseRef = useRef(onClose);
   const closeOnEscapeRef = useRef(closeOnEscape);
+  const closeOnBackdropRef = useRef(closeOnBackdrop);
   onCloseRef.current = onClose;
   closeOnEscapeRef.current = closeOnEscape;
+  closeOnBackdropRef.current = closeOnBackdrop;
 
   useEffect(() => {
-    if (!open) return;
-    const prevActive = document.activeElement as HTMLElement | null;
-    const token = Symbol("modal");
-    pushOverlay(token);
-    lockBodyScroll();
+    if (open) setRendered(true);
+  }, [open]);
 
-    const focusTimer = window.requestAnimationFrame(() => {
-      const panel = panelRef.current;
-      if (!panel) return;
-      // Preserve focus if a child already took autoFocus inside this modal
-      if (document.activeElement && panel.contains(document.activeElement)) {
-        return;
-      }
-      if (initialFocusRef?.current && panel.contains(initialFocusRef.current)) {
-        initialFocusRef.current.focus();
-        return;
-      }
-      const focusables = getFocusableElements(panel);
-      if (focusables.length > 0) {
-        focusables[0].focus();
-      } else {
-        panel.focus();
-      }
-    });
+  // Synchronize native top-layer <dialog> lifecycle with smooth entry & exit transitions
+  useEffect(() => {
+    if (!rendered) return;
+    const dialog = dialogRef.current;
+    if (!dialog) return;
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!isTopOverlay(token)) return;
-      if (e.key === "Escape") {
-        if (!closeOnEscapeRef.current) {
-          e.preventDefault();
-          e.stopImmediatePropagation();
+    let cancelled = false;
+
+    if (open) {
+      const token = Symbol("modal");
+      pushOverlay(token);
+      dialog.removeAttribute("data-closing");
+      if (!dialog.open) {
+        dialog.showModal();
+      }
+
+      const focusTimer = window.requestAnimationFrame(() => {
+        if (cancelled) return;
+        if (
+          initialFocusRef?.current &&
+          dialog.contains(initialFocusRef.current)
+        ) {
+          initialFocusRef.current.focus();
+        }
+      });
+
+      const onCancel = (e: Event) => {
+        e.preventDefault();
+        if (closeOnEscapeRef.current) {
+          onCloseRef.current();
+        }
+      };
+
+      const nativeClosedBy = "closedBy" in HTMLDialogElement.prototype;
+      let pressedOutside = false;
+      const onPointerDown = (e: PointerEvent) => {
+        if (nativeClosedBy || !closeOnBackdropRef.current) {
+          pressedOutside = false;
           return;
         }
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onCloseRef.current();
+        pressedOutside = isOutsideRect(e, dialog);
+      };
+      const onPointerUp = (e: PointerEvent) => {
+        if (
+          !nativeClosedBy &&
+          closeOnBackdropRef.current &&
+          pressedOutside &&
+          isOutsideRect(e, dialog)
+        ) {
+          onCloseRef.current();
+        }
+        pressedOutside = false;
+      };
+
+      dialog.addEventListener("cancel", onCancel);
+      dialog.addEventListener("pointerdown", onPointerDown);
+      dialog.addEventListener("pointerup", onPointerUp);
+
+      return () => {
+        cancelled = true;
+        window.cancelAnimationFrame(focusTimer);
+        dialog.removeEventListener("cancel", onCancel);
+        dialog.removeEventListener("pointerdown", onPointerDown);
+        dialog.removeEventListener("pointerup", onPointerUp);
+        popOverlay(token);
+      };
+    }
+
+    // Play exit animation smoothly before closing & unmounting
+    const finishExit = async () => {
+      if (!dialog.open) {
+        if (!cancelled) setRendered(false);
         return;
       }
-      if (e.key === "Tab") {
-        trapFocusKeyDown(e, panelRef.current);
+
+      const waitAnims = async () => {
+        const anims =
+          typeof dialog.getAnimations === "function"
+            ? dialog.getAnimations({ subtree: true })
+            : [];
+        if (anims.length > 0) {
+          await Promise.race([
+            Promise.allSettled(anims.map((a) => a.finished)),
+            new Promise((r) => window.setTimeout(r, 260)),
+          ]);
+        }
+      };
+
+      if (supportsTopLayerExit()) {
+        dialog.close();
+        await waitAnims();
+      } else {
+        dialog.setAttribute("data-closing", "");
+        await waitAnims();
+        if (cancelled) return;
+        dialog.removeAttribute("data-closing");
+        if (dialog.open) dialog.close();
+      }
+
+      if (!cancelled) {
+        setRendered(false);
       }
     };
-    document.addEventListener("keydown", onKeyDown, true);
+
+    void finishExit();
 
     return () => {
-      window.cancelAnimationFrame(focusTimer);
-      document.removeEventListener("keydown", onKeyDown, true);
-      popOverlay(token);
-      unlockBodyScroll();
-      if (prevActive && typeof prevActive.focus === "function" && document.contains(prevActive)) {
-        window.requestAnimationFrame(() => prevActive.focus());
-      }
+      cancelled = true;
     };
-  }, [open, initialFocusRef]);
+  }, [open, rendered, initialFocusRef]);
 
-  if (!open) return null;
+  if (!rendered) return null;
 
   const describedBy = descriptionId ?? (subtitle ? subtitleId : undefined);
+  const closedByValue = closeOnBackdrop
+    ? "any"
+    : closeOnEscape
+      ? "closerequest"
+      : "none";
 
-  const modalNode = (
-    <div
-      className={`modal-scrim fixed inset-0 ${zIndexClass} flex items-center justify-center p-4 backdrop-blur-sm`}
-      onMouseDown={(e) => {
-        backdropMouseDownRef.current = e.target === e.currentTarget;
-      }}
-      onClick={(e) => {
-        if (closeOnBackdrop && backdropMouseDownRef.current && e.target === e.currentTarget) {
-          onClose();
-        }
-        backdropMouseDownRef.current = false;
-      }}
+  const dialogNode = (
+    <dialog
+      ref={dialogRef}
+      {...({ closedby: closedByValue } as Record<string, string>)}
+      role={role === "alertdialog" ? "alertdialog" : undefined}
+      aria-labelledby={titleId}
+      aria-describedby={describedBy}
+      className={`rd-dialog w-full outline-none ${SIZE_CLASSES[size]}`}
     >
-      <div
-        ref={panelRef}
-        tabIndex={-1}
-        role={role}
-        aria-modal="true"
-        aria-labelledby={titleId}
-        aria-describedby={describedBy}
-        className={`animate-modal-in flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/70 bg-slate-900 shadow-2xl shadow-black/60 outline-none ${SIZE_CLASSES[size]}`}
-      >
+      <div className="surface-elevated flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/75 bg-slate-900">
         <div className="flex items-start justify-between gap-4 border-b border-slate-800 px-5 py-4">
           <div className="min-w-0">
-            <h2 id={titleId} className="truncate text-base font-semibold text-slate-100">
+            <h1 id={titleId} className="truncate text-base font-semibold text-slate-100">
               {title}
-            </h2>
+            </h1>
             {subtitle && (
               <p id={subtitleId} className="mt-0.5 text-xs text-slate-400">
                 {subtitle}
@@ -173,8 +271,10 @@ export function Modal({
           </div>
         )}
       </div>
-    </div>
+    </dialog>
   );
 
-  return typeof document !== "undefined" ? createPortal(modalNode, document.body) : modalNode;
+  return typeof document !== "undefined"
+    ? createPortal(dialogNode, document.body)
+    : dialogNode;
 }

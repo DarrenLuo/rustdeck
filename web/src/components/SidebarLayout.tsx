@@ -48,6 +48,7 @@ interface SidebarLayoutProps {
   activePage: NavPageId;
   onNavigate: NavNavigate;
   autoRefresh: boolean;
+  sseConnected?: boolean;
   onToggleAutoRefresh: () => void;
   refreshing: boolean;
   onManualRefresh: () => void;
@@ -73,6 +74,7 @@ export function SidebarLayout({
   activePage,
   onNavigate,
   autoRefresh,
+  sseConnected = false,
   onToggleAutoRefresh,
   refreshing,
   onManualRefresh,
@@ -207,7 +209,7 @@ export function SidebarLayout({
         )}
       </div>
 
-      <nav className="flex-1 space-y-1 overflow-y-auto px-2.5 py-3" aria-label="Main">
+      <nav className="sidebar-scroll flex-1 space-y-1 overflow-y-auto px-2.5 py-3" aria-label="Main">
         {visibleItems.map((item) => {
           const Icon = item.icon;
           const label = t(item.labelKey);
@@ -316,7 +318,11 @@ export function SidebarLayout({
                   autoRefresh ? "bg-emerald-400 animate-online-dot" : "bg-slate-600"
                 }`}
               />
-              <span>{t("sidebar.autoRefreshLabel")}</span>
+              <span>
+                {autoRefresh && sseConnected
+                  ? t("sidebar.liveSyncLabel")
+                  : t("sidebar.autoRefreshLabel")}
+              </span>
             </button>
           </div>
         </div>
@@ -436,7 +442,7 @@ export function SidebarLayout({
 
       {/* Main content */}
       <div className="flex min-w-0 flex-1 flex-col">
-        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-950/80 px-3 backdrop-blur-md sm:gap-3 sm:px-6">
+        <header className="sticky top-0 z-30 flex h-16 items-center justify-between gap-2 border-b border-slate-800/80 bg-slate-950/85 px-3 backdrop-blur-xl sm:gap-3 sm:px-6">
           <div className="flex min-w-0 flex-1 items-center gap-2.5 sm:gap-3">
             <button
               type="button"
@@ -486,8 +492,12 @@ export function SidebarLayout({
             </button>
 
             <div className="hidden items-center gap-2 lg:flex">
-              <LanguageToggle />
-              <ThemeToggle />
+              <div className="inline-flex items-center gap-1.5">
+                <LanguageToggle />
+                <ThemeToggle />
+              </div>
+
+              <span className="h-4 w-px bg-slate-800" aria-hidden="true" />
 
               <button
                 type="button"
@@ -528,18 +538,22 @@ export function SidebarLayout({
                 <Copy className="h-3 w-3 text-slate-500" aria-hidden="true" />
               </button>
 
+              <span className="h-4 w-px bg-slate-800" aria-hidden="true" />
+
               <button
                 type="button"
                 onClick={onToggleAutoRefresh}
                 aria-pressed={autoRefresh}
                 title={
                   lastUpdatedAt
-                    ? `${t("sidebar.autoRefreshTitle")} · ${t("sidebar.lastUpdated", { time: formatClock(lastUpdatedAt) })}`
-                    : t("sidebar.autoRefreshTitle")
+                    ? `${autoRefresh && sseConnected ? t("sidebar.liveSyncTitle") : t("sidebar.autoRefreshTitle")} · ${t("sidebar.lastUpdated", { time: formatClock(lastUpdatedAt) })}`
+                    : autoRefresh && sseConnected
+                      ? t("sidebar.liveSyncTitle")
+                      : t("sidebar.autoRefreshTitle")
                 }
                 className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs font-medium whitespace-nowrap transition ${
                   autoRefresh
-                    ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300"
+                    ? "border-emerald-500/35 bg-emerald-500/12 text-emerald-300 hover:bg-emerald-500/18"
                     : "border-slate-800 bg-slate-900 text-slate-400 hover:text-slate-200"
                 }`}
               >
@@ -548,7 +562,11 @@ export function SidebarLayout({
                     autoRefresh ? "bg-emerald-400 animate-online-dot" : "bg-slate-600"
                   }`}
                 />
-                <span>{t("sidebar.autoRefreshLabel")}</span>
+                <span>
+                  {autoRefresh && sseConnected
+                    ? t("sidebar.liveSyncLabel")
+                    : t("sidebar.autoRefreshLabel")}
+                </span>
               </button>
             </div>
 
@@ -576,7 +594,7 @@ export function SidebarLayout({
         <main
           id="main-content"
           tabIndex={-1}
-          className="mx-auto w-full max-w-[1440px] flex-1 p-4 outline-none sm:p-6"
+          className="console-main-view mx-auto w-full max-w-[1440px] flex-1 p-4 outline-none sm:p-6"
         >
           {children}
         </main>

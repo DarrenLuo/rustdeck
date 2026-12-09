@@ -254,7 +254,7 @@ export function AddressBooksPage({
       );
     });
     const dirMul = sort.dir === "asc" ? 1 : -1;
-    return [...list].sort((a, b) => {
+    return list.toSorted((a, b) => {
       let cmp = 0;
       if (sort.key === "id") {
         cmp = a.id.localeCompare(b.id);
