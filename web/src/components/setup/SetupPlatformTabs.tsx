@@ -4,7 +4,6 @@ import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
 import type { DesktopOs } from "../../utils/format";
 import { PasswordInput } from "../PasswordInput";
-import { ToneBadge } from "../StatusBadge";
 
 function escapePsSingle(val: string): string {
   return val.replace(/'/g, "''");
@@ -224,15 +223,15 @@ export function SetupPlatformTabs({
   };
 
   return (
-    <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75">
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-5 py-4">
-        <h2 className="text-sm font-semibold text-slate-100">
+    <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]">
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-subtle)] px-5 py-3.5">
+        <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-slate-100">
           {t("setup.platform.title")}
         </h2>
         <div
           role="tablist"
           aria-label={t("setup.platform.tabsAria")}
-          className="inline-flex rounded-xl border border-slate-800 bg-slate-950 p-1 text-xs"
+          className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)] p-0.5 text-[13px]"
         >
           {tabs.map(({ id, label, Icon }, idx) => {
             const active = platform === id;
@@ -250,13 +249,13 @@ export function SetupPlatformTabs({
                 tabIndex={active ? 0 : -1}
                 onClick={() => onSelectPlatform(id)}
                 onKeyDown={(e) => handleTabKeyDown(e, idx)}
-                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition ${
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors ${
                   active
-                    ? "bg-blue-600 text-white"
-                    : "text-slate-400 hover:text-slate-200"
+                    ? "bg-[var(--surface-1)] text-slate-100 shadow-xs ring-1 ring-inset ring-[var(--border-strong)]"
+                    : "text-slate-400 hover:text-slate-100"
                 }`}
               >
-                <Icon className="h-3.5 w-3.5" />
+                <Icon className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>{label}</span>
               </button>
             );
@@ -268,18 +267,18 @@ export function SetupPlatformTabs({
         id="setup-platform-panel"
         role="tabpanel"
         aria-labelledby={`setup-tab-${platform}`}
-        className="space-y-4 p-5"
+        className="divide-y divide-[var(--border-subtle)]"
       >
         {/* Method 1: Clipboard Import (common across all 3 platforms) */}
-        <div className="space-y-3 rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-4">
+        <div className="space-y-3 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-baseline gap-2">
               <h3 className="text-sm font-semibold text-slate-100">
                 {t("setup.platform.method1Title")}
               </h3>
-              <ToneBadge tone="emerald">
+              <span className="text-[13px] font-medium text-emerald-300">
                 {t("setup.platform.recommendedBadge")}
-              </ToneBadge>
+              </span>
             </div>
             <button
               type="button"
@@ -288,22 +287,22 @@ export function SetupPlatformTabs({
                 config &&
                 onCopy(config.config_string, t("setup.configStringLabel"))
               }
-              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/35 bg-emerald-500/12 px-3 py-1.5 text-[13px] font-medium text-emerald-200 transition-colors hover:bg-emerald-500/20 disabled:opacity-40"
             >
-              <Copy className="h-3.5 w-3.5" />
+              <Copy className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("setup.copyConfigShortBtn")}</span>
             </button>
           </div>
-          <ol className="space-y-2 text-xs leading-5 text-slate-300">
+          <ol className="space-y-2 text-[13px] leading-relaxed text-slate-300">
             <li>
-              <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20 font-mono text-[11px] font-bold text-emerald-300">
-                1
+              <span className="mr-2 font-mono text-[13px] font-semibold text-emerald-400">
+                1.
               </span>
               {t("setup.platform.method1Step1")}
             </li>
             <li>
-              <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20 font-mono text-[11px] font-bold text-emerald-300">
-                2
+              <span className="mr-2 font-mono text-[13px] font-semibold text-emerald-400">
+                2.
               </span>
               {t("setup.platform.method1Step2Before")}
               <strong className="text-slate-100">
@@ -312,8 +311,8 @@ export function SetupPlatformTabs({
               {t("setup.platform.method1Step2After")}
             </li>
             <li>
-              <span className="mr-2 inline-flex h-5 w-5 items-center justify-center rounded-full bg-emerald-500/20 font-mono text-[11px] font-bold text-emerald-300">
-                3
+              <span className="mr-2 font-mono text-[13px] font-semibold text-emerald-400">
+                3.
               </span>
               {t("setup.platform.method1Step3")}
             </li>
@@ -323,18 +322,16 @@ export function SetupPlatformTabs({
         {/* Platform-specific methods */}
         {platform === "windows" && (
           <>
-            <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <h3 className="text-sm font-semibold text-slate-100">
-                    {t("setup.platform.winRenameTitle")}
-                  </h3>
-                  <ToneBadge tone="blue">
-                    {t("setup.platform.winRenameBadge")}
-                  </ToneBadge>
-                </div>
+            <div className="space-y-2.5 p-5">
+              <div className="flex flex-wrap items-baseline gap-2">
+                <h3 className="text-sm font-semibold text-slate-100">
+                  {t("setup.platform.winRenameTitle")}
+                </h3>
+                <span className="text-[13px] text-slate-400">
+                  {t("setup.platform.winRenameBadge")}
+                </span>
               </div>
-              <p className="text-xs leading-5 text-slate-400">
+              <p className="text-[13px] leading-relaxed text-slate-400">
                 {t("setup.platform.winRenameDescBefore")}
                 <code className="text-slate-200">rustdesk.exe</code>
                 {t("setup.platform.winRenameDescAfter")}
@@ -353,14 +350,14 @@ export function SetupPlatformTabs({
               />
             </div>
 
-            <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-              <div className="flex items-center gap-2">
+            <div className="space-y-2.5 p-5">
+              <div className="flex flex-wrap items-baseline gap-2">
                 <h3 className="text-sm font-semibold text-slate-100">
                   {t("setup.platform.winPsTitle")}
                 </h3>
-                <ToneBadge tone="amber">
+                <span className="text-[13px] text-amber-300">
                   {t("setup.platform.winPsBadge")}
-                </ToneBadge>
+                </span>
               </div>
               <CodeBlock
                 title="PowerShell (Admin)"
@@ -377,12 +374,12 @@ export function SetupPlatformTabs({
 
         {platform === "macos" && (
           <>
-            <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-              <div className="flex items-center gap-2">
+            <div className="space-y-2.5 p-5">
+              <div className="flex flex-wrap items-baseline gap-2">
                 <h3 className="text-sm font-semibold text-slate-100">
                   {t("setup.platform.cliMethodTitle")}
                 </h3>
-                <ToneBadge tone="blue">Terminal</ToneBadge>
+                <span className="text-[13px] text-slate-400">Terminal</span>
               </div>
               <CodeBlock
                 title="macOS Terminal (zsh / bash)"
@@ -395,29 +392,31 @@ export function SetupPlatformTabs({
               />
             </div>
 
-            <div className="flex items-start gap-2.5 rounded-xl border border-amber-500/30 bg-amber-500/8 p-3.5 text-xs leading-5 text-amber-200">
-              <Shield className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
-              <span>
-                <strong>{t("setup.platform.macPermTitle")}</strong>
-                {t("setup.platform.macPermBefore")}
-                <strong>{t("setup.platform.macPermAcc")}</strong>
-                {t("setup.platform.macPermAnd")}
-                <strong>{t("setup.platform.macPermScreen")}</strong>
-                {t("setup.platform.macPermAfter")}
-              </span>
+            <div className="p-5">
+              <div className="flex items-start gap-2.5 rounded-lg border border-amber-500/30 bg-amber-500/8 p-3.5 text-[13px] leading-relaxed text-amber-200">
+                <Shield className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" />
+                <span>
+                  <strong>{t("setup.platform.macPermTitle")}</strong>
+                  {t("setup.platform.macPermBefore")}
+                  <strong>{t("setup.platform.macPermAcc")}</strong>
+                  {t("setup.platform.macPermAnd")}
+                  <strong>{t("setup.platform.macPermScreen")}</strong>
+                  {t("setup.platform.macPermAfter")}
+                </span>
+              </div>
             </div>
           </>
         )}
 
         {platform === "linux" && (
-          <div className="space-y-2.5 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
-            <div className="flex items-center gap-2">
+          <div className="space-y-2.5 p-5">
+            <div className="flex flex-wrap items-baseline gap-2">
               <h3 className="text-sm font-semibold text-slate-100">
                 {t("setup.platform.cliMethodTitle")}
               </h3>
-              <ToneBadge tone="blue">
+              <span className="text-[13px] text-slate-400">
                 {t("setup.platform.linuxCliBadge")}
-              </ToneBadge>
+              </span>
             </div>
             <CodeBlock
               title="Linux Shell"
@@ -432,35 +431,37 @@ export function SetupPlatformTabs({
         )}
 
         {/* Silent Fleet Provisioning Script Generator (Windows / macOS / Linux) */}
-        <div className="space-y-3 rounded-xl border border-cyan-500/25 bg-cyan-500/5 p-4">
+        <div className="space-y-3 p-5">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
+            <div className="flex flex-wrap items-baseline gap-2">
               <h3 className="text-sm font-semibold text-slate-100">
                 {t("setup.provision.title")}
               </h3>
-              <ToneBadge tone="cyan">{t("setup.provision.badge")}</ToneBadge>
+              <span className="text-[13px] text-cyan-300">
+                {t("setup.provision.badge")}
+              </span>
             </div>
             <button
               type="button"
               disabled={!provisioning}
               onClick={handleDownloadScript}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-3 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25 disabled:opacity-40"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-3 py-1.5 text-[13px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
               <span>{t("setup.provision.downloadBtn")}</span>
             </button>
           </div>
-          <p className="text-xs leading-5 text-slate-400">
+          <p className="text-[13px] leading-relaxed text-slate-400">
             {t("setup.provision.desc")}
           </p>
 
           <div className="grid gap-3 sm:grid-cols-2">
-            <label className="flex items-center gap-2 rounded-xl border border-slate-800 bg-slate-950/60 px-3 py-2 text-xs text-slate-200">
+            <label className="flex items-center gap-2.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-0)] px-3 py-2 text-[13px] text-slate-200">
               <input
                 type="checkbox"
                 checked={autoInstall}
                 onChange={(e) => setAutoInstall(e.target.checked)}
-                className="h-4 w-4 rounded border-slate-600 bg-slate-900 text-cyan-500"
+                className="h-4 w-4 rounded border-slate-600 bg-slate-900"
               />
               <span>{t("setup.provision.autoInstallLabel")}</span>
             </label>
@@ -471,6 +472,7 @@ export function SetupPlatformTabs({
                 placeholder={t("setup.provision.passwordPlaceholder")}
                 aria-label={t("setup.provision.passwordPlaceholder")}
                 autoComplete="new-password"
+                className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-0)] py-2 pl-3 text-[13px] text-slate-100 outline-none transition-colors focus:border-[var(--brand-solid-hover)]"
               />
             </div>
           </div>

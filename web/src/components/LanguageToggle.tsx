@@ -28,7 +28,7 @@ export function LanguageToggle({ className = "" }: { className?: string }) {
     <div
       role="radiogroup"
       aria-label={t("lang.ariaLabel")}
-      className={`inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 ${className}`}
+      className={`inline-flex items-center rounded-lg border border-slate-800 bg-[var(--surface-2)] p-0.5 ${className}`}
     >
       <span
         className="hidden items-center px-1.5 text-slate-500 sm:inline-flex"
@@ -52,9 +52,9 @@ export function LanguageToggle({ className = "" }: { className?: string }) {
             title={opt.label}
             onClick={() => setLocale(opt.code)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`inline-flex min-h-[28px] items-center justify-center rounded-md px-2 py-1 text-[11px] font-semibold tracking-tight transition ${
+            className={`inline-flex min-h-[28px] items-center justify-center rounded-md px-2 py-1 text-[13px] font-medium tracking-tight transition-colors ${
               active
-                ? "bg-blue-500/15 text-blue-300 ring-1 ring-inset ring-blue-500/35"
+                ? "bg-slate-900 text-slate-100 shadow-xs ring-1 ring-inset ring-slate-700/80"
                 : "text-slate-400 hover:text-slate-200"
             }`}
           >

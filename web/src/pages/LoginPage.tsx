@@ -133,30 +133,83 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
   };
 
   return (
-    <div className="console-bg relative flex min-h-dvh flex-col items-center justify-center p-4 pt-16">
-      <div className="fixed top-4 right-4 z-20 flex items-center gap-2">
-        <LanguageToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
-        <ThemeToggle className="shadow-lg shadow-black/20 backdrop-blur-md" />
-      </div>
-      <div className="w-full max-w-md space-y-5">
-        <div className="flex flex-col items-center text-center">
-          <RustDeckLogo className="mb-3 h-14 w-14 drop-shadow-[0_10px_24px_rgba(34,211,238,0.2)]" />
-          <h1 className="text-xl font-bold tracking-tight text-slate-100">
+    <div className="grid min-h-dvh grid-cols-1 bg-[var(--surface-0)] lg:grid-cols-12">
+      {/* Left Architectural Canvas (Desktop) */}
+      <div className="auth-stage-grid relative hidden flex-col justify-between overflow-hidden border-r border-white/10 p-10 text-white lg:col-span-7 lg:flex xl:p-14">
+        {/* Bespoke architectural node-topology linework */}
+        <svg
+          aria-hidden="true"
+          viewBox="0 0 640 640"
+          fill="none"
+          className="pointer-events-none absolute -right-24 -bottom-24 h-[520px] w-[520px] opacity-40"
+        >
+          <circle cx="320" cy="320" r="240" stroke="rgba(255,255,255,0.08)" strokeWidth="1" />
+          <circle cx="320" cy="320" r="172" stroke="rgba(255,255,255,0.1)" strokeWidth="1" strokeDasharray="4 6" />
+          <circle cx="320" cy="320" r="102" stroke="rgba(234,88,12,0.45)" strokeWidth="1.25" />
+          <line x1="80" y1="320" x2="560" y2="320" stroke="rgba(255,255,255,0.07)" strokeWidth="1" />
+          <line x1="320" y1="80" x2="320" y2="560" stroke="rgba(255,255,255,0.07)" strokeWidth="1" />
+          <line x1="150" y1="150" x2="490" y2="490" stroke="rgba(255,255,255,0.05)" strokeWidth="1" />
+          <circle cx="320" cy="320" r="6" fill="#ea580c" />
+          <circle cx="492" cy="320" r="4" fill="#2dd4bf" />
+          <circle cx="198" cy="198" r="3.5" fill="rgba(255,255,255,0.55)" />
+          <circle cx="418" cy="248" r="3.5" fill="rgba(251,146,60,0.85)" />
+        </svg>
+
+        <div className="relative z-10 flex items-center gap-3">
+          <RustDeckLogo className="h-10 w-10 shrink-0" />
+          <span className="text-lg font-bold tracking-[-0.03em] text-white">
+            RustDeck
+          </span>
+        </div>
+
+        <div className="relative z-10 max-w-xl space-y-4">
+          <h1 className="text-[clamp(2.25rem,3.6vw,3.35rem)] leading-[1.08] font-bold tracking-[-0.035em] text-white">
             RustDeck
           </h1>
-          <p className="mt-1 text-xs text-slate-400">
+          <p className="max-w-md text-[15px] leading-relaxed text-neutral-300">
             {t("brand.tagline")}
           </p>
         </div>
 
-        <div className="surface-elevated rounded-2xl border border-slate-800/90 bg-slate-900/88 p-6 backdrop-blur-md">
+        <div className="relative z-10 flex items-center justify-between gap-4 border-t border-white/10 pt-5">
+          <button
+            type="button"
+            onClick={handleCopyOrigin}
+            className="inline-flex max-w-full items-center gap-2 rounded-lg py-1 font-mono text-[13px] text-neutral-300 transition-colors hover:text-white"
+            title={t("login.copyApiTitle")}
+          >
+            <Globe className="h-4 w-4 shrink-0 text-[#ff7a3d]" aria-hidden="true" />
+            <span className="truncate">
+              {t("dashboard.server.apiServer")}: {origin}
+            </span>
+            <Copy className="h-3.5 w-3.5 shrink-0 text-neutral-400" aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      {/* Right Sign-In Stage */}
+      <div className="flex flex-col justify-between bg-[var(--surface-0)] p-6 sm:p-10 lg:col-span-5">
+        <div className="flex items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5 lg:hidden">
+            <RustDeckLogo className="h-9 w-9 shrink-0" />
+            <span className="text-base font-bold tracking-[-0.03em] text-slate-100">
+              RustDeck
+            </span>
+          </div>
+          <div className="ml-auto flex items-center gap-2">
+            <LanguageToggle />
+            <ThemeToggle />
+          </div>
+        </div>
+
+        <div className="mx-auto my-10 w-full max-w-[380px]">
           {!pending2fa ? (
-            <form onSubmit={handlePasswordSubmit} className="space-y-4">
-              <div>
-                <h2 className="text-base font-semibold text-slate-100">
+            <form onSubmit={handlePasswordSubmit} className="space-y-5">
+              <div className="space-y-1.5">
+                <h2 className="text-[22px] font-semibold tracking-[-0.025em] text-slate-100">
                   {t("login.title")}
                 </h2>
-                <p className="mt-0.5 text-xs text-slate-400">
+                <p className="text-sm text-slate-400">
                   {t("login.subtitle")}
                 </p>
               </div>
@@ -164,51 +217,53 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               {error && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
+                  className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
                 >
                   {error}
                 </div>
               )}
 
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  {t("login.username")}
-                </span>
-                <div className="relative">
-                  <UserIcon className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                  <input
-                    type="text"
-                    value={username}
-                    onChange={(e) => setUsername(e.target.value)}
-                    autoComplete="username"
-                    autoFocus
-                    placeholder="admin"
-                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pr-3 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-                  />
-                </div>
-              </label>
+              <div className="space-y-4">
+                <label className="block">
+                  <span className="mb-1.5 block text-[13px] font-medium text-slate-300">
+                    {t("login.username")}
+                  </span>
+                  <div className="relative">
+                    <UserIcon className="pointer-events-none absolute top-1/2 left-3.5 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <input
+                      type="text"
+                      value={username}
+                      onChange={(e) => setUsername(e.target.value)}
+                      autoComplete="username"
+                      autoFocus
+                      placeholder="admin"
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] py-2.5 pr-3.5 pl-10 text-sm text-slate-100 outline-none transition-colors focus:border-[var(--brand-solid-hover)] focus:ring-2 focus:ring-[var(--brand-soft)]"
+                    />
+                  </div>
+                </label>
 
-              <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-slate-300">
-                  {t("login.password")}
-                </span>
-                <div className="relative">
-                  <Lock className="pointer-events-none absolute top-1/2 left-3 z-10 h-4 w-4 -translate-y-1/2 text-slate-500" />
-                  <PasswordInput
-                    value={password}
-                    onChange={(e) => setPassword(e.target.value)}
-                    autoComplete="current-password"
-                    required
-                    placeholder={t("login.passwordPlaceholder")}
-                    className="w-full rounded-xl border border-slate-700/90 bg-slate-950 py-2.5 pl-9 text-sm text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
-                  />
-                </div>
-              </label>
+                <label className="block">
+                  <span className="mb-1.5 block text-[13px] font-medium text-slate-300">
+                    {t("login.password")}
+                  </span>
+                  <div className="relative">
+                    <Lock className="pointer-events-none absolute top-1/2 left-3.5 z-10 h-4 w-4 -translate-y-1/2 text-slate-500" />
+                    <PasswordInput
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      autoComplete="current-password"
+                      required
+                      placeholder={t("login.passwordPlaceholder")}
+                      className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] py-2.5 pl-10 text-sm text-slate-100 outline-none transition-colors focus:border-[var(--brand-solid-hover)] focus:ring-2 focus:ring-[var(--brand-soft)]"
+                    />
+                  </div>
+                </label>
+              </div>
 
               <button
                 type="submit"
                 disabled={submitting}
-                className="btn-brand-primary flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-semibold text-white transition disabled:opacity-50"
+                className="btn-brand-primary flex w-full items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
               >
                 {submitting ? (
                   <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -219,20 +274,20 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               </button>
 
               {oidcProviders.length > 0 && (
-                <div className="space-y-2.5 pt-2">
-                  <div className="flex items-center gap-3 text-xs text-slate-500">
-                    <div className="h-px flex-1 bg-slate-800" />
+                <div className="space-y-3 pt-2">
+                  <div className="flex items-center gap-3 text-[13px] text-slate-500">
+                    <div className="h-px flex-1 bg-[var(--border-subtle)]" />
                     <span>{t("login.ssoDivider")}</span>
-                    <div className="h-px flex-1 bg-slate-800" />
+                    <div className="h-px flex-1 bg-[var(--border-subtle)]" />
                   </div>
                   <div className="space-y-2">
                     {oidcProviders.map((provider) => (
                       <a
                         key={provider.name}
                         href={getWebOidcStartUrl(provider.name)}
-                        className="flex w-full items-center justify-center gap-2 rounded-xl border border-slate-700/90 bg-slate-950/80 px-4 py-2.5 text-sm font-medium text-slate-200 transition hover:border-cyan-500/50 hover:bg-slate-800/80 hover:text-slate-100"
+                        className="flex w-full items-center justify-center gap-2 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] px-4 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-[var(--surface-2)] hover:text-slate-100"
                       >
-                        <LogIn className="h-4 w-4 text-cyan-400" aria-hidden="true" />
+                        <LogIn className="h-4 w-4 text-[var(--brand-ink)]" aria-hidden="true" />
                         <span>
                           {t("login.ssoContinueWith", {
                             name: provider.display_name,
@@ -245,33 +300,27 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
               )}
             </form>
           ) : (
-            <form onSubmit={handleTwoFaSubmit} className="space-y-4">
-              <div className="flex items-start justify-between gap-2">
-                <div>
-                  <div className="flex items-center gap-1.5 text-emerald-400">
-                    <ShieldCheck className="h-4 w-4" />
-                    <span className="text-xs font-medium">{t("login.twoFaTag")}</span>
-                  </div>
-                  <h2 className="mt-1 text-base font-semibold text-slate-100">
-                    {t("login.twoFaTitle", { name: pending2fa.displayName })}
-                  </h2>
-                  <p className="mt-0.5 text-xs text-slate-400">
-                    {t("login.twoFaSubtitle")}
-                  </p>
-                </div>
+            <form onSubmit={handleTwoFaSubmit} className="space-y-5">
+              <div className="space-y-1.5">
+                <h2 className="text-[22px] font-semibold tracking-[-0.025em] text-slate-100">
+                  {t("login.twoFaTitle", { name: pending2fa.displayName })}
+                </h2>
+                <p className="text-sm text-slate-400">
+                  {t("login.twoFaSubtitle")}
+                </p>
               </div>
 
               {error && (
                 <div
                   role="alert"
-                  className="rounded-xl border border-rose-500/40 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
+                  className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-sm text-rose-300"
                 >
                   {error}
                 </div>
               )}
 
               <label className="block">
-                <span className="mb-1.5 block text-xs font-medium text-slate-300">
+                <span className="mb-1.5 block text-[13px] font-medium text-slate-300">
                   {t("login.twoFaCodeLabel")}
                 </span>
                 <input
@@ -282,7 +331,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                   autoComplete="one-time-code"
                   autoFocus
                   placeholder={t("login.twoFaCodePlaceholder")}
-                  className="w-full rounded-xl border border-slate-700/90 bg-slate-950 px-3.5 py-2.5 text-center font-mono text-base tracking-widest text-slate-100 outline-none transition focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20"
+                  className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] px-3.5 py-2.5 text-center font-mono text-base tracking-widest text-slate-100 outline-none transition-colors focus:border-[var(--brand-solid-hover)] focus:ring-2 focus:ring-[var(--brand-soft)]"
                 />
               </label>
 
@@ -294,7 +343,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                     setError("");
                     setTfaCode("");
                   }}
-                  className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3.5 py-2.5 text-sm font-medium text-slate-200 transition hover:bg-slate-700"
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-1)] px-3.5 py-2.5 text-sm font-medium text-slate-200 transition-colors hover:bg-[var(--surface-2)]"
                 >
                   <ArrowLeft className="h-4 w-4" />
                   <span>{t("common.back")}</span>
@@ -302,7 +351,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                 <button
                   type="submit"
                   disabled={submitting}
-                  className="flex flex-1 items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-blue-700 disabled:opacity-50"
+                  className="btn-brand-primary flex flex-1 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-50"
                 >
                   {submitting ? (
                     <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
@@ -318,20 +367,19 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
           )}
         </div>
 
-        <div className="flex flex-col items-center gap-2">
+        <div className="flex items-center justify-center lg:hidden">
           <button
             type="button"
             onClick={handleCopyOrigin}
-            className="inline-flex max-w-full items-center gap-2 rounded-full border border-slate-800 bg-slate-900/90 px-3.5 py-1.5 font-mono text-xs text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
+            className="inline-flex max-w-full items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-1)] px-3 py-1.5 font-mono text-[13px] text-slate-300 transition-colors hover:text-slate-100"
             title={t("login.copyApiTitle")}
           >
-            <Globe className="h-3.5 w-3.5 shrink-0 text-cyan-400" />
-            <span className="truncate">
-              {t("dashboard.server.apiServer")}: {origin}
-            </span>
-            <Copy className="h-3 w-3 shrink-0 text-slate-500" />
+            <Globe className="h-3.5 w-3.5 shrink-0 text-[var(--brand-ink)]" aria-hidden="true" />
+            <span className="truncate">{origin}</span>
+            <Copy className="h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
           </button>
         </div>
+        <div className="hidden h-5 lg:block" aria-hidden="true" />
       </div>
     </div>
   );

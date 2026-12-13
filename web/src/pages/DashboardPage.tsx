@@ -28,7 +28,7 @@ import { CopyableValue } from "../components/CopyableValue";
 import { ServerInfoCard } from "../components/dashboard/ServerInfoCard";
 import { ActiveConnBadges } from "../components/devices/ActiveConnBadges";
 import type { NavNavigate, NavPageId } from "../components/SidebarLayout";
-import { OnlineDot, PlatformBadge, ToneBadge } from "../components/StatusBadge";
+import { OnlineDot, PlatformBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import {
@@ -139,7 +139,6 @@ export function DashboardPage({
     label: string;
     value: number;
     icon: typeof Radio;
-    accent: string;
     page: NavPageId;
     params?: Record<string, string>;
     sub?: string;
@@ -150,7 +149,6 @@ export function DashboardPage({
       label: t("dashboard.stat.fleetOnline"),
       value: onlineDevices,
       icon: Radio,
-      accent: "text-emerald-400 bg-emerald-500/12 border-emerald-500/25",
       page: "devices",
       params: { filter: "online" },
       sub: t("dashboard.stat.onlineSub", { total: totalDevices }),
@@ -161,7 +159,6 @@ export function DashboardPage({
       label: t("dashboard.stat.activeConns"),
       value: activeConns.length,
       icon: Activity,
-      accent: "text-cyan-400 bg-cyan-500/12 border-cyan-500/25",
       page: "devices",
       params: activeConns.length > 0 ? { filter: "active" } : undefined,
     },
@@ -170,7 +167,6 @@ export function DashboardPage({
       label: t("dashboard.stat.addressBooks"),
       value: stats?.total_address_books ?? 0,
       icon: BookUser,
-      accent: "text-indigo-400 bg-indigo-500/12 border-indigo-500/25",
       page: "address-books",
     },
     {
@@ -178,7 +174,6 @@ export function DashboardPage({
       label: t("dashboard.stat.groups"),
       value: stats?.total_groups ?? 0,
       icon: FolderKanban,
-      accent: "text-amber-400 bg-amber-500/12 border-amber-500/25",
       page: "groups",
     },
     {
@@ -186,7 +181,6 @@ export function DashboardPage({
       label: t("dashboard.stat.strategies"),
       value: stats?.total_strategies ?? 0,
       icon: SlidersHorizontal,
-      accent: "text-violet-400 bg-violet-500/12 border-violet-500/25",
       page: "strategies",
     },
     ...(isAdmin
@@ -196,7 +190,6 @@ export function DashboardPage({
             label: t("dashboard.stat.users"),
             value: stats?.total_users ?? 0,
             icon: Users,
-            accent: "text-slate-300 bg-slate-700/40 border-slate-700",
             page: "users" as NavPageId,
           },
         ]
@@ -324,64 +317,65 @@ export function DashboardPage({
         </div>
       )}
 
-      {/* Balanced KPI stat cards (6 for admin, 5 for member) */}
-      <div
-        className={`grid grid-cols-2 gap-3.5 sm:grid-cols-3 ${
-          isAdmin ? "xl:grid-cols-6" : "xl:grid-cols-5"
-        }`}
-      >
-        {statCards.map((card) => {
-          const Icon = card.icon;
-          return (
-            <button
-              key={card.key}
-              type="button"
-              onClick={() => onNavigate(card.page, card.params)}
-              className="kpi-card group flex flex-col justify-between rounded-2xl border border-slate-800/90 bg-slate-900/80 p-4 text-left hover:bg-slate-900"
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="truncate text-xs font-medium text-slate-400">
-                  {card.label}
-                </span>
-                <span
-                  className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-lg border ${card.accent}`}
-                >
-                  <Icon className="h-3.5 w-3.5" aria-hidden="true" />
-                </span>
-              </div>
-              {initialLoading ? (
-                <div className="mt-3 h-7 w-16 animate-pulse rounded-md bg-slate-800/80" />
-              ) : (
-                <div className="mt-3 space-y-1.5">
-                  <div className="flex items-baseline justify-between gap-2">
-                    <span className="font-mono text-2xl font-bold tabular-nums text-slate-100">
-                      {card.value}
-                    </span>
-                    {card.sub && (
-                      <span className="truncate text-[11px] tabular-nums text-slate-400">
-                        {card.sub}
+      {/* Unified Swiss Architectural Telemetry Strip (6 for admin, 5 for member) */}
+      <div className="metric-strip overflow-hidden rounded-xl">
+        <div
+          className={`grid grid-cols-2 gap-px bg-[var(--border-subtle)] sm:grid-cols-3 ${
+            isAdmin ? "xl:grid-cols-6" : "xl:grid-cols-5"
+          }`}
+        >
+          {statCards.map((card) => {
+            const Icon = card.icon;
+            return (
+              <button
+                key={card.key}
+                type="button"
+                onClick={() => onNavigate(card.page, card.params)}
+                className="metric-cell group flex flex-col justify-between bg-[var(--surface-1)] px-5 py-4 text-left"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="truncate text-[13px] font-medium text-slate-400 transition-colors group-hover:text-slate-200">
+                    {card.label}
+                  </span>
+                  <Icon
+                    className="h-4 w-4 shrink-0 text-slate-500 transition-colors group-hover:text-[var(--brand-ink)]"
+                    aria-hidden="true"
+                  />
+                </div>
+                {initialLoading ? (
+                  <div className="mt-4 h-8 w-16 animate-pulse rounded-md bg-[var(--surface-2)]" />
+                ) : (
+                  <div className="mt-3.5 space-y-2">
+                    <div className="flex items-baseline justify-between gap-2">
+                      <span className="text-[30px] leading-none font-semibold tracking-[-0.035em] tabular-nums text-slate-100">
+                        {card.value}
                       </span>
+                      {card.sub && (
+                        <span className="truncate text-[13px] tabular-nums text-slate-400">
+                          {card.sub}
+                        </span>
+                      )}
+                    </div>
+                    {typeof card.progressPct === "number" && (
+                      <div className="h-[3px] w-full overflow-hidden rounded-full bg-[var(--surface-3)]">
+                        <div
+                          className="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
+                          style={{ width: `${card.progressPct}%` }}
+                        />
+                      </div>
                     )}
                   </div>
-                  {typeof card.progressPct === "number" && (
-                    <div className="h-1 w-full overflow-hidden rounded-full bg-slate-800">
-                      <div
-                        className="h-full rounded-full bg-emerald-500 transition-[width] duration-300"
-                        style={{ width: `${card.progressPct}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-            </button>
-          );
-        })}
+                )}
+              </button>
+            );
+          })}
+        </div>
       </div>
 
       {/* Live Active Connections */}
-      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/80 px-5 py-3.5">
-          <div className="flex items-center gap-2">
+      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-5 py-3.5">
+          <div className="flex items-center gap-2.5">
             <span
               className={`h-2 w-2 rounded-full ${
                 activeConns.length > 0
@@ -389,31 +383,35 @@ export function DashboardPage({
                   : "bg-slate-600"
               }`}
             />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-slate-100">
               {t("dashboard.activeConns.title")}
             </h2>
-            <ToneBadge tone={activeConns.length > 0 ? "cyan" : "slate"}>
+            <span
+              className={`text-[13px] font-medium tabular-nums ${
+                activeConns.length > 0 ? "text-cyan-300" : "text-slate-400"
+              }`}
+            >
               {activeConns.length === 1
                 ? t("dashboard.activeConns.countOne")
                 : t("dashboard.activeConns.count", { count: activeConns.length })}
-            </ToneBadge>
+            </span>
           </div>
-          <span className="text-xs text-slate-500">
+          <span className="text-[13px] text-slate-400">
             {t("dashboard.activeConns.subtitle")}
           </span>
         </div>
 
         {initialLoading ? (
           <div className="space-y-3 px-5 py-5">
-            <div className="h-10 w-full animate-pulse rounded-xl bg-slate-800/60" />
-            <div className="h-10 w-3/4 animate-pulse rounded-xl bg-slate-800/40" />
+            <div className="h-10 w-full animate-pulse rounded-lg bg-[var(--surface-2)]" />
+            <div className="h-10 w-3/4 animate-pulse rounded-lg bg-[var(--surface-2)]/70" />
           </div>
         ) : activeConns.length === 0 ? (
-          <div className="px-5 py-8 text-center text-sm text-slate-500">
+          <div className="px-5 py-8 text-center text-sm text-slate-400">
             {t("dashboard.activeConns.empty")}
           </div>
         ) : (
-          <div className="divide-y divide-slate-800/70">
+          <div className="divide-y divide-[var(--border-subtle)]">
             {activeConns.map((conn) => {
               const key = `${conn.device_id}:${conn.conn_id}`;
               const webConn = isWebRemoteConn(conn);
@@ -427,17 +425,17 @@ export function DashboardPage({
               return (
                 <div
                   key={key}
-                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5"
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-[var(--surface-2)]/45"
                 >
-                  <div className="min-w-0 space-y-1.5">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/25 bg-cyan-500/8 px-2 py-0.5 text-xs font-semibold text-cyan-200">
+                  <div className="min-w-0 space-y-1">
+                    <div className="flex flex-wrap items-center gap-2 text-sm">
+                      <span className="inline-flex items-center gap-1.5 font-semibold text-cyan-300">
                         <span>{controllerSummary}</span>
                         {showPeerId && (
                           <CopyableValue
                             value={conn.peer_id}
                             display={`(${formatRustDeskId(conn.peer_id)})`}
-                            className="text-[11px] font-normal text-cyan-300/85"
+                            className="text-[13px] font-normal text-slate-400"
                           />
                         )}
                       </span>
@@ -445,18 +443,18 @@ export function DashboardPage({
                       <button
                         type="button"
                         onClick={() => onNavigate("devices", { q: conn.device_id })}
-                        className="font-medium text-slate-100 transition hover:text-blue-400 hover:underline"
+                        className="font-semibold text-slate-100 transition-colors hover:text-[var(--brand-ink)] hover:underline"
                       >
                         {conn.device_hostname || t("common.unnamedDevice")}
                       </button>
                       <CopyableValue
                         value={conn.device_id}
                         display={formatRustDeskId(conn.device_id)}
-                        className="text-xs text-blue-300"
+                        className="text-[13px] text-[var(--brand-ink)]"
                       />
                       <ActiveConnBadges conn={conn} />
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[13px] text-slate-400">
                       {conn.peer_ip && (
                         <CopyableValue value={conn.peer_ip} className="text-slate-300" />
                       )}
@@ -481,10 +479,10 @@ export function DashboardPage({
                     type="button"
                     disabled={isBusy || isQueued}
                     onClick={() => handleDisconnect(conn)}
-                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-60 ${
+                    className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-[13px] font-medium transition-colors disabled:opacity-60 ${
                       isQueued
                         ? "border-amber-500/40 bg-amber-500/12 text-amber-300"
-                        : "border-rose-500/35 bg-rose-500/12 text-rose-300 hover:bg-rose-500/20"
+                        : "border-rose-500/35 bg-rose-500/10 text-rose-300 hover:bg-rose-500/20"
                     }`}
                   >
                     {isBusy || isQueued ? (
@@ -505,17 +503,17 @@ export function DashboardPage({
         )}
       </section>
 
-      {/* Bottom 2 columns: Online devices + Quick Setup */}
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-3">
-        <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 lg:col-span-2">
-          <div className="flex items-center justify-between border-b border-slate-800/80 px-5 py-3.5">
-            <h2 className="text-sm font-semibold text-slate-100">
+      {/* Bottom Asymmetric 12-Col Stage: Online Fleet (8) + Runtime Spec Sheet (4) */}
+      <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
+        <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] lg:col-span-8">
+          <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-5 py-3.5">
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-slate-100">
               {t("dashboard.recentOnline.title")}
             </h2>
             <button
               type="button"
               onClick={() => onNavigate("devices", { filter: "online" })}
-              className="inline-flex items-center gap-1 text-xs font-medium text-blue-400 transition hover:text-blue-300"
+              className="inline-flex items-center gap-1 text-[13px] font-medium text-[var(--brand-ink)] transition-colors hover:underline"
             >
               <span>{t("dashboard.recentOnline.viewAll")}</span>
               <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
@@ -525,41 +523,42 @@ export function DashboardPage({
           {initialLoading ? (
             <div className="space-y-3 px-5 py-5">
               {[0, 1, 2].map((i) => (
-                <div key={i} className="h-12 w-full animate-pulse rounded-xl bg-slate-800/50" />
+                <div key={i} className="h-12 w-full animate-pulse rounded-lg bg-[var(--surface-2)]" />
               ))}
             </div>
           ) : recentOnline.length === 0 ? (
-            <div className="px-5 py-10 text-center text-sm text-slate-500">
+            <div className="px-5 py-10 text-center text-sm text-slate-400">
               {t("dashboard.recentOnline.empty")}
             </div>
           ) : (
-            <div className="divide-y divide-slate-800/70">
+            <div className="divide-y divide-[var(--border-subtle)]">
               {recentOnline.map((dev) => (
                 <div
                   key={dev.id}
-                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition hover:bg-slate-800/30"
+                  className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 transition-colors hover:bg-[var(--surface-2)]/45"
                 >
                   <div className="min-w-0 flex-1 space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2.5">
                       <OnlineDot online={dev.online} />
                       <button
                         type="button"
                         onClick={() => onNavigate("devices", { q: dev.id })}
                         title={dev.hostname || t("common.unnamedDevice")}
-                        className="max-w-[220px] truncate font-medium text-slate-100 transition hover:text-blue-400 hover:underline"
+                        className="max-w-[240px] truncate text-sm font-semibold text-slate-100 transition-colors hover:text-[var(--brand-ink)] hover:underline"
                       >
                         {dev.hostname || t("common.unnamedDevice")}
                       </button>
                       <PlatformBadge platform={dev.platform} os={dev.os} />
                       {dev.active_conn_count > 0 && (
-                        <ToneBadge tone="cyan">
+                        <span className="inline-flex items-center gap-1 text-[13px] font-medium text-cyan-300">
+                          <span className="h-1.5 w-1.5 rounded-full bg-cyan-400" aria-hidden="true" />
                           {t("dashboard.recentOnline.inSession", {
                             count: dev.active_conn_count,
                           })}
-                        </ToneBadge>
+                        </span>
                       )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 text-[13px] text-slate-400">
                       <CopyableValue
                         value={dev.id}
                         display={formatRustDeskId(dev.id)}
@@ -574,12 +573,12 @@ export function DashboardPage({
                       </span>
                     </div>
                   </div>
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex items-center gap-2">
                     {serverInfo?.web_remote_enabled !== false && (
                       <button
                         type="button"
                         onClick={() => openWebRemoteTab(dev.id)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-xs font-medium text-cyan-200 transition hover:bg-cyan-500/25"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-3 py-1.5 text-[13px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/22"
                         title={t("remote.action.webControlTitle")}
                       >
                         <MonitorPlay className="h-3.5 w-3.5" aria-hidden="true" />
@@ -588,7 +587,7 @@ export function DashboardPage({
                     )}
                     <a
                       href={connectUrl(dev.id)}
-                      className="inline-flex items-center gap-1 rounded-lg bg-blue-600/90 px-2.5 py-1.5 text-xs font-medium text-white transition hover:bg-blue-700"
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)]/75 px-3 py-1.5 text-[13px] font-medium text-slate-200 transition-colors hover:bg-[var(--surface-3)] hover:text-slate-100"
                     >
                       <ExternalLink className="h-3.5 w-3.5" aria-hidden="true" />
                       <span>{t("devices.action.connect")}</span>
@@ -600,14 +599,16 @@ export function DashboardPage({
           )}
         </section>
 
-        <ServerInfoCard
-          serverInfo={serverInfo}
-          isAdmin={isAdmin}
-          updateInfo={updateInfo}
-          checkingUpdates={checkingUpdates}
-          onCheckUpdates={onCheckUpdates}
-          onNavigate={onNavigate}
-        />
+        <div className="lg:col-span-4">
+          <ServerInfoCard
+            serverInfo={serverInfo}
+            isAdmin={isAdmin}
+            updateInfo={updateInfo}
+            checkingUpdates={checkingUpdates}
+            onCheckUpdates={onCheckUpdates}
+            onNavigate={onNavigate}
+          />
+        </div>
       </div>
     </div>
   );

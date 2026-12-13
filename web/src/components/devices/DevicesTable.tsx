@@ -319,7 +319,7 @@ export function DevicesTable({
   ) => {
     const primaryKind = getPrimaryActionKind(dev, canOperate);
     const iconBtnBase =
-      "h-8 w-8 items-center justify-center rounded-lg border border-slate-700/80 bg-slate-800/70 text-slate-300 transition";
+      "h-8 w-8 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-2)]/75 text-slate-300 transition-colors";
     return (
       <>
         {primaryKind !== "webRemote" &&
@@ -444,7 +444,7 @@ export function DevicesTable({
         ref={menuRef}
         role="menu"
         style={style}
-        className={`surface-elevated z-50 w-56 overflow-y-auto rounded-xl border border-slate-700/90 bg-slate-900 py-1 text-left text-xs ${
+        className={`surface-elevated z-50 w-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)] py-1 text-left text-[13px] ${
           menuPos ? "animate-menu-in" : ""
         }`}
       >
@@ -657,13 +657,13 @@ export function DevicesTable({
   }
 
   return (
-    <div className="rounded-2xl border border-slate-800/90 bg-slate-900/75">
+    <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)]">
       {devices.length === 0 ? (
         renderEmptyState()
       ) : (
         <>
           {/* Mobile Card Layout (< md) */}
-          <div className="divide-y divide-slate-800/70 md:hidden">
+          <div className="divide-y divide-[var(--border-subtle)] md:hidden">
             {devices.map((dev) => {
               const canManage =
                 currentUser.is_admin || dev.user_id === currentUser.id;
@@ -782,7 +782,7 @@ export function DevicesTable({
           <div className="hidden overflow-x-auto md:block">
             <table className="w-full border-collapse text-left text-sm">
               <thead>
-                <tr className="border-b border-slate-800 bg-slate-950/60 text-xs font-medium text-slate-400">
+                <tr className="border-b border-[var(--border-subtle)] bg-[var(--surface-2)]/70 text-[13px] font-medium text-slate-400">
                   <th className="w-9 px-2.5 py-3 text-center">
                     <input
                       ref={selectAllRef}
@@ -826,7 +826,7 @@ export function DevicesTable({
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-800/70">
+              <tbody className="divide-y divide-[var(--border-subtle)]">
                 {devices.map((dev) => {
                   const canManage =
                     currentUser.is_admin || dev.user_id === currentUser.id;
@@ -923,9 +923,9 @@ export function DevicesTable({
                           )}
                           <PlatformBadge platform={dev.platform} os={dev.os} />
                           {dev.version && (
-                            <ToneBadge tone="slate" className="font-mono tabular-nums">
+                            <span className="font-mono text-[13px] tabular-nums text-slate-400">
                               v{dev.version}
-                            </ToneBadge>
+                            </span>
                           )}
                         </div>
                         <div className="mt-1 space-y-0.5 text-xs text-slate-400">

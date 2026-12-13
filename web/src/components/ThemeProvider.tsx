@@ -17,8 +17,8 @@ export type ResolvedTheme = "light" | "dark";
 
 export const THEME_STORAGE_KEY = "rustdeck_theme";
 const THEME_COLORS: Record<ResolvedTheme, string> = {
-  dark: "#070b14",
-  light: "#f4f7fb",
+  dark: "#090a0d",
+  light: "#f4f5f6",
 };
 
 interface ThemeContextValue {
@@ -165,7 +165,7 @@ export function ThemeToggle({ className = "" }: { className?: string }) {
     <div
       role="radiogroup"
       aria-label={t("theme.ariaLabel")}
-      className={`inline-flex items-center rounded-lg border border-slate-800 bg-slate-900/90 p-0.5 ${className}`}
+      className={`inline-flex items-center rounded-lg border border-slate-800 bg-[var(--surface-2)] p-0.5 ${className}`}
     >
       {THEME_OPTIONS.map(({ id, labelKey, Icon }, idx) => {
         const active = mode === id;
@@ -184,9 +184,9 @@ export function ThemeToggle({ className = "" }: { className?: string }) {
             title={label}
             onClick={() => setMode(id)}
             onKeyDown={(e) => handleKeyDown(e, idx)}
-            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition ${
+            className={`inline-flex h-7 w-7 items-center justify-center rounded-md transition-colors ${
               active
-                ? "bg-blue-500/15 text-blue-300 ring-1 ring-inset ring-blue-500/35"
+                ? "bg-slate-900 text-slate-100 shadow-xs ring-1 ring-inset ring-slate-700/80"
                 : "text-slate-400 hover:text-slate-200"
             }`}
           >

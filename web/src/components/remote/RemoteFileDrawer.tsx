@@ -826,7 +826,7 @@ export function RemoteFileDrawer({
                       )}
                       <div className="mt-1 h-1 w-full overflow-hidden rounded-full bg-slate-800">
                         <div
-                          className={`h-full transition-all duration-150 ${
+                          className={`h-full transition-[width] duration-150 ${
                             tr.status === "error"
                               ? "bg-rose-500"
                               : tr.status === "done"

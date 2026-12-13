@@ -53,8 +53,8 @@ export function SortHeader<K extends string>({
       <button
         type="button"
         onClick={() => onSort(sortKey)}
-        className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-xs font-medium uppercase tracking-wider transition hover:bg-slate-800/70 hover:text-slate-100 ${
-          active ? "text-blue-400" : "text-slate-400"
+        className={`inline-flex items-center gap-1 rounded px-1 py-0.5 text-[13px] font-medium transition-colors hover:bg-[var(--surface-2)] hover:text-slate-100 ${
+          active ? "text-[var(--brand-ink)]" : "text-slate-400"
         }`}
       >
         <span>{label}</span>

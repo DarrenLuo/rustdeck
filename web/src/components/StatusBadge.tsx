@@ -21,13 +21,13 @@ export type BadgeTone =
   | "slate";
 
 const TONE_CLASSES: Record<BadgeTone, string> = {
-  emerald: "border-emerald-500/30 bg-emerald-500/12 text-emerald-300",
-  rose: "border-rose-500/30 bg-rose-500/12 text-rose-300",
-  amber: "border-amber-500/30 bg-amber-500/12 text-amber-300",
-  blue: "border-blue-500/30 bg-blue-500/12 text-blue-300",
-  cyan: "border-cyan-500/30 bg-cyan-500/12 text-cyan-300",
-  violet: "border-violet-500/30 bg-violet-500/12 text-violet-300",
-  slate: "border-slate-700 bg-slate-800/80 text-slate-300",
+  emerald: "border-emerald-500/28 bg-emerald-500/10 text-emerald-300",
+  rose: "border-rose-500/28 bg-rose-500/10 text-rose-300",
+  amber: "border-amber-500/28 bg-amber-500/10 text-amber-300",
+  blue: "border-[var(--brand-border)] bg-[var(--brand-soft)] text-[var(--brand-ink)]",
+  cyan: "border-cyan-500/28 bg-cyan-500/10 text-cyan-300",
+  violet: "border-violet-500/28 bg-violet-500/10 text-violet-300",
+  slate: "border-[var(--border-subtle)] bg-[var(--surface-2)] text-slate-300",
 };
 
 export function ToneBadge({
@@ -44,7 +44,7 @@ export function ToneBadge({
   return (
     <span
       title={title}
-      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-xs font-medium whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
+      className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[13px] font-medium whitespace-nowrap ${TONE_CLASSES[tone]} ${className}`}
     >
       {children}
     </span>
@@ -60,7 +60,7 @@ export function OnlineDot({
 }) {
   const { t } = useI18n();
   return (
-    <span className="inline-flex items-center gap-1.5 text-xs font-medium whitespace-nowrap">
+    <span className="inline-flex items-center gap-1.5 text-[13px] font-medium whitespace-nowrap">
       <span
         className={`h-2 w-2 rounded-full ${
           online
@@ -88,41 +88,53 @@ export function PlatformBadge({
   const label = normalizePlatformLabel(platform, os);
   if (!label) {
     return (
-      <ToneBadge tone="slate">
-        <Laptop className="h-3 w-3" />
+      <span className="inline-flex items-center gap-1.5 text-[13px] font-medium text-slate-400 whitespace-nowrap">
+        <Laptop className="h-3.5 w-3.5 text-slate-500" aria-hidden="true" />
         <span>{t("common.unknownOs")}</span>
-      </ToneBadge>
+      </span>
     );
   }
   if (label === "Windows") {
     return (
-      <ToneBadge tone="blue" title={os || label}>
-        <Monitor className="h-3 w-3" />
+      <span
+        title={os || label}
+        className="inline-flex items-center gap-1.5 text-[13px] font-medium text-slate-300 whitespace-nowrap"
+      >
+        <Monitor className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
         <span>Windows</span>
-      </ToneBadge>
+      </span>
     );
   }
   if (label === "Mac OS") {
     return (
-      <ToneBadge tone="slate" title={os || label}>
-        <Apple className="h-3 w-3" />
+      <span
+        title={os || label}
+        className="inline-flex items-center gap-1.5 text-[13px] font-medium text-slate-300 whitespace-nowrap"
+      >
+        <Apple className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
         <span>Mac OS</span>
-      </ToneBadge>
+      </span>
     );
   }
   if (label === "Android") {
     return (
-      <ToneBadge tone="emerald" title={os || label}>
-        <Smartphone className="h-3 w-3" />
+      <span
+        title={os || label}
+        className="inline-flex items-center gap-1.5 text-[13px] font-medium text-emerald-300 whitespace-nowrap"
+      >
+        <Smartphone className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
         <span>Android</span>
-      </ToneBadge>
+      </span>
     );
   }
   return (
-    <ToneBadge tone="amber" title={os || label}>
-      <Terminal className="h-3 w-3" />
+    <span
+      title={os || label}
+      className="inline-flex items-center gap-1.5 text-[13px] font-medium text-slate-300 whitespace-nowrap"
+    >
+      <Terminal className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
       <span>Linux</span>
-    </ToneBadge>
+    </span>
   );
 }
 

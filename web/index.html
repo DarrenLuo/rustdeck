@@ -7,8 +7,14 @@
       content="width=device-width, initial-scale=1.0, viewport-fit=cover"
     />
     <meta name="color-scheme" content="dark light" />
-    <meta name="theme-color" content="#070b14" />
+    <meta name="theme-color" content="#090a0d" />
     <title>RustDeck — Self-Hosted Console</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      rel="stylesheet"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+    />
     <link
       rel="icon"
       type="image/svg+xml"
@@ -43,14 +49,14 @@
           if (meta) {
             meta.setAttribute(
               "content",
-              resolved === "dark" ? "#070b14" : "#f4f7fb",
+              resolved === "dark" ? "#090a0d" : "#f4f5f6",
             );
           }
         } catch (e) {}
       })();
     </script>
   </head>
-  <body class="text-slate-100 antialiased selection:bg-blue-500/25">
+  <body class="text-slate-100 antialiased selection:bg-orange-500/25">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

@@ -13,7 +13,6 @@ import { generateClientConfig } from "../api/overview";
 import type { ClientConfigResponse, ServerInfo } from "../api/types";
 import { SetupMobileQrCard } from "../components/setup/SetupMobileQrCard";
 import { SetupPlatformTabs } from "../components/setup/SetupPlatformTabs";
-import { ToneBadge } from "../components/StatusBadge";
 import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import {
@@ -242,38 +241,35 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
     void fetchConfig(form, true);
   };
 
+  const metaParts: string[] = [];
+  if (serverInfo?.rendezvous_enabled) {
+    metaParts.push(t("setup.builtinSignalingBadge"));
+  }
+  if (serverInfo?.builtin_relay_enabled) {
+    metaParts.push(t("setup.builtinRelayBadge"));
+  }
+  metaParts.push(
+    serverInfo?.auto_add_ab ? t("setup.autoAddAbOn") : t("setup.autoAddAbOff"),
+  );
+  metaParts.push(
+    t("setup.onlineTimeout", {
+      seconds: serverInfo?.online_timeout_secs ?? 90,
+    }),
+  );
+
   return (
     <div className="space-y-6">
-      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-5">
-        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3.5">
           <div className="flex items-center gap-2">
-            <SlidersHorizontal className="h-4 w-4 text-blue-400" />
-            <h2 className="text-sm font-semibold text-slate-100">
+            <SlidersHorizontal className="h-4 w-4 text-[var(--brand-ink)]" aria-hidden="true" />
+            <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-slate-100">
               {t("setup.generatorTitle")}
             </h2>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {serverInfo?.rendezvous_enabled && (
-              <ToneBadge tone="cyan">
-                {t("setup.builtinSignalingBadge")}
-              </ToneBadge>
-            )}
-            {serverInfo?.builtin_relay_enabled && (
-              <ToneBadge tone="violet">
-                {t("setup.builtinRelayBadge")}
-              </ToneBadge>
-            )}
-            <ToneBadge tone={serverInfo?.auto_add_ab ? "emerald" : "slate"}>
-              {serverInfo?.auto_add_ab
-                ? t("setup.autoAddAbOn")
-                : t("setup.autoAddAbOff")}
-            </ToneBadge>
-            <ToneBadge tone="slate" className="font-mono">
-              {t("setup.onlineTimeout", {
-                seconds: serverInfo?.online_timeout_secs ?? 90,
-              })}
-            </ToneBadge>
-          </div>
+          <p className="text-[13px] tabular-nums text-slate-400">
+            {metaParts.join(" · ")}
+          </p>
         </div>
 
         <form onSubmit={handleManualSubmit} className="space-y-4">
@@ -395,7 +391,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
               <button
                 type="submit"
                 disabled={loading}
-                className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-50"
+                className="btn-brand-primary inline-flex items-center gap-1.5 rounded-lg px-3.5 py-2 text-[13px] font-semibold text-white disabled:opacity-50"
               >
                 {loading ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" />
@@ -407,7 +403,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
               <button
                 type="button"
                 onClick={handleResetDefaults}
-                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-700"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-3 py-2 text-[13px] font-medium text-slate-200 transition-colors hover:bg-[var(--surface-3)]"
               >
                 <RotateCcw className="h-3.5 w-3.5" />
                 <span>{t("setup.resetBtn")}</span>
@@ -499,18 +495,22 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
             {error}
           </div>
         ) : config?.config_string ? (
-          <div className="mt-4 rounded-xl border border-blue-500/30 bg-slate-950/80 p-3.5">
-            <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-xs font-medium text-slate-200">
-                <span>{t("setup.configStringLabel")}</span>
-                <ToneBadge tone="blue">{t("setup.configStringBadge")}</ToneBadge>
+          <div className="mt-5 border-t border-[var(--border-subtle)] pt-4">
+            <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-baseline gap-2 text-[13px]">
+                <span className="font-semibold text-slate-100">
+                  {t("setup.configStringLabel")}
+                </span>
+                <span className="text-slate-400">
+                  {t("setup.configStringBadge")}
+                </span>
               </div>
               <button
                 type="button"
                 onClick={() =>
                   handleCopy(config.config_string, t("setup.configStringLabel"))
                 }
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-blue-500"
+                className="btn-brand-primary inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[13px] font-semibold text-white"
               >
                 <Copy className="h-3.5 w-3.5" />
                 <span>{t("setup.copyConfigFullBtn")}</span>
@@ -522,7 +522,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
               aria-label={t("setup.configInputAria")}
               value={config.config_string}
               onFocus={(e) => e.currentTarget.select()}
-              className="w-full rounded-lg border border-slate-800 bg-slate-900 px-3 py-2 font-mono text-xs text-cyan-200 outline-none"
+              className="w-full rounded-lg border border-[var(--border-strong)] bg-[var(--surface-0)] px-3 py-2 font-mono text-[13px] text-cyan-300 outline-none"
             />
           </div>
         ) : null}
@@ -550,8 +550,8 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
         </div>
       </div>
 
-      <section className="rounded-2xl border border-slate-800/90 bg-slate-900/75 p-5">
-        <div className="grid grid-cols-1 gap-4 text-xs leading-5 text-slate-400 md:grid-cols-3">
+      <section className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5">
+        <div className="grid grid-cols-1 gap-5 text-[13px] leading-relaxed text-slate-400 md:grid-cols-3">
           <div>
             <h3 className="mb-1 font-semibold text-slate-200">
               {t("setup.infoPortsTitle")}

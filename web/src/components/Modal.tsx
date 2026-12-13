@@ -241,14 +241,14 @@ export function Modal({
       aria-describedby={describedBy}
       className={`rd-dialog w-full outline-none ${SIZE_CLASSES[size]}`}
     >
-      <div className="surface-elevated flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/75 bg-slate-900">
-        <div className="flex items-start justify-between gap-4 border-b border-slate-800 px-5 py-4">
+      <div className="surface-elevated flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)]">
+        <div className="flex items-start justify-between gap-4 border-b border-[var(--border-subtle)] px-5 py-4">
           <div className="min-w-0">
-            <h1 id={titleId} className="truncate text-base font-semibold text-slate-100">
+            <h1 id={titleId} className="truncate text-[17px] font-semibold tracking-[-0.02em] text-slate-100">
               {title}
             </h1>
             {subtitle && (
-              <p id={subtitleId} className="mt-0.5 text-xs text-slate-400">
+              <p id={subtitleId} className="mt-0.5 text-[13px] text-slate-400">
                 {subtitle}
               </p>
             )}

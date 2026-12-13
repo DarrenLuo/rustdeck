@@ -1,5 +1,5 @@
 /* ==========================================================================
-   RustDeck GitHub Pages — Bilingual i18n, Theme, Accessible Tabs & Live Meta
+   RustDeck GitHub Pages: Bilingual i18n, Theme, Accessible Tabs & Live Meta
    ========================================================================== */
 
 (function () {
@@ -7,132 +7,92 @@
 
   const THEME_KEY = "rustdeck_pages_theme";
   const LANG_KEY = "rustdeck_pages_lang";
-  const GH_CACHE_KEY = "rustdeck_pages_gh_meta_v1";
+  const GH_CACHE_KEY = "rustdeck_pages_gh_meta_v2";
   const GH_CACHE_TTL_MS = 10 * 60 * 1000;
 
-  const SHOWCASE_URLS = {
-    fleet: "https://rustdeck.example.com/devices",
-    remote: "https://rustdeck.example.com/remote/342300105",
-    signaling: "https://rustdeck.example.com/system#signaling-relay",
+  const STAGE_URLS = {
+    "dash-dark": "https://rustdeck.example.com/",
+    "dash-light": "https://rustdeck.example.com/?theme=light",
+    devices: "https://rustdeck.example.com/devices",
+    setup: "https://rustdeck.example.com/setup",
   };
 
   const I18N = {
     "zh-CN": {
-      "meta.title": "RustDeck — 开源单二进制 RustDesk 全栈自托管控制平面与内置信令/中继",
+      "meta.title": "RustDeck · 单二进制开源 RustDesk 自托管控制平面",
       "meta.desc":
-        "RustDeck 是 Apache-2.0 开源、轻量、单二进制的 RustDesk 自托管控制平面、内置净室信令与中继服务器，集成免客户端 Web 远程控制、OIDC SSO、TOTP 2FA、地址簿与多数据库支持。",
+        "RustDeck 是 Apache-2.0 开源、单二进制的 RustDesk 自托管控制平面，内置净室信令与中继引擎、浏览器 GPU 远控、OIDC SSO、TOTP 2FA、地址簿与多数据库支持。",
       "nav.skip": "跳至正文内容",
       "nav.features": "核心特性",
-      "nav.screenshots": "界面实景",
       "nav.architecture": "系统架构",
       "nav.compare": "能力对比",
       "nav.deploy": "快速部署",
       "nav.faq": "常见问题",
       "nav.github": "访问 GitHub 仓库",
-      "hero.eyebrowClean": "100% 净室独立实现",
-      "hero.titleStart": "单二进制搞定",
-      "hero.titleAccent": "RustDesk 全栈自托管",
+      "hero.title": "单二进制自托管 RustDesk 全栈控制平面",
       "hero.subtitle":
-        "开源、轻量的 Rust 控制平面、内置净室信令与中继引擎。开箱集成零依赖现代 Web 控制台、免客户端浏览器 GPU 远控、OIDC SSO、TOTP 2FA 与地址簿同步，原生兼容全平台官方客户端。",
-      "hero.ctaDeploy": "一分钟 Docker 部署",
-      "hero.ctaGithub": "查看源码与文档",
-      "hero.ctaReleases": "下载预编译版本",
-      "metrics.allInOne": "单二进制覆盖 API / 信令 / 中继",
-      "metrics.webRemote": "每路 Web 远控零转码内存开销",
-      "metrics.databases": "SeaORM 异步多数据库无缝迁移",
-      "metrics.embedded": "前端编译期内嵌，离线内网秒开",
-      "showcase.tabFleet": "设备机群控制台",
-      "showcase.tabRemote": "浏览器 Web 远控",
-      "showcase.tabSignaling": "内置信令与中继池",
-      "mock.navOverview": "总览仪表盘",
-      "mock.navDevices": "设备管理",
-      "mock.navAb": "地址簿",
-      "mock.navSecurity": "安全与 2FA",
-      "mock.navSystem": "系统与集成",
-      "mock.kpiOnline": "在线设备",
-      "mock.kpiActive": "活跃远控会话",
-      "mock.kpiAcl": "信令零信任 ACL",
-      "mock.kpiDb": "存储引擎",
-      "mock.thHost": "主机名（在线优先 · A–Z 稳定排序）",
-      "mock.thId": "RustDesk ID",
-      "mock.thOs": "系统与组",
-      "mock.thSession": "当前会话 / 链路",
-      "mock.lanDirect": "局域网直连 · WebGPU",
-      "mock.relayPool": "中继池 · 14 ms",
-      "mock.viewOnly": "只读访客分享中",
-      "mock.offlineWol": "离线 · 支持一键 WOL 唤醒",
-      "mock.zeroTranscode": "零转码桥接",
-      "mock.fileStream": "流式文件传输（零落盘）",
-      "mock.privacyScreen": "远端隐私屏",
-      "mock.touchpad": "触控板 & 双指缩放",
-      "mock.guestShare": "限时访客分享",
-      "mock.builtinPorts": "单容器内置端口矩阵",
-      "mock.port21114": "Axum API · Web 控制台 · Web 远控",
-      "mock.port21115": "NAT 探测 · 客户端在线绿点位图",
-      "mock.port21116": "v0/v1 KeyExchange · 真源 IP 打洞 · ACL",
-      "mock.port21117": "内置轻量中继 · 流量指标 · 实时强踢",
-      "mock.relayPoolTitle": "多 hbbr 中继节点池 & Split-Horizon 路由",
-      "features.kicker": "Core Capabilities",
-      "features.title": "从个人极客到企业机群的全栈能力",
+        "内置净室信令与中继引擎、浏览器 GPU 远控、OIDC 单点登录与 2FA，原生兼容全平台官方客户端。",
+      "hero.ctaDeploy": "一分钟部署 RustDeck",
+      "screens.tabDashDark": "总览深色",
+      "screens.tabDashLight": "总览浅色",
+      "screens.tabDevices": "设备机群",
+      "screens.tabSetup": "客户端接入",
+      "screens.capDashDark":
+        "总览仪表盘深色主题：一体式遥测指标带、活跃远控会话强踢、实时 SSE 状态与版本检测。",
+      "screens.capDashLight":
+        "总览仪表盘浅色主题：建筑银纸明快高对比界面，支持浅色、深色与跟随系统三态切换。",
+      "screens.capDevices":
+        "设备机群管理：在线优先稳定排序、Web 远控与远程终端直达、批量运维与 WOL 唤醒。",
+      "screens.capSetup":
+        "客户端接入向导：一键生成配置串、跨平台静默装机脚本与离线高对比度 SVG 二维码。",
+      "features.title": "单二进制覆盖自托管全部核心环节",
       "features.subtitle":
-        "基于 Rust + Axum + SeaORM 2 与 React 19 从零独立构建，单二进制直接替代传统分散组件，不依赖任何闭源模块。",
-      "feat.1.title": "内置净室信令引擎 & 零信任 ACL",
+        "基于 Rust、Axum、SeaORM 2 与 React 19 从零独立编写，内嵌零外部依赖前端，替代分散的 hbbs、hbbr 与第三方后台组件。",
+      "feat.1.title": "内置净室信令与零信任 ACL",
       "feat.1.desc":
-        "单二进制完整接管 21115/21116，原生支持 v0/v1 KeyExchange 加密握手、真源 IP 跨公网 TCP/UDP 打洞、WebRTC ICE 与在线绿点；支持三级零信任 ACL，并对官方桌面端下发服务端强制只读掩码。复用旧 hbbs 私钥即可零重配迁移。",
-      "feat.2.title": "免客户端浏览器远控 & 原生远程终端",
+        "原生接管 21115/21116 端口，支持 v0/v1 KeyExchange 加密握手、真源 IP 跨公网打洞、在线状态位图与三级权限 ACL，复用旧私钥即可零重配迁移。",
+      "feat.2.title": "免客户端浏览器远控与远程终端",
       "feat.2.desc":
-        "复用 21114 端口直连官方未修改桌面端，后端纯 Rust 零转码 E2EE 桥接；双轨硬解（WebCodecs GPU / Live WebM MSE），内置原生浏览器远程终端（/terminal/:id）、画布拖拽上传、双向 PNG 图像剪贴板、Opus 音频、隐私屏与限时访客分享。",
-      "feat.3.title": "多 hbbr 中继池 & 内置中继",
+        "复用 21114 端口直连未修改官方桌面端，后端纯 Rust 零转码 E2EE 桥接；支持 WebCodecs GPU 与 Live WebM MSE 双轨解码、原生终端与限时访客链接。",
+      "feat.3.title": "多 hbbr 中继池与内置中继",
       "feat.3.desc":
-        "控制台集中管理多台外部 hbbr 节点，支持 30 秒后台 RTT 探活、Split-Horizon CIDR 内外网分流与群组专属中继绑定；同时内置可选的 21117 净室轻量中继，支持流量监控与一键强踢活跃流。",
-      "feat.4.title": "OIDC SSO、TOTP 2FA 与静态加密",
+        "集中管理多台外部 hbbr 节点，支持 30 秒 RTT 探活、Split-Horizon CIDR 内外网分流与群组专属中继，或一键开启内置 21117 轻量中继与实时强踢。",
+      "feat.4.title": "OIDC 单点登录、2FA 与静态加密",
       "feat.4.desc":
-        "支持 OIDC Discovery 与 OAuth2（PKCE S256），同时打通 Web 控制台与官方原生客户端单点登录；内置 RFC 6238 TOTP 2FA、8 组恢复码、最小权限 PAT 令牌以及基于 MASTER_KEY 的 XSalsa20-Poly1305 静态信封加密。",
-      "feat.5.title": "地址簿、群组角色与 24 项策略",
+        "打通 Web 控制台与官方桌面/移动端 OIDC PKCE 登录，内置 RFC 6238 TOTP 2FA、一次性恢复码、最小权限 PAT 与 XSalsa20-Poly1305 静态信封加密。",
+      "feat.5.title": "共享地址簿、群组角色与策略下发",
       "feat.5.desc":
-        "完整兼容地址簿 v2/v1、彩色标签与共享权限；支持 view_only / control / manage 细粒度群组角色与动态防泄密水印；内置 24 项客户端策略模板心跳增量下发、批量运维、设备在线率时间线与纯 Rust WOL 唤醒。",
-      "feat.6.title": "SSE 实时推送、链路诊断与一键部署",
+        "兼容地址簿 v2/v1 与彩色标签共享，提供只读、控制与管理三级群组角色及会话水印，通过心跳增量下发 24 项客户端策略并支持 WOL 唤醒。",
+      "feat.6.title": "实时事件推送、指标监控与批量装机",
       "feat.6.desc":
-        "内置 SSE 实时事件流、直连/中继原因透视诊断、Prometheus /metrics、6 渠道 Webhook、UTF-8 BOM CSV 审计导出、JSON 备份恢复、可选版本更新检测，以及 Windows/macOS/Linux 静默批量部署脚本与手机扫码向导。",
-      "screens.kicker": "Live Interface",
-      "screens.title": "真实运行界面截图（深 / 浅双主题）",
-      "screens.subtitle":
-        "以下全部界面截取自真实运行的 RustDeck v1.0.0 单二进制嵌入式 Web 控制台，无任何外部 CDN 依赖。",
-      "screens.tabDashDark": "总览仪表盘（深色）",
-      "screens.tabDashLight": "总览仪表盘（浅色）",
-      "screens.tabDevices": "设备机群管理",
-      "screens.tabSetup": "客户端接入 & 扫码",
-      "screens.capDashDark": "总览仪表盘深色主题：实时 SSE 连接状态、链路诊断标签、运行版本徽章与更新检测。",
-      "screens.capDashLight": "总览仪表盘浅色主题：无闪烁三态主题切换（浅色 / 深色 / 跟随系统），支持中英文一键切换。",
-      "screens.capDevices": "设备机群管理：在线优先 A–Z 确定性稳定排序、Web 远控与浏览器远程终端入口、批量运维与 WOL 一键唤醒。",
-      "screens.capSetup": "客户端接入向导：一键生成配置串、Windows/macOS/Linux 静默部署脚本，以及离线高对比度 SVG 二维码。",
-      "arch.kicker": "Flexible Topology",
+        "内置 SSE 实时推送、直连/中继链路诊断、Prometheus /metrics、6 渠道 Webhook、CSV 审计导出、JSON 备份恢复及跨平台静默装机脚本。",
       "arch.title": "三种部署形态，按需平滑演进",
-      "arch.subtitle": "从一台 NAS 的单容器全栈，到跨地域高并发多中继池，无需重构客户端即可随时切换。",
-      "arch.tabBuiltin": "① 单容器内置全栈（推荐）",
-      "arch.tabEnterprise": "② 企业高并发多中继池",
-      "arch.tabCompanion": "③ 轻量控制平面伴侣",
+      "arch.subtitle":
+        "从 NAS 单容器全栈起步，按业务规模平滑扩展至跨地域多中继池，无需重新配置现有客户端。",
+      "arch.tabBuiltin": "单容器内置全栈",
+      "arch.tabEnterprise": "跨区多中继池",
+      "arch.tabCompanion": "轻量控制伴侣",
       "arch.m1Title": "零外部依赖，一个容器即全栈",
       "arch.m1Desc":
-        "最适合 HomeLab、TrueNAS / 群晖 NAS 与中小团队。无需再维护独立的 hbbs 与 hbbr 容器，单个非 root 容器直接覆盖全部协议端口。",
+        "适合 HomeLab、TrueNAS / 群晖 NAS 与中小团队。无需单独维护 hbbs 与 hbbr 容器，单个非 root 容器直接承载全部协议端口。",
       "arch.m1P1": "原生支持 1.4.x / 1.5.x+ KeyExchange 加密信令与真源 IP 跨公网打洞",
-      "arch.m1P2": "拷贝旧 hbbs 的 id_ed25519 到 ./data 即可零重配无缝接管现有客户端",
-      "arch.m1P3": "搭配 Nginx / Caddy 反代 21114 即可开启公网 HTTPS 与 WebGPU 加速",
-      "arch.m2Title": "跨区域多中继池 + 集中合规治理",
+      "arch.m1P2": "将旧 hbbs 的 id_ed25519 放入 ./data 即可零重配接管现有客户端",
+      "arch.m1P3": "搭配 Nginx Proxy Manager 或 Caddy 反代 21114 即可启用公网 HTTPS 与 WebGPU",
+      "arch.m2Title": "跨区域多中继池与集中合规治理",
       "arch.m2Desc":
-        "面向跨地域办公与大规模设备机群：由 RustDeck 负责零信任信令调度、PostgreSQL/MySQL 持久化与 SSO/审计闭环，大带宽转发弹性分摊给多台边缘 hbbr 节点。",
-      "arch.m2P1": "Split-Horizon CIDR 自动识别内网/公网来源，就近下发最优中继地址",
-      "arch.m2P2": "设备群组绑定专属中继 + 30 秒健康探测故障自动剔除与粘性路由",
-      "arch.m2P3": "内置 migrate-data CLI 可从 SQLite 一键无损迁移至 PostgreSQL / MySQL",
+        "面向跨地域办公与大规模设备机群：由 RustDeck 负责零信任信令调度、PostgreSQL/MySQL 持久化与审计闭环，带宽转发分摊至多台边缘 hbbr 节点。",
+      "arch.m2P1": "Split-Horizon CIDR 自动识别内网与公网来源，就近下发最优中继地址",
+      "arch.m2P2": "设备群组绑定专属中继，配合 30 秒健康探测实现故障自动剔除",
+      "arch.m2P3": "内置 migrate-data 命令行工具，可从 SQLite 无损迁移至 PostgreSQL 或 MySQL",
       "arch.m3Title": "无侵入叠加现有 hbbs / hbbr 基础设施",
       "arch.m3Desc":
-        "如果你已经稳定运行着外部 hbbs / hbbr，或仅想先补齐账号体系、地址簿同步与策略审计，只需仅开放 21114 端口运行控制平面即可。",
-      "arch.m3P1": "零改动原有信令与中继端口，客户端仅新增填写 API 服务器地址",
-      "arch.m3P2": "可选开启透明 KeyExchange 代理，彻底修复 1.4.x/1.5.x+ 登录连接开源 hbbs 报错",
-      "arch.m3P3": "未来随时通过叠加 docker-compose.builtin.yml 平滑升级至全栈模式",
-      "compare.kicker": "Why RustDeck",
-      "compare.title": "为什么在开源自托管方案中选择 RustDeck？",
-      "compare.subtitle": "客观对比仅部署基础信令/中继（hbbs/hbbr）与部署全栈 RustDeck 控制平面的能力边界。",
+        "如果已经稳定运行外部 hbbs / hbbr，或只想先补齐账号、地址簿与策略审计，仅开放 21114 端口即可运行控制平面。",
+      "arch.m3P1": "保留原有信令与中继端口不动，客户端只需填写 API 服务器地址",
+      "arch.m3P2": "可选开启透明 KeyExchange 代理，解决 1.4.x/1.5.x+ 登录连接开源 hbbs 报错",
+      "arch.m3P3": "后续随时叠加 docker-compose.builtin.yml 即可平滑切入全栈模式",
+      "compare.title": "与仅部署基础 hbbs / hbbr 的能力边界对比",
+      "compare.subtitle":
+        "客观对照只运行基础开源信令中继，与部署完整 RustDeck 控制平面的功能差异。",
       "compare.colCap": "能力维度",
       "compare.colBase": "仅部署开源 hbbs / hbbr",
       "compare.colRustdeck": "RustDeck（Apache-2.0 单二进制）",
@@ -151,25 +111,24 @@
       "compare.r6Cap": "开源协议与合规性",
       "compare.r6Base": "AGPL-3.0",
       "compare.r6Rd": "Apache License 2.0（100% 净室独立实现）",
-      "deploy.kicker": "Quick Start",
       "deploy.title": "1 分钟启动你的 RustDeck 服务器",
       "deploy.subtitle":
-        "提供多架构 Docker 镜像（amd64 / arm64）与单二进制预编译包，无硬编码默认管理员密码，首次启动通过一次性 Setup Token 安全初始化。",
-      "deploy.tabAllInOne": "单容器全栈（推荐）",
+        "提供 amd64 / arm64 多架构 Docker 镜像与预编译单二进制，无硬编码默认管理员密码，首次启动通过一次性 Setup Token 初始化。",
+      "deploy.tabAllInOne": "单容器全栈",
       "deploy.tabStandalone": "仅控制平面",
       "deploy.tabTruenas": "TrueNAS / 非 root",
       "deploy.tabBinary": "预编译单二进制",
       "deploy.setupTip":
-        "部署完成后打开 Web 控制台「客户端接入」页面，可一键生成 Windows / macOS / Linux 静默批量部署脚本与配置串，以及供 Android / iOS 手机端直接扫码导入的高对比度 SVG 二维码。",
-      "deploy.linkHttps": "HomeLab HTTPS 反代实战指南（含非 80/443 DNS-01）",
+        "部署完成后打开控制台「客户端接入」页面，即可一键生成多端静默装机脚本、配置串与离线 SVG 二维码。",
+      "deploy.linkHttps": "HomeLab HTTPS 反代指南（含非 80/443 DNS-01）",
       "deploy.linkTemplates": "TrueNAS SCALE / Caddy / 1Panel 编排模板",
       "faq.title": "常见问题解答",
       "faq.q1": "从现有的开源 hbbs 迁移到 RustDeck 内置信令，客户端需要重新配置吗？",
       "faq.a1":
-        "不需要。只需在启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 RustDeck 的 ./data/ 目录（或通过 RUSTDESK_RENDEZVOUS_KEY_FILE 指定路径），现有桌面端与移动端客户端无需修改 Key 或任何配置，即可无缝切入并立享真源 IP 打洞与零信任信令 ACL。",
-      "faq.q2": "内网只有 HTTP（没有配置 HTTPS 证书）时，浏览器 Web 远控能正常使用吗？",
+        "不需要。只需在启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 RustDeck 的 ./data/ 目录（或通过 RUSTDESK_RENDEZVOUS_KEY_FILE 指定路径），现有桌面端与移动端客户端无需修改 Key 或任何配置，即可直接切入并获得真源 IP 打洞与零信任 ACL。",
+      "faq.q2": "内网只有 HTTP（未配置 HTTPS 证书）时，浏览器 Web 远控能正常使用吗？",
       "faq.a2":
-        "可以。RustDeck 浏览器远控采用双轨硬件解码：在 HTTPS 或 localhost 下自动启用超低延迟 WebCodecs GPU 硬解；在普通内网 HTTP 下会自动切换为纯前端 Live WebM MSE 硬解通道。若希望开启 WebCodecs 与音频透传等完整能力，建议通过 Caddy 或 Nginx Proxy Manager 配置 HTTPS 反向代理。",
+        "可以。RustDeck 浏览器远控采用双轨硬件解码：在 HTTPS 或 localhost 下自动启用低延迟 WebCodecs GPU 硬解，在普通内网 HTTP 下会自动切换为纯前端 Live WebM MSE 解码通道。若希望开启 WebCodecs 与音频透传等完整能力，建议通过 Caddy 或 Nginx Proxy Manager 配置 HTTPS 反向代理。",
       "faq.q3": "官方客户端连接 RustDeck 的登录与地址簿协议安全吗？",
       "faq.a3":
         "RustDeck 默认无硬编码管理员密码，内置登录防爆破限流、UUID 防冒充校验、RFC 6238 TOTP 2FA、最小权限 PAT 与可选 MASTER_KEY 静态信封加密；Web 远控与原生信令全程执行端到端加密（NaCl XSalsa20-Poly1305）与 Ed25519 签名验证，公网部署时推荐配合 HTTPS 反代使用。",
@@ -179,11 +138,12 @@
       "faq.q5": "RustDeck 与 RustDesk 官方团队是什么关系？",
       "faq.a5":
         "RustDeck 是以 Apache License 2.0 发布的独立第三方开源项目，与 RustDesk 官方团队及 Purslane Tech Pte. Ltd. 无隶属或赞助关系。所有服务端、内置信令/中继引擎、Web 远控引擎与前端界面均为 100% 净室独立编写，未复制或衍生自官方 AGPL-3.0 源代码。",
-      "cta.title": "准备好掌控你的私有远程桌面基础设施了吗？",
-      "cta.subtitle": "完全开源、零订阅费、单二进制轻量运行。欢迎在 GitHub 点亮 Star、提交 Issue 或参与贡献。",
-      "cta.star": "前往 GitHub 点亮 Star",
-      "cta.docs": "阅读完整文档",
-      "footer.desc": "开源、轻量、单二进制的 RustDesk 全栈自托管控制平面、内置净室信令与中继服务器。",
+      "cta.title": "开始自托管你的私有远程桌面控制平面",
+      "cta.subtitle":
+        "Apache-2.0 开源、零订阅费、单二进制轻量运行，前往仓库获取源码与多架构镜像。",
+      "cta.star": "前往 GitHub 查看源码",
+      "footer.desc":
+        "开源、轻量、单二进制的 RustDesk 全栈自托管控制平面、内置净室信令与中继服务器。",
       "footer.colDocs": "文档与资源",
       "footer.readmeZh": "中文完整文档 (README)",
       "footer.readmeEn": "English Documentation",
@@ -200,200 +160,156 @@
       "toast.copyFail": "复制失败，请手动选中复制",
     },
     en: {
-      "meta.title": "RustDeck — Open-Source Single-Binary RustDesk Control Plane & Built-In Signaling/Relay",
+      "meta.title": "RustDeck · Single-Binary Open-Source RustDesk Control Plane",
       "meta.desc":
-        "Apache-2.0 clean-room, single-binary RustDesk self-hosted control plane with built-in signaling/relay, browser GPU Web Remote, OIDC SSO, TOTP 2FA, Address Book v2 & SQLite/PostgreSQL/MySQL.",
+        "Apache-2.0 clean-room, single-binary RustDesk self-hosted control plane with built-in signaling, relay routing, browser GPU remote desktop, OIDC SSO, TOTP 2FA, and Address Book v2.",
       "nav.skip": "Skip to main content",
       "nav.features": "Features",
-      "nav.screenshots": "Screenshots",
       "nav.architecture": "Architecture",
       "nav.compare": "Comparison",
       "nav.deploy": "Quick Start",
       "nav.faq": "FAQ",
       "nav.github": "Open GitHub Repository",
-      "hero.eyebrowClean": "100% Clean-Room Implementation",
-      "hero.titleStart": "Single-Binary",
-      "hero.titleAccent": "RustDesk Full-Stack Control Plane",
+      "hero.title": "One binary for your RustDesk control plane",
       "hero.subtitle":
-        "Lightweight Rust API server, built-in clean-room signaling & relay engine, embedded zero-CDN Web Console, browser GPU Web Remote, OIDC SSO, TOTP 2FA, and Address Book sync — natively compatible with official clients.",
-      "hero.ctaDeploy": "Deploy in 1 Minute",
-      "hero.ctaGithub": "View Source & Docs",
-      "hero.ctaReleases": "Download Releases",
-      "metrics.allInOne": "One binary covers API, Signaling & Relay",
-      "metrics.webRemote": "Zero-transcode RAM per Web Remote session",
-      "metrics.databases": "Async SeaORM multi-database with CLI migration",
-      "metrics.embedded": "Compile-time embedded SPA for air-gapped LANs",
-      "showcase.tabFleet": "Fleet Web Console",
-      "showcase.tabRemote": "Browser Web Remote",
-      "showcase.tabSignaling": "Signaling & Relay Pool",
-      "mock.navOverview": "Dashboard",
-      "mock.navDevices": "Devices",
-      "mock.navAb": "Address Books",
-      "mock.navSecurity": "Security & 2FA",
-      "mock.navSystem": "System & Ops",
-      "mock.kpiOnline": "Online Devices",
-      "mock.kpiActive": "Live Remote Sessions",
-      "mock.kpiAcl": "Signaling ACL",
-      "mock.kpiDb": "Storage Engine",
-      "mock.thHost": "Hostname (Online First · Stable A–Z)",
-      "mock.thId": "RustDesk ID",
-      "mock.thOs": "Platform & Group",
-      "mock.thSession": "Active Route / Status",
-      "mock.lanDirect": "LAN Direct · WebGPU",
-      "mock.relayPool": "Relay Pool · 14 ms",
-      "mock.viewOnly": "Read-Only Guest Share",
-      "mock.offlineWol": "Offline · One-Click WOL",
-      "mock.zeroTranscode": "Zero-Transcode Bridge",
-      "mock.fileStream": "Streaming File Transfer (Zero Disk)",
-      "mock.privacyScreen": "Privacy Screen",
-      "mock.touchpad": "Touchpad & Pinch Zoom",
-      "mock.guestShare": "Timed Guest Share",
-      "mock.builtinPorts": "Single-Container Port Matrix",
-      "mock.port21114": "Axum API · Web Console · Web Remote",
-      "mock.port21115": "NAT Probe · Online Green-Dot Bitmap",
-      "mock.port21116": "v0/v1 KeyExchange · True-IP Punch · ACL",
-      "mock.port21117": "Built-In Relay · Metrics · Live Stream Kick",
-      "mock.relayPoolTitle": "Multi-hbbr Relay Pool & Split-Horizon Routing",
-      "features.kicker": "Core Capabilities",
-      "features.title": "Full-Stack Governance from HomeLab to Enterprise",
-      "features.subtitle":
-        "Engineered from scratch with Rust + Axum + SeaORM 2 and React 19. One lightweight binary replaces scattered services with zero proprietary lock-in.",
-      "feat.1.title": "Built-In Clean-Room Signaling & Zero-Trust ACL",
-      "feat.1.desc":
-        "Natively serves 21115/21116 with v0/v1 KeyExchange handshakes, true-source-IP TCP/UDP hole punching, WebRTC ICE, and online green-dot bitmaps. Enforces 3-tier signaling ACLs and injects server-authoritative read-only masks into unmodified desktop clients.",
-      "feat.2.title": "Clientless Web Remote & Native Browser Terminal",
-      "feat.2.desc":
-        "Connect straight to unmodified desktop clients over port 21114 with zero-transcode Rust E2EE bridging. Dual-track decoding (WebCodecs GPU / Live WebM MSE), native browser Remote Terminal (/terminal/:id), drag-drop file upload, PNG image clipboard, Opus audio & timed guest shares.",
-      "feat.3.title": "Multi-hbbr Relay Pool & Built-In Relay",
-      "feat.3.desc":
-        "Manage multiple external hbbr nodes from the console with 30s TCP RTT probing, Split-Horizon CIDR routing, and per-group relay pinning — or toggle the optional built-in :21117 clean-room relay for single-container deployment with live stream kick.",
-      "feat.4.title": "OIDC SSO, TOTP 2FA & At-Rest Encryption",
-      "feat.4.desc":
-        "Zero-restart OIDC Discovery & OAuth2 (PKCE S256) working across both the Web Console and official native desktop/mobile clients. Includes RFC 6238 TOTP 2FA with 8 recovery codes, scoped PATs, and MASTER_KEY XSalsa20-Poly1305 envelope encryption.",
-      "feat.5.title": "Address Books, Group Roles & 24 Policies",
-      "feat.5.desc":
-        "Full Address Book v2/v1 sync with ARGB tags and shared permissions; fine-grained view_only / control / manage group roles with tamper-resistant session watermarks; 24 heartbeat-pushed client policies, batch fleet ops, uptime timelines & Wake-on-LAN.",
-      "feat.6.title": "SSE Live Push, Route Diagnostics & Fleet Scripts",
-      "feat.6.desc":
-        "Real-time SSE event streaming, direct vs. relay route diagnostics, Prometheus /metrics, 6-channel Webhooks, UTF-8 BOM CSV exports, JSON backup/restore, optional update checks, plus Windows/macOS/Linux silent provisioning scripts & mobile QR wizard.",
-      "screens.kicker": "Live Interface",
-      "screens.title": "Authentic Console Screenshots (Dark & Light)",
-      "screens.subtitle":
-        "Captured directly from a live RustDeck v1.0.0 single-binary embedded Web Console with zero external CDN dependencies.",
-      "screens.tabDashDark": "Dashboard (Dark)",
-      "screens.tabDashLight": "Dashboard (Light)",
+        "Built-in clean-room signaling, relay routing, browser GPU remote desktop, OIDC SSO, and TOTP 2FA for every official client.",
+      "hero.ctaDeploy": "Deploy in one minute",
+      "screens.tabDashDark": "Dashboard Dark",
+      "screens.tabDashLight": "Dashboard Light",
       "screens.tabDevices": "Fleet Devices",
-      "screens.tabSetup": "Client Setup & QR",
-      "screens.capDashDark": "Dashboard in dark mode: real-time SSE status, route diagnostics pills, running version badge & update checker.",
-      "screens.capDashLight": "Dashboard in light mode: zero-flash three-state theme (Light / Dark / System) and instant zh-CN / English switching.",
-      "screens.capDevices": "Fleet Devices: deterministic online-first A–Z sorting, Web Remote & Browser Terminal actions, batch ops & one-click WOL.",
-      "screens.capSetup": "Client Setup wizard: one-click config strings, silent Windows/macOS/Linux provisioning scripts & offline SVG QR code.",
-      "arch.kicker": "Flexible Topology",
-      "arch.title": "Three Deployment Topologies, Seamless Growth",
+      "screens.tabSetup": "Client Setup",
+      "screens.capDashDark":
+        "Dark console overview: unified telemetry strip, live session disconnect controls, SSE sync status, and update checks.",
+      "screens.capDashLight":
+        "Light console overview: high-contrast architectural silver paper palette with Light, Dark, and System theme modes.",
+      "screens.capDevices":
+        "Fleet management: deterministic online-first sorting, browser Web Remote and Terminal shortcuts, batch ops, and WOL.",
+      "screens.capSetup":
+        "Client setup wizard: one-click config strings, silent Windows, macOS, and Linux provisioning scripts, and offline SVG QR codes.",
+      "features.title": "Every core layer packaged in one binary",
+      "features.subtitle":
+        "Written from scratch in Rust with Axum, SeaORM 2, and React 19. An embedded zero-CDN console replaces separate hbbs, hbbr, and admin tools.",
+      "feat.1.title": "Clean-room signaling and zero-trust ACL",
+      "feat.1.desc":
+        "Serves ports 21115 and 21116 directly with v0/v1 KeyExchange handshakes, true-IP NAT hole punching, online bitmaps, and 3-tier signaling ACLs. Reuse your existing hbbs key to migrate without touching clients.",
+      "feat.2.title": "Clientless browser remote and terminal",
+      "feat.2.desc":
+        "Connects directly to unmodified desktop clients over port 21114 with zero-transcode Rust E2EE bridging, WebCodecs GPU or Live WebM MSE decoding, native browser terminal, and timed guest shares.",
+      "feat.3.title": "Multi-hbbr relay pool and built-in relay",
+      "feat.3.desc":
+        "Manage external hbbr nodes with 30-second RTT probing, Split-Horizon CIDR routing, and per-group relay pinning, or enable the built-in port 21117 relay with live stream kick controls.",
+      "feat.4.title": "OIDC single sign-on, 2FA, and at-rest encryption",
+      "feat.4.desc":
+        "Supports OIDC Discovery and PKCE S256 across both the web console and official desktop or mobile clients, alongside RFC 6238 TOTP 2FA, scoped PATs, and XSalsa20-Poly1305 envelope encryption.",
+      "feat.5.title": "Shared address books, group roles, and 24 policies",
+      "feat.5.desc":
+        "Syncs Address Book v2 and v1 with color tags and shared permissions, enforces view, control, and manage group roles with session watermarks, and pushes 24 client policies over heartbeat.",
+      "feat.6.title": "Live SSE push, metrics, and silent provisioning",
+      "feat.6.desc":
+        "Ships with live SSE updates, direct vs. relay route diagnostics, Prometheus /metrics, 6 webhook channels, UTF-8 BOM CSV audit exports, JSON backup/restore, and silent provisioning scripts.",
+      "arch.title": "Three deployment topologies that grow with your fleet",
       "arch.subtitle":
-        "Start with a single NAS container and scale out to global multi-hbbr relay pools without reconfiguring clients.",
-      "arch.tabBuiltin": "1. All-in-One Container (Recommended)",
-      "arch.tabEnterprise": "2. Enterprise Multi-Relay Pool",
-      "arch.tabCompanion": "3. Companion Control Plane",
-      "arch.m1Title": "Zero External Dependencies — One Container Full Stack",
+        "Start from a single NAS container and expand to multi-region hbbr relay pools without reconfiguring clients.",
+      "arch.tabBuiltin": "All-in-One Container",
+      "arch.tabEnterprise": "Multi-Relay Pool",
+      "arch.tabCompanion": "Companion Control Plane",
+      "arch.m1Title": "Zero external dependencies in one container",
       "arch.m1Desc":
-        "Ideal for HomeLabs, TrueNAS / Synology NAS, and small-to-medium teams. No separate hbbs or hbbr containers required — a single non-root container handles every port.",
-      "arch.m1P1": "Native 1.4.x / 1.5.x+ KeyExchange encrypted signaling & true-source-IP hole punching",
+        "Built for HomeLabs, TrueNAS or Synology NAS, and small teams. A single non-root container handles API, signaling, and relay ports with embedded SQLite.",
+      "arch.m1P1": "Native 1.4.x / 1.5.x+ KeyExchange encrypted signaling and true-IP hole punching",
       "arch.m1P2": "Drop your existing hbbs id_ed25519 key into ./data for zero-reconfiguration migration",
-      "arch.m1P3": "Pair port 21114 with Caddy or Nginx Proxy Manager for HTTPS & WebGPU acceleration",
-      "arch.m2Title": "Multi-Region Relay Pool + Centralized Governance",
+      "arch.m1P3": "Pair port 21114 with Nginx Proxy Manager or Caddy for HTTPS and WebGPU decoding",
+      "arch.m2Title": "Multi-region relay pools with centralized governance",
       "arch.m2Desc":
-        "Built for distributed teams and large fleets: RustDeck drives zero-trust signaling, PostgreSQL/MySQL persistence, and SSO/auditing while offloading bandwidth to edge hbbr nodes.",
-      "arch.m2P1": "Split-Horizon CIDR automatically routes LAN vs WAN peers to the nearest relay",
-      "arch.m2P2": "Per-group relay pinning with 30s health probes, automatic failover & sticky selection",
-      "arch.m2P3": "Built-in migrate-data CLI migrates losslessly from SQLite to PostgreSQL or MySQL",
-      "arch.m3Title": "Non-Invasive Companion for Existing hbbs / hbbr",
+        "Designed for distributed teams and larger fleets: RustDeck drives zero-trust signaling, PostgreSQL or MySQL storage, and auditing while offloading bandwidth to edge hbbr nodes.",
+      "arch.m2P1": "Split-Horizon CIDR routes LAN and WAN peers to the closest relay node",
+      "arch.m2P2": "Per-group relay pinning with 30-second health probes and automatic failover",
+      "arch.m2P3": "Built-in migrate-data CLI moves losslessly from SQLite to PostgreSQL or MySQL",
+      "arch.m3Title": "Non-invasive companion for existing hbbs and hbbr",
       "arch.m3Desc":
-        "Already running external hbbs/hbbr? Expose only port 21114 to add accounts, 2FA/SSO, address books, policies, and audit trails with zero disruption.",
-      "arch.m3P1": "Keep existing ID & relay ports untouched; simply point clients to the API URL",
-      "arch.m3P2": "Optional transparent KeyExchange proxy fixes 1.4.x/1.5.x+ signed-in errors against open-source hbbs",
-      "arch.m3P3": "Upgrade anytime by layering docker-compose.builtin.yml with zero client changes",
-      "compare.kicker": "Why RustDeck",
-      "compare.title": "How RustDeck Elevates Open-Source Self-Hosting",
+        "Already running external hbbs and hbbr? Expose port 21114 alone to add accounts, 2FA, OIDC SSO, address books, policies, and audits without touching existing relays.",
+      "arch.m3P1": "Keep current ID and relay ports intact; point clients to the API URL only",
+      "arch.m3P2": "Optional transparent KeyExchange proxy resolves 1.4.x / 1.5.x+ signed-in errors on open-source hbbs",
+      "arch.m3P3": "Layer docker-compose.builtin.yml later whenever you are ready to switch to full-stack mode",
+      "compare.title": "How RustDeck compares to standalone hbbs and hbbr",
       "compare.subtitle":
-        "An objective look at running standalone hbbs/hbbr versus adding or migrating to the RustDeck full-stack control plane.",
+        "An objective breakdown of basic open-source signaling and relay versus running the full RustDeck control plane.",
       "compare.colCap": "Capability",
-      "compare.colBase": "Open-Source hbbs / hbbr Only",
-      "compare.colRustdeck": "RustDeck (Apache-2.0 Single Binary)",
+      "compare.colBase": "Standalone open-source hbbs / hbbr",
+      "compare.colRustdeck": "RustDeck (Apache-2.0 single binary)",
       "compare.none": "Not included",
-      "compare.r1Cap": "ID Signaling, Punching & Relay",
-      "compare.r1Base": "Included (separate hbbs & hbbr services)",
-      "compare.r1Rd": "Built-in clean-room signaling & relay + multi-hbbr smart routing",
-      "compare.r2Cap": "User Accounts, 2FA & SSO",
-      "compare.r2Rd": "Multi-user RBAC, RFC 6238 TOTP 2FA, OIDC/OAuth2 SSO, Scoped PATs",
-      "compare.r3Cap": "Address Books & Team Groups",
-      "compare.r3Rd": "Address Book v2/v1 sync, ARGB tags & fine-grained group roles",
-      "compare.r4Cap": "Clientless Browser Web Remote",
-      "compare.r4Rd": "Dual-track WebCodecs GPU / Live WebM MSE + timed guest share links",
-      "compare.r5Cap": "Policies, Audits & Alerting",
-      "compare.r5Rd": "24 heartbeat policies, live kick, 6 Webhook channels & CSV exports",
-      "compare.r6Cap": "License & Clean-Room Status",
+      "compare.r1Cap": "ID registry, hole punching, and relay",
+      "compare.r1Base": "Included (requires separate hbbs and hbbr)",
+      "compare.r1Rd": "Built-in clean-room signaling and relay plus multi-hbbr pool scheduling",
+      "compare.r2Cap": "Accounts, 2FA, and SSO",
+      "compare.r2Rd": "Multi-user auth, RFC 6238 TOTP 2FA, OIDC/OAuth2 SSO, scoped PATs",
+      "compare.r3Cap": "Address books and team groups",
+      "compare.r3Rd": "Address Book v2/v1 sharing, color tags, and 3-tier group permissions",
+      "compare.r4Cap": "Clientless browser remote desktop",
+      "compare.r4Rd": "WebCodecs GPU and Live WebM MSE decoding plus timed guest share links",
+      "compare.r5Cap": "Policies, auditing, and alerts",
+      "compare.r5Rd": "24 heartbeat policies, active session kick, 6 webhook channels, CSV export",
+      "compare.r6Cap": "Open-source license",
       "compare.r6Base": "AGPL-3.0",
       "compare.r6Rd": "Apache License 2.0 (100% clean-room implementation)",
-      "deploy.kicker": "Quick Start",
-      "deploy.title": "Launch Your RustDeck Server in 1 Minute",
+      "deploy.title": "Start your RustDeck server in one minute",
       "deploy.subtitle":
-        "Multi-arch Docker images (amd64 / arm64) and prebuilt single binaries. No hardcoded admin passwords — first run bootstraps safely via a single-use Setup Token.",
-      "deploy.tabAllInOne": "All-in-One Docker (Recommended)",
+        "Multi-arch amd64/arm64 Docker images and prebuilt single binaries. No hardcoded admin password: first run prints a one-time Setup Token.",
+      "deploy.tabAllInOne": "All-in-One Container",
       "deploy.tabStandalone": "Control Plane Only",
       "deploy.tabTruenas": "TrueNAS / Non-Root",
-      "deploy.tabBinary": "Prebuilt Single Binary",
+      "deploy.tabBinary": "Prebuilt Binary",
       "deploy.setupTip":
-        "Once running, open the built-in Client Setup wizard in the Web Console to generate silent Windows/macOS/Linux fleet provisioning scripts, config strings, and offline SVG QR codes for Android/iOS.",
-      "deploy.linkHttps": "HomeLab HTTPS Reverse Proxy Guide (incl. Non-443 DNS-01)",
-      "deploy.linkTemplates": "TrueNAS SCALE / Caddy / 1Panel Compose Templates",
-      "faq.title": "Frequently Asked Questions",
-      "faq.q1": "Do I need to reconfigure clients when migrating from an existing hbbs server?",
+        "After startup, open the Client Setup page in the console to generate silent Windows, macOS, and Linux scripts, config strings, and offline SVG QR codes.",
+      "deploy.linkHttps": "HomeLab HTTPS Reverse Proxy Guide (non-80/443 DNS-01)",
+      "deploy.linkTemplates": "TrueNAS SCALE, Caddy, and 1Panel Compose Templates",
+      "faq.title": "Frequently asked questions",
+      "faq.q1": "Do existing clients need reconfiguration when migrating from open-source hbbs?",
       "faq.a1":
-        "No. Copy your existing hbbs id_ed25519 and id_ed25519.pub files into ./data/ (or point RUSTDESK_RENDEZVOUS_KEY_FILE to them) before starting RustDeck. Every existing desktop and mobile client continues working with zero key changes while immediately gaining true-source-IP punching and signaling ACLs.",
-      "faq.q2": "Does Browser Web Remote work on a plain HTTP LAN without HTTPS certificates?",
+        "No. Copy your existing id_ed25519 and id_ed25519.pub files into ./data/ (or set RUSTDESK_RENDEZVOUS_KEY_FILE) before startup. Desktop and mobile clients keep their current key and immediately gain true-IP punching and zero-trust signaling ACLs.",
+      "faq.q2": "Does Browser Web Remote work over plain LAN HTTP without HTTPS certificates?",
       "faq.a2":
-        "Yes. RustDeck uses dual-track hardware decoding: HTTPS and localhost use ultra-low-latency WebCodecs GPU decoding, while plain HTTP LAN sessions automatically switch to pure-frontend Live WebM MSE hardware decoding. Placing Caddy or Nginx Proxy Manager in front for HTTPS unlocks full WebCodecs and Opus audio.",
-      "faq.q3": "How does RustDeck secure accounts, secrets, and remote sessions?",
+        "Yes. RustDeck uses dual-track decoding: HTTPS and localhost automatically use low-latency WebCodecs GPU decoding, while plain HTTP falls back to a client-side Live WebM MSE pipeline. Put port 21114 behind Caddy or Nginx Proxy Manager for full WebCodecs and audio support.",
+      "faq.q3": "How does RustDeck secure logins, credentials, and remote sessions?",
       "faq.a3":
-        "RustDeck ships with zero default passwords, brute-force rate limiting, UUID anti-spoofing, RFC 6238 TOTP 2FA, least-privilege PATs, and optional MASTER_KEY envelope encryption at rest. Native signaling and Web Remote enforce end-to-end NaCl encryption and Ed25519 signature verification.",
-      "faq.q4": "Can I start on SQLite and migrate to PostgreSQL or MySQL later?",
+        "There is no hardcoded admin password. RustDeck enforces login rate limiting, device UUID anti-spoofing, RFC 6238 TOTP 2FA, scoped PATs, and optional MASTER_KEY envelope encryption. Signaling and Web Remote preserve NaCl XSalsa20-Poly1305 E2EE and Ed25519 verification.",
+      "faq.q4": "Can I start with SQLite and migrate to PostgreSQL or MySQL later?",
       "faq.a4":
-        "Yes. Use the built-in rustdeck migrate-data CLI command to copy all tables losslessly from SQLite to PostgreSQL or MySQL/MariaDB, then update RUSTDESK_DATABASE_URL and restart. All users, devices, policies, address books, and audits stay intact.",
+        "Yes. Run the built-in rustdeck migrate-data command to copy every table losslessly from SQLite to PostgreSQL or MySQL/MariaDB, then point RUSTDESK_DATABASE_URL to the new database and restart.",
       "faq.q5": "Is RustDeck affiliated with the official RustDesk team?",
       "faq.a5":
-        "No. RustDeck is an independent third-party open-source project licensed under Apache-2.0 and is not affiliated with, sponsored by, or endorsed by Purslane Tech Pte. Ltd. All backend, signaling, relay, Web Remote, and UI code is written 100% clean-room without copying AGPL-3.0 sources.",
-      "cta.title": "Ready to Own Your Self-Hosted Remote Desktop Stack?",
+        "No. RustDeck is an independent third-party open-source project released under Apache License 2.0, with no affiliation or endorsement from Purslane Tech Pte. Ltd. All backend services, signaling/relay engines, Web Remote bridging, and frontend code are clean-room implementations.",
+      "cta.title": "Own your private remote desktop control plane",
       "cta.subtitle":
-        "100% open-source, zero subscription fees, and lightweight single-binary deployment. Star the repo or open an issue on GitHub.",
-      "cta.star": "Star on GitHub",
-      "cta.docs": "Read Full Documentation",
+        "Apache-2.0 open source, zero subscription fees, and one lightweight binary. Explore the source code and multi-arch images on GitHub.",
+      "cta.star": "View source on GitHub",
       "footer.desc":
-        "Open-source, lightweight, single-binary RustDesk full-stack self-hosted control plane with clean-room signaling and relay.",
+        "Open-source, lightweight, single-binary RustDesk self-hosted control plane with clean-room signaling and relay.",
       "footer.colDocs": "Documentation",
-      "footer.readmeZh": "Chinese Guide (README)",
+      "footer.readmeZh": "Chinese Documentation (README)",
       "footer.readmeEn": "English Documentation",
       "footer.httpsGuide": "HTTPS Reverse Proxy Guide",
       "footer.deployTemplates": "TrueNAS / Caddy / 1Panel Templates",
-      "footer.releases": "Releases & Binaries",
-      "footer.colCommunity": "Community & Open Source",
+      "footer.releases": "Releases & Prebuilt Binaries",
+      "footer.colCommunity": "Community & License",
       "footer.issues": "Issue Tracker",
       "footer.disclaimer":
-        "Independent Project & Trademark Disclaimer: RustDeck is an independent third-party open-source project released under the Apache License 2.0 and is not affiliated with, associated with, sponsored by, or endorsed by the official RustDesk team or Purslane Tech Pte. Ltd. RustDesk is a registered trademark of Purslane Tech Pte. Ltd. All code and visual assets are written independently from scratch.",
+        "Independent project and trademark notice: RustDeck is an independent third-party open-source project licensed under Apache License 2.0 and is not affiliated with or endorsed by Purslane Tech Pte. Ltd. RustDesk is a registered trademark of Purslane Tech Pte. Ltd. All code in this repository is a clean-room implementation.",
       "common.copy": "Copy",
       "common.copied": "Copied",
-      "toast.copied": "Copied command to clipboard",
-      "toast.copyFail": "Copy failed — please select manually",
+      "toast.copied": "Command copied to clipboard",
+      "toast.copyFail": "Copy failed, please select manually",
     },
   };
 
-  let currentLang = document.documentElement.getAttribute("data-lang") === "en" ? "en" : "zh-CN";
-  let toastTimer = null;
+  let currentLang = document.documentElement.getAttribute("data-lang") || "zh-CN";
+  if (!I18N[currentLang]) currentLang = "zh-CN";
 
   function t(key) {
-    return (I18N[currentLang] && I18N[currentLang][key]) || I18N["zh-CN"][key] || key;
+    return (I18N[currentLang] && I18N[currentLang][key]) || key;
   }
 
+  let toastTimer = null;
   function showToast(message) {
     const el = document.getElementById("toast");
     if (!el) return;
@@ -402,39 +318,41 @@
     window.clearTimeout(toastTimer);
     toastTimer = window.setTimeout(function () {
       el.classList.remove("is-visible");
-    }, 2400);
+    }, 2200);
   }
 
   function applyLanguage(lang, persist) {
-    currentLang = lang === "en" ? "en" : "zh-CN";
-    document.documentElement.lang = currentLang;
-    document.documentElement.setAttribute("data-lang", currentLang);
-    if (persist) {
-      try {
-        localStorage.setItem(LANG_KEY, currentLang);
-      } catch (e) {}
-    }
-
+    if (!I18N[lang]) return;
+    currentLang = lang;
+    document.documentElement.lang = lang;
+    document.documentElement.setAttribute("data-lang", lang);
     document.title = t("meta.title");
-    const metaDesc = document.querySelector('meta[name="description"]');
-    if (metaDesc) metaDesc.setAttribute("content", t("meta.desc"));
 
-    const nodes = document.querySelectorAll("[data-i18n]");
-    nodes.forEach(function (node) {
+    const descMeta = document.querySelector('meta[name="description"]');
+    if (descMeta) descMeta.setAttribute("content", t("meta.desc"));
+
+    document.querySelectorAll("[data-i18n]").forEach(function (node) {
       const key = node.getAttribute("data-i18n");
-      if (key) node.textContent = t(key);
+      if (key && I18N[lang][key] !== undefined) {
+        node.textContent = I18N[lang][key];
+      }
     });
 
     const langLabel = document.getElementById("lang-label");
-    if (langLabel) {
-      langLabel.textContent = currentLang === "zh-CN" ? "EN" : "中文";
-    }
+    if (langLabel) langLabel.textContent = lang === "zh-CN" ? "EN" : "中文";
+
     const langBtn = document.getElementById("lang-toggle");
     if (langBtn) {
       langBtn.setAttribute(
         "aria-label",
-        currentLang === "zh-CN" ? "Switch to English" : "切换为简体中文"
+        lang === "zh-CN" ? "Switch to English" : "切换为简体中文"
       );
+    }
+
+    if (persist) {
+      try {
+        localStorage.setItem(LANG_KEY, lang);
+      } catch (e) {}
     }
   }
 
@@ -457,6 +375,16 @@
             : "Switch to light mode"
       );
     }
+  }
+
+  function initHeaderScroll() {
+    const header = document.getElementById("site-header");
+    if (!header) return;
+    function update() {
+      header.classList.toggle("is-scrolled", window.scrollY > 12);
+    }
+    update();
+    window.addEventListener("scroll", update, { passive: true });
   }
 
   function initThemeToggle() {
@@ -504,9 +432,9 @@
           const panel = panelId ? document.getElementById(panelId) : null;
           if (panel) panel.hidden = !active;
         });
-        if (groupName === "showcase" && key && SHOWCASE_URLS[key]) {
-          const urlEl = document.getElementById("showcase-url");
-          if (urlEl) urlEl.textContent = SHOWCASE_URLS[key];
+        if (groupName === "screens" && key && STAGE_URLS[key]) {
+          const urlEl = document.getElementById("stage-url");
+          if (urlEl) urlEl.textContent = STAGE_URLS[key];
         }
         if (focusTab) tab.focus();
       }
@@ -671,6 +599,7 @@
     });
   }
 
+  initHeaderScroll();
   initLanguageToggle();
   initThemeToggle();
   initTabs();

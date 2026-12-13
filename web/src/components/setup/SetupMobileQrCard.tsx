@@ -2,7 +2,6 @@ import { Copy, Info, Smartphone } from "lucide-react";
 import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
 import { QrBox } from "../QrBox";
-import { ToneBadge } from "../StatusBadge";
 
 interface SetupMobileQrCardProps {
   config: ClientConfigResponse | null;
@@ -24,15 +23,17 @@ export function SetupMobileQrCard({
       .replace(/^_+|_+$/g, "") || "rustdesk";
 
   return (
-    <section className="flex flex-col rounded-2xl border border-slate-800/90 bg-slate-900/75 p-5">
-      <div className="mb-4 flex items-center justify-between gap-2">
+    <section className="flex flex-col rounded-xl border border-[var(--border-subtle)] bg-[var(--surface-1)] p-5">
+      <div className="mb-4 flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] pb-3.5">
         <div className="flex items-center gap-2">
-          <Smartphone className="h-4 w-4 text-cyan-400" />
-          <h2 className="text-sm font-semibold text-slate-100">
+          <Smartphone className="h-4 w-4 text-[var(--brand-ink)]" aria-hidden="true" />
+          <h2 className="text-[15px] font-semibold tracking-[-0.015em] text-slate-100">
             {t("setup.mobile.title")}
           </h2>
         </div>
-        <ToneBadge tone="cyan">{t("setup.mobile.protocolBadge")}</ToneBadge>
+        <span className="font-mono text-[13px] text-slate-400">
+          {t("setup.mobile.protocolBadge")}
+        </span>
       </div>
 
       <QrBox
@@ -56,14 +57,14 @@ export function SetupMobileQrCard({
           type="button"
           disabled={!config?.config_string}
           onClick={onCopyConfig}
-          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600/90 px-3.5 py-1.5 text-xs font-medium text-white hover:bg-blue-500 disabled:opacity-40"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-3.5 py-1.5 text-[13px] font-medium text-slate-200 transition-colors hover:bg-[var(--surface-3)] hover:text-slate-100 disabled:opacity-40"
         >
           <Copy className="h-3.5 w-3.5" />
           <span>{t("setup.copyConfigShortBtn")}</span>
         </button>
       </div>
 
-      <ol className="mt-5 space-y-2 border-t border-slate-800/80 pt-4 text-xs leading-5 text-slate-300">
+      <ol className="mt-5 space-y-2 border-t border-[var(--border-subtle)] pt-4 text-[13px] leading-relaxed text-slate-300">
         <li>{t("setup.mobile.step1")}</li>
         <li>{t("setup.mobile.step2")}</li>
         <li>{t("setup.mobile.step3")}</li>

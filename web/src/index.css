@@ -11,104 +11,153 @@
   }
 }
 
-/* Default & Refined RustDeck Dark Palette */
+/* ============================================================================
+   RustDeck Design System — "Obsidian Forge" (Dark) & "Architectural Paper" (Light)
+   Neutral carbon/silver surfaces + one deliberate Signal Rust brand accent.
+   ============================================================================ */
+
 :root,
 html[data-theme="dark"] {
   color-scheme: dark;
-  accent-color: #38bdf8;
-  --surface-0: #060a13;
-  --surface-1: #0d1526;
-  --surface-2: #131f35;
-  --surface-3: #1c2c4a;
-  --ink-primary: #f1f5f9;
-  --ink-secondary: #9aaac0;
-  --border-subtle: rgba(148, 163, 184, 0.14);
-  --border-strong: rgba(148, 163, 184, 0.28);
-  --surface-highlight: rgba(255, 255, 255, 0.055);
+  accent-color: #ea580c;
+
+  /* Core architectural surfaces (true neutral carbon — zero muddy blue cast) */
+  --surface-0: #090a0d;
+  --surface-1: #111317;
+  --surface-2: #171a20;
+  --surface-3: #22262f;
+
+  /* Ink hierarchy (WCAG AA >= 4.5:1) */
+  --ink-primary: #f4f5f7;
+  --ink-secondary: #9ca3b2;
+  --ink-muted: #707889;
+
+  /* Hairline structural borders */
+  --border-subtle: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.16);
+  --surface-highlight: rgba(255, 255, 255, 0.045);
+
+  /* One deliberate brand accent — Signal Rust */
+  --brand-solid: #c8410b;
+  --brand-solid-hover: #dc4b10;
+  --brand-ink: #ff7a3d;
+  --brand-soft: rgba(234, 88, 12, 0.13);
+  --brand-border: rgba(251, 146, 60, 0.34);
+
+  /* Calibrated elevation shadows */
   --card-shadow:
     inset 0 1px 0 var(--surface-highlight),
-    0 1px 2px rgba(0, 0, 0, 0.34),
-    0 10px 26px -18px rgba(0, 0, 0, 0.72);
+    0 1px 2px rgba(0, 0, 0, 0.38);
   --card-shadow-hover:
-    inset 0 1px 0 rgba(255, 255, 255, 0.09),
-    0 4px 12px -4px rgba(0, 0, 0, 0.45),
-    0 18px 34px -18px rgba(0, 0, 0, 0.8);
+    inset 0 1px 0 rgba(255, 255, 255, 0.08),
+    0 8px 24px -14px rgba(0, 0, 0, 0.72);
   --elevated-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.07),
-    0 20px 50px -16px rgba(0, 0, 0, 0.78),
-    0 4px 14px -4px rgba(0, 0, 0, 0.5);
-  --grid-dot: rgba(148, 163, 184, 0.075);
-  --scrollbar-thumb: rgba(148, 163, 184, 0.42);
-  --scrollbar-thumb-hover: rgba(148, 163, 184, 0.65);
-  --focus-ring: #38bdf8;
+    inset 0 1px 0 rgba(255, 255, 255, 0.06),
+    0 24px 56px -18px rgba(0, 0, 0, 0.85),
+    0 4px 14px -4px rgba(0, 0, 0, 0.52);
 
-  --color-slate-950: #080d18;
-  --color-slate-900: #0f1729;
-  --color-slate-800: #1a263e;
-  --color-slate-700: #2b3c5a;
-  --color-slate-600: #475569;
-  --color-slate-500: #7486a0;
-  --color-slate-400: #9aaac0;
-  --color-slate-300: #cbd5e1;
-  --color-slate-200: #e2e8f0;
-  --color-slate-100: #f1f5f9;
+  --scrollbar-thumb: rgba(156, 163, 178, 0.32);
+  --scrollbar-thumb-hover: rgba(156, 163, 178, 0.56);
+  --focus-ring: #f97316;
+
+  /* Remap Tailwind neutral slate scale to crisp carbon-graphite */
+  --color-slate-950: #090a0d;
+  --color-slate-900: #111317;
+  --color-slate-800: #1e2128;
+  --color-slate-700: #2d323d;
+  --color-slate-600: #4b5262;
+  --color-slate-500: #737c8e;
+  --color-slate-400: #9ca3b2;
+  --color-slate-300: #cdd2dc;
+  --color-slate-200: #e5e8ee;
+  --color-slate-100: #f4f5f7;
+
+  /* Unify primary interactive accents across all pages into Signal Rust */
+  --color-blue-100: #ffe4d5;
+  --color-blue-200: #ffc3a4;
+  --color-blue-300: #ff9c6e;
+  --color-blue-400: #ff7a3d;
+  --color-blue-500: #ea580c;
+  --color-blue-600: #c8410b;
+  --color-blue-700: #ac3506;
+
+  /* Refine cyan into calm glacier-teal strictly for live remote streams & telemetry */
+  --color-cyan-100: #ccfbf1;
+  --color-cyan-200: #99f6e4;
+  --color-cyan-300: #5eead4;
+  --color-cyan-400: #2dd4bf;
+  --color-cyan-500: #14b8a6;
+
   --color-emerald-600: #047857;
 }
 
-/* Crisp WCAG-AA RustDeck Light Palette */
+/* Crisp Swiss Architectural Paper Light Palette (cool silver-chalk — never beige) */
 html[data-theme="light"] {
   color-scheme: light;
-  accent-color: #2563eb;
-  --surface-0: #f3f6fb;
+  accent-color: #c2410c;
+
+  --surface-0: #f4f5f6;
   --surface-1: #ffffff;
-  --surface-2: #f1f5f9;
-  --surface-3: #e2e8f0;
-  --ink-primary: #0f172a;
-  --ink-secondary: #475569;
-  --border-subtle: rgba(15, 23, 42, 0.09);
-  --border-strong: rgba(15, 23, 42, 0.2);
-  --surface-highlight: rgba(255, 255, 255, 0.85);
+  --surface-2: #eceef1;
+  --surface-3: #e1e4e9;
+
+  --ink-primary: #111318;
+  --ink-secondary: #4e5565;
+  --ink-muted: #687082;
+
+  --border-subtle: rgba(17, 19, 24, 0.09);
+  --border-strong: rgba(17, 19, 24, 0.18);
+  --surface-highlight: rgba(255, 255, 255, 0.9);
+
+  --brand-solid: #c2410c;
+  --brand-solid-hover: #a83305;
+  --brand-ink: #b83a08;
+  --brand-soft: rgba(194, 65, 12, 0.09);
+  --brand-border: rgba(194, 65, 12, 0.28);
+
   --card-shadow:
     inset 0 1px 0 var(--surface-highlight),
-    0 1px 2px rgba(15, 23, 42, 0.05),
-    0 8px 22px -14px rgba(15, 23, 42, 0.12);
+    0 1px 2px rgba(17, 19, 24, 0.045),
+    0 6px 18px -12px rgba(17, 19, 24, 0.09);
   --card-shadow-hover:
-    inset 0 1px 0 rgba(255, 255, 255, 0.95),
-    0 4px 10px -3px rgba(15, 23, 42, 0.08),
-    0 14px 28px -14px rgba(15, 23, 42, 0.16);
+    inset 0 1px 0 #ffffff,
+    0 6px 16px -8px rgba(17, 19, 24, 0.12);
   --elevated-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.9),
-    0 22px 50px -18px rgba(15, 23, 42, 0.22),
-    0 4px 12px -4px rgba(15, 23, 42, 0.09);
-  --grid-dot: rgba(15, 23, 42, 0.055);
-  --scrollbar-thumb: rgba(71, 85, 105, 0.36);
-  --scrollbar-thumb-hover: rgba(51, 65, 85, 0.6);
-  --focus-ring: #1d4ed8;
+    inset 0 1px 0 rgba(255, 255, 255, 0.95),
+    0 22px 48px -18px rgba(17, 19, 24, 0.2),
+    0 4px 12px -4px rgba(17, 19, 24, 0.08);
 
-  /* Inverted slate hierarchy for cards, inputs, borders, and crisp dark ink */
-  --color-slate-950: #f6f8fc;
+  --scrollbar-thumb: rgba(78, 85, 101, 0.32);
+  --scrollbar-thumb-hover: rgba(51, 56, 69, 0.56);
+  --focus-ring: #c2410c;
+
+  /* Neutral architectural paper/charcoal scale */
+  --color-slate-950: #f4f5f7;
   --color-slate-900: #ffffff;
-  --color-slate-800: #e2e8f0;
-  --color-slate-700: #cbd5e1;
-  --color-slate-600: #94a3b8;
-  --color-slate-500: #52627a;
-  --color-slate-400: #475569;
-  --color-slate-300: #334155;
-  --color-slate-200: #1e293b;
-  --color-slate-100: #0f172a;
+  --color-slate-800: #e3e5ea;
+  --color-slate-700: #cfd3dc;
+  --color-slate-600: #9097a6;
+  --color-slate-500: #5a6171;
+  --color-slate-400: #4b5262;
+  --color-slate-300: #323743;
+  --color-slate-200: #1d212a;
+  --color-slate-100: #111318;
 
-  /* High-contrast accent ink tokens (WCAG AA >= 4.5:1) while keeping solid CTA buttons vivid */
-  --color-blue-100: #1e3a8a;
-  --color-blue-200: #1e40af;
-  --color-blue-300: #1d4ed8;
-  --color-blue-400: #1d4ed8;
-  --color-blue-500: #2563eb;
-  --color-blue-600: #1d4ed8;
+  /* High-contrast Signal Rust accent tokens (WCAG AA >= 4.5:1 on white) */
+  --color-blue-100: #7c2d12;
+  --color-blue-200: #9a3412;
+  --color-blue-300: #b83a08;
+  --color-blue-400: #c2410c;
+  --color-blue-500: #d9480f;
+  --color-blue-600: #c2410c;
+  --color-blue-700: #9a3412;
 
-  --color-cyan-200: #155e75;
-  --color-cyan-300: #0e7490;
-  --color-cyan-400: #0e7490;
-  --color-cyan-500: #0891b2;
+  /* Glacier teal semantic ink for light mode */
+  --color-cyan-100: #134e4a;
+  --color-cyan-200: #115e59;
+  --color-cyan-300: #0f766e;
+  --color-cyan-400: #0f766e;
+  --color-cyan-500: #0d9488;
 
   --color-emerald-200: #065f46;
   --color-emerald-300: #047857;
@@ -145,8 +194,9 @@ body,
   background-color: var(--surface-0);
   color: var(--ink-primary);
   font-family:
-    "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+    "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC",
     "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif;
+  font-feature-settings: "cv02", "cv03", "cv04", "cv11";
   text-rendering: optimizeLegibility;
 }
 
@@ -158,7 +208,7 @@ pre,
     Monaco, Consolas, "Liberation Mono", monospace;
 }
 
-/* Smooth keyboard focus rings & natural tactile press feedback */
+/* Smooth keyboard focus rings & tactile press feedback */
 @layer base {
   :where(button, a, input, select, textarea, summary, [tabindex]):focus-visible {
     outline: 2px solid var(--focus-ring);
@@ -174,7 +224,7 @@ pre,
 
   @media (prefers-reduced-motion: no-preference) {
     :where(button):not(:disabled):active {
-      scale: 0.975;
+      scale: 0.978;
     }
   }
 
@@ -184,7 +234,7 @@ pre,
   }
 }
 
-/* Theme-aware scrollbars (keep accessible default width on root; compact inside narrow sidebars) */
+/* Theme-aware scrollbars (keep accessible width on root; compact in narrow sidebars) */
 * {
   scrollbar-color: var(--scrollbar-thumb) transparent;
 }
@@ -193,89 +243,99 @@ pre,
   scrollbar-width: thin;
 }
 
-/* Elevated surfaces with subtle top sheen & layered depth in BOTH Dark and Light themes */
+/* Architectural panels with restrained elevation */
 .surface-card,
 main :where(section, article).rounded-2xl.border,
-main div.rounded-2xl.border[class*="bg-slate-900"] {
+main :where(section, article).rounded-xl.border,
+main div.rounded-2xl.border[class*="bg-slate-900"],
+main div.rounded-xl.border[class*="bg-slate-900"] {
   box-shadow: var(--card-shadow);
 }
 
-.kpi-card {
+/* Unified Swiss Telemetry Metric Strip */
+.metric-strip {
+  background-color: var(--surface-1);
+  border: 1px solid var(--border-subtle);
+  box-shadow: var(--card-shadow);
+}
+
+.metric-cell {
   position: relative;
-  overflow: hidden;
-  box-shadow: var(--card-shadow);
-  transition:
-    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 180ms ease,
-    background-color 180ms ease,
-    box-shadow 180ms ease,
-    scale 120ms ease-out;
+  transition-property: background-color, color;
+  transition-duration: 160ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.kpi-card::before {
+.metric-cell::before {
   content: "";
   position: absolute;
   inset: 0 0 auto 0;
-  height: 1px;
-  background: linear-gradient(
-    to right var(--in-oklab),
-    transparent,
-    color-mix(in oklab, var(--focus-ring) 45%, transparent),
-    transparent
-  );
+  height: 2px;
+  background: var(--brand-solid);
   opacity: 0;
-  transition: opacity 200ms ease;
+  transition-property: opacity;
+  transition-duration: 160ms;
+  transition-timing-function: ease-out;
 }
 
-.kpi-card:hover {
-  box-shadow: var(--card-shadow-hover);
-  border-color: color-mix(in oklab, var(--border-strong) 80%, var(--focus-ring));
+.metric-cell:hover {
+  background-color: var(--surface-2);
 }
 
-.kpi-card:hover::before,
-.kpi-card:focus-visible::before {
+.metric-cell:hover::before,
+.metric-cell:focus-visible::before {
   opacity: 1;
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .kpi-card:hover {
-    transform: translateY(-2px);
-  }
-  .kpi-card:active {
-    transform: translateY(0);
-  }
 }
 
 .surface-elevated {
   box-shadow: var(--elevated-shadow);
 }
 
-/* Primary CTA sheen using perceptual oklab gradient */
+/* Primary CTA — Forged Signal Rust (WCAG AA >= 4.7:1 white ink in Dark & Light) */
 .btn-brand-primary {
   background: linear-gradient(
     to bottom var(--in-oklab),
-    #2563eb,
-    #1d4ed8
+    var(--brand-solid-hover),
+    var(--brand-solid)
   );
+  color: #ffffff;
+  border: 1px solid color-mix(in oklab, var(--brand-solid-hover) 80%, #ffffff 20%);
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.22),
-    0 2px 6px -1px rgba(29, 78, 216, 0.35),
-    0 8px 18px -8px rgba(37, 99, 235, 0.5);
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 2px 6px -1px rgba(180, 58, 8, 0.32),
+    0 8px 18px -10px rgba(200, 65, 11, 0.5);
 }
 
 .btn-brand-primary:hover:not(:disabled) {
   background: linear-gradient(
     to bottom var(--in-oklab),
-    #3b82f6,
-    #2563eb
+    #ea580c,
+    var(--brand-solid)
   );
   box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.28),
-    0 4px 12px -2px rgba(29, 78, 216, 0.42),
-    0 12px 24px -8px rgba(37, 99, 235, 0.55);
+    inset 0 1px 0 rgba(255, 255, 255, 0.25),
+    0 4px 12px -2px rgba(180, 58, 8, 0.4),
+    0 12px 24px -10px rgba(234, 88, 12, 0.52);
 }
 
-/* Progressive enhancement: Branded native <select> picker (Chrome/Edge 135+, Safari 27+) */
+html[data-theme="light"] .btn-brand-primary {
+  background: linear-gradient(
+    to bottom var(--in-oklab),
+    #c8410b,
+    #b13607
+  );
+  border-color: #a83305;
+}
+
+html[data-theme="light"] .btn-brand-primary:hover:not(:disabled) {
+  background: linear-gradient(
+    to bottom var(--in-oklab),
+    #d64a12,
+    #be3b08
+  );
+}
+
+/* Progressive enhancement: Branded native <select> picker */
 @supports (appearance: base-select) {
   select:not([multiple]),
   select:not([multiple])::picker(select) {
@@ -286,29 +346,30 @@ main div.rounded-2xl.border[class*="bg-slate-900"] {
     align-items: center;
     gap: 0.5rem;
     cursor: pointer;
-    transition:
-      border-color 150ms ease,
-      background-color 150ms ease,
-      box-shadow 150ms ease;
+    transition-property: border-color, background-color, box-shadow;
+    transition-duration: 150ms;
+    transition-timing-function: ease-out;
   }
 
   select:not([multiple])::picker-icon {
-    color: var(--color-slate-400);
-    transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), color 150ms ease;
+    color: var(--ink-secondary);
+    transition-property: transform, color;
+    transition-duration: 180ms;
+    transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   }
 
   select:not([multiple]):open::picker-icon {
     transform: rotate(180deg);
-    color: var(--focus-ring);
+    color: var(--brand-ink);
   }
 
   select:not([multiple])::picker(select) {
     margin-block: 6px;
     padding: 4px;
-    border-radius: 12px;
+    border-radius: 10px;
     border: 1px solid var(--border-strong);
-    background-color: var(--color-slate-900);
-    color: var(--color-slate-100);
+    background-color: var(--surface-1);
+    color: var(--ink-primary);
     box-shadow: var(--elevated-shadow);
     opacity: 0;
     transition-property: opacity, transform, display, overlay;
@@ -338,26 +399,28 @@ main div.rounded-2xl.border[class*="bg-slate-900"] {
 
   select:not([multiple]) option {
     padding: 6px 10px;
-    border-radius: 8px;
-    color: var(--color-slate-200);
+    border-radius: 7px;
+    color: var(--ink-primary);
     cursor: pointer;
-    transition: background-color 120ms ease, color 120ms ease;
+    transition-property: background-color, color;
+    transition-duration: 120ms;
+    transition-timing-function: ease-out;
   }
 
   select:not([multiple]) option:hover,
   select:not([multiple]) option:focus {
-    background-color: color-mix(in oklab, var(--focus-ring) 16%, transparent);
-    color: var(--color-slate-100);
+    background-color: var(--surface-2);
+    color: var(--ink-primary);
   }
 
   select:not([multiple]) option:checked {
-    background-color: color-mix(in oklab, var(--focus-ring) 14%, transparent);
-    color: var(--color-blue-300);
+    background-color: var(--brand-soft);
+    color: var(--brand-ink);
     font-weight: 600;
   }
 
   select:not([multiple]) option::checkmark {
-    color: var(--color-blue-400);
+    color: var(--brand-ink);
     margin-inline-end: 6px;
   }
 }
@@ -374,14 +437,14 @@ dialog.rd-dialog {
   overflow: visible;
   opacity: 0;
   transition-property: opacity, transform, display, overlay;
-  transition-duration: 200ms;
+  transition-duration: 190ms;
   transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
   transition-behavior: allow-discrete;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   dialog.rd-dialog {
-    transform: translateY(10px) scale(0.97);
+    transform: translateY(8px) scale(0.975);
   }
 }
 
@@ -390,12 +453,12 @@ dialog.rd-dialog:modal {
 }
 
 dialog.rd-dialog::backdrop {
-  background-color: rgba(2, 6, 23, 0);
+  background-color: rgba(5, 6, 8, 0);
   backdrop-filter: blur(0px);
   overflow: hidden;
   overscroll-behavior: contain;
   transition-property: background-color, backdrop-filter, display, overlay;
-  transition-duration: 200ms;
+  transition-duration: 190ms;
   transition-timing-function: ease-out;
   transition-behavior: allow-discrete;
 }
@@ -411,26 +474,26 @@ dialog.rd-dialog[open]:where(:not([data-closing])) {
     transform: translateY(0) scale(1);
 
     @starting-style {
-      transform: translateY(10px) scale(0.97);
+      transform: translateY(8px) scale(0.975);
     }
   }
 
   &::backdrop {
-    background-color: rgba(2, 6, 23, 0.72);
+    background-color: rgba(5, 6, 8, 0.72);
     backdrop-filter: blur(4px);
 
     @starting-style {
-      background-color: rgba(2, 6, 23, 0);
+      background-color: rgba(5, 6, 8, 0);
       backdrop-filter: blur(0px);
     }
   }
 }
 
 html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::backdrop {
-  background-color: rgba(15, 23, 42, 0.38);
+  background-color: rgba(17, 19, 24, 0.38);
 
   @starting-style {
-    background-color: rgba(15, 23, 42, 0);
+    background-color: rgba(17, 19, 24, 0);
   }
 }
 
@@ -440,7 +503,7 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 }
 
 ::view-transition-old(console-main) {
-  animation: vt-fade-out 110ms ease-in both;
+  animation: vt-fade-out 100ms ease-out both;
 }
 
 ::view-transition-new(console-main) {
@@ -459,7 +522,7 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 @keyframes vt-fade-in {
   from {
     opacity: 0;
-    transform: translateY(5px);
+    transform: translateY(4px);
   }
   to {
     opacity: 1;
@@ -479,7 +542,7 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 
 @keyframes menuGrowIn {
   from {
-    scale: 0.92;
+    scale: 0.94;
   }
   to {
     scale: 1;
@@ -487,35 +550,35 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 }
 
 .animate-menu-in {
-  animation: menuFadeIn 130ms ease-out both;
+  animation: menuFadeIn 120ms ease-out both;
 }
 
 @media (prefers-reduced-motion: no-preference) {
   .animate-menu-in {
     animation:
-      menuFadeIn 130ms ease-out both,
-      menuGrowIn 220ms linear(0, 0.45 16%, 1.04 45%, 0.99 72%, 1) both;
+      menuFadeIn 120ms ease-out both,
+      menuGrowIn 200ms linear(0, 0.45 16%, 1.03 45%, 0.99 72%, 1) both;
   }
 }
 
-/* Subtle UI animations */
+/* Calibrated status signal pulse (used exclusively on genuine active connections / online state) */
 @keyframes pulseGlow {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.55);
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.45);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(16, 185, 129, 0);
+    box-shadow: 0 0 0 5px rgba(16, 185, 129, 0);
   }
 }
 
 @keyframes pulseLive {
   0%,
   100% {
-    box-shadow: 0 0 0 0 rgba(34, 211, 238, 0.55);
+    box-shadow: 0 0 0 0 rgba(20, 184, 166, 0.5);
   }
   50% {
-    box-shadow: 0 0 0 6px rgba(34, 211, 238, 0);
+    box-shadow: 0 0 0 5px rgba(20, 184, 166, 0);
   }
 }
 
@@ -533,7 +596,7 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 @keyframes toastIn {
   from {
     opacity: 0;
-    transform: translateX(16px) scale(0.97);
+    transform: translateX(14px) scale(0.98);
   }
   to {
     opacity: 1;
@@ -542,11 +605,11 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 }
 
 .animate-online-dot {
-  animation: pulseGlow 2.4s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  animation: pulseGlow 2.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
 .animate-live-dot {
-  animation: pulseLive 1.8s cubic-bezier(0.4, 0, 0.6, 1) infinite;
+  animation: pulseLive 2s cubic-bezier(0.4, 0, 0.6, 1) infinite;
 }
 
 .animate-modal-in {
@@ -554,66 +617,82 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
 }
 
 .animate-toast-in {
-  animation: toastIn 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+  animation: toastIn 190ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
 }
 
-/* Console background with subtle architectural micro-dot texture & perceptual oklab glow */
+/* Calm architectural console backdrop — crisp solid base with minimal top-edge warm horizon */
 .console-bg {
   background-color: var(--surface-0);
-  background-image:
-    radial-gradient(circle at 14% 0%, rgba(14, 165, 233, 0.12), transparent 44%),
-    radial-gradient(circle at 88% 8%, rgba(34, 211, 238, 0.075), transparent 38%),
-    radial-gradient(circle at 84% 96%, rgba(249, 115, 22, 0.065), transparent 36%),
-    radial-gradient(var(--grid-dot) 1px, transparent 1px);
-  background-size:
-    100% 100%,
-    100% 100%,
-    100% 100%,
-    24px 24px;
+  background-image: radial-gradient(
+    ellipse 70% 38% at 50% 0%,
+    rgba(234, 88, 12, 0.045),
+    transparent 70%
+  );
 }
 
 html[data-theme="light"] .console-bg {
+  background-color: var(--surface-0);
+  background-image: radial-gradient(
+    ellipse 70% 34% at 50% 0%,
+    rgba(194, 65, 12, 0.03),
+    transparent 68%
+  );
+}
+
+/* Auth architectural backdrop panel (fine machined drafting grid) */
+.auth-stage-grid {
+  background-color: #0b0c10;
   background-image:
-    radial-gradient(circle at 12% 0%, rgba(37, 99, 235, 0.075), transparent 45%),
-    radial-gradient(circle at 88% 6%, rgba(6, 182, 212, 0.06), transparent 38%),
-    radial-gradient(circle at 84% 96%, rgba(249, 115, 22, 0.05), transparent 34%),
-    radial-gradient(var(--grid-dot) 1px, transparent 1px);
+    radial-gradient(ellipse 85% 60% at 24% 18%, rgba(234, 88, 12, 0.14), transparent 62%),
+    radial-gradient(ellipse 65% 50% at 85% 88%, rgba(20, 184, 166, 0.09), transparent 58%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.04) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.04) 1px, transparent 1px);
   background-size:
     100% 100%,
     100% 100%,
-    100% 100%,
-    24px 24px;
+    48px 48px,
+    48px 48px;
 }
 
-/* Modal & drawer overlay scrim remains dark in both themes */
+html[data-theme="light"] .auth-stage-grid {
+  background-color: #14161c;
+  background-image:
+    radial-gradient(ellipse 85% 60% at 24% 18%, rgba(234, 88, 12, 0.18), transparent 62%),
+    radial-gradient(ellipse 65% 50% at 85% 88%, rgba(20, 184, 166, 0.11), transparent 58%),
+    linear-gradient(to right, rgba(255, 255, 255, 0.045) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(255, 255, 255, 0.045) 1px, transparent 1px);
+  background-size:
+    100% 100%,
+    100% 100%,
+    48px 48px,
+    48px 48px;
+}
+
+/* Modal & drawer overlay scrim remains crisp dark in both themes */
 .modal-scrim {
-  background-color: rgba(2, 6, 23, 0.72);
+  background-color: rgba(5, 6, 8, 0.72);
 }
 
 html[data-theme="light"] .modal-scrim {
-  background-color: rgba(15, 23, 42, 0.38);
+  background-color: rgba(17, 19, 24, 0.38);
 }
 
-/* Light-mode crisp hover & softened dark shadow tokens */
+/* Light-mode sidebar edge & crisp hover contrast */
 html[data-theme="light"] aside.border-r {
-  box-shadow: 1px 0 12px -6px rgba(15, 23, 42, 0.08);
-}
-
-html[data-theme="light"] aside nav :where(a, button):not(.ring-1):hover {
-  background-color: color-mix(in oklab, var(--color-slate-800) 65%, transparent);
+  box-shadow: 1px 0 0 rgba(17, 19, 24, 0.06);
 }
 
 html[data-theme="light"] .shadow-black\/60,
 html[data-theme="light"] .shadow-black\/50,
 html[data-theme="light"] .shadow-black\/40 {
-  --tw-shadow-color: rgba(15, 23, 42, 0.14);
+  --tw-shadow-color: rgba(17, 19, 24, 0.14);
 }
 
 /* QR code containers stay strictly crisp white in BOTH light and dark themes */
 .qr-white-box {
   background-color: #ffffff !important;
-  border-color: #cbd5e1 !important;
-  color: #334155 !important;
+  border-color: #cfd3dc !important;
+  color: #323743 !important;
 }
 
 .qr-svg-container svg {
@@ -626,7 +705,7 @@ html[data-theme="light"] .shadow-black\/40 {
 /* Windows Forced Colors (High Contrast) support */
 @media (forced-colors: active) {
   .surface-card,
-  .kpi-card,
+  .metric-strip,
   .surface-elevated,
   dialog.rd-dialog {
     border: 1px solid CanvasText !important;
