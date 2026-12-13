@@ -3,44 +3,30 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>RustDeck · 单二进制开源 RustDesk 自托管控制平面</title>
+    <title>RustDeck: Single-Binary RustDesk Control Plane</title>
     <meta
       name="description"
-      content="RustDeck 是 Apache-2.0 开源、单二进制的 RustDesk 自托管控制平面，内置净室信令与中继引擎、浏览器 GPU 远控、OIDC SSO、TOTP 2FA、地址簿与多数据库支持。"
+      content="RustDeck 是 Apache-2.0 开源、单二进制的 RustDesk 自托管控制平面，内置净室信令与中继引擎、浏览器 GPU 远控、OIDC SSO 与 TOTP 2FA。"
     />
     <meta property="og:type" content="website" />
     <meta property="og:url" content="https://darrenluo.github.io/rustdeck/" />
-    <meta property="og:title" content="RustDeck · 单二进制开源 RustDesk 自托管控制平面" />
+    <meta property="og:title" content="RustDeck: Single-Binary RustDesk Control Plane" />
     <meta
       property="og:description"
-      content="单二进制零外部依赖：内置净室信令 (21115/21116) 与中继 (21117)、免客户端浏览器远控、OIDC SSO、2FA、地址簿与 SQLite/PostgreSQL/MySQL 支持。"
+      content="单二进制覆盖 API、内置净室信令 (21115/21116)、内置中继 (21117) 与免客户端浏览器 GPU 远控。"
     />
     <meta property="og:image" content="https://darrenluo.github.io/rustdeck/social-preview.png" />
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="RustDeck: Open-Source RustDesk Self-Hosted Control Plane" />
-    <meta
-      name="twitter:description"
-      content="Single-binary Apache-2.0 RustDesk control plane with clean-room signaling, relay routing, browser GPU remote desktop, OIDC SSO, 2FA, and Address Book v2."
-    />
-    <meta name="twitter:image" content="https://darrenluo.github.io/rustdeck/social-preview.png" />
     <link rel="icon" type="image/svg+xml" href="favicon.svg" />
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
       rel="stylesheet"
-      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap"
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
     />
     <script>
       (function () {
         try {
-          var savedTheme = localStorage.getItem("rustdeck_pages_theme");
-          var prefersLight =
-            window.matchMedia &&
-            window.matchMedia("(prefers-color-scheme: light)").matches;
-          var theme = savedTheme || (prefersLight ? "light" : "dark");
-          if (theme === "light") {
-            document.documentElement.setAttribute("data-theme", "light");
-          }
           var savedLang = localStorage.getItem("rustdeck_pages_lang");
           var browserLang = (navigator.language || "zh-CN").toLowerCase();
           var lang = savedLang || (browserLang.startsWith("zh") ? "zh-CN" : "en");
@@ -52,747 +38,264 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <a class="skip-link" href="#main-content" data-i18n="nav.skip">跳至正文内容</a>
+    <!-- Boot Loader (gated on Beat 0 image load, immediately hidden in ?screenshot=1) -->
+    <div class="stage-loader" id="stage-loader" aria-hidden="true">
+      <div class="loader-mark">
+        <img src="favicon.svg" alt="" width="34" height="34" />
+        <span>RustDeck</span>
+      </div>
+      <div class="loader-bar"></div>
+    </div>
 
-    <!-- ==================== Header ==================== -->
-    <header class="site-header" id="site-header">
-      <div class="container nav-inner">
-        <a class="brand-link" href="#top" aria-label="RustDeck Home">
-          <img class="brand-logo" src="favicon.svg" alt="" width="34" height="34" />
-          <span class="brand-name">RustDeck</span>
-          <span class="brand-version" data-release-tag>v1.0.3</span>
-        </a>
+    <!-- Bar-Free Corner Header (strictly hidden & inert at p = 0, revealed on scroll) -->
+    <header class="corner-header" id="corner-header" inert>
+      <button type="button" class="corner-brand" id="btn-back-top" aria-label="RustDeck top">
+        <img src="favicon.svg" alt="" width="30" height="30" />
+        <span>RustDeck</span>
+      </button>
 
-        <nav class="nav-links" aria-label="Main navigation">
-          <a href="#features" data-i18n="nav.features">核心特性</a>
-          <a href="#architecture" data-i18n="nav.architecture">系统架构</a>
-          <a href="#compare" data-i18n="nav.compare">能力对比</a>
-          <a href="#deploy" data-i18n="nav.deploy">快速部署</a>
-          <a href="#faq" data-i18n="nav.faq">常见问题</a>
-        </nav>
-
-        <div class="nav-actions">
-          <button
-            type="button"
-            class="icon-btn"
-            id="lang-toggle"
-            aria-label="Switch language"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="10" />
-              <path d="M2 12h20" />
-              <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-            </svg>
-            <span id="lang-label">EN</span>
-          </button>
-
-          <button
-            type="button"
-            class="icon-btn"
-            id="theme-toggle"
-            aria-label="Toggle color theme"
-          >
-            <svg id="theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <circle cx="12" cy="12" r="4" />
-              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
-            </svg>
-            <svg id="theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
-            </svg>
-          </button>
-
-          <a
-            class="github-nav-btn"
-            href="https://github.com/DarrenLuo/rustdeck"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-              <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2z" />
-            </svg>
-            <span>GitHub</span>
-            <span class="star-count" data-star-count hidden></span>
-          </a>
-
-          <button
-            type="button"
-            class="icon-btn mobile-menu-btn"
-            id="mobile-menu-btn"
-            aria-label="Open navigation menu"
-            aria-expanded="false"
-            aria-controls="mobile-drawer"
-          >
-            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true">
-              <path d="M4 7h16M4 12h16M4 17h16" />
-            </svg>
-          </button>
-        </div>
+      <div class="corner-actions">
+        <button type="button" class="corner-btn corner-btn--lang" id="lang-toggle" aria-label="Switch language">
+          <span id="lang-label">EN</span>
+        </button>
+        <button type="button" class="corner-btn corner-btn--screens" data-open-dialog="dlg-screens">
+          <span data-i18n="nav.screens">实景预览</span>
+        </button>
+        <button type="button" class="corner-btn corner-btn--primary" data-open-dialog="dlg-deploy">
+          <span data-i18n="nav.deploy">一分钟部署</span>
+        </button>
       </div>
     </header>
 
-    <!-- Mobile Navigation Drawer -->
-    <div class="mobile-drawer" id="mobile-drawer" aria-hidden="true">
-      <nav class="mobile-drawer-panel" aria-label="Mobile navigation">
-        <a href="#features" data-i18n="nav.features">核心特性</a>
-        <a href="#architecture" data-i18n="nav.architecture">系统架构</a>
-        <a href="#compare" data-i18n="nav.compare">能力对比</a>
-        <a href="#deploy" data-i18n="nav.deploy">快速部署</a>
-        <a href="#faq" data-i18n="nav.faq">常见问题</a>
-        <a
-          href="https://github.com/DarrenLuo/rustdeck"
-          target="_blank"
-          rel="noopener noreferrer"
-          data-i18n="nav.github"
-        >访问 GitHub 仓库</a>
-      </nav>
-    </div>
+    <!-- Subtle Vertical Chapter Progress Rail (revealed after cover) -->
+    <nav class="chapter-rail" id="chapter-rail" aria-label="Story chapters" inert>
+      <button type="button" class="rail-dot" data-jump="0.00" aria-label="Cover"></button>
+      <button type="button" class="rail-dot" data-jump="0.28" aria-label="Signaling"></button>
+      <button type="button" class="rail-dot" data-jump="0.50" aria-label="Web Remote"></button>
+      <button type="button" class="rail-dot" data-jump="0.70" aria-label="Multi-Relay"></button>
+      <button type="button" class="rail-dot" data-jump="0.96" aria-label="Deploy"></button>
+    </nav>
 
-    <main id="main-content">
-      <!-- ==================== Opening Hero + Live Console Stage ==================== -->
-      <section class="hero" id="top">
-        <div class="container hero-inner">
-          <div class="hero-header">
-            <h1 data-i18n="hero.title">单二进制自托管 RustDesk 全栈控制平面</h1>
-            <p class="hero-subtitle" data-i18n="hero.subtitle">
-              内置净室信令与中继引擎、浏览器 GPU 远控、OIDC 单点登录与 2FA，原生兼容全平台官方客户端。
+    <!-- Fixed 2.5D Multi-Plane Cinema Stage -->
+    <main class="cinema-stage" id="cinema-stage">
+      <!-- ==================== SCENE 1: Opening Cover (Z-Sandwiched RUSTDECK) ==================== -->
+      <section class="scene is-active" id="scene-1" aria-label="RustDeck">
+        <div class="stage-frame-16x9">
+          <img
+            class="layer-img"
+            id="s1-scene"
+            src="assets/layers/s1-scene.webp"
+            alt="Obsidian concrete and brushed aluminum server vault"
+            width="2560"
+            height="1440"
+            fetchpriority="high"
+          />
+          <canvas class="layer-canvas" id="s1-canvas" aria-hidden="true"></canvas>
+
+          <!-- Monumental title sandwiched in Z-order between s1-scene and s1-mid monolith -->
+          <div class="cover-title-layer" id="s1-title-wrap">
+            <h1 class="cover-wordmark" data-qa-cover="true">RUSTDECK</h1>
+          </div>
+
+          <img
+            class="layer-img"
+            id="s1-mid"
+            src="assets/layers/s1-mid.webp"
+            alt="Matte black anodized server monolith with glowing copper core"
+            width="2560"
+            height="1440"
+            fetchpriority="high"
+          />
+          <div class="cover-vignette" aria-hidden="true"></div>
+        </div>
+      </section>
+
+      <!-- ==================== SCENE 2: Clean-Room Signaling & Zero-Trust ACL ==================== -->
+      <section class="scene" id="scene-2" aria-label="Clean-room signaling">
+        <div class="stage-frame-16x9">
+          <img
+            class="layer-img"
+            id="s2-scene"
+            src="assets/layers/s2-scene.webp"
+            alt="Dark obsidian signaling rack corridor with copper and teal fiber"
+            width="2560"
+            height="1440"
+          />
+          <canvas class="layer-canvas" id="s2-canvas" aria-hidden="true"></canvas>
+          <img
+            class="layer-img"
+            id="s2-near"
+            src="assets/layers/s2-near.webp"
+            alt="Close-up brushed aluminum rack rail and fiber optic cables"
+            width="2560"
+            height="1440"
+          />
+        </div>
+
+        <div class="copy-layer">
+          <div class="copy-block copy-s2" id="copy-s2">
+            <h2 data-i18n="s2.title">内置净室信令，复用密钥零重配</h2>
+            <p data-i18n="s2.body">
+              单二进制直接接管 21115 与 21116 端口，完整实现 KeyExchange 加密握手、真源 IP 打洞与三级零信任 ACL。拷贝原有 hbbs 密钥即可接管全部在网客户端，无需逐台重配。
             </p>
-            <div class="hero-cta">
-              <a class="btn-primary" href="#deploy">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4 17l6-6-6-6" />
-                  <path d="M12 19h8" />
-                </svg>
-                <span data-i18n="hero.ctaDeploy">一分钟部署 RustDeck</span>
+            <div class="copy-spec mono" data-i18n="s2.spec">21115 / 21116 · KeyExchange · Zero-Trust ACL</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCENE 3: Clientless WebGPU Remote & Live Console ==================== -->
+      <section class="scene" id="scene-3" aria-label="Browser WebGPU Remote">
+        <div class="stage-frame-16x9">
+          <img
+            class="layer-img"
+            id="s3-scene"
+            src="assets/layers/s3-scene.webp"
+            alt="Minimalist matte black slate remote operations studio desk"
+            width="2560"
+            height="1440"
+          />
+        </div>
+
+        <div class="s3-layout">
+          <div class="copy-block copy-s3" id="copy-s3">
+            <h2 data-i18n="s3.title">打开浏览器，直连全平台远程桌面</h2>
+            <p data-i18n="s3.body">
+              复用 21114 端口与未修改官方客户端建立零转码 E2EE 桥接，自动启用 WebCodecs GPU 或 Live WebM MSE 双轨解码，并内置原生浏览器终端与限时访客分享。
+            </p>
+          </div>
+
+          <div class="s3-console-wrap" id="s3-console-wrap">
+            <div class="s3-console-card" id="s3-console-card">
+              <button type="button" class="s3-console-btn" data-open-dialog="dlg-screens">
+                <img
+                  src="screenshots/dashboard-dark.png"
+                  alt="RustDeck live web console interface"
+                  width="1440"
+                  height="900"
+                />
+                <div class="s3-console-bar">
+                  <span data-i18n="s3.cardCaption">真实嵌入式 Web 控制台，零外部 CDN 依赖</span>
+                  <span class="s3-console-cta" data-i18n="s3.cardAction">查看全部 4 张实景 →</span>
+                </div>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCENE 4: Global Multi-Relay & Governance ==================== -->
+      <section class="scene" id="scene-4" aria-label="Multi-relay pool and enterprise governance">
+        <div class="stage-frame-16x9">
+          <img
+            class="layer-img"
+            id="s4-scene"
+            src="assets/layers/s4-scene.webp"
+            alt="Brutalist dark concrete and steel relay tower at night"
+            width="2560"
+            height="1440"
+          />
+          <canvas class="layer-canvas" id="s4-canvas" aria-hidden="true"></canvas>
+          <img
+            class="layer-img"
+            id="s4-near"
+            src="assets/layers/s4-near.webp"
+            alt="Foreground dark structural steel gantry column"
+            width="2560"
+            height="1440"
+          />
+        </div>
+
+        <div class="copy-layer">
+          <div class="copy-block copy-s4" id="copy-s4">
+            <h2 data-i18n="s4.title">跨区中继调度，企业治理一步到位</h2>
+            <p data-i18n="s4.body">
+              支持多 hbbr 节点池 30 秒 RTT 探活、Split-Horizon 内外网分流与内置 21117 中继；配套 OIDC 单点登录、RFC 6238 2FA、地址簿共享、24 项心跳策略与 6 渠道告警。
+            </p>
+            <div class="copy-spec mono" data-i18n="s4.spec">Split-Horizon CIDR · OIDC PKCE · 24 Policies</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ==================== SCENE 5: Closing Finale ==================== -->
+      <section class="scene" id="scene-5" aria-label="Deploy RustDeck">
+        <div class="stage-frame-16x9">
+          <img
+            class="layer-img"
+            id="s5-scene"
+            src="assets/layers/s5-scene.webp"
+            alt="Symmetrical matte obsidian architectural hall with warm copper horizon light"
+            width="2560"
+            height="1440"
+          />
+        </div>
+
+        <div class="copy-layer">
+          <div class="copy-block copy-s5" id="copy-s5">
+            <h2 data-i18n="s5.title">一分钟掌控你的私有远程控制平面</h2>
+            <p data-i18n="s5.body">
+              Apache-2.0 开源、零订阅费、单二进制覆盖 amd64 与 arm64，支持 SQLite、PostgreSQL 与 MySQL 平滑迁移。
+            </p>
+            <div class="finale-actions">
+              <button type="button" class="btn-cinema-primary" data-open-dialog="dlg-deploy">
+                <span data-i18n="s5.ctaDeploy">获取一分钟部署命令</span>
+              </button>
+              <a
+                class="btn-cinema-secondary"
+                href="https://github.com/DarrenLuo/rustdeck"
+                target="_blank"
+                rel="noopener noreferrer"
+              >
+                <span data-i18n="s5.ctaGithub">前往 GitHub 仓库</span>
               </a>
             </div>
-          </div>
-
-          <!-- Wide Real-Screenshot Interactive Stage -->
-          <div class="stage-wrap">
-            <div class="segmented-center">
-              <div class="segmented-control" role="tablist" aria-label="Console views" data-tabgroup="screens">
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-screen-dash-dark"
-                  aria-selected="true"
-                  aria-controls="panel-screen-dash-dark"
-                  data-tab="dash-dark"
-                >
-                  <span data-i18n="screens.tabDashDark">总览深色</span>
-                </button>
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-screen-dash-light"
-                  aria-selected="false"
-                  aria-controls="panel-screen-dash-light"
-                  data-tab="dash-light"
-                  tabindex="-1"
-                >
-                  <span data-i18n="screens.tabDashLight">总览浅色</span>
-                </button>
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-screen-devices"
-                  aria-selected="false"
-                  aria-controls="panel-screen-devices"
-                  data-tab="devices"
-                  tabindex="-1"
-                >
-                  <span data-i18n="screens.tabDevices">设备机群</span>
-                </button>
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-screen-setup"
-                  aria-selected="false"
-                  aria-controls="panel-screen-setup"
-                  data-tab="setup"
-                  tabindex="-1"
-                >
-                  <span data-i18n="screens.tabSetup">客户端接入</span>
-                </button>
-              </div>
-            </div>
-
-            <div class="stage-frame">
-              <div class="stage-bar">
-                <div class="stage-dots" aria-hidden="true">
-                  <span></span><span></span><span></span>
-                </div>
-                <div class="stage-url mono" id="stage-url">https://rustdeck.example.com/</div>
-                <span class="stage-version mono" data-release-tag>v1.0.3</span>
-              </div>
-
-              <div id="panel-screen-dash-dark" role="tabpanel" aria-labelledby="tab-screen-dash-dark" data-panel="dash-dark">
-                <div class="stage-viewport">
-                  <img
-                    src="screenshots/dashboard-dark.png"
-                    alt="RustDeck Dashboard in dark mode"
-                    width="1440"
-                    height="900"
-                    fetchpriority="high"
-                  />
-                </div>
-                <div class="stage-caption">
-                  <span data-i18n="screens.capDashDark">总览仪表盘深色主题：一体式遥测指标带、活跃远控会话强踢、实时 SSE 状态与版本检测。</span>
-                </div>
-              </div>
-
-              <div id="panel-screen-dash-light" role="tabpanel" aria-labelledby="tab-screen-dash-light" data-panel="dash-light" hidden>
-                <div class="stage-viewport">
-                  <img
-                    src="screenshots/dashboard-light.png"
-                    alt="RustDeck Dashboard in light mode"
-                    width="1440"
-                    height="900"
-                    loading="lazy"
-                  />
-                </div>
-                <div class="stage-caption">
-                  <span data-i18n="screens.capDashLight">总览仪表盘浅色主题：建筑银纸明快高对比界面，支持浅色、深色与跟随系统三态切换。</span>
-                </div>
-              </div>
-
-              <div id="panel-screen-devices" role="tabpanel" aria-labelledby="tab-screen-devices" data-panel="devices" hidden>
-                <div class="stage-viewport">
-                  <img
-                    src="screenshots/devices-dark.png"
-                    alt="RustDeck Fleet Devices console"
-                    width="1440"
-                    height="900"
-                    loading="lazy"
-                  />
-                </div>
-                <div class="stage-caption">
-                  <span data-i18n="screens.capDevices">设备机群管理：在线优先稳定排序、Web 远控与远程终端直达、批量运维与 WOL 唤醒。</span>
-                </div>
-              </div>
-
-              <div id="panel-screen-setup" role="tabpanel" aria-labelledby="tab-screen-setup" data-panel="setup" hidden>
-                <div class="stage-viewport">
-                  <img
-                    src="screenshots/setup-dark.png"
-                    alt="RustDeck Client Setup and QR wizard"
-                    width="1440"
-                    height="900"
-                    loading="lazy"
-                  />
-                </div>
-                <div class="stage-caption">
-                  <span data-i18n="screens.capSetup">客户端接入向导：一键生成配置串、跨平台静默装机脚本与离线高对比度 SVG 二维码。</span>
-                </div>
-              </div>
+            <div class="finale-links">
+              <button type="button" class="finale-link" data-open-dialog="dlg-screens" data-i18n="s5.linkScreens">控制台双主题实景</button>
+              <button type="button" class="finale-link" data-open-dialog="dlg-compare" data-i18n="s5.linkCompare">hbbs/hbbr 能力对比</button>
+              <button type="button" class="finale-link" data-open-dialog="dlg-faq" data-i18n="s5.linkFaq">常见问题与合规声明</button>
+              <a
+                class="finale-link"
+                href="https://github.com/DarrenLuo/rustdeck/releases"
+                target="_blank"
+                rel="noopener noreferrer"
+                data-i18n="s5.linkReleases"
+              >预编译二进制下载</a>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- ==================== Core Capabilities Hairline Matrix ==================== -->
-      <section class="section" id="features">
-        <div class="container">
-          <div class="section-head">
-            <h2 data-i18n="features.title">单二进制覆盖自托管全部核心环节</h2>
-            <p data-i18n="features.subtitle">
-              基于 Rust、Axum、SeaORM 2 与 React 19 从零独立编写，内嵌零外部依赖前端，替代分散的 hbbs、hbbr 与第三方后台组件。
-            </p>
-          </div>
+      <!-- Physical Transition Barrier Layers -->
+      <div class="wipe-pillar" id="wipe-pillar" aria-hidden="true"></div>
+      <div class="wipe-beam" id="wipe-beam" aria-hidden="true"></div>
+      <div class="vault-door vault-door--left" id="vault-door-left" aria-hidden="true"></div>
+      <div class="vault-door vault-door--right" id="vault-door-right" aria-hidden="true"></div>
+    </main>
 
-          <div class="cap-matrix">
-            <article class="cap-cell">
-              <div class="cap-top">
-                <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M5 12.55a11 11 0 0 1 14.08 0" />
-                  <path d="M1.42 9a16 16 0 0 1 21.16 0" />
-                  <path d="M8.53 16.11a6 6 0 0 1 6.95 0" />
-                  <circle cx="12" cy="20" r="1" />
-                </svg>
-                <h3 data-i18n="feat.1.title">内置净室信令与零信任 ACL</h3>
-                <p data-i18n="feat.1.desc">
-                  原生接管 21115/21116 端口，支持 v0/v1 KeyExchange 加密握手、真源 IP 跨公网打洞、在线状态位图与三级权限 ACL，复用旧私钥即可零重配迁移。
-                </p>
-              </div>
-              <div class="cap-meta mono">21115 / 21116 · KeyExchange · ACL</div>
-            </article>
+    <!-- Scroll Spacer driving p in [0..1] -->
+    <div class="scroll-spacer" aria-hidden="true"></div>
 
-            <article class="cap-cell">
-              <div class="cap-top">
-                <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="2" y="3" width="20" height="14" rx="2" />
-                  <path d="M8 21h8M12 17v4" />
-                  <polygon points="10 8 15 10.5 10 13 10 8" />
-                </svg>
-                <h3 data-i18n="feat.2.title">免客户端浏览器远控与远程终端</h3>
-                <p data-i18n="feat.2.desc">
-                  复用 21114 端口直连未修改官方桌面端，后端纯 Rust 零转码 E2EE 桥接；支持 WebCodecs GPU 与 Live WebM MSE 双轨解码、原生终端与限时访客链接。
-                </p>
-              </div>
-              <div class="cap-meta mono">WebCodecs GPU · /terminal/:id · /share</div>
-            </article>
-
-            <article class="cap-cell">
-              <div class="cap-top">
-                <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="12" cy="12" r="9" />
-                  <path d="M3.6 9h16.8M3.6 15h16.8" />
-                  <path d="M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18" />
-                </svg>
-                <h3 data-i18n="feat.3.title">多 hbbr 中继池与内置中继</h3>
-                <p data-i18n="feat.3.desc">
-                  集中管理多台外部 hbbr 节点，支持 30 秒 RTT 探活、Split-Horizon CIDR 内外网分流与群组专属中继，或一键开启内置 21117 轻量中继与实时强踢。
-                </p>
-              </div>
-              <div class="cap-meta mono">Split-Horizon CIDR · RTT Probe · :21117</div>
-            </article>
-
-            <article class="cap-cell">
-              <div class="cap-top">
-                <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-                  <path d="M9 12l2 2 4-4" />
-                </svg>
-                <h3 data-i18n="feat.4.title">OIDC 单点登录、2FA 与静态加密</h3>
-                <p data-i18n="feat.4.desc">
-                  打通 Web 控制台与官方桌面/移动端 OIDC PKCE 登录，内置 RFC 6238 TOTP 2FA、一次性恢复码、最小权限 PAT 与 XSalsa20-Poly1305 静态信封加密。
-                </p>
-              </div>
-              <div class="cap-meta mono">OIDC PKCE · RFC 6238 · Envelope Key</div>
-            </article>
-
-            <article class="cap-cell">
-              <div class="cap-top">
-                <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2" />
-                  <circle cx="9" cy="7" r="4" />
-                  <path d="M23 21v-2a4 4 0 0 0-3-3.87" />
-                  <path d="M16 3.13a4 4 0 0 1 0 7.75" />
-                </svg>
-                <h3 data-i18n="feat.5.title">共享地址簿、群组角色与策略下发</h3>
-                <p data-i18n="feat.5.desc">
-                  兼容地址簿 v2/v1 与彩色标签共享，提供只读、控制与管理三级群组角色及会话水印，通过心跳增量下发 24 项客户端策略并支持 WOL 唤醒。
-                </p>
-              </div>
-              <div class="cap-meta mono">Address Book v2 · 24 Policies · WOL</div>
-            </article>
-
-            <article class="cap-cell">
-              <div class="cap-top">
-                <svg class="cap-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M3 3v18h18" />
-                  <path d="M7 14l4-4 3 3 5-6" />
-                </svg>
-                <h3 data-i18n="feat.6.title">实时事件推送、指标监控与批量装机</h3>
-                <p data-i18n="feat.6.desc">
-                  内置 SSE 实时推送、直连/中继链路诊断、Prometheus /metrics、6 渠道 Webhook、CSV 审计导出、JSON 备份恢复及跨平台静默装机脚本。
-                </p>
-              </div>
-              <div class="cap-meta mono">SSE · Prometheus · 6 Webhooks</div>
-            </article>
-          </div>
+    <!-- ==================== NATIVE DIALOG 1: Deploy Commands ==================== -->
+    <dialog class="cinema-dialog" id="dlg-deploy" aria-labelledby="dlg-deploy-title">
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3 id="dlg-deploy-title" data-i18n="dlg.deployTitle">一分钟部署 RustDeck</h3>
+          <button type="button" class="dialog-close" data-close-dialog aria-label="Close">✕</button>
         </div>
-      </section>
-
-      <!-- ==================== Architecture Section ==================== -->
-      <section class="section" id="architecture">
-        <div class="container">
-          <div class="section-head">
-            <h2 data-i18n="arch.title">三种部署形态，按需平滑演进</h2>
-            <p data-i18n="arch.subtitle">
-              从 NAS 单容器全栈起步，按业务规模平滑扩展至跨地域多中继池，无需重新配置现有客户端。
-            </p>
+        <div class="dialog-body">
+          <div class="dialog-tabs" role="tablist" data-tabgroup="deploy">
+            <button type="button" class="dialog-tab" role="tab" aria-selected="true" aria-controls="dp-allinone" data-tab="allinone" data-i18n="deploy.tabAllInOne">单容器全栈</button>
+            <button type="button" class="dialog-tab" role="tab" aria-selected="false" aria-controls="dp-standalone" data-tab="standalone" tabindex="-1" data-i18n="deploy.tabStandalone">仅控制平面</button>
+            <button type="button" class="dialog-tab" role="tab" aria-selected="false" aria-controls="dp-truenas" data-tab="truenas" tabindex="-1" data-i18n="deploy.tabTruenas">TrueNAS / 非 root</button>
+            <button type="button" class="dialog-tab" role="tab" aria-selected="false" aria-controls="dp-binary" data-tab="binary" tabindex="-1" data-i18n="deploy.tabBinary">预编译单二进制</button>
           </div>
 
-          <div class="deploy-tabs-wrap">
-            <div class="segmented-control" role="tablist" aria-label="Deployment topologies" data-tabgroup="arch">
-              <button
-                type="button"
-                class="tab-btn"
-                role="tab"
-                id="tab-arch-builtin"
-                aria-selected="true"
-                aria-controls="panel-arch-builtin"
-                data-tab="builtin"
-              >
-                <span data-i18n="arch.tabBuiltin">单容器内置全栈</span>
-              </button>
-              <button
-                type="button"
-                class="tab-btn"
-                role="tab"
-                id="tab-arch-enterprise"
-                aria-selected="false"
-                aria-controls="panel-arch-enterprise"
-                data-tab="enterprise"
-                tabindex="-1"
-              >
-                <span data-i18n="arch.tabEnterprise">跨区多中继池</span>
-              </button>
-              <button
-                type="button"
-                class="tab-btn"
-                role="tab"
-                id="tab-arch-companion"
-                aria-selected="false"
-                aria-controls="panel-arch-companion"
-                data-tab="companion"
-                tabindex="-1"
-              >
-                <span data-i18n="arch.tabCompanion">轻量控制伴侣</span>
-              </button>
-            </div>
-          </div>
-
-          <div class="arch-stage">
-            <!-- Mode 1: All-in-One -->
-            <div id="panel-arch-builtin" role="tabpanel" aria-labelledby="tab-arch-builtin" data-panel="builtin">
-              <div class="arch-layout">
-                <div class="arch-diagram">
-                  <svg viewBox="0 0 640 270" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Single-container all-in-one architecture diagram">
-                    <rect x="16" y="24" width="144" height="86" rx="10" fill="#14171E" stroke="rgba(255,255,255,0.16)" />
-                    <text x="88" y="58" text-anchor="middle" fill="#F4F5F7" font-size="13" font-weight="600">RustDesk Clients</text>
-                    <text x="88" y="80" text-anchor="middle" fill="#9CA3B2" font-size="11">Win / Mac / Linux</text>
-                    <text x="88" y="96" text-anchor="middle" fill="#9CA3B2" font-size="11">Android / iOS</text>
-
-                    <rect x="16" y="156" width="144" height="86" rx="10" fill="#14171E" stroke="rgba(234,88,12,0.5)" />
-                    <text x="88" y="190" text-anchor="middle" fill="#F4F5F7" font-size="13" font-weight="600">Web Browser</text>
-                    <text x="88" y="212" text-anchor="middle" fill="#9CA3B2" font-size="11">Admin Console</text>
-                    <text x="88" y="228" text-anchor="middle" fill="#9CA3B2" font-size="11">WebGPU / MSE Remote</text>
-
-                    <path d="M160 67 H252" stroke="#2DD4BF" stroke-width="1.75" stroke-dasharray="5 4" />
-                    <path d="M160 199 H252" stroke="#FF7A3D" stroke-width="1.75" />
-                    <text x="206" y="56" text-anchor="middle" fill="#5EEAD4" font-size="10.5" font-family="monospace">21115-21117</text>
-                    <text x="206" y="188" text-anchor="middle" fill="#FF9C6E" font-size="10.5" font-family="monospace">HTTPS :21114</text>
-
-                    <rect x="256" y="18" width="366" height="234" rx="12" fill="#111317" stroke="rgba(234,88,12,0.45)" stroke-width="1.5" />
-                    <text x="276" y="44" fill="#FF7A3D" font-size="12" font-weight="600" font-family="monospace">Single container: rustdeck</text>
-
-                    <rect x="276" y="60" width="154" height="68" rx="8" fill="#171A20" stroke="rgba(255,255,255,0.12)" />
-                    <text x="353" y="88" text-anchor="middle" fill="#F4F5F7" font-size="12.5" font-weight="600">Axum API + SPA</text>
-                    <text x="353" y="109" text-anchor="middle" fill="#9CA3B2" font-size="11" font-family="monospace">:21114 + Web Remote</text>
-
-                    <rect x="448" y="60" width="154" height="68" rx="8" fill="#171A20" stroke="rgba(45,212,191,0.35)" />
-                    <text x="525" y="88" text-anchor="middle" fill="#F4F5F7" font-size="12.5" font-weight="600">Clean-Room Signaling</text>
-                    <text x="525" y="109" text-anchor="middle" fill="#9CA3B2" font-size="11" font-family="monospace">:21115 / :21116 + ACL</text>
-
-                    <rect x="276" y="148" width="154" height="82" rx="8" fill="#171A20" stroke="rgba(16,185,129,0.35)" />
-                    <text x="353" y="178" text-anchor="middle" fill="#F4F5F7" font-size="12.5" font-weight="600">Built-In Relay</text>
-                    <text x="353" y="198" text-anchor="middle" fill="#9CA3B2" font-size="11" font-family="monospace">:21117 TCP Forward</text>
-                    <text x="353" y="215" text-anchor="middle" fill="#6EE7B7" font-size="10.5">Live Kick + Metrics</text>
-
-                    <rect x="448" y="148" width="154" height="82" rx="8" fill="#171A20" stroke="rgba(255,255,255,0.12)" />
-                    <text x="525" y="178" text-anchor="middle" fill="#F4F5F7" font-size="12.5" font-weight="600">Embedded SQLite</text>
-                    <text x="525" y="198" text-anchor="middle" fill="#9CA3B2" font-size="11" font-family="monospace">/data/rustdesk.db</text>
-                    <text x="525" y="215" text-anchor="middle" fill="#CBD1DC" font-size="10.5">WAL · Zero Setup</text>
-                  </svg>
-                </div>
-                <div class="arch-info">
-                  <h3 data-i18n="arch.m1Title">零外部依赖，一个容器即全栈</h3>
-                  <p data-i18n="arch.m1Desc">
-                    适合 HomeLab、TrueNAS / 群晖 NAS 与中小团队。无需单独维护 hbbs 与 hbbr 容器，单个非 root 容器直接承载全部协议端口。
-                  </p>
-                  <ul class="check-list">
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m1P1">原生支持 1.4.x / 1.5.x+ KeyExchange 加密信令与真源 IP 跨公网打洞</span>
-                    </li>
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m1P2">将旧 hbbs 的 id_ed25519 放入 ./data 即可零重配接管现有客户端</span>
-                    </li>
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m1P3">搭配 Nginx Proxy Manager 或 Caddy 反代 21114 即可启用公网 HTTPS 与 WebGPU</span>
-                    </li>
-                  </ul>
-                </div>
+          <div id="dp-allinone" role="tabpanel">
+            <div class="code-box">
+              <div class="code-bar">
+                <span class="mono">Docker Compose All-in-One (21114-21117)</span>
+                <button type="button" class="copy-btn" data-copy-target="code-allinone"><span data-i18n="common.copy">复制</span></button>
               </div>
-            </div>
-
-            <!-- Mode 2: Enterprise Multi-Relay -->
-            <div id="panel-arch-enterprise" role="tabpanel" aria-labelledby="tab-arch-enterprise" data-panel="enterprise" hidden>
-              <div class="arch-layout">
-                <div class="arch-diagram">
-                  <svg viewBox="0 0 640 270" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Enterprise multi-relay pool architecture diagram">
-                    <rect x="16" y="24" width="150" height="222" rx="10" fill="#14171E" stroke="rgba(255,255,255,0.14)" />
-                    <text x="91" y="54" text-anchor="middle" fill="#FF7A3D" font-size="12" font-weight="600">HTTPS Proxy</text>
-                    <text x="91" y="74" text-anchor="middle" fill="#9CA3B2" font-size="11">Caddy / Nginx</text>
-                    <line x1="34" y1="96" x2="148" y2="96" stroke="rgba(255,255,255,0.1)" />
-                    <text x="91" y="122" text-anchor="middle" fill="#F4F5F7" font-size="12" font-weight="600">OIDC / SSO IdP</text>
-                    <text x="91" y="142" text-anchor="middle" fill="#9CA3B2" font-size="10.5">Authentik / Keycloak</text>
-                    <line x1="34" y1="162" x2="148" y2="162" stroke="rgba(255,255,255,0.1)" />
-                    <text x="91" y="190" text-anchor="middle" fill="#F4F5F7" font-size="12" font-weight="600">Prometheus</text>
-                    <text x="91" y="210" text-anchor="middle" fill="#9CA3B2" font-size="10.5">/metrics + Webhooks</text>
-
-                    <path d="M166 135 H226" stroke="#FF7A3D" stroke-width="1.75" />
-
-                    <rect x="228" y="24" width="184" height="222" rx="10" fill="#111317" stroke="rgba(234,88,12,0.5)" stroke-width="1.5" />
-                    <text x="320" y="52" text-anchor="middle" fill="#FF7A3D" font-size="12" font-weight="600" font-family="monospace">RustDeck Control</text>
-                    <rect x="246" y="70" width="148" height="46" rx="8" fill="#171A20" stroke="rgba(255,255,255,0.12)" />
-                    <text x="320" y="98" text-anchor="middle" fill="#F4F5F7" font-size="11.5" font-weight="600">Signaling + Strict ACL</text>
-                    <rect x="246" y="128" width="148" height="46" rx="8" fill="#171A20" stroke="rgba(45,212,191,0.3)" />
-                    <text x="320" y="156" text-anchor="middle" fill="#F4F5F7" font-size="11.5" font-weight="600">CIDR / Group Scheduler</text>
-                    <rect x="246" y="186" width="148" height="44" rx="8" fill="#171A20" stroke="rgba(16,185,129,0.35)" />
-                    <text x="320" y="213" text-anchor="middle" fill="#6EE7B7" font-size="11.5" font-family="monospace">PostgreSQL / MySQL</text>
-
-                    <path d="M412 80 H464" stroke="#10B981" stroke-width="1.75" />
-                    <path d="M412 135 H464" stroke="#2DD4BF" stroke-width="1.75" />
-                    <path d="M412 190 H464" stroke="#FF7A3D" stroke-width="1.75" />
-
-                    <rect x="466" y="48" width="156" height="58" rx="8" fill="#171A20" stroke="rgba(16,185,129,0.4)" />
-                    <text x="544" y="74" text-anchor="middle" fill="#F4F5F7" font-size="12" font-weight="600">hbbr · LAN Node</text>
-                    <text x="544" y="94" text-anchor="middle" fill="#6EE7B7" font-size="10.5" font-family="monospace">10.0.0.0/8 · 1 ms</text>
-
-                    <rect x="466" y="114" width="156" height="58" rx="8" fill="#171A20" stroke="rgba(45,212,191,0.4)" />
-                    <text x="544" y="140" text-anchor="middle" fill="#F4F5F7" font-size="12" font-weight="600">hbbr · APAC Edge</text>
-                    <text x="544" y="160" text-anchor="middle" fill="#5EEAD4" font-size="10.5" font-family="monospace">Group Pin · 18 ms</text>
-
-                    <rect x="466" y="180" width="156" height="58" rx="8" fill="#171A20" stroke="rgba(234,88,12,0.45)" />
-                    <text x="544" y="206" text-anchor="middle" fill="#F4F5F7" font-size="12" font-weight="600">hbbr · EU/US Edge</text>
-                    <text x="544" y="226" text-anchor="middle" fill="#FF9C6E" font-size="10.5" font-family="monospace">Auto Failover</text>
-                  </svg>
-                </div>
-                <div class="arch-info">
-                  <h3 data-i18n="arch.m2Title">跨区域多中继池与集中合规治理</h3>
-                  <p data-i18n="arch.m2Desc">
-                    面向跨地域办公与大规模设备机群：由 RustDeck 负责零信任信令调度、PostgreSQL/MySQL 持久化与审计闭环，带宽转发分摊至多台边缘 hbbr 节点。
-                  </p>
-                  <ul class="check-list">
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m2P1">Split-Horizon CIDR 自动识别内网与公网来源，就近下发最优中继地址</span>
-                    </li>
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m2P2">设备群组绑定专属中继，配合 30 秒健康探测实现故障自动剔除</span>
-                    </li>
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m2P3">内置 migrate-data 命令行工具，可从 SQLite 无损迁移至 PostgreSQL 或 MySQL</span>
-                    </li>
-                  </ul>
-                </div>
-              </div>
-            </div>
-
-            <!-- Mode 3: Companion Control Plane -->
-            <div id="panel-arch-companion" role="tabpanel" aria-labelledby="tab-arch-companion" data-panel="companion" hidden>
-              <div class="arch-layout">
-                <div class="arch-diagram">
-                  <svg viewBox="0 0 640 270" fill="none" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Lightweight companion API control plane architecture diagram">
-                    <rect x="24" y="76" width="154" height="118" rx="10" fill="#14171E" stroke="rgba(255,255,255,0.16)" />
-                    <text x="101" y="114" text-anchor="middle" fill="#F4F5F7" font-size="13" font-weight="600">RustDesk Fleet</text>
-                    <text x="101" y="138" text-anchor="middle" fill="#9CA3B2" font-size="11">API Server → :21114</text>
-                    <text x="101" y="158" text-anchor="middle" fill="#9CA3B2" font-size="11">ID/Relay → Existing</text>
-
-                    <path d="M178 106 H276" stroke="#FF7A3D" stroke-width="1.75" />
-                    <path d="M178 166 H276" stroke="#9CA3B2" stroke-width="1.75" stroke-dasharray="5 4" />
-
-                    <rect x="280" y="34" width="336" height="94" rx="10" fill="#111317" stroke="rgba(234,88,12,0.5)" stroke-width="1.5" />
-                    <text x="448" y="66" text-anchor="middle" fill="#FF7A3D" font-size="13" font-weight="600">RustDeck Standalone (:21114)</text>
-                    <text x="448" y="90" text-anchor="middle" fill="#E5E8EE" font-size="11.5">Login · 2FA · OIDC · Address Book · Policies · Audits</text>
-                    <text x="448" y="110" text-anchor="middle" fill="#9CA3B2" font-size="11">Optional TCP KeyExchange Proxy for 1.4.x / 1.5.x+</text>
-
-                    <rect x="280" y="148" width="336" height="88" rx="10" fill="#171A20" stroke="rgba(255,255,255,0.14)" />
-                    <text x="448" y="182" text-anchor="middle" fill="#F4F5F7" font-size="13" font-weight="600">Existing hbbs / hbbr or Public Servers</text>
-                    <text x="448" y="206" text-anchor="middle" fill="#9CA3B2" font-size="11.5">Zero disruption to existing NAT &amp; relay infrastructure</text>
-                  </svg>
-                </div>
-                <div class="arch-info">
-                  <h3 data-i18n="arch.m3Title">无侵入叠加现有 hbbs / hbbr 基础设施</h3>
-                  <p data-i18n="arch.m3Desc">
-                    如果已经稳定运行外部 hbbs / hbbr，或只想先补齐账号、地址簿与策略审计，仅开放 21114 端口即可运行控制平面。
-                  </p>
-                  <ul class="check-list">
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m3P1">保留原有信令与中继端口不动，客户端只需填写 API 服务器地址</span>
-                    </li>
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m3P2">可选开启透明 KeyExchange 代理，解决 1.4.x/1.5.x+ 登录连接开源 hbbs 报错</span>
-                    </li>
-                    <li>
-                      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                      <span data-i18n="arch.m3P3">后续随时叠加 docker-compose.builtin.yml 即可平滑切入全栈模式</span>
-                    </li>
-                  </ul>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ==================== Comparison Table ==================== -->
-      <section class="section" id="compare">
-        <div class="container">
-          <div class="section-head">
-            <h2 data-i18n="compare.title">与仅部署基础 hbbs / hbbr 的能力边界对比</h2>
-            <p data-i18n="compare.subtitle">
-              客观对照只运行基础开源信令中继，与部署完整 RustDeck 控制平面的功能差异。
-            </p>
-          </div>
-
-          <div class="table-shell">
-            <div class="table-scroll">
-              <table class="compare-table">
-                <thead>
-                  <tr>
-                    <th data-i18n="compare.colCap">能力维度</th>
-                    <th data-i18n="compare.colBase">仅部署开源 hbbs / hbbr</th>
-                    <th data-i18n="compare.colRustdeck">RustDeck（Apache-2.0 单二进制）</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <tr>
-                    <td data-i18n="compare.r1Cap">ID 注册、打洞与中继</td>
-                    <td data-i18n="compare.r1Base">原生支持（需分别维护 hbbs 与 hbbr）</td>
-                    <td>
-                      <span class="status-yes">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                        <span data-i18n="compare.r1Rd">内置净室信令与中继 + 多 hbbr 节点池智能调度</span>
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td data-i18n="compare.r2Cap">账号登录、2FA 与 SSO</td>
-                    <td><span class="status-no" data-i18n="compare.none">不包含</span></td>
-                    <td>
-                      <span class="status-yes">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                        <span data-i18n="compare.r2Rd">多用户、RFC 6238 TOTP 2FA、OIDC/OAuth2 SSO、PAT</span>
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td data-i18n="compare.r3Cap">跨机地址簿与团队群组</td>
-                    <td><span class="status-no" data-i18n="compare.none">不包含</span></td>
-                    <td>
-                      <span class="status-yes">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                        <span data-i18n="compare.r3Rd">地址簿 v2/v1 共享、彩色标签、三级细粒度群组角色</span>
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td data-i18n="compare.r4Cap">免客户端浏览器远控</td>
-                    <td><span class="status-no" data-i18n="compare.none">不包含</span></td>
-                    <td>
-                      <span class="status-yes">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                        <span data-i18n="compare.r4Rd">WebCodecs GPU / Live WebM MSE 双轨硬解 + 访客限时分享</span>
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td data-i18n="compare.r5Cap">策略管控、审计与告警</td>
-                    <td><span class="status-no" data-i18n="compare.none">不包含</span></td>
-                    <td>
-                      <span class="status-yes">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                        <span data-i18n="compare.r5Rd">24 项策略下发、活跃会话强踢、6 渠道 Webhook、CSV 审计</span>
-                      </span>
-                    </td>
-                  </tr>
-                  <tr>
-                    <td data-i18n="compare.r6Cap">开源协议与合规性</td>
-                    <td data-i18n="compare.r6Base">AGPL-3.0</td>
-                    <td>
-                      <span class="status-yes">
-                        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12" /></svg>
-                        <span data-i18n="compare.r6Rd">Apache License 2.0（100% 净室独立实现）</span>
-                      </span>
-                    </td>
-                  </tr>
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </div>
-      </section>
-
-      <!-- ==================== Quick Start Deploy ==================== -->
-      <section class="section" id="deploy">
-        <div class="container">
-          <div class="section-head">
-            <h2 data-i18n="deploy.title">1 分钟启动你的 RustDeck 服务器</h2>
-            <p data-i18n="deploy.subtitle">
-              提供 amd64 / arm64 多架构 Docker 镜像与预编译单二进制，无硬编码默认管理员密码，首次启动通过一次性 Setup Token 初始化。
-            </p>
-          </div>
-
-          <div class="deploy-shell">
-            <div class="deploy-tabs-wrap">
-              <div class="segmented-control" role="tablist" aria-label="Deployment methods" data-tabgroup="deploy">
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-deploy-allinone"
-                  aria-selected="true"
-                  aria-controls="panel-deploy-allinone"
-                  data-tab="allinone"
-                >
-                  <span data-i18n="deploy.tabAllInOne">单容器全栈</span>
-                </button>
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-deploy-standalone"
-                  aria-selected="false"
-                  aria-controls="panel-deploy-standalone"
-                  data-tab="standalone"
-                  tabindex="-1"
-                >
-                  <span data-i18n="deploy.tabStandalone">仅控制平面</span>
-                </button>
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-deploy-truenas"
-                  aria-selected="false"
-                  aria-controls="panel-deploy-truenas"
-                  data-tab="truenas"
-                  tabindex="-1"
-                >
-                  <span data-i18n="deploy.tabTruenas">TrueNAS / 非 root</span>
-                </button>
-                <button
-                  type="button"
-                  class="tab-btn"
-                  role="tab"
-                  id="tab-deploy-binary"
-                  aria-selected="false"
-                  aria-controls="panel-deploy-binary"
-                  data-tab="binary"
-                  tabindex="-1"
-                >
-                  <span data-i18n="deploy.tabBinary">预编译单二进制</span>
-                </button>
-              </div>
-            </div>
-
-            <div id="panel-deploy-allinone" role="tabpanel" aria-labelledby="tab-deploy-allinone" data-panel="allinone">
-              <div class="code-block">
-                <div class="code-header">
-                  <span class="code-lang">bash · Docker Compose All-in-One (21114-21117)</span>
-                  <button type="button" class="copy-btn" data-copy-target="code-allinone">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <rect x="9" y="9" width="13" height="13" rx="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
-                    <span data-i18n="common.copy">复制</span>
-                  </button>
-                </div>
-                <pre><code id="code-allinone">git clone https://github.com/DarrenLuo/rustdeck.git
+              <pre><code id="code-allinone">git clone https://github.com/DarrenLuo/rustdeck.git
 cd rustdeck
 cp .env.example .env
 
@@ -802,22 +305,16 @@ docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
 # 查看自动生成的 Ed25519 公钥与首次初始化 Setup Token
 cat ./data/id_ed25519.pub
 docker logs rustdeck</code></pre>
-              </div>
             </div>
+          </div>
 
-            <div id="panel-deploy-standalone" role="tabpanel" aria-labelledby="tab-deploy-standalone" data-panel="standalone" hidden>
-              <div class="code-block">
-                <div class="code-header">
-                  <span class="code-lang">bash · Control Plane Only (GHCR Image)</span>
-                  <button type="button" class="copy-btn" data-copy-target="code-standalone">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <rect x="9" y="9" width="13" height="13" rx="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
-                    <span data-i18n="common.copy">复制</span>
-                  </button>
-                </div>
-                <pre><code id="code-standalone">mkdir -p ./data &amp;&amp; sudo chown -R 10001:10001 ./data
+          <div id="dp-standalone" role="tabpanel" hidden>
+            <div class="code-box">
+              <div class="code-bar">
+                <span class="mono">Control Plane Only (GHCR Image)</span>
+                <button type="button" class="copy-btn" data-copy-target="code-standalone"><span data-i18n="common.copy">复制</span></button>
+              </div>
+              <pre><code id="code-standalone">mkdir -p ./data &amp;&amp; sudo chown -R 10001:10001 ./data
 
 docker run -d \
   --name rustdeck \
@@ -828,24 +325,17 @@ docker run -d \
   -e RUSTDESK_KEY="YOUR_HBBS_PUBLIC_KEY" \
   ghcr.io/darrenluo/rustdeck:latest
 
-# 获取一次性 Setup Token 后打开 http://&lt;server&gt;:21114 完成初始化
 docker logs rustdeck</code></pre>
-              </div>
             </div>
+          </div>
 
-            <div id="panel-deploy-truenas" role="tabpanel" aria-labelledby="tab-deploy-truenas" data-panel="truenas" hidden>
-              <div class="code-block">
-                <div class="code-header">
-                  <span class="code-lang">env · TrueNAS SCALE (apps 568:568) / Non-Root</span>
-                  <button type="button" class="copy-btn" data-copy-target="code-truenas">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <rect x="9" y="9" width="13" height="13" rx="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
-                    <span data-i18n="common.copy">复制</span>
-                  </button>
-                </div>
-                <pre><code id="code-truenas"># 1. 在 .env 中匹配 TrueNAS SCALE 内置 apps 用户（默认镜像为 10001:10001）
+          <div id="dp-truenas" role="tabpanel" hidden>
+            <div class="code-box">
+              <div class="code-bar">
+                <span class="mono">TrueNAS SCALE (apps 568:568) / Non-Root</span>
+                <button type="button" class="copy-btn" data-copy-target="code-truenas"><span data-i18n="common.copy">复制</span></button>
+              </div>
+              <pre><code id="code-truenas"># 1. 在 .env 中匹配 TrueNAS SCALE 内置 apps 用户（默认镜像为 10001:10001）
 RUSTDESK_UID=568
 RUSTDESK_GID=568
 
@@ -855,195 +345,167 @@ RUSTDESK_TRUST_PROXY=true
 # 3. 确保宿主机数据集归属 apps:apps 后启动全栈
 chown -R 568:568 /mnt/&lt;pool&gt;/rustdeck-data
 docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d</code></pre>
-              </div>
             </div>
+          </div>
 
-            <div id="panel-deploy-binary" role="tabpanel" aria-labelledby="tab-deploy-binary" data-panel="binary" hidden>
-              <div class="code-block">
-                <div class="code-header">
-                  <span class="code-lang">bash · Prebuilt Single Binary (Linux / macOS / Windows)</span>
-                  <button type="button" class="copy-btn" data-copy-target="code-binary">
-                    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                      <rect x="9" y="9" width="13" height="13" rx="2" />
-                      <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
-                    </svg>
-                    <span data-i18n="common.copy">复制</span>
-                  </button>
-                </div>
-                <pre><code id="code-binary"># 从 GitHub Releases 下载对应平台的单二进制（前端 Web 控制台已内嵌）
-# https://github.com/DarrenLuo/rustdeck/releases
-
+          <div id="dp-binary" role="tabpanel" hidden>
+            <div class="code-box">
+              <div class="code-bar">
+                <span class="mono">Prebuilt Single Binary (Linux / macOS / Windows)</span>
+                <button type="button" class="copy-btn" data-copy-target="code-binary"><span data-i18n="common.copy">复制</span></button>
+              </div>
+              <pre><code id="code-binary"># 从 GitHub Releases 下载对应平台的单二进制（Web 控制台已编译期内嵌）
 chmod +x rustdeck
 ./rustdeck init-admin --user admin --password "ChangeMeStrongPassword!"
 
-# 开启内置信令 + 中继并启动（默认使用本地 SQLite 文件 rustdesk.db）
 RUSTDESK_RENDEZVOUS_ENABLED=true \
 RUSTDESK_BUILTIN_RELAY_ENABLED=true \
 ./rustdeck</code></pre>
-              </div>
-            </div>
-
-            <div class="deploy-footer">
-              <p class="deploy-note" data-i18n="deploy.setupTip">
-                部署完成后打开控制台「客户端接入」页面，即可一键生成多端静默装机脚本、配置串与离线 SVG 二维码。
-              </p>
-              <div class="deploy-links">
-                <a
-                  class="inline-link"
-                  href="https://github.com/DarrenLuo/rustdeck/blob/main/docs/https-reverse-proxy.md"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <span data-i18n="deploy.linkHttps">HomeLab HTTPS 反代指南（含非 80/443 DNS-01）</span>
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg>
-                </a>
-                <a
-                  class="inline-link"
-                  href="https://github.com/DarrenLuo/rustdeck/tree/main/deploy"
-                  target="_blank"
-                  rel="noopener noreferrer"
-                >
-                  <span data-i18n="deploy.linkTemplates">TrueNAS SCALE / Caddy / 1Panel 编排模板</span>
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12h14M13 5l7 7-7 7" /></svg>
-                </a>
-              </div>
             </div>
           </div>
-        </div>
-      </section>
 
-      <!-- ==================== FAQ ==================== -->
-      <section class="section" id="faq">
-        <div class="container">
-          <div class="section-head">
-            <h2 data-i18n="faq.title">常见问题解答</h2>
+          <p class="dialog-note" data-i18n="deploy.setupTip">
+            启动后打开控制台「客户端接入」页面，可一键生成跨平台静默装机脚本、配置串与离线高对比度 SVG 二维码。
+          </p>
+          <div class="dialog-links">
+            <a href="https://github.com/DarrenLuo/rustdeck/blob/main/docs/https-reverse-proxy.md" target="_blank" rel="noopener noreferrer" data-i18n="deploy.linkHttps">HomeLab HTTPS 反代实战指南 →</a>
+            <a href="https://github.com/DarrenLuo/rustdeck/tree/main/deploy" target="_blank" rel="noopener noreferrer" data-i18n="deploy.linkTemplates">TrueNAS / Caddy / 1Panel 模板 →</a>
           </div>
-
-          <div class="faq-list">
-            <details class="faq-item" open>
-              <summary>
-                <span data-i18n="faq.q1">从现有的开源 hbbs 迁移到 RustDeck 内置信令，客户端需要重新配置吗？</span>
-                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
-              </summary>
-              <div class="faq-body" data-i18n="faq.a1">
-                不需要。只需在启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 RustDeck 的 ./data/ 目录（或通过 RUSTDESK_RENDEZVOUS_KEY_FILE 指定路径），现有桌面端与移动端客户端无需修改 Key 或任何配置，即可直接切入并获得真源 IP 打洞与零信任 ACL。
-              </div>
-            </details>
-
-            <details class="faq-item">
-              <summary>
-                <span data-i18n="faq.q2">内网只有 HTTP（未配置 HTTPS 证书）时，浏览器 Web 远控能正常使用吗？</span>
-                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
-              </summary>
-              <div class="faq-body" data-i18n="faq.a2">
-                可以。RustDeck 浏览器远控采用双轨硬件解码：在 HTTPS 或 localhost 下自动启用低延迟 WebCodecs GPU 硬解，在普通内网 HTTP 下会自动切换为纯前端 Live WebM MSE 解码通道。若希望开启 WebCodecs 与音频透传等完整能力，建议通过 Caddy 或 Nginx Proxy Manager 配置 HTTPS 反向代理。
-              </div>
-            </details>
-
-            <details class="faq-item">
-              <summary>
-                <span data-i18n="faq.q3">官方客户端连接 RustDeck 的登录与地址簿协议安全吗？</span>
-                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
-              </summary>
-              <div class="faq-body" data-i18n="faq.a3">
-                RustDeck 默认无硬编码管理员密码，内置登录防爆破限流、UUID 防冒充校验、RFC 6238 TOTP 2FA、最小权限 PAT 与可选 MASTER_KEY 静态信封加密；Web 远控与原生信令全程执行端到端加密（NaCl XSalsa20-Poly1305）与 Ed25519 签名验证，公网部署时推荐配合 HTTPS 反代使用。
-              </div>
-            </details>
-
-            <details class="faq-item">
-              <summary>
-                <span data-i18n="faq.q4">后续设备数量增长，可以从默认 SQLite 迁移到 PostgreSQL 或 MySQL 吗？</span>
-                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
-              </summary>
-              <div class="faq-body" data-i18n="faq.a4">
-                完全支持。内置 rustdeck migrate-data 命令行工具可将全部数据表无损从 SQLite 迁移至 PostgreSQL 或 MySQL/MariaDB，然后修改环境变量 RUSTDESK_DATABASE_URL 重启即可，所有账号、设备、策略、地址簿与审计历史完整保留。
-              </div>
-            </details>
-
-            <details class="faq-item">
-              <summary>
-                <span data-i18n="faq.q5">RustDeck 与 RustDesk 官方团队是什么关系？</span>
-                <svg class="faq-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="6 9 12 15 18 9" /></svg>
-              </summary>
-              <div class="faq-body" data-i18n="faq.a5">
-                RustDeck 是以 Apache License 2.0 发布的独立第三方开源项目，与 RustDesk 官方团队及 Purslane Tech Pte. Ltd. 无隶属或赞助关系。所有服务端、内置信令/中继引擎、Web 远控引擎与前端界面均为 100% 净室独立编写，未复制或衍生自官方 AGPL-3.0 源代码。
-              </div>
-            </details>
-          </div>
-        </div>
-      </section>
-
-      <!-- ==================== Closing CTA ==================== -->
-      <section class="section">
-        <div class="container">
-          <div class="cta-band">
-            <div class="cta-copy">
-              <h2 data-i18n="cta.title">开始自托管你的私有远程桌面控制平面</h2>
-              <p data-i18n="cta.subtitle">
-                Apache-2.0 开源、零订阅费、单二进制轻量运行，前往仓库获取源码与多架构镜像。
-              </p>
-            </div>
-            <a
-              class="btn-primary"
-              href="https://github.com/DarrenLuo/rustdeck"
-              target="_blank"
-              rel="noopener noreferrer"
-            >
-              <span data-i18n="cta.star">前往 GitHub 查看源码</span>
-            </a>
-          </div>
-        </div>
-      </section>
-    </main>
-
-    <!-- ==================== Footer ==================== -->
-    <footer class="site-footer">
-      <div class="container">
-        <div class="footer-top">
-          <div>
-            <a class="brand-link" href="#top">
-              <img class="brand-logo" src="favicon.svg" alt="RustDeck Logo" width="34" height="34" />
-              <span class="brand-name">RustDeck</span>
-              <span class="brand-version" data-release-tag>v1.0.3</span>
-            </a>
-            <p class="footer-desc" data-i18n="footer.desc">
-              开源、轻量、单二进制的 RustDesk 全栈自托管控制平面、内置净室信令与中继服务器。
-            </p>
-          </div>
-
-          <div class="footer-col">
-            <h3 data-i18n="footer.colDocs">文档与资源</h3>
-            <ul class="footer-links">
-              <li><a href="https://github.com/DarrenLuo/rustdeck/blob/main/README.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.readmeZh">中文完整文档 (README)</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/blob/main/README_EN.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.readmeEn">English Documentation</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/blob/main/docs/https-reverse-proxy.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.httpsGuide">HTTPS 反向代理实战指南</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/tree/main/deploy" target="_blank" rel="noopener noreferrer" data-i18n="footer.deployTemplates">TrueNAS / Caddy / 1Panel 模板</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/releases" target="_blank" rel="noopener noreferrer" data-i18n="footer.releases">版本发布与二进制下载</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/pkgs/container/rustdeck" target="_blank" rel="noopener noreferrer">GHCR Docker Image</a></li>
-            </ul>
-          </div>
-
-          <div class="footer-col">
-            <h3 data-i18n="footer.colCommunity">社区与开源</h3>
-            <ul class="footer-links">
-              <li><a href="https://github.com/DarrenLuo/rustdeck" target="_blank" rel="noopener noreferrer">GitHub Repository</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/issues" target="_blank" rel="noopener noreferrer" data-i18n="footer.issues">问题反馈 (Issues)</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/actions" target="_blank" rel="noopener noreferrer">GitHub Actions CI</a></li>
-              <li><a href="https://github.com/DarrenLuo/rustdeck/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License 2.0</a></li>
-            </ul>
-          </div>
-        </div>
-
-        <div class="footer-disclaimer" data-i18n="footer.disclaimer">
-          独立项目与商标免责声明：RustDeck 是以 Apache License 2.0 发布的独立第三方开源项目，与 RustDesk 官方团队及 Purslane Tech Pte. Ltd. 没有任何隶属、关联、赞助或背书关系。RustDesk 是 Purslane Tech Pte. Ltd. 的注册商标。本项目所有后端服务、信令/中继引擎、Web 远控引擎及前端界面均为净室独立编写。
-        </div>
-
-        <div class="footer-bottom">
-          <span>© 2026 RustDeck Contributors · Apache License 2.0</span>
-          <a href="https://github.com/DarrenLuo/rustdeck" target="_blank" rel="noopener noreferrer">github.com/DarrenLuo/rustdeck</a>
         </div>
       </div>
-    </footer>
+    </dialog>
+
+    <!-- ==================== NATIVE DIALOG 2: Live Console Screenshots ==================== -->
+    <dialog class="cinema-dialog cinema-dialog--wide" id="dlg-screens" aria-labelledby="dlg-screens-title">
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3 id="dlg-screens-title" data-i18n="dlg.screensTitle">嵌入式 Web 控制台真实运行界面</h3>
+          <button type="button" class="dialog-close" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dialog-body">
+          <div class="dialog-tabs" role="tablist" data-tabgroup="screens">
+            <button type="button" class="dialog-tab" role="tab" aria-selected="true" aria-controls="sc-dash-dark" data-tab="dash-dark" data-i18n="screens.tabDashDark">总览深色</button>
+            <button type="button" class="dialog-tab" role="tab" aria-selected="false" aria-controls="sc-dash-light" data-tab="dash-light" tabindex="-1" data-i18n="screens.tabDashLight">总览浅色</button>
+            <button type="button" class="dialog-tab" role="tab" aria-selected="false" aria-controls="sc-devices" data-tab="devices" tabindex="-1" data-i18n="screens.tabDevices">设备机群</button>
+            <button type="button" class="dialog-tab" role="tab" aria-selected="false" aria-controls="sc-setup" data-tab="setup" tabindex="-1" data-i18n="screens.tabSetup">客户端接入</button>
+          </div>
+
+          <div id="sc-dash-dark" role="tabpanel">
+            <div class="lightbox-img-wrap">
+              <img src="screenshots/dashboard-dark.png" alt="RustDeck Dashboard Dark Mode" width="1440" height="900" />
+            </div>
+            <p class="lightbox-caption" data-i18n="screens.capDashDark">总览仪表盘深色主题：一体式遥测指标带、活跃远控会话强踢、实时 SSE 同步状态与更新检测。</p>
+          </div>
+
+          <div id="sc-dash-light" role="tabpanel" hidden>
+            <div class="lightbox-img-wrap">
+              <img src="screenshots/dashboard-light.png" alt="RustDeck Dashboard Light Mode" width="1440" height="900" loading="lazy" />
+            </div>
+            <p class="lightbox-caption" data-i18n="screens.capDashLight">总览仪表盘浅色主题：冷建筑银纸高对比界面，支持浅色、深色与跟随系统三态切换。</p>
+          </div>
+
+          <div id="sc-devices" role="tabpanel" hidden>
+            <div class="lightbox-img-wrap">
+              <img src="screenshots/devices-dark.png" alt="RustDeck Fleet Devices" width="1440" height="900" loading="lazy" />
+            </div>
+            <p class="lightbox-caption" data-i18n="screens.capDevices">设备机群管理：在线优先稳定排序、Web 远控与远程终端快捷入口、批量运维与 WOL 唤醒。</p>
+          </div>
+
+          <div id="sc-setup" role="tabpanel" hidden>
+            <div class="lightbox-img-wrap">
+              <img src="screenshots/setup-dark.png" alt="RustDeck Client Setup" width="1440" height="900" loading="lazy" />
+            </div>
+            <p class="lightbox-caption" data-i18n="screens.capSetup">客户端接入向导：一键生成跨平台静默装机脚本、配置串与离线高对比度 SVG 二维码。</p>
+          </div>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- ==================== NATIVE DIALOG 3: Comparison Matrix ==================== -->
+    <dialog class="cinema-dialog" id="dlg-compare" aria-labelledby="dlg-compare-title">
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3 id="dlg-compare-title" data-i18n="dlg.compareTitle">与基础开源 hbbs / hbbr 能力边界对比</h3>
+          <button type="button" class="dialog-close" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dialog-body">
+          <table class="compare-table">
+            <thead>
+              <tr>
+                <th data-i18n="compare.colCap">能力维度</th>
+                <th data-i18n="compare.colBase">仅开源 hbbs / hbbr</th>
+                <th data-i18n="compare.colRustdeck">RustDeck (Apache-2.0)</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr>
+                <td data-i18n="compare.r1Cap">ID 注册、打洞与中继</td>
+                <td data-i18n="compare.r1Base">原生支持（需分别维护）</td>
+                <td data-i18n="compare.r1Rd">内置净室信令与中继 + 多 hbbr 节点池调度</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r2Cap">账号登录、2FA 与 SSO</td>
+                <td data-i18n="compare.none">不包含</td>
+                <td data-i18n="compare.r2Rd">多用户、RFC 6238 TOTP 2FA、OIDC SSO、PAT</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r3Cap">跨机地址簿与团队群组</td>
+                <td data-i18n="compare.none">不包含</td>
+                <td data-i18n="compare.r3Rd">地址簿 v2/v1 共享、彩色标签、三级群组角色</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r4Cap">免客户端浏览器远控</td>
+                <td data-i18n="compare.none">不包含</td>
+                <td data-i18n="compare.r4Rd">WebCodecs GPU / Live WebM MSE + 浏览器终端</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r5Cap">策略管控、审计与告警</td>
+                <td data-i18n="compare.none">不包含</td>
+                <td data-i18n="compare.r5Rd">24 项策略下发、会话强踢、6 渠道 Webhook、CSV</td>
+              </tr>
+              <tr>
+                <td data-i18n="compare.r6Cap">开源协议与合规</td>
+                <td>AGPL-3.0</td>
+                <td data-i18n="compare.r6Rd">Apache License 2.0（100% 净室独立实现）</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </dialog>
+
+    <!-- ==================== NATIVE DIALOG 4: FAQ & Disclaimer ==================== -->
+    <dialog class="cinema-dialog" id="dlg-faq" aria-labelledby="dlg-faq-title">
+      <div class="dialog-card">
+        <div class="dialog-head">
+          <h3 id="dlg-faq-title" data-i18n="dlg.faqTitle">常见问题与独立项目声明</h3>
+          <button type="button" class="dialog-close" data-close-dialog aria-label="Close">✕</button>
+        </div>
+        <div class="dialog-body">
+          <div class="faq-dialog-list">
+            <details class="faq-dialog-item" open>
+              <summary data-i18n="faq.q1">从现有开源 hbbs 迁移到 RustDeck 内置信令，客户端需要重配吗？</summary>
+              <p data-i18n="faq.a1">不需要。启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 ./data/ 目录，现有桌面与移动端客户端无需修改 Key 或任何设置即可直接切入。</p>
+            </details>
+            <details class="faq-dialog-item">
+              <summary data-i18n="faq.q2">内网只有 HTTP 时，浏览器 Web 远控能正常使用吗？</summary>
+              <p data-i18n="faq.a2">可以。HTTPS 与 localhost 下自动使用低延迟 WebCodecs GPU 解码；普通内网 HTTP 下会自动切换为纯前端 Live WebM MSE 解码通道。</p>
+            </details>
+            <details class="faq-dialog-item">
+              <summary data-i18n="faq.q3">后续设备增多，可以从默认 SQLite 迁移到 PostgreSQL 或 MySQL 吗？</summary>
+              <p data-i18n="faq.a3">完全支持。内置 rustdeck migrate-data 命令可将全部账号、设备、策略、地址簿与审计记录无损迁移至 PostgreSQL 或 MySQL。</p>
+            </details>
+            <details class="faq-dialog-item">
+              <summary data-i18n="faq.q4">RustDeck 与 RustDesk 官方团队是什么关系？</summary>
+              <p data-i18n="faq.a4">RustDeck 是以 Apache License 2.0 发布的独立第三方净室开源项目，与 RustDesk 官方团队及 Purslane Tech Pte. Ltd. 无隶属或赞助关系。</p>
+            </details>
+          </div>
+          <p class="dialog-disclaimer" data-i18n="footer.disclaimer">
+            独立项目与商标免责声明：RustDeck 是独立第三方开源项目，RustDesk 为 Purslane Tech Pte. Ltd. 注册商标。本项目全部服务端、信令/中继引擎与前端代码均为净室独立编写。
+          </p>
+        </div>
+      </div>
+    </dialog>
 
     <div class="toast-region" aria-live="polite" aria-atomic="true">
       <div class="toast" id="toast"></div>
