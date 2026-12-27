@@ -42,8 +42,9 @@ services:
       RUSTDESK_RENDEZVOUS_LAN_CIDRS: "192.168.0.0/16,10.0.0.0/8"
       RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
       RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
-      # Set to true when serving port 21114 behind Nginx Proxy Manager / Caddy
-      RUSTDESK_TRUST_PROXY: "true"
+      # Set RUSTDESK_TRUST_PROXY=true only if 21114 is bound to loopback or a private network
+      # and only a trusted reverse proxy can reach it.
+      RUSTDESK_TRUST_PROXY: "false"
       RUSTDESK_WEB_REMOTE_ENABLED: "true"
       RUSTDESK_UPDATE_CHECK: "true"
     healthcheck:

@@ -24,7 +24,9 @@ services:
       - "21116:21116/udp"
       - "21117:21117"
     volumes:
-      - ../data:/data
+      # For ./data:/data run mkdir -p ./data && chown -R 10001:10001 ./data from deploy/.
+      # Existing installs using ../data:/data should keep that mount or migrate data first.
+      - rustdeck_data:/data
     environment:
       RUSTDESK_API_ADDR: "0.0.0.0:21114"
       RUSTDESK_API_DB: "/data/rustdesk.db"
@@ -61,5 +63,6 @@ services:
       - caddy_config:/config
 
 volumes:
+  rustdeck_data:
   caddy_data:
   caddy_config:

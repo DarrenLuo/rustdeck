@@ -13,7 +13,7 @@
 #   并将主机数据目录挂载到 /data 即可非 root 直接运行。
 #
 # 零重配从旧版 hbbs 平滑迁移：
-#   将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到宿主机 ./data/ 目录下（容器内固定读取 /data/id_ed25519），
+#   启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 rustdeck_data 卷的根目录（容器内 /data），
 #   所有客户端无需修改任何配置！
 # =============================================================================
 
@@ -24,7 +24,14 @@ services:
       - "${RUSTDESK_RENDEZVOUS_HOST_PORT:-21116}:21116"      # TCP: ID 注册、KeyExchange (v0/v1) 加密信令、跨公网打洞 & WebRTC SDP/ICE
       - "${RUSTDESK_RENDEZVOUS_HOST_PORT:-21116}:21116/udp"  # UDP: ID 注册、心跳保活与验证防反射 UDP 打洞
       - "${RUSTDESK_RELAY_HOST_PORT:-21117}:21117"           # TCP: 内置轻量中继转发引擎（也可在 Web 控制台挂载多台外部 hbbr 节点池）
+    volumes:
+      # 如需改用 ./data:/data，请在两份 Compose 文件中同步修改，并确保该目录不包含数据库服务的数据。
+      # mkdir -p ./data && chown -R 10001:10001 ./data
+      - rustdeck_data:/data
     environment:
+      RUSTDESK_UPDATE_CHECK: ${RUSTDESK_UPDATE_CHECK:-true}
+      RUSTDESK_PUBLIC_URL: ${RUSTDESK_PUBLIC_URL:-}
+      RUSTDESK_ALLOW_PRIVATE_OUTBOUND: ${RUSTDESK_ALLOW_PRIVATE_OUTBOUND:-false}
       RUSTDESK_RENDEZVOUS_ENABLED: "true"
       RUSTDESK_RENDEZVOUS_ADDR: "0.0.0.0:21116"
       RUSTDESK_RENDEZVOUS_KEY_FILE: "/data/id_ed25519"
@@ -35,3 +42,6 @@ services:
       RUSTDESK_BUILTIN_RELAY_PUBLIC_HOST: "${RUSTDESK_BUILTIN_RELAY_PUBLIC_HOST:-}"
       # 显式清空外部 hbbs 代理变量，防止从代理模式迁移时与内置信令产生互斥冲突
       RUSTDESK_HBBS_PROXY_ADDR: ""
+
+volumes:
+  rustdeck_data:
