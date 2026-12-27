@@ -6,8 +6,11 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { createPortal } from "react-dom";
+import { activeDialog, subscribeDialogs } from "./overlayManager";
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from "lucide-react";
 import { useI18n } from "../i18n";
 
@@ -56,6 +59,7 @@ const TOAST_STYLES: Record<
 
 export function ToastProvider({ children }: { children: ReactNode }) {
   const { t } = useI18n();
+  const dialog = useSyncExternalStore(subscribeDialogs, activeDialog, () => null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const timersRef = useRef<Map<number, { timerId: number; startedAt: number; remaining: number }>>(
     new Map(),
@@ -135,42 +139,50 @@ export function ToastProvider({ children }: { children: ReactNode }) {
 
   const value = useMemo(() => ({ showToast }), [showToast]);
 
+  // Reserve space inside the active dialog so alerts never cover its actions.
+  const slot = dialog?.querySelector("[data-rd-notifications]");
+  const notifications = (
+    <div
+      className={slot
+        ? "flex flex-col gap-2 px-5 py-2"
+        : "pointer-events-none fixed inset-x-4 bottom-4 z-[90] flex flex-col gap-2.5 sm:left-auto sm:right-5 sm:bottom-5 sm:w-full sm:max-w-sm"}
+    >
+      {toasts.map((toast) => {
+        const { border, iconColor, Icon } = TOAST_STYLES[toast.type];
+        const isAlert = toast.type === "error";
+        return (
+          <div
+            key={toast.id}
+            role={isAlert ? "alert" : "status"}
+            aria-live={isAlert ? "assertive" : "polite"}
+            onMouseEnter={() => pauseTimer(toast.id)}
+            onMouseLeave={() => resumeTimer(toast.id)}
+            onFocus={() => pauseTimer(toast.id)}
+            onBlur={() => resumeTimer(toast.id)}
+            className={`animate-toast-in surface-elevated pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-3 backdrop-blur-md ${border}`}
+          >
+            <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${iconColor}`} aria-hidden="true" />
+            <p className="min-w-0 flex-1 text-sm leading-5 text-slate-100">
+              {toast.message}
+            </p>
+            <button
+              type="button"
+              onClick={() => removeToast(toast.id)}
+              className="-my-1 -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+              aria-label={t("common.closeNotification")}
+            >
+              <X className="h-3.5 w-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        );
+      })}
+    </div>
+  );
+
   return (
     <ToastContext.Provider value={value}>
       {children}
-      <div
-        className="pointer-events-none fixed inset-x-4 bottom-4 z-[90] flex flex-col gap-2.5 sm:left-auto sm:right-5 sm:bottom-5 sm:w-full sm:max-w-sm"
-      >
-        {toasts.map((toast) => {
-          const { border, iconColor, Icon } = TOAST_STYLES[toast.type];
-          const isAlert = toast.type === "error";
-          return (
-            <div
-              key={toast.id}
-              role={isAlert ? "alert" : "status"}
-              aria-live={isAlert ? "assertive" : "polite"}
-              onMouseEnter={() => pauseTimer(toast.id)}
-              onMouseLeave={() => resumeTimer(toast.id)}
-              onFocus={() => pauseTimer(toast.id)}
-              onBlur={() => resumeTimer(toast.id)}
-              className={`animate-toast-in surface-elevated pointer-events-auto flex items-start gap-2.5 rounded-xl border px-3.5 py-3 backdrop-blur-md ${border}`}
-            >
-              <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${iconColor}`} aria-hidden="true" />
-              <p className="min-w-0 flex-1 text-sm leading-5 text-slate-100">
-                {toast.message}
-              </p>
-              <button
-                type="button"
-                onClick={() => removeToast(toast.id)}
-                className="-my-1 -mr-1 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
-                aria-label={t("common.closeNotification")}
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </div>
-          );
-        })}
-      </div>
+      {toasts.length > 0 && (slot ? createPortal(notifications, slot) : notifications)}
     </ToastContext.Provider>
   );
 }

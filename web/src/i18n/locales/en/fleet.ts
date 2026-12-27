@@ -1,6 +1,7 @@
 import type { fleet as zhFleet } from "../zh-CN/fleet";
 
 export const fleet: Record<keyof typeof zhFleet, string> = {
+  "devices.batch.unconfirmed": "Server did not confirm the result",
   // Dashboard stats
   "dashboard.stat.onlineDevices": "Online Devices",
   "dashboard.stat.totalCount": "{count} total",

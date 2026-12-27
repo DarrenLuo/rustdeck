@@ -94,10 +94,16 @@ export function AddressBooksPage({
   const { showToast } = useToast();
   const confirm = useConfirm();
 
-  const [selectedGuid, setSelectedGuid] = useState(
+  const [selectedGuid, commitSelectedGuid] = useState(
     () => getUrlParam("ab") || readStorage<string>(AB_SELECTED_STORAGE_KEY, "") || "",
   );
-  const [detail, setDetail] = useState<AddressBookDetailResponse | null>(null);
+  const selectedGuidRef = useRef(selectedGuid);
+  const setSelectedGuid = (guid: string) => {
+    selectedGuidRef.current = guid;
+    commitSelectedGuid(guid);
+  };
+  const [loadedDetail, setDetail] = useState<AddressBookDetailResponse | null>(null);
+  const detail = loadedDetail?.address_book.guid === selectedGuid ? loadedDetail : null;
   const [loadingDetail, setLoadingDetail] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [selectedTag, setSelectedTag] = useState(() => getUrlParam("tag"));
@@ -133,7 +139,7 @@ export function AddressBooksPage({
 
   const loadDetail = useCallback(
     async (guid: string, opts: { silent?: boolean } = {}) => {
-      if (!guid) return;
+      if (!guid || selectedGuidRef.current !== guid) return;
       const seq = ++reqSeqRef.current;
       if (!opts.silent) {
         setLoadingDetail(true);
@@ -141,11 +147,12 @@ export function AddressBooksPage({
       }
       try {
         const res = await getAddressBookDetail(guid);
-        if (seq !== reqSeqRef.current) return;
+        if (seq !== reqSeqRef.current || selectedGuidRef.current !== guid) return;
+        if (res.address_book.guid !== guid) throw new Error(tRef.current("ab.loadDetailFailed"));
         setDetail(res);
         setLoadError("");
       } catch (err) {
-        if (seq !== reqSeqRef.current) return;
+        if (seq !== reqSeqRef.current || selectedGuidRef.current !== guid) return;
         const msg =
           err instanceof Error
             ? err.message
@@ -155,7 +162,7 @@ export function AddressBooksPage({
           showToast(msg, "error");
         }
       } finally {
-        if (seq === reqSeqRef.current && !opts.silent) {
+        if (seq === reqSeqRef.current) {
           setLoadingDetail(false);
         }
       }
@@ -170,6 +177,9 @@ export function AddressBooksPage({
       const hadPrev = prevGuidRef.current !== "";
       prevGuidRef.current = selectedGuid;
       setDetail(null);
+      setLoadingDetail(false);
+      setPeerModalOpen(false);
+      setEditingPeer(null);
       setLoadError("");
       setSelectedPeerIds(new Set());
       if (hadPrev) {
@@ -321,7 +331,8 @@ export function AddressBooksPage({
   };
 
   const handleBatchRemove = async () => {
-    if (!selectedGuid || visibleSelectedIds.length === 0) return;
+    const guid = detail?.address_book.guid;
+    if (!guid || visibleSelectedIds.length === 0) return;
     const ok = await confirm({
       title: t("ab.batch.removeTitle"),
       message: t("ab.batch.removeMsg", { count: visibleSelectedIds.length }),
@@ -331,13 +342,13 @@ export function AddressBooksPage({
     if (!ok) return;
     setBatchRemoving(true);
     try {
-      await deleteAbPeers(selectedGuid, visibleSelectedIds);
+      await deleteAbPeers(guid, visibleSelectedIds);
       showToast(
         t("ab.batch.removeSuccess", { count: visibleSelectedIds.length }),
         "success",
       );
-      setSelectedPeerIds(new Set());
-      await Promise.all([loadDetail(selectedGuid), onRefreshList()]);
+      if (selectedGuidRef.current === guid) setSelectedPeerIds(new Set());
+      await Promise.all([loadDetail(guid), onRefreshList()]);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : t("ab.deletePeer.failed"),
@@ -369,7 +380,8 @@ export function AddressBooksPage({
   };
 
   const handleDeletePeer = async (peer: AbPeer) => {
-    if (!selectedGuid) return;
+    const guid = detail?.address_book.guid;
+    if (!guid) return;
     const ok = await confirm({
       title: t("ab.deletePeer.title"),
       message: t("ab.deletePeer.message", {
@@ -381,9 +393,9 @@ export function AddressBooksPage({
     });
     if (!ok) return;
     try {
-      await deleteAbPeers(selectedGuid, [peer.id]);
+      await deleteAbPeers(guid, [peer.id]);
       showToast(t("ab.deletePeer.success"), "success");
-      await Promise.all([loadDetail(selectedGuid), onRefreshList()]);
+      await Promise.all([loadDetail(guid), onRefreshList()]);
     } catch (err) {
       showToast(
         err instanceof Error ? err.message : t("ab.deletePeer.failed"),
@@ -557,10 +569,11 @@ export function AddressBooksPage({
 
               <div className="mt-4">
                 <AbTagBar
+                  key={activeAb.guid}
                   guid={activeAb.guid}
                   tags={(detail?.tags ?? []) as AbTag[]}
                   selectedTag={selectedTag}
-                  canWrite={canWrite}
+                  canWrite={Boolean(detail && canWrite)}
                   onSelectTag={setSelectedTag}
                   onChanged={() => loadDetail(activeAb.guid)}
                 />
@@ -611,7 +624,7 @@ export function AddressBooksPage({
                   </label>
                 </div>
 
-                {canWrite && (
+                {detail && canWrite && (
                   <button
                     type="button"
                     onClick={() => {
@@ -682,7 +695,7 @@ export function AddressBooksPage({
                 peers={filteredPeers}
                 totalPeers={detail?.peers.length ?? 0}
                 loading={loadingDetail && !detail}
-                canWrite={canWrite}
+                canWrite={Boolean(detail && canWrite)}
                 webRemoteEnabled={webRemoteEnabled}
                 tagColorMap={tagColorMap}
                 deviceById={deviceById}
@@ -720,22 +733,22 @@ export function AddressBooksPage({
         onClose={() => setSharedModalOpen(false)}
         onSuccess={async (guid) => {
           await onRefreshList();
-          if (guid) {
-            setSelectedGuid(guid);
-            await loadDetail(guid);
+          if (guid && selectedGuidRef.current === selectedGuid) {
+            if (guid === selectedGuid) await loadDetail(guid);
+            else setSelectedGuid(guid);
           }
         }}
       />
 
-      {activeAb && (
+      {detail && (
         <AbPeerModal
           open={peerModalOpen}
-          guid={activeAb.guid}
+          guid={detail.address_book.guid}
           editingPeer={editingPeer}
-          tags={detail?.tags ?? []}
+          tags={detail.tags}
           onClose={() => setPeerModalOpen(false)}
           onSuccess={async () => {
-            await Promise.all([loadDetail(activeAb.guid), onRefreshList()]);
+            await Promise.all([loadDetail(detail.address_book.guid), onRefreshList()]);
           }}
         />
       )}

@@ -12,12 +12,14 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { isCurrentSession, sessionSnapshot } from "../api/client";
+import { runDeviceBatches } from "../utils/deviceBatch";
 import {
   batchDevices,
   claimDevice,
   deleteDevice,
   wakeDevice,
-  type BatchDevicesPayload,
+  type BatchOperation,
 } from "../api/devices";
 import type {
   ActiveConnection,
@@ -395,10 +397,11 @@ export function DevicesPage({
   };
 
   const runBatchAction = async (
-    payload: Omit<BatchDevicesPayload, "device_ids">,
+    payload: BatchOperation,
     confirmOpts?: { title: string; message: string; danger?: boolean },
   ) => {
     // Strictly scope batch mutations to currently visible selected devices
+    const session = sessionSnapshot();
     const ids = visibleSelectedIds;
     if (ids.length === 0 || batchBusy) return;
     if (confirmOpts) {
@@ -413,7 +416,11 @@ export function DevicesPage({
     setBatchAction(payload.action);
     setBatchFailures([]);
     try {
-      const res = await batchDevices({ ...payload, device_ids: ids });
+      const res = await runDeviceBatches(ids, (chunk) => {
+        if (!isCurrentSession(session)) throw new Error(t("api.sessionExpired"));
+        return batchDevices({ ...payload, device_ids: chunk });
+      }, t("devices.batch.unconfirmed"));
+      if (!isCurrentSession(session)) return;
       const okCount = res.succeeded.length;
       const failCount = res.failed.length;
       showToast(
@@ -422,17 +429,13 @@ export function DevicesPage({
           : t("devices.batch.successToast", { ok: okCount }),
         failCount > 0 ? "warning" : "success",
       );
-      if (failCount > 0) {
-        setBatchFailures(res.failed);
-        // Keep only failed IDs selected so the operator can inspect and retry
-        setSelectedIds(new Set(res.failed.map((f) => f.device_id)));
-      } else {
-        setSelectedIds((prev) => {
-          const next = new Set(prev);
-          for (const id of ids) next.delete(id);
-          return next;
-        });
-      }
+      setBatchFailures(res.failed);
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        for (const id of res.succeeded) next.delete(id);
+        for (const failure of res.failed) next.add(failure.device_id);
+        return next;
+      });
       if (payload.action === "assign_group") setBatchGroupVal(SENTINEL_SELECT);
       if (payload.action === "assign_strategy") setBatchStrategyVal(SENTINEL_SELECT);
       await onRefresh();
@@ -739,13 +742,13 @@ export function DevicesPage({
                 disabled={batchBusy || visibleSelectedIds.length === 0}
                 onClick={() =>
                   void runBatchAction({
-                    action: "set_watch_offline",
-                    watch_offline: true,
+                    action: "set_watch",
+                    watch_enabled: true,
                   })
                 }
                 className="inline-flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/12 px-2.5 py-1.5 font-medium text-amber-200 hover:bg-amber-500/20 disabled:opacity-45"
               >
-                {batchAction === "set_watch_offline" ? (
+                {batchAction === "set_watch" ? (
                   <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
                 ) : (
                   <BellRing className="h-3.5 w-3.5" aria-hidden="true" />
@@ -758,8 +761,8 @@ export function DevicesPage({
                 disabled={batchBusy || visibleSelectedIds.length === 0}
                 onClick={() =>
                   void runBatchAction({
-                    action: "set_watch_offline",
-                    watch_offline: false,
+                    action: "set_watch",
+                    watch_enabled: false,
                   })
                 }
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800 px-2.5 py-1.5 font-medium text-slate-300 hover:bg-slate-700 disabled:opacity-45"

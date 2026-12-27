@@ -112,6 +112,17 @@ export function SidebarLayout({
 
   useEffect(() => {
     if (!mobileOpen) return;
+    const desktop = window.matchMedia("(min-width: 1024px)");
+    const closeOnDesktop = () => {
+      if (desktop.matches) setMobileOpen(false);
+    };
+    closeOnDesktop();
+    desktop.addEventListener("change", closeOnDesktop);
+    return () => desktop.removeEventListener("change", closeOnDesktop);
+  }, [mobileOpen]);
+
+  useEffect(() => {
+    if (!mobileOpen) return;
     const prevActive = document.activeElement as HTMLElement | null;
     const token = Symbol("mobile-drawer");
     pushOverlay(token);

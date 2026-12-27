@@ -368,7 +368,7 @@ export interface WebhookConfig {
   name: string;
   provider: WebhookProvider;
   url: string;
-  secret: string;
+  has_secret: boolean;
   events: string[];
   enabled: boolean;
   created_at: number;
@@ -382,6 +382,7 @@ export interface BackupAddressBookPreview {
 }
 
 export interface BackupSnapshot {
+  secrets_redacted?: boolean;
   version: number;
   exported_at?: number;
   strategies?: unknown[];
@@ -466,7 +467,7 @@ export interface DeviceTimelineResponse {
 export type BatchDevicesAction =
   | "assign_group"
   | "assign_strategy"
-  | "set_watch_offline"
+  | "set_watch"
   | "set_status"
   | "wol"
   | "delete";

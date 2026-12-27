@@ -20,6 +20,7 @@ interface ModalProps {
   subtitle?: string;
   size?: ModalSize;
   footer?: ReactNode;
+  error?: string;
   children: ReactNode;
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
@@ -89,6 +90,7 @@ export function Modal({
   subtitle,
   size = "md",
   footer,
+  error,
   children,
   closeOnBackdrop = true,
   closeOnEscape = true,
@@ -122,7 +124,7 @@ export function Modal({
 
     if (open) {
       const token = Symbol("modal");
-      pushOverlay(token);
+      pushOverlay(token, dialog);
       dialog.removeAttribute("data-closing");
       if (!dialog.open) {
         dialog.showModal();
@@ -263,6 +265,12 @@ export function Modal({
           </button>
         </div>
 
+        <div data-rd-notifications="" className="max-h-[25dvh] overflow-y-auto empty:hidden" />
+        {error && (
+          <div role="alert" className="max-h-32 overflow-auto border-b border-rose-500/30 bg-rose-500/10 px-5 py-3 text-sm break-words text-rose-300">
+            {error}
+          </div>
+        )}
         <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
 
         {footer && (

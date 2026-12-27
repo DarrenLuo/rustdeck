@@ -27,7 +27,7 @@ interface FirstRunSetupPageProps {
 }
 
 const CLI_INIT_EXAMPLE =
-  'rustdeck init-admin --user admin --password "ChangeMeStrongPass123"';
+  'rustdeck init-admin --user admin --password "<YOUR_STRONG_PASSWORD>"';
 
 export function FirstRunSetupPage({
   onInitialized,

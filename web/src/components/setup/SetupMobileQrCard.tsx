@@ -37,7 +37,7 @@ export function SetupMobileQrCard({
       </div>
 
       <QrBox
-        svg={config?.qr_svg}
+        svg={loading ? undefined : config?.qr_svg}
         loading={loading}
         ariaLabel={t("setup.mobile.qrAria")}
         caption={
@@ -55,7 +55,7 @@ export function SetupMobileQrCard({
       <div className="mt-3 flex justify-center">
         <button
           type="button"
-          disabled={!config?.config_string}
+          disabled={loading || !config?.config_string}
           onClick={onCopyConfig}
           className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-strong)] bg-[var(--surface-2)] px-3.5 py-1.5 text-[13px] font-medium text-slate-200 transition-colors hover:bg-[var(--surface-3)] hover:text-slate-100 disabled:opacity-40"
         >

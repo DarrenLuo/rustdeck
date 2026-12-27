@@ -31,6 +31,7 @@ export function WebhookModal({
   const [name, setName] = useState("");
   const [provider, setProvider] = useState<WebhookProvider>("generic");
   const [url, setUrl] = useState("");
+  const [clearSecret, setClearSecret] = useState(false);
   const [secret, setSecret] = useState("");
   const [events, setEvents] = useState<string[]>(DEFAULT_WEBHOOK_EVENT_IDS);
   const [enabled, setEnabled] = useState(true);
@@ -40,11 +41,12 @@ export function WebhookModal({
   useEffect(() => {
     if (!open) return;
     setFormError("");
+    setClearSecret(false);
     if (editing) {
       setName(editing.name);
       setProvider(editing.provider);
       setUrl(editing.url);
-      setSecret(editing.secret || "");
+      setSecret("");
       setEvents(editing.events.length > 0 ? editing.events : []);
       setEnabled(editing.enabled);
     } else {
@@ -81,7 +83,7 @@ export function WebhookModal({
       setFormError(t("system.webhook.modal.errUrlProtocol"));
       return;
     }
-    if (provider === "telegram" && !trimmedSecret) {
+    if (provider === "telegram" && !trimmedSecret && !editing?.has_secret) {
       setFormError(t("system.webhook.modal.errTelegramChatId"));
       return;
     }
@@ -97,7 +99,8 @@ export function WebhookModal({
         name: trimmedName,
         provider,
         url: trimmedUrl,
-        secret: trimmedSecret,
+        secret: clearSecret ? undefined : trimmedSecret || undefined,
+        clear_secret: clearSecret || undefined,
         events,
         enabled,
       };
@@ -191,7 +194,10 @@ export function WebhookModal({
             </span>
             <select
               value={provider}
-              onChange={(e) => setProvider(e.target.value as WebhookProvider)}
+              onChange={(e) => {
+                setProvider(e.target.value as WebhookProvider);
+                setClearSecret(false);
+              }}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-sm text-slate-100 outline-none focus:border-blue-500"
             >
               {WEBHOOK_PROVIDERS.map((p) => (
@@ -225,7 +231,7 @@ export function WebhookModal({
         <label className="block">
           <span className="mb-1 block text-xs font-medium text-slate-300">
             {t(providerMeta.secretLabelKey)}
-            {providerMeta.secretRequired && (
+            {providerMeta.secretRequired && !editing?.has_secret && (
               <span className="ml-1 text-rose-400">*</span>
             )}
           </span>
@@ -233,21 +239,33 @@ export function WebhookModal({
             <input
               type="text"
               autoComplete="off"
+              disabled={clearSecret}
               value={secret}
               onChange={(e) => setSecret(e.target.value)}
-              placeholder={t(providerMeta.secretPlaceholderKey)}
+              placeholder={editing?.has_secret ? t("system.webhook.preserve") : t(providerMeta.secretPlaceholderKey)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 outline-none focus:border-blue-500"
             />
           ) : (
             <PasswordInput
               autoComplete="new-password"
+              disabled={clearSecret}
               value={secret}
               onChange={(e) => setSecret(e.target.value)}
-              placeholder={t(providerMeta.secretPlaceholderKey)}
+              placeholder={editing?.has_secret ? t("system.webhook.preserve") : t(providerMeta.secretPlaceholderKey)}
               className="w-full rounded-lg border border-slate-700 bg-slate-950 py-2 pr-10 pl-3 font-mono text-xs text-slate-100 outline-none focus:border-blue-500"
             />
           )}
         </label>
+
+        {editing?.has_secret && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <span className="text-emerald-400">{t("system.webhook.configured")}</span>
+            <label className="flex items-center gap-2">
+              <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
+              {t("system.webhook.clear")}
+            </label>
+          </div>
+        )}
 
         <fieldset>
           <legend className="mb-2 block text-xs font-medium text-slate-300">

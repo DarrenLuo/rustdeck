@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import {
   buildRemoteWsUrl,
+  isPeerTwoFactorChallenge,
   createRemoteTicket,
   openWebRemoteTab,
   type RemotePeerInfo,
@@ -26,6 +27,7 @@ import {
 import { PasswordInput } from "../components/PasswordInput";
 import { useToast } from "../components/ToastProvider";
 import { useI18n, type TranslationKey } from "../i18n";
+import { terminalFrames, WS_BIN_TERMINAL_DATA } from "../remote/terminal";
 import { cleanDeviceId, copyToClipboard, formatRustDeskId } from "../utils/format";
 
 interface TerminalSessionPageProps {
@@ -43,7 +45,7 @@ type TermStage =
   | "closed"
   | "error";
 
-const WS_BIN_TERMINAL_DATA = 0x54;
+type ShellState = "opening" | "running" | "failed" | "exited";
 
 const ROUTE_REASON_KEYS: Record<string, TranslationKey> = {
   web_lan_direct: "dashboard.activeConns.reason.web_lan_direct",
@@ -67,7 +69,13 @@ export default function TerminalSessionPage({
   const xtermRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
-  const encoderRef = useRef(new TextEncoder());
+  const [shell, setShell] = useState<ShellState>("opening");
+  const [openError, setOpenError] = useState("");
+  const shellRef = useRef<ShellState>("opening");
+  const changeShell = useCallback((state: ShellState) => {
+    shellRef.current = state;
+    setShell(state);
+  }, []);
   const sessionSeqRef = useRef(0);
 
   const [stage, setStage] = useState<TermStage>("connecting");
@@ -96,14 +104,18 @@ export default function TerminalSessionPage({
   }, []);
 
   const sendRawInput = useCallback((text: string) => {
+    if (!text || shellRef.current !== "running") return;
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN || !text) return;
-    const encoded = encoderRef.current.encode(text);
-    const frame = new Uint8Array(2 + encoded.length);
-    frame[0] = WS_BIN_TERMINAL_DATA;
-    frame[1] = 0;
-    frame.set(encoded, 2);
-    ws.send(frame);
+    try {
+      // WebSocket.send enqueues synchronously, preserving order across onData calls.
+      for (const frame of terminalFrames(text)) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) throw new Error();
+        ws.send(frame);
+        if (ws.readyState !== WebSocket.OPEN) throw new Error();
+      }
+    } catch {
+      showToastRef.current(tRef.current("remote.terminal.inputFailed"), "error");
+    }
   }, []);
 
   // Mount xterm.js once
@@ -206,6 +218,8 @@ export default function TerminalSessionPage({
       wsRef.current = null;
     }
 
+    changeShell("opening");
+    setOpenError("");
     setStage("connecting");
     setEndReason("");
     setAdminKicked(false);
@@ -287,9 +301,11 @@ export default function TerminalSessionPage({
               if (typeof msg.route_reason === "string") {
                 setRouteReason(msg.route_reason);
               }
-              setStage("auth_required");
+              setStage(isPeerTwoFactorChallenge(String(msg.reason) + " " + String(msg.message))
+                ? "auth_2fa" : "auth_required");
               break;
             }
+            case "tfa_check":
             case "auth_2fa_required": {
               setAuthSubmitting(false);
               setStage("auth_2fa");
@@ -318,20 +334,24 @@ export default function TerminalSessionPage({
               break;
             }
             case "terminal_opened": {
-              if (msg.success === false) {
+              if (msg.success !== true) {
                 const err =
                   typeof msg.message === "string" && msg.message
                     ? msg.message
                     : tRef.current("remote.terminal.openFailed");
-                showToastRef.current(err, "error");
-                xtermRef.current?.writeln(`\r\n\x1b[31m[RustDeck] ${err}\x1b[0m`);
-              } else if (typeof msg.pid === "number" && msg.pid > 0) {
-                setPid(msg.pid);
+                changeShell("failed");
+                setOpenError(err);
+              } else {
+                changeShell("running");
+                if (typeof msg.pid === "number" && msg.pid > 0) setPid(msg.pid);
+                xtermRef.current?.focus();
               }
               break;
             }
             case "terminal_closed": {
               const code = typeof msg.exit_code === "number" ? msg.exit_code : 0;
+              changeShell("exited");
+              setPid(null);
               setExitCode(code);
               xtermRef.current?.writeln(
                 `\r\n\x1b[33m[RustDeck] ${tRef.current("remote.terminal.processExited", { code })}\x1b[0m`,
@@ -343,7 +363,12 @@ export default function TerminalSessionPage({
                 typeof msg.message === "string"
                   ? msg.message
                   : tRef.current("remote.terminal.openFailed");
-              xtermRef.current?.writeln(`\r\n\x1b[31m[RustDeck] ${err}\x1b[0m`);
+              if (shellRef.current === "opening") {
+                changeShell("failed");
+                setOpenError(err);
+              } else {
+                showToastRef.current(err, "error");
+              }
               break;
             }
             case "pong": {
@@ -351,12 +376,14 @@ export default function TerminalSessionPage({
               break;
             }
             case "closed": {
+              changeShell("exited");
               setEndReason(typeof msg.reason === "string" ? msg.reason : "");
               setAdminKicked(msg.reason_code === "admin_kicked");
               setStage("closed");
               break;
             }
             case "error": {
+              changeShell("exited");
               setEndReason(typeof msg.message === "string" ? msg.message : "");
               setStage("error");
               break;
@@ -369,6 +396,7 @@ export default function TerminalSessionPage({
 
       ws.onclose = () => {
         if (seq !== sessionSeqRef.current) return;
+        changeShell("exited");
         setStage((prev) => (prev === "error" || prev === "closed" ? prev : "closed"));
       };
     } catch (err) {
@@ -376,7 +404,7 @@ export default function TerminalSessionPage({
       setEndReason(err instanceof Error ? err.message : tRef.current("remote.error.connectionLost"));
       setStage("error");
     }
-  }, [normalizedId]);
+  }, [normalizedId, changeShell]);
 
   useEffect(() => {
     void connect();
@@ -438,9 +466,10 @@ export default function TerminalSessionPage({
       return;
     }
     try {
+      const seq = sessionSeqRef.current;
       const txt = await navigator.clipboard.readText();
-      if (txt) {
-        sendRawInput(txt);
+      if (txt && seq === sessionSeqRef.current && shellRef.current === "running") {
+        xtermRef.current?.paste(txt);
         xtermRef.current?.focus();
       }
     } catch {
@@ -449,6 +478,10 @@ export default function TerminalSessionPage({
   };
 
   const handleReopenShell = () => {
+    if (shellRef.current === "opening" || wsRef.current?.readyState !== WebSocket.OPEN) return;
+    changeShell("opening");
+    setOpenError("");
+    setPid(null);
     setExitCode(null);
     const term = xtermRef.current;
     sendJson({
@@ -461,6 +494,8 @@ export default function TerminalSessionPage({
   };
 
   const handleDisconnect = () => {
+    sessionSeqRef.current += 1;
+    changeShell("exited");
     sendJson({ type: "disconnect" });
     wsRef.current?.close();
     setStage("closed");
@@ -573,6 +608,7 @@ export default function TerminalSessionPage({
               </button>
               <button
                 type="button"
+                disabled={shell !== "running"}
                 onClick={() => void handlePasteClipboard()}
                 title={t("remote.terminal.pasteClipboard")}
                 className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 hover:bg-slate-700"
@@ -612,6 +648,18 @@ export default function TerminalSessionPage({
           )}
         </div>
       </header>
+
+      {stage === "ready" && shell === "failed" && (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
+          <span>{openError}</span>
+          <button type="button" className="rounded-lg border border-rose-400/50 px-3 py-1" onClick={handleReopenShell}>
+            {t("remote.terminal.retryOpen")}
+          </button>
+        </div>
+      )}
+      {stage === "ready" && shell === "opening" && (
+        <div role="status" className="px-4 py-2 text-sm">{t("remote.terminal.connecting")}</div>
+      )}
 
       {/* Main Terminal Viewport */}
       <div className="relative min-h-0 flex-1 overflow-hidden p-2">

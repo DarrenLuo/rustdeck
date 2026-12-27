@@ -105,7 +105,7 @@ export function SecurityPage({
           );
         }
       } finally {
-        if (seq === reqSeqRef.current && !silent) setLoading(false);
+        if (seq === reqSeqRef.current) setLoading(false);
       }
     },
     [currentUser.is_admin, showAllUsers],

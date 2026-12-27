@@ -584,12 +584,18 @@ export function extractEventModifiers(
   return mods;
 }
 
-/**
- * Maps browser client pointer coordinates onto the remote virtual desktop space,
- * using the decoded video aspect ratio for letterbox calculation and the logical
- * display dimensions (`display.width`, `display.height`) + origin (`display.x`, `display.y`)
- * for target coordinate scaling.
- */
+/** Compute the visible video bounds inside an object-contain surface. */
+export function containedVideoRect(
+  rect: Pick<DOMRect, "left" | "top" | "width" | "height">,
+  width: number,
+  height: number,
+) {
+  const scale = Math.min(rect.width / width, rect.height / height);
+  const w = width * scale;
+  const h = height * scale;
+  return { width: w, height: h, left: rect.left + (rect.width - w) / 2, top: rect.top + (rect.height - h) / 2 };
+}
+
 export function mapClientPointToRemote(
   clientX: number,
   clientY: number,
@@ -613,26 +619,9 @@ export function mapClientPointToRemote(
     return null;
   }
 
-  // Compute rendered video box inside the element (handles object-contain letterboxing)
-  const elemRatio = surfaceRect.width / surfaceRect.height;
-  const videoRatio = aspectW / aspectH;
-  let drawW = surfaceRect.width;
-  let drawH = surfaceRect.height;
-  let offsetX = 0;
-  let offsetY = 0;
-
-  if (Math.abs(elemRatio - videoRatio) > 0.002) {
-    if (elemRatio > videoRatio) {
-      drawW = surfaceRect.height * videoRatio;
-      offsetX = (surfaceRect.width - drawW) / 2;
-    } else {
-      drawH = surfaceRect.width / videoRatio;
-      offsetY = (surfaceRect.height - drawH) / 2;
-    }
-  }
-
-  const relX = (clientX - surfaceRect.left - offsetX) / drawW;
-  const relY = (clientY - surfaceRect.top - offsetY) / drawH;
+  const box = containedVideoRect(surfaceRect, aspectW, aspectH);
+  const relX = (clientX - box.left) / box.width;
+  const relY = (clientY - box.top) / box.height;
   const clampedX = Math.max(0, Math.min(1, relX));
   const clampedY = Math.max(0, Math.min(1, relY));
 
@@ -877,42 +866,10 @@ export function buildKeyEventCmd(
   return null;
 }
 
-export function buildReleasePressedCodes(
-  codes: Iterable<string>,
-  platform: TargetPlatform,
-  inputMode: KeyboardInputMode = "map",
-  swapCmdCtrl = false,
-): KeyCmdPayload[] {
-  const out: KeyCmdPayload[] = [];
-  for (const rawCode of codes) {
-    const code = maybeSwapCmdCtrlCode(rawCode, swapCmdCtrl);
-    if (inputMode === "map") {
-      const hwCode = lookupPlatformCode(code, platform);
-      if (hwCode !== undefined) {
-        out.push({ type: "key", down: false, chr: hwCode, mode: 1 });
-        continue;
-      }
-    }
-    const ck = CODE_TO_CONTROL_KEY[code];
-    if (ck !== undefined) {
-      out.push({ type: "key", down: false, control_key: ck, mode: 0 });
-    } else if (code.startsWith("Key") && code.length === 4) {
-      out.push({
-        type: "key",
-        down: false,
-        chr: code.charAt(3).toLowerCase().charCodeAt(0),
-        mode: 0,
-      });
-    } else if (code.startsWith("Digit") && code.length === 6) {
-      out.push({
-        type: "key",
-        down: false,
-        chr: code.charAt(5).charCodeAt(0),
-        mode: 0,
-      });
-    }
-  }
-  return out;
+/** Release the exact scancode or character that was pressed, even if the
+ * keyboard layout or active modifiers have changed since keydown. */
+export function releaseKey(down: KeyCmdPayload): KeyCmdPayload {
+  return { ...down, down: false, modifiers: down.mode === 1 ? down.modifiers : undefined };
 }
 
 export function buildTextSequenceCmd(text: string): KeyCmdPayload | null {

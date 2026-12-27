@@ -86,7 +86,7 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
         );
       }
     } finally {
-      if (seq === reqSeqRef.current && !silent) setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, []);
 

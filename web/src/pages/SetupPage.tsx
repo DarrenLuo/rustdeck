@@ -36,6 +36,10 @@ interface SetupPageProps {
   serverInfo?: ServerInfo;
 }
 
+function draftKey({ host, relay, api, key }: SetupDraft): string {
+  return JSON.stringify([host.trim(), relay.trim(), api.trim(), key.trim()]);
+}
+
 function isLoopbackHost(raw: string): boolean {
   const trimmed = raw.trim().toLowerCase();
   if (!trimmed) return false;
@@ -112,8 +116,9 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
 
   const [form, setForm] = useState<SetupDraft>(() => loadDraft(serverDefaults()));
   const [platform, setPlatform] = useState<DesktopOs>(() => detectClientOs());
-  const [config, setConfig] = useState<ClientConfigResponse | null>(null);
+  const [generated, setGenerated] = useState<{ key: string; data: ClientConfigResponse } | null>(null);
   const [loading, setLoading] = useState(false);
+  const config = !loading && generated?.key === draftKey(form) ? generated.data : null;
   const [error, setError] = useState("");
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
@@ -146,8 +151,17 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
     };
   }, []);
 
-  const persistForm = (next: SetupDraft) => {
+  const invalidateDraft = (next: SetupDraft) => {
+    ++reqSeqRef.current;
+    abortRef.current?.abort();
+    setGenerated(null);
+    setLoading(Boolean(next.host.trim()));
+    setError("");
     setForm(next);
+  };
+
+  const persistForm = (next: SetupDraft) => {
+    invalidateDraft(next);
     try {
       localStorage.setItem(SETUP_DRAFT_KEY, JSON.stringify(next));
     } catch {
@@ -160,8 +174,9 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
       const host = draft.host.trim();
       const seq = ++reqSeqRef.current;
       if (!host) {
+        abortRef.current?.abort();
         setLoading(false);
-        setConfig(null);
+        setGenerated(null);
         setError("");
         return;
       }
@@ -180,14 +195,14 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
           },
           ctrl.signal,
         );
-        if (seq !== reqSeqRef.current) return;
-        setConfig(res);
+        if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
+        setGenerated({ key: draftKey(draft), data: res });
         if (notify) showToast(t("setup.generatedToast"), "success");
       } catch (err) {
         if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
         const msg =
           err instanceof Error ? err.message : t("setup.generateFailed");
-        setConfig(null);
+        setGenerated(null);
         setError(msg);
         if (notify) showToast(msg, "error");
       } finally {
@@ -200,7 +215,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
   useEffect(() => {
     if (!form.host.trim()) {
       reqSeqRef.current += 1;
-      setConfig(null);
+      setGenerated(null);
       setError("");
       setLoading(false);
       return;
@@ -208,7 +223,10 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
     const timer = window.setTimeout(() => {
       void fetchConfig(form, false);
     }, 300);
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(timer);
+      abortRef.current?.abort();
+    };
   }, [form, fetchConfig]);
 
   const handleCopy = async (value: string, label: string) => {
@@ -228,7 +246,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
     } catch {
       // Ignore storage errors
     }
-    setForm(serverDefaults());
+    invalidateDraft(serverDefaults());
     showToast(t("setup.resetToast"), "info");
   };
 
@@ -335,6 +353,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 </label>
                 <button
                   type="button"
+                  disabled={loading}
                   onClick={() =>
                     handleCopy(form.api || origin, t("setup.labelApiUrl"))
                   }
@@ -365,6 +384,7 @@ export function SetupPage({ serverInfo }: SetupPageProps) {
                 {form.key.trim() && (
                   <button
                     type="button"
+                    disabled={loading}
                     onClick={() =>
                       handleCopy(form.key.trim(), t("setup.keyCopyLabel"))
                     }

@@ -6,12 +6,16 @@ import { getSetupStatus, logout } from "./api/auth";
 import {
   clearStoredToken,
   getStoredToken,
+  isCurrentSession,
+  onSessionStorageChange,
+  sessionSnapshot,
   setStoredToken,
   setUnauthorizedHandler,
 } from "./api/client";
 import { listActiveConns, listDevices } from "./api/devices";
 import { subscribeConsoleEvents } from "./api/events";
 import { listGroups } from "./api/groups";
+import { exchangeWebOidcCode } from "./api/oidc";
 import { checkForUpdates, getOverview } from "./api/overview";
 import { listStrategies } from "./api/strategies";
 import type {
@@ -25,6 +29,7 @@ import type {
   User,
 } from "./api/types";
 import { listUsers } from "./api/users";
+import { ConfirmProvider } from "./components/ConfirmDialog";
 import { ChangePasswordModal } from "./components/ChangePasswordModal";
 import { CommandPalette } from "./components/CommandPalette";
 import {
@@ -105,9 +110,8 @@ export default function ConsoleShell() {
   const showToastRef = useRef(showToast);
   showToastRef.current = showToast;
 
-  // Monotonically incremented on login, logout, and 401 so stale in-flight
-  // fetchAllData responses never resurrect a cleared session.
-  const sessionGenRef = useRef(0);
+  const [sessionGeneration, setSessionGeneration] = useState(() => sessionSnapshot().generation);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
   // Monotonically incremented per fetchAllData call so slower background polls
   // never overwrite fresher post-mutation refreshes.
   const fetchSeqRef = useRef(0);
@@ -145,10 +149,15 @@ export default function ConsoleShell() {
   const [users, setUsers] = useState<User[]>([]);
 
   const clearSessionState = useCallback(() => {
-    sessionGenRef.current += 1;
+    unsubscribeRef.current?.();
+    setSessionGeneration(sessionSnapshot().generation);
     fetchSeqRef.current += 1;
     inFlightRef.current = false;
-    clearStoredToken();
+    setManualRefreshing(false);
+    setCheckingUpdates(false);
+    setChangePwdOpen(false);
+    setCmdPaletteOpen(false);
+    setNeedsSetup(false);
     setUser(null);
     setInitialDataLoaded(false);
     setOverview(null);
@@ -240,11 +249,11 @@ export default function ConsoleShell() {
   }, []);
 
   const fetchAllData = useCallback(async (mode: "silent" | "manual" | "mutation" = "silent") => {
-    if (!getStoredToken()) return;
+    const session = sessionSnapshot();
+    if (!session.token) return;
     // Skip overlapping background polls while another fetch is already in flight
     if (mode === "silent" && inFlightRef.current) return;
 
-    const gen = sessionGenRef.current;
     const seq = ++fetchSeqRef.current;
     inFlightRef.current = true;
     if (mode === "manual") setManualRefreshing(true);
@@ -261,7 +270,7 @@ export default function ConsoleShell() {
       ]);
 
       // Discard results if session changed or a newer fetch superseded this one
-      if (gen !== sessionGenRef.current || seq !== fetchSeqRef.current || !getStoredToken()) {
+      if (!isCurrentSession(session) || seq !== fetchSeqRef.current) {
         return;
       }
 
@@ -326,56 +335,71 @@ export default function ConsoleShell() {
     } finally {
       if (seq === fetchSeqRef.current) {
         inFlightRef.current = false;
-        if (mode === "manual") setManualRefreshing(false);
+        setManualRefreshing(false);
       }
     }
   }, []);
 
-  // Initial session bootstrap & first-run setup detection
+  useEffect(() => onSessionStorageChange(() => {
+    clearSessionState();
+    setBootstrapping(false);
+    if (getStoredToken()) void fetchAllData("mutation");
+  }), [clearSessionState, fetchAllData]);
+
+  // Reuse the one-time exchange across Strict Mode's effect cleanup/replay.
+  const exchangeRef = useRef<ReturnType<typeof exchangeWebOidcCode> | null>(null);
   useEffect(() => {
     let active = true;
-    const init = async () => {
-      try {
-        // Handle Web OIDC callback token/error delivered strictly in URL fragment (#)
-        if (window.location.hash && window.location.hash.length > 1) {
-          const hashParams = new URLSearchParams(window.location.hash.slice(1));
-          const oidcToken = hashParams.get("oidc_token");
-          const oidcError = hashParams.get("oidc_error");
-          if (oidcToken || oidcError) {
-            window.history.replaceState(
-              null,
-              "",
-              `${window.location.pathname}${window.location.search}`,
-            );
-            if (oidcToken) {
-              setStoredToken(oidcToken);
-            } else if (oidcError) {
-              showToastRef.current(oidcError, "error");
-            }
+    const init = async (hashChange = false) => {
+      const session = sessionSnapshot();
+      const params = new URLSearchParams(window.location.hash.slice(1));
+      if (params.has("oidc_code") || params.has("oidc_error") || params.has("oidc_token")) {
+        window.history.replaceState(null, "", window.location.pathname + window.location.search);
+        const code = params.get("oidc_code");
+        const error = params.get("oidc_error");
+        if (error) showToastRef.current(error, "error");
+        else if (code && !params.has("oidc_token")) exchangeRef.current = exchangeWebOidcCode(code);
+        if (hashChange && (!code || error || params.has("oidc_token"))) return;
+      } else if (hashChange) return;
+      const exchange = exchangeRef.current;
+      if (exchange) {
+        try {
+          const result = await exchange;
+          if (!active || exchange !== exchangeRef.current || !isCurrentSession(session)) return;
+          if (typeof result?.access_token !== "string" || !result.access_token || !result.user) {
+            throw new Error(tRef.current("api.unauthorized"));
           }
+          setStoredToken(result.access_token);
+          clearSessionState();
+          setUser(result.user);
+        } catch (err) {
+          if (!active || exchange !== exchangeRef.current || !isCurrentSession(session)) return;
+          showToastRef.current(err instanceof Error ? err.message : tRef.current("api.unauthorized"), "error");
+        } finally {
+          if (active && exchange === exchangeRef.current) exchangeRef.current = null;
         }
-
-        const token = getStoredToken();
-        if (token) {
-          await fetchAllData("mutation");
+      }
+      if (getStoredToken()) {
+        await fetchAllData("mutation");
+      } else {
+        try {
+          const status = await getSetupStatus();
+          if (active && isCurrentSession(session)) setNeedsSetup(!status.initialized);
+        } catch {
+          // Fall back to login if setup status is unreachable.
         }
-        if (!getStoredToken()) {
-          try {
-            const status = await getSetupStatus();
-            if (active) setNeedsSetup(!status.initialized);
-          } catch {
-            // Fall back to LoginPage if status endpoint is unreachable
-          }
-        }
-      } finally {
-        if (active) setBootstrapping(false);
       }
     };
-    void init();
+    void init().finally(() => {
+      if (active) setBootstrapping(false);
+    });
+    const onHashChange = () => { void init(true); };
+    window.addEventListener("hashchange", onHashChange);
     return () => {
       active = false;
+      window.removeEventListener("hashchange", onHashChange);
     };
-  }, [fetchAllData]);
+  }, [clearSessionState, fetchAllData]);
 
   // Global Ctrl+K / Cmd+K shortcut for Command Palette (suppressed when another modal is open)
   useEffect(() => {
@@ -391,9 +415,10 @@ export default function ConsoleShell() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [user, cmdPaletteOpen]);
 
+  const userId = user?.id;
   // Real-time SSE event stream (instant updates on device/session/relay changes)
   useEffect(() => {
-    if (!user || !autoRefresh) {
+    if (userId == null || !autoRefresh) {
       setSseConnected(false);
       return;
     }
@@ -410,15 +435,17 @@ export default function ConsoleShell() {
         }, 250);
       },
     });
+    unsubscribeRef.current = unsubscribe;
     return () => {
+      unsubscribeRef.current = null;
       if (debounceTimer !== null) window.clearTimeout(debounceTimer);
       unsubscribe();
     };
-  }, [user, autoRefresh, fetchAllData]);
+  }, [userId, sessionGeneration, autoRefresh, fetchAllData]);
 
   // Safety background poll (60s when SSE is live, 15s fallback when disconnected) + tab resume refresh
   useEffect(() => {
-    if (!user || !autoRefresh) return;
+    if (userId == null || !autoRefresh) return;
     const intervalMs = sseConnected ? 60_000 : 15_000;
     const id = window.setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -438,13 +465,15 @@ export default function ConsoleShell() {
       window.clearInterval(id);
       document.removeEventListener("visibilitychange", onVisibility);
     };
-  }, [user, autoRefresh, sseConnected, fetchAllData]);
+  }, [userId, sessionGeneration, autoRefresh, sseConnected, fetchAllData]);
 
   // Optional non-blocking admin check for newer GitHub releases
   const handleCheckUpdates = useCallback(async (force = false) => {
+    const session = sessionSnapshot();
     setCheckingUpdates(true);
     try {
       const info = await checkForUpdates(force);
+      if (!isCurrentSession(session)) return;
       setUpdateInfo(info);
       if (force) {
         if (!info.enabled) {
@@ -467,7 +496,7 @@ export default function ConsoleShell() {
         showToastRef.current(tRef.current("dashboard.update.offlineToast"), "warning");
       }
     } finally {
-      setCheckingUpdates(false);
+      if (isCurrentSession(session)) setCheckingUpdates(false);
     }
   }, []);
 
@@ -507,27 +536,18 @@ export default function ConsoleShell() {
     document.title = `${pageTitle} — RustDeck`;
   }, [user, effectivePage, t]);
 
-  const handleAuthenticated = async (token: string, authedUser: User) => {
-    sessionGenRef.current += 1;
-    setNeedsSetup(false);
-    setInitialDataLoaded(false);
-    setStoredToken(token);
+  const handleAuthenticated = async (token: string, authedUser: User, firstRun = false) => {
+    if (sessionGeneration !== sessionSnapshot().generation) return;
+    try {
+      setStoredToken(token);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : t("api.storageFailed"), "error");
+      return;
+    }
+    clearSessionState();
     setUser(authedUser);
     showToast(
-      t("auth.welcomeBack", { name: authedUser.display_name || authedUser.name }),
-      "success",
-    );
-    await fetchAllData("mutation");
-  };
-
-  const handleInitialSetupComplete = async (token: string, authedUser: User) => {
-    sessionGenRef.current += 1;
-    setNeedsSetup(false);
-    setInitialDataLoaded(false);
-    setStoredToken(token);
-    setUser(authedUser);
-    showToast(
-      t("firstRun.successToast", {
+      t(firstRun ? "firstRun.successToast" : "auth.welcomeBack", {
         name: authedUser.display_name || authedUser.name,
       }),
       "success",
@@ -538,7 +558,7 @@ export default function ConsoleShell() {
   const handleLogout = async () => {
     if (loggingOut) return;
     setLoggingOut(true);
-    sessionGenRef.current += 1;
+    const session = sessionSnapshot();
     try {
       await logout();
     } catch {
@@ -546,6 +566,8 @@ export default function ConsoleShell() {
     } finally {
       setLoggingOut(false);
     }
+    if (!isCurrentSession(session)) return;
+    clearStoredToken();
     clearSessionState();
     showToast(t("auth.loggedOut"), "info");
   };
@@ -569,7 +591,7 @@ export default function ConsoleShell() {
       <Suspense fallback={<PageFallback />}>
         {needsSetup ? (
           <FirstRunSetupPage
-            onInitialized={handleInitialSetupComplete}
+            onInitialized={(token, account) => void handleAuthenticated(token, account, true)}
             onAlreadyInitialized={() => setNeedsSetup(false)}
           />
         ) : (
@@ -582,7 +604,7 @@ export default function ConsoleShell() {
   const webRemoteEnabled = overview?.server_info?.web_remote_enabled !== false;
 
   return (
-    <>
+    <ConfirmProvider key={sessionGeneration}>
       <SidebarLayout
         user={user}
         activePage={effectivePage}
@@ -713,6 +735,6 @@ export default function ConsoleShell() {
         onToggleAutoRefresh={toggleAutoRefresh}
         onLogout={() => void handleLogout()}
       />
-    </>
+    </ConfirmProvider>
   );
 }

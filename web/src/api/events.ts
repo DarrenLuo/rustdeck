@@ -1,6 +1,7 @@
 import { getStoredToken } from "./client";
+import { createSseParser, type ConsoleSseKind } from "./sseParser";
 
-export type ConsoleSseKind = "hello" | "devices" | "conns" | "relays" | "audits" | "all";
+export type { ConsoleSseKind } from "./sseParser";
 
 export interface ConsoleSseHandlers {
   onEvent: (kind: ConsoleSseKind) => void;
@@ -49,6 +50,7 @@ export function subscribeConsoleEvents(handlers: ConsoleSseHandlers): () => void
         signal: controller.signal,
       });
 
+      if (closed) return;
       if (!resp.ok || !resp.body) {
         if (resp.status === 401 || resp.status === 403) {
           handlers.onStatusChange?.(false);
@@ -63,49 +65,18 @@ export function subscribeConsoleEvents(handlers: ConsoleSseHandlers): () => void
 
       const reader = resp.body.getReader();
       const decoder = new TextDecoder();
-      let buffer = "";
-
+      const parse = createSseParser(handlers.onEvent);
       while (!closed) {
         const { done, value } = await reader.read();
-        if (done) break;
-        buffer += decoder.decode(value, { stream: true });
-
-        let sepIdx = buffer.indexOf("\n\n");
-        while (sepIdx !== -1) {
-          const rawBlock = buffer.slice(0, sepIdx);
-          buffer = buffer.slice(sepIdx + 2);
-          sepIdx = buffer.indexOf("\n\n");
-
-          const dataLines: string[] = [];
-          for (const rawLine of rawBlock.split(/\r?\n/)) {
-            if (rawLine.startsWith("data:")) {
-              dataLines.push(rawLine.slice(5).trimStart());
-            }
-          }
-          if (dataLines.length === 0) continue;
-          try {
-            const parsed = JSON.parse(dataLines.join("\n")) as { kind?: string };
-            const kind = parsed.kind as ConsoleSseKind | undefined;
-            if (
-              kind === "hello" ||
-              kind === "devices" ||
-              kind === "conns" ||
-              kind === "relays" ||
-              kind === "audits" ||
-              kind === "all"
-            ) {
-              handlers.onEvent(kind);
-            }
-          } catch {
-            // Ignore keep-alive comments or partial non-JSON lines
-          }
-        }
+        if (closed || done) break;
+        parse(decoder.decode(value, { stream: true }));
       }
 
       if (!closed) {
         scheduleReconnect();
       }
     } catch {
+      controller?.abort();
       if (!closed) {
         scheduleReconnect();
       }

@@ -113,7 +113,7 @@ export function PersonalAccessTokensSection({
         );
       }
     } finally {
-      if (seq === reqSeqRef.current && !silent) setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, []);
 

@@ -1,0 +1,460 @@
+// Isolated browser checks with mocked console APIs. Run from web/ with node --test test/browser.test.mjs.
+import { after, before, test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { chromium, expect } from "@playwright/test";
+import { createServer } from "vite";
+
+let server, browser, baseURL;
+const key = "rd_console_token";
+const user = { id: 1, name: "alice", display_name: "Alice", is_admin: false };
+const ready = {
+  type: "ready", transport: "relay",
+  peer_info: { platform: "Linux", hostname: "lab", displays: [], current_display: 0, encoding: {} },
+};
+
+before(async () => {
+  server = await createServer({
+    root: fileURLToPath(new URL("../", import.meta.url)),
+    server: { host: "127.0.0.1", port: 0, hmr: false },
+  });
+  await server.listen();
+  baseURL = server.resolvedUrls.local[0];
+  browser = await chromium.launch({ channel: process.env.PLAYWRIGHT_CHANNEL || undefined });
+});
+after(async () => {
+  await browser?.close();
+  await server?.close();
+});
+
+async function setup(t, token = "original") {
+  const context = await browser.newContext({ baseURL, locale: "en-US" });
+  const page = await context.newPage();
+  const errors = [];
+  page.on("pageerror", (err) => errors.push(err.message));
+  page.setDefaultTimeout(8000);
+  t.after(async () => {
+    await context.close();
+    expect(errors).toEqual([]);
+  });
+  await page.addInitScript(({ key, token }) => {
+    if (token) localStorage.setItem(key, token);
+    localStorage.setItem("rustdeck_locale", "en");
+  }, { key, token });
+  await page.route("/api/**", async (route) => {
+    const request = route.request();
+    const path = new URL(request.url()).pathname;
+    if (path.endsWith("/overview")) {
+      const account = request.headers().authorization === "Bearer bob"
+        ? { ...user, id: 2, name: "bob", display_name: "Bob" } : user;
+      return route.fulfill({ json: { user: account, server_info: { id_server: "host.example" } } });
+    }
+    if (path.endsWith("/client-config")) {
+      const { host } = request.postDataJSON();
+      return route.fulfill({ json: { host, config_string: "cfg-" + host } });
+    }
+    if (path.endsWith("/remote/ticket")) return route.fulfill({ json: { ticket: "ticket", hostname: "lab" } });
+    if (path.endsWith("/setup/status")) return route.fulfill({ json: { initialized: true } });
+    if (path.endsWith("/events")) return route.fulfill({ status: 403 });
+    return route.fulfill({ json: { data: [], total: 500 } });
+  });
+  return page;
+}
+
+test("legacy fragment cannot replace a login, exchange runs once and storage changes switch the visible account", async (t) => {
+  const page = await setup(t);
+  await page.goto("/devices#oidc_token=unsolicited");
+  await expect(page.locator("aside")).toContainText("Alice");
+  expect(await page.evaluate((k) => localStorage.getItem(k), key)).toBe("original");
+  expect(new URL(page.url()).hash).toBe("");
+  const exchanges = [];
+  await page.route("**/api/oidc/web/exchange", async (route) => {
+    const request = route.request();
+    exchanges.push([request.method(), request.postDataJSON(), request.headers().authorization]);
+    await route.fulfill({ json: { access_token: "authenticated", user } });
+  });
+  await page.goto("/devices#oidc_code=single");
+  await expect.poll(() => exchanges.length).toBe(1);
+  await expect.poll(() => page.evaluate((k) => localStorage.getItem(k), key)).toBe("authenticated");
+  await expect(page.locator("aside")).toContainText("Alice");
+  expect(exchanges).toEqual([["POST", { code: "single" }, undefined]]);
+  expect(new URL(page.url()).hash).toBe("");
+  const other = await page.context().newPage();
+  await other.route("/other-tab", (route) => route.fulfill({ contentType: "text/html", body: "<html></html>" }));
+  await other.goto("/other-tab");
+  await other.evaluate((k) => localStorage.setItem(k, "bob"), key);
+  await expect(page.locator("aside")).toContainText("Bob");
+  await other.evaluate((k) => localStorage.removeItem(k), key);
+  await expect(page.locator('input[autocomplete="username"]')).toBeVisible();
+});
+
+test("stale JSON and blob 401s cannot clear a newer login, even with token reuse", async (t) => {
+  const page = await setup(t);
+  await page.goto("/devices");
+  await expect(page.locator("aside")).toBeVisible();
+  const results = await page.evaluate(async (key) => {
+    const api = await import("/src/api/client.ts");
+    const results = [];
+    const saved = window.fetch;
+    try {
+      for (const request of [api.apiFetch, api.apiDownloadBlob]) {
+        const { resolve, promise } = Promise.withResolvers();
+        window.fetch = () => promise;
+        const pending = request("/api/test").catch((err) => err.status);
+        api.setStoredToken("original");
+        resolve(new Response("expired", { status: 401 }));
+        results.push([await pending, localStorage.getItem(key)]);
+      }
+    } finally {
+      window.fetch = saved;
+    }
+    return results;
+  }, key);
+  expect(results).toEqual([[401, "original"], [401, "original"]]);
+});
+
+test("guest links scrub both URL formats and post credentials in request bodies", async (t) => {
+  const page = await setup(t);
+  for (const url of ["/share#ticket-a", "/share/ticket-a"]) {
+    const info = page.waitForRequest("**/api/public/share/info");
+    await page.goto(url);
+    const request = await info;
+    expect(request.method()).toBe("POST");
+    expect(request.postDataJSON()).toEqual({ token: "ticket-a" });
+    expect(request.headers().authorization).toBeUndefined();
+    await expect(page).toHaveURL(new URL("/share", baseURL).href);
+  }
+});
+
+test("setup disables old artifacts on edit and requires consent before exporting a password", async (t) => {
+  const page = await setup(t);
+  await page.goto("/setup");
+  await expect(page.locator('input[readonly]')).toHaveValue("cfg-host.example");
+  await page.locator("#setup-tab-linux").click();
+  await page.locator('input[autocomplete="new-password"]').fill("MySecretValue");
+  await expect(page.locator("pre").last()).toContainText("<REDACTED>");
+  await expect(page.locator("body")).not.toContainText("MySecretValue");
+  const download = page.getByRole("button", { name: "Download Script" });
+  const dialog = page.waitForEvent("dialog");
+  const click = download.click();
+  const confirm = await dialog;
+  expect(confirm.message()).toContain("plaintext");
+  await confirm.dismiss();
+  await click;
+  await page.route("**/api/console/client-config", (route) => route.fulfill({ status: 400 }));
+  await page.locator("#setup-id-server").fill("new.example");
+  await expect(download).toBeDisabled();
+  await expect(page.locator('input[readonly]')).toHaveCount(0);
+});
+
+async function socketFor(page, path) {
+  const messages = [];
+  let socket;
+  await page.routeWebSocket("**/api/console/remote/ws?*", (ws) => {
+    socket = ws;
+    ws.onMessage((raw) => messages.push(typeof raw === "string" ? JSON.parse(raw) : raw));
+  });
+  await page.goto(path);
+  await expect.poll(() => messages.some((m) => m.type === "hello")).toBe(true);
+  return { messages, send: (data) => socket.send(JSON.stringify(data)) };
+}
+
+test("terminal blocks input until open succeeds and retries in the same session", async (t) => {
+  const page = await setup(t);
+  const { send, messages } = await socketFor(page, "/terminal/123456789");
+  send({ type: "auth_2fa_required", message: "tfa_check" });
+  await page.getByPlaceholder("000000").fill("012345");
+  await page.getByRole("button", { name: "Verify Code" }).click();
+  await expect.poll(() => messages.find((m) => m.type === "auth_2fa")).toEqual({ type: "auth_2fa", code: "012345" });
+  send(ready);
+  const paste = page.getByTitle("Paste local clipboard into terminal");
+  await expect(paste).toBeDisabled();
+  send({ type: "terminal_opened", success: false, message: "Open failed" });
+  await page.getByRole("button", { name: "Retry opening terminal" }).click();
+  await expect.poll(() => messages.filter((m) => m.type === "open").length).toBe(1);
+  send({ type: "terminal_opened", success: true });
+  await expect(paste).toBeEnabled();
+  await page.evaluate(() => Object.defineProperty(navigator, "clipboard", { value: { readText: async () => "a\nb" } }));
+  await paste.click();
+  await expect.poll(() => messages.filter(Buffer.isBuffer).map((data) => data.subarray(2).toString())).toEqual(["a\rb"]);
+});
+
+test("desktop 2FA, clipboard ACKs and exact file targets work on a mocked peer", async (t) => {
+  const page = await setup(t);
+  const { send, messages } = await socketFor(page, "/remote/123456789");
+  send({ type: "auth_required", reason: "tfa_check" });
+  await page.getByPlaceholder("Enter 6-digit code").fill("012345");
+  await page.getByRole("button", { name: "Verify Code" }).click();
+  await expect.poll(() => messages.find((m) => m.type === "auth_2fa")).toEqual({ type: "auth_2fa", code: "012345" });
+  send({ ...ready, peer_info: { ...ready.peer_info, displays: [
+    { width: 1920, height: 1080, x: 0, y: 0, name: "screen", online: true },
+  ] } });
+  await expect(page.getByRole("button", { name: "Clipboard", exact: true })).toBeVisible();
+  const surface = page.locator("main canvas, main video");
+  for (const event of ["pointercancel", "lostpointercapture"]) {
+    const pointer = { pointerId: 5, pointerType: "mouse", isPrimary: true, clientX: 140, clientY: 150 };
+    await surface.dispatchEvent("pointerdown", { ...pointer, button: 0 });
+    await surface.dispatchEvent(event, { ...pointer, button: -1 });
+  }
+  await expect.poll(() => messages.filter((m) => m.type === "mouse" && m.mask).map((m) => m.mask))
+    .toEqual([9, 10, 9, 10]);
+  await page.keyboard.down("Control");
+  await page.evaluate(() => {
+    window.localWrites = [];
+    Object.defineProperty(navigator, "clipboard", { value: { writeText: async (text) => window.localWrites.push(text) } });
+  });
+  send({ type: "clipboard", text: "received" });
+  await page.getByRole("button", { name: "Clipboard", exact: true }).click();
+  await expect(page.getByText("received", { exact: true })).toBeVisible();
+  await expect.poll(() => messages.filter((m) => m.type === "key").map((m) => m.down))
+    .toEqual([true, false]);
+  await page.keyboard.up("Control");
+  expect(await page.evaluate(() => window.localWrites)).toEqual([]);
+  await page.getByRole("button", { name: "Copy Locally" }).click();
+  await expect.poll(() => page.evaluate(() => window.localWrites)).toEqual(["received"]);
+  await page.locator("textarea").fill("text");
+  await page.getByRole("button", { name: "Push to Remote" }).click();
+  await expect(page.getByText("Waiting for confirmation")).toBeVisible();
+  await expect(page.getByText("Synced to remote clipboard")).toHaveCount(0);
+  send({ type: "clipboard_ack", ok: false, error: "Peer refused clipboard" });
+  await expect(page.getByText("Peer refused clipboard")).toBeVisible();
+  await page.getByRole("button", { name: "Push to Remote" }).click();
+  send({ type: "clipboard_ack", ok: true });
+  await expect(page.getByText("Synced to remote clipboard")).toBeVisible();
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  send({ type: "file_status", state: "ready" });
+  const entry = { entry_type: 4, name: " a\\b ", size: 10, modified_time: 0 };
+  send({ type: "file_dir", path: "/dir ", entries: [entry] });
+  await page.getByTitle("/dir / a\\b ").click();
+  await expect.poll(() => messages.find((m) => m.type === "file_download")?.path).toBe("/dir / a\\b ");
+  const job = messages.find((m) => m.type === "file_download");
+  send({ type: "file_done", job_id: job.job_id, file_num: 0 });
+  await expect(page.getByText(/Incomplete download/).first()).toBeVisible();
+  await page.getByRole("button", { name: /^Delete:/ }).click();
+  await expect(page.getByRole("button", { name: "Confirm", exact: true })).toBeVisible();
+  send({ type: "file_dir", path: "/other", entries: [entry] });
+  await expect(page.getByRole("button", { name: "Confirm", exact: true })).toHaveCount(0);
+  await page.getByRole("button", { name: /^Download:/ }).click();
+  send({ type: "closed", reason: "Done" });
+  await expect(page.getByText("Remote Session Ended")).toBeVisible();
+  expect(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
+});
+
+test("initial OIDC exchange is single-use even under Strict Mode and persistence failures preserve the current session", async (t) => {
+  const page = await setup(t);
+  await page.addInitScript(() => {
+    const setItem = Storage.prototype.setItem;
+    Storage.prototype.setItem = function (name, value) {
+      if (value === "rejected") throw new DOMException("blocked", "QuotaExceededError");
+      setItem.call(this, name, value);
+    };
+  });
+  const attempts = [];
+  await page.route("/api/oidc/web/exchange", async (route) => {
+    attempts.push(route.request().postDataJSON());
+    await route.fulfill({ json: { access_token: "rejected", user } });
+  });
+  await page.goto("/devices#oidc_code=initial");
+  await expect(page.locator("aside")).toContainText("Alice");
+  await expect(page.getByText(/Could not save the session/)).toBeVisible();
+  expect(attempts).toEqual([{ code: "initial" }]);
+  expect(await page.evaluate((k) => localStorage.getItem(k), key)).toBe("original");
+  expect(new URL(page.url()).hash).toBe("");
+});
+
+test("disconnect while awaiting a ticket aborts the request and prevents any socket", async (t) => {
+  const page = await setup(t);
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== "/api/console/remote/ticket") return fetch(url, options);
+      return new Promise((resolve) => {
+        window.ticketSignal = options.signal;
+        window.returnTicket = () => resolve(Response.json({ ticket: "late" }));
+      });
+    };
+  });
+  let opened = false;
+  await page.routeWebSocket("**/api/console/remote/ws?*", () => { opened = true; });
+  await page.goto("/remote/123456789");
+  await page.waitForFunction(() => Boolean(window.returnTicket));
+  await page.getByRole("button", { name: "Cancel", exact: true }).click();
+  expect(await page.evaluate(() => {
+    window.returnTicket();
+    return window.ticketSignal.aborted;
+  })).toBe(true);
+  await expect(page.getByText("Remote Session Ended")).toBeVisible();
+  expect(opened).toBe(false);
+});
+
+test("audit deep links retain page until the query returns", async (t) => {
+  const page = await setup(t);
+  const pages = [];
+  const { promise, resolve } = Promise.withResolvers();
+  await page.route("/api/console/audits?*", async (route) => {
+    pages.push(new URL(route.request().url()).searchParams.get("page"));
+    await promise;
+    await route.fulfill({ json: { data: [], total: 500 } });
+  });
+  await page.goto("/audits?page=4");
+  await expect.poll(() => pages.length).toBeGreaterThan(0);
+  expect(new URL(page.url()).searchParams.get("page")).toBe("4");
+  resolve();
+  await page.waitForLoadState("networkidle");
+  expect([...new Set(pages)]).toEqual(["4"]);
+  expect(new URL(page.url()).searchParams.get("page")).toBe("4");
+});
+
+test("masked webhook edits preserve or explicitly clear secrets and backup credentials require an opt-in", async (t) => {
+  const page = await setup(t);
+  const payloads = [];
+  const exports = [];
+  const webhook = { id: 1, name: "test", enabled: true, provider: "generic", has_secret: true,
+    events: ["login_success"], url: "https://hooks.example/" };
+  await page.route("/api/console/overview", (route) => route.fulfill({ json: { user: { ...user, is_admin: true }, server_info: {} } }));
+  await page.route("/api/console/webhooks", (route) => route.fulfill({ json: { data: [webhook] } }));
+  await page.route("/api/console/webhooks/1", (route) => {
+    payloads.push(route.request().postDataJSON());
+    return route.fulfill({ json: webhook });
+  });
+  await page.route("/api/console/backup/export*", (route) => {
+    exports.push(new URL(route.request().url()).search);
+    return route.fulfill({ json: {} });
+  });
+  await page.goto("/system");
+  const edit = page.getByRole("button", { name: "Edit", exact: true }).first();
+  await expect(page.getByText("Secret configured")).toBeVisible();
+  for (const clear of [false, true]) {
+    await edit.click();
+    const dialog = page.locator("dialog[open]");
+    await expect(dialog.locator('input[type="password"]')).toHaveValue("");
+    if (clear) await dialog.getByLabel("Clear secret").check();
+    await dialog.getByRole("button", { name: "Save Webhook" }).click();
+    await expect(dialog).toHaveCount(0);
+  }
+  expect(payloads[0]).not.toHaveProperty("secret");
+  expect(payloads[0]).not.toHaveProperty("clear_secret");
+  expect(payloads[1]).not.toHaveProperty("secret");
+  expect(payloads[1].clear_secret).toBe(true);
+  const exportButton = page.getByRole("button", { name: "Export JSON backup" });
+  const include = page.getByLabel(/Include plaintext passwords/);
+  await expect(include).not.toBeChecked();
+  await exportButton.click();
+  await include.check();
+  await exportButton.click();
+  await expect.poll(() => exports).toEqual(["", "?include_secrets=true"]);
+  await expect(include).not.toBeChecked();
+});
+
+test("policy rename and permission reset retain custom options exactly", async (t) => {
+  const page = await setup(t);
+  const payloads = [];
+  const policy = { id: 1, name: "policy", note: "", device_count: 0, group_count: 0,
+    config_options: { "enable-audio": "Y", custom: "  custom value  ", whitelist: " abc " } };
+  await page.route("/api/console/overview", (route) => route.fulfill({ json: { user: { ...user, is_admin: true }, server_info: {} } }));
+  await page.route("/api/console/strategies", (route) => route.fulfill({ json: { data: [policy] } }));
+  await page.route("/api/console/strategies/1", (route) => {
+    payloads.push(route.request().postDataJSON());
+    return route.fulfill({ json: policy });
+  });
+  await page.goto("/strategies");
+  await page.getByRole("button", { name: "Edit", exact: true }).click();
+  await page.locator("#strategy-upsert-form input").first().fill("new name");
+  await page.getByRole("button", { name: "Reset All to Default" }).click();
+  await page.getByRole("button", { name: "Save Policy" }).click();
+  await expect.poll(() => payloads[0]?.config_options).toEqual({ custom: "  custom value  ", whitelist: " abc " });
+  expect(payloads[0].name).toBe("new name");
+});
+
+test("a delayed address book detail cannot overwrite a newer selection", async (t) => {
+  const page = await setup(t);
+  const books = ["First", "Second"].map((name) => ({
+    name, guid: name, owner: "alice", owner_id: 1, peer_count: 1, shares: [], rule: 3, is_personal: false,
+  }));
+  const { promise, resolve } = Promise.withResolvers();
+  await page.route("/api/console/address-books", (route) => route.fulfill({ json: { data: books } }));
+  await page.route("/api/console/address-books/*/detail", async (route) => {
+    const first = route.request().url().includes("/First/");
+    if (first) await promise;
+    const book = books[first ? 0 : 1];
+    return route.fulfill({ json: {
+      address_book: book, tags: [],
+      peers: [{ id: "123456789", alias: book.name + " peer", hostname: "host", tags: [], platform: "Linux" }],
+    } });
+  });
+  const request = page.waitForRequest("**/address-books/First/detail");
+  await page.goto("/address-books?ab=First");
+  await request;
+  await page.getByRole("button", { name: /Second/ }).click();
+  await expect(page.locator("table")).toContainText("Second peer");
+  resolve();
+  await page.waitForLoadState("networkidle");
+  await expect(page.locator("table")).toContainText("Second peer");
+  await expect(page.locator("table")).not.toContainText("First peer");
+});
+
+test("device controls respect group roles, dialogs show errors and resizing releases overlays", async (t) => {
+  const page = await setup(t);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  const devices = [1, 2].map((id) => ({
+    id: "12345678" + id, hostname: "host-" + id, ip: "192.0.2." + id, platform: "Linux", os: "", user_id: id,
+    device_group_id: 4, online: true, active_conn_count: 0, status: 1, note: "", username: "",
+  }));
+  await page.route("/api/console/devices", (route) => route.fulfill({ json: { data: devices } }));
+  await page.route("/api/console/groups", (route) => route.fulfill({ json: { data: [
+    { name: "group", id: 4, members: [{ user_id: 1, role: "control" }] },
+  ] } }));
+  await page.route("/api/console/devices/*/shares", (route) => route.fulfill({ status: 400, json: { error: "Share refused" } }));
+  await page.goto("/devices");
+  const controlled = page.locator("table tbody tr").filter({ hasText: "host-2" });
+  await expect(controlled.getByRole("button", { name: "Web Remote Terminal" })).toBeVisible();
+  await expect(controlled.getByRole("button", { name: "Create temporary guest share link" })).toHaveCount(0);
+  await controlled.locator('button[aria-haspopup="menu"]').click();
+  await expect(page.getByRole("menu")).toBeVisible();
+  await page.setViewportSize({ width: 1400, height: 900 });
+  await expect(page.getByRole("menu")).toHaveCount(0);
+  await page.getByRole("button", { name: "Create temporary guest share link" }).click();
+  const dialog = page.locator("dialog[open]");
+  await expect(dialog).toBeVisible();
+  expect((await dialog.boundingBox()).width).toBeLessThanOrEqual(672);
+  await dialog.getByRole("button", { name: "Generate Link" }).click();
+  await expect(dialog.getByRole("alert")).toContainText("Share refused");
+  await page.keyboard.press("Escape");
+  await expect(dialog).toHaveCount(0);
+  await page.setViewportSize({ width: 390, height: 820 });
+  await page.getByRole("button", { name: "Open navigation menu" }).click();
+  await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe("hidden");
+  await page.setViewportSize({ width: 1200, height: 820 });
+  await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe("");
+});
+
+test("overview refresh keeps its existing SSE connection", async (t) => {
+  const page = await setup(t);
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.streams = 0;
+    window.overviews = 0;
+    window.fetch = (url, options) => {
+      if (url === "/api/console/events") {
+        ++window.streams;
+        const stream = new ReadableStream({
+          start(controller) {
+            window.notifyDevices = () => controller.enqueue(new TextEncoder().encode('data: {"kind":"devices"}\r\n\r\n'));
+            options.signal.addEventListener("abort", () => controller.close());
+          },
+        });
+        return Promise.resolve(new Response(stream));
+      }
+      if (url === "/api/console/overview") ++window.overviews;
+      return fetch(url, options);
+    };
+  });
+  await page.goto("/devices");
+  await page.waitForFunction(() => Boolean(window.notifyDevices));
+  const before = await page.evaluate(() => {
+    window.notifyDevices();
+    return [window.streams, window.overviews];
+  });
+  await page.waitForFunction((count) => window.overviews > count, before[1]);
+  await page.waitForLoadState("networkidle");
+  expect(await page.evaluate(() => window.streams)).toEqual(before[0]);
+});

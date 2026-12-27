@@ -70,6 +70,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
 
   const [shares, setShares] = useState<RemoteShare[]>([]);
   const [loading, setLoading] = useState(false);
+  const [actionError, setActionError] = useState("");
   const [loadError, setLoadError] = useState("");
   const [creating, setCreating] = useState(false);
   const [revokingId, setRevokingId] = useState<number | null>(null);
@@ -112,6 +113,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
 
   // Reset cross-device state immediately on device change (independent of `t` so language switching never wipes createdResult)
   useEffect(() => {
+    setActionError("");
     if (!deviceId) {
       reqSeqRef.current += 1;
       setShares([]);
@@ -166,6 +168,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
     e.preventDefault();
     if (!device || creating) return;
     const enteredPasscode = passcode.trim();
+    setActionError("");
     setCreating(true);
     try {
       const res = await createDeviceShare(device.id, {
@@ -186,10 +189,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
       showToast(t("devices.share.createSuccess"), "success");
       await loadShares(device.id);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("devices.share.createFailed"),
-        "error",
-      );
+      setActionError(err instanceof Error ? err.message : t("devices.share.createFailed"));
     } finally {
       setCreating(false);
     }
@@ -205,6 +205,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
       danger: true,
     });
     if (!ok) return;
+    setActionError("");
     setRevokingId(share.id);
     try {
       const res = await revokeDeviceShare(share.id);
@@ -221,21 +222,19 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
       }
       if (deviceId) await loadShares(deviceId);
     } catch (err) {
-      showToast(
-        err instanceof Error ? err.message : t("devices.share.revokeFailed"),
-        "error",
-      );
+      setActionError(err instanceof Error ? err.message : t("devices.share.revokeFailed"));
     } finally {
       setRevokingId(null);
     }
   };
 
   const createdFullUrl = createdResult
-    ? `${window.location.origin}${createdResult.share_path}`
+    ? window.location.origin + "/share#" + encodeURIComponent(createdResult.token)
     : "";
 
   const handleCopyCreatedUrl = async (includePasscode = false) => {
     if (!createdFullUrl) return;
+    setActionError("");
     const text =
       includePasscode && createdResult?.plainPasscode
         ? `${createdFullUrl}\n${t("devices.share.passcodeField")}: ${createdResult.plainPasscode}`
@@ -252,7 +251,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
       );
       window.setTimeout(() => setCopiedUrl(false), 1800);
     } else {
-      showToast(t("common.copyFailed"), "error");
+      setActionError(t("common.copyFailed"));
     }
   };
 
@@ -261,6 +260,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
   return (
     <Modal
       open={Boolean(device)}
+      error={actionError}
       onClose={() => void handleRequestClose()}
       closeOnBackdrop={!creating && !protectUncopied}
       closeOnEscape={!creating && !protectUncopied}
@@ -316,7 +316,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
                 </button>
               )}
               <a
-                href={createdResult.share_path}
+                href={createdFullUrl}
                 target="_blank"
                 rel="noopener noreferrer"
                 className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/40 bg-slate-900 px-2.5 py-2 text-xs font-medium text-emerald-200 transition hover:bg-slate-800"
@@ -532,7 +532,7 @@ export function DeviceShareModal({ device, onClose }: DeviceShareModalProps) {
             >
               <span className="inline-flex items-center gap-1.5">
                 <AlertTriangle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>{loadError}</span>
+                <span role="alert">{loadError}</span>
               </span>
               <button
                 type="button"

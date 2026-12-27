@@ -78,6 +78,10 @@ export interface RemoteFileEntry {
   modified_time: number;
 }
 
+export function isPeerTwoFactorChallenge(value?: string): boolean {
+  return /tfa_check|2fa|two-factor|verification/i.test(value ?? "");
+}
+
 export type RemoteServerEvent =
   | {
       type: "status";
@@ -87,12 +91,12 @@ export type RemoteServerEvent =
     }
   | {
       type: "auth_required";
-      reason: "password_needed" | "wrong_password";
+      reason: string;
       message?: string;
       has_saved_password: boolean;
     }
   | { type: "auth_waiting_accept" }
-  | { type: "auth_2fa_required"; message?: string }
+  | { type: "auth_2fa_required" | "tfa_check"; message?: string }
   | {
       type: "ready";
       transport: "direct" | "relay";
@@ -107,6 +111,7 @@ export type RemoteServerEvent =
   | { type: "peer_info"; peer_info: RemotePeerInfo }
   | { type: "display_changed"; display: SwitchDisplayPayload }
   | { type: "audio_format"; sample_rate: number; channels: number }
+  | { type: "clipboard_ack"; ok: boolean; error?: string }
   | { type: "clipboard"; text: string }
   | { type: "clipboard_image"; png_b64: string; width?: number; height?: number }
   | { type: "cursor_id"; id: string }
@@ -139,9 +144,11 @@ export type RemoteServerEvent =
 export async function createRemoteTicket(
   deviceId: string,
   mode: "remote" | "terminal" = "remote",
+  signal?: AbortSignal,
 ): Promise<RemoteTicketResponse> {
   return apiFetch<RemoteTicketResponse>("/api/console/remote/ticket", {
     method: "POST",
+    signal,
     body: mode === "terminal" ? { device_id: deviceId, mode: "terminal" } : { device_id: deviceId },
   });
 }
@@ -203,7 +210,9 @@ export async function revokeDeviceShare(
 }
 
 export async function getPublicShareInfo(token: string): Promise<PublicShareInfo> {
-  return apiFetch<PublicShareInfo>(`/api/public/share/${encodeURIComponent(token)}`, {
+  return apiFetch<PublicShareInfo>("/api/public/share/info", {
+    method: "POST",
+    body: { token },
     skipAuth: true,
     skipUnauthorizedEvent: true,
   });
@@ -214,10 +223,10 @@ export async function createPublicShareTicket(
   payload: { guest_name?: string; passcode?: string },
 ): Promise<RemoteTicketResponse> {
   return apiFetch<RemoteTicketResponse>(
-    `/api/public/share/${encodeURIComponent(token)}/ticket`,
+    "/api/public/share/ticket",
     {
       method: "POST",
-      body: payload,
+      body: { ...payload, token },
       skipAuth: true,
       skipUnauthorizedEvent: true,
     },
