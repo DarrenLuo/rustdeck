@@ -1,7 +1,6 @@
 import { apiFetch } from "./client";
 import type {
   ActiveConnection,
-  BatchDevicesAction,
   BatchDevicesResponse,
   Device,
   DeviceTimelineResponse,
@@ -121,14 +120,15 @@ export async function getDeviceTimeline(
   );
 }
 
-export interface BatchDevicesPayload {
-  device_ids: string[];
-  action: BatchDevicesAction;
-  group_id?: number | null;
-  strategy_id?: number | null;
-  watch_offline?: boolean;
-  status?: number;
-}
+// The API distinguishes omitted fields from explicit null (unassign).
+export type BatchOperation =
+  | { action: "assign_group"; group_id: number | null }
+  | { action: "assign_strategy"; strategy_id: number | null }
+  | { action: "set_watch"; watch_enabled: boolean }
+  | { action: "set_status"; status: number }
+  | { action: "wol" | "delete" };
+
+export type BatchDevicesPayload = BatchOperation & { device_ids: string[] };
 
 export async function batchDevices(
   payload: BatchDevicesPayload,

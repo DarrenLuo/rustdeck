@@ -2,6 +2,7 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useId,
   useMemo,
   useRef,
@@ -33,6 +34,11 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
   const resolverRef = useRef<((accepted: boolean) => void) | null>(null);
   const cancelBtnRef = useRef<HTMLButtonElement>(null);
   const confirmBtnRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => () => {
+    resolverRef.current?.(false);
+    resolverRef.current = null;
+  }, []);
 
   const settle = useCallback((accepted: boolean) => {
     const resolve = resolverRef.current;

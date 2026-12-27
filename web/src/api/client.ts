@@ -2,11 +2,32 @@ import { translate } from "../i18n";
 
 export const TOKEN_STORAGE_KEY = "rd_console_token";
 
+let sessionGeneration = 0;
+
+export function sessionSnapshot() {
+  return { token: getStoredToken(), generation: sessionGeneration };
+}
+
+export function isCurrentSession(snapshot: ReturnType<typeof sessionSnapshot>): boolean {
+  return sessionGeneration === snapshot.generation && getStoredToken() === snapshot.token;
+}
+
 type UnauthorizedHandler = () => void;
 let unauthorizedHandler: UnauthorizedHandler | null = null;
 
 export function setUnauthorizedHandler(handler: UnauthorizedHandler | null): void {
   unauthorizedHandler = handler;
+}
+
+export function onSessionStorageChange(callback: () => void) {
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== TOKEN_STORAGE_KEY && event.key !== null) return;
+    if (event.storageArea && event.storageArea !== window.localStorage) return;
+    sessionGeneration++;
+    callback();
+  };
+  window.addEventListener("storage", onStorage);
+  return () => window.removeEventListener("storage", onStorage);
 }
 
 export function getStoredToken(): string {
@@ -21,11 +42,13 @@ export function setStoredToken(token: string): void {
   try {
     localStorage.setItem(TOKEN_STORAGE_KEY, token);
   } catch {
-    // Ignore storage quota / privacy mode errors
+    throw new Error(translate("api.storageFailed"));
   }
+  sessionGeneration++;
 }
 
 export function clearStoredToken(): void {
+  sessionGeneration++;
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
@@ -51,6 +74,7 @@ export interface ApiFetchOptions {
   skipAuth?: boolean;
   skipUnauthorizedEvent?: boolean;
   signal?: AbortSignal;
+  credentials?: RequestCredentials;
 }
 
 const SKIP_UNAUTH_PATHS = [
@@ -113,11 +137,9 @@ export async function apiFetch<T = void>(
     Accept: "application/json, text/plain, */*",
   };
 
-  if (!skipAuth) {
-    const token = getStoredToken();
-    if (token) {
-      headers.Authorization = `Bearer ${token}`;
-    }
+  const session = sessionSnapshot();
+  if (!skipAuth && session.token) {
+    headers.Authorization = `Bearer ${session.token}`;
   }
 
   let serializedBody: string | undefined;
@@ -132,6 +154,7 @@ export async function apiFetch<T = void>(
       method,
       headers,
       body: serializedBody,
+      credentials: options.credentials,
       signal,
     });
   } catch (err) {
@@ -143,7 +166,8 @@ export async function apiFetch<T = void>(
 
   const rawText = await response.text();
 
-  if (response.status === 401 && shouldTriggerUnauthorized(path, options)) {
+  if (response.status === 401 && !skipAuth && session.token &&
+      shouldTriggerUnauthorized(path, options) && isCurrentSession(session)) {
     clearStoredToken();
     unauthorizedHandler?.();
   }
@@ -175,7 +199,8 @@ export async function apiDownloadBlob(
   accept = "*/*",
 ): Promise<Blob> {
   const headers: Record<string, string> = { Accept: accept };
-  const token = getStoredToken();
+  const session = sessionSnapshot();
+  const { token } = session;
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -190,7 +215,7 @@ export async function apiDownloadBlob(
     throw new ApiError(translate("api.networkError"), 0);
   }
 
-  if (response.status === 401 && shouldTriggerUnauthorized(path, {})) {
+  if (response.status === 401 && token && shouldTriggerUnauthorized(path, {}) && isCurrentSession(session)) {
     clearStoredToken();
     unauthorizedHandler?.();
   }

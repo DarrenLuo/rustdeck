@@ -432,7 +432,7 @@ dialog.rd-dialog {
   border: 0;
   background: transparent;
   color: inherit;
-  max-width: calc(100vw - 2rem);
+  width: calc(100vw - 2rem);
   max-height: calc(100dvh - 2rem);
   overflow: visible;
   opacity: 0;

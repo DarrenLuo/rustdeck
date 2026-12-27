@@ -1,5 +1,5 @@
 import { apiFetch } from "./client";
-import type { OidcProviderPublic, OidcProviderView } from "./types";
+import type { OidcProviderPublic, OidcProviderView, User } from "./types";
 
 export interface OidcProviderUpsertPayload {
   name: string;
@@ -27,6 +27,16 @@ export async function listPublicOidcProviders(): Promise<OidcProviderPublic[]> {
     },
   );
   return res.data ?? [];
+}
+
+export function exchangeWebOidcCode(code: string) {
+  return apiFetch<{ access_token: string; user: User }>("/api/oidc/web/exchange", {
+    method: "POST",
+    credentials: "same-origin",
+    skipAuth: true,
+    skipUnauthorizedEvent: true,
+    body: { code },
+  });
 }
 
 export function getWebOidcStartUrl(providerName: string): string {

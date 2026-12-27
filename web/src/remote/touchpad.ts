@@ -59,6 +59,16 @@ export class TouchpadController {
     };
   }
 
+  public recenter(
+    display: RemoteDisplayInfo | undefined, width: number, height: number,
+    send: (cmd: MouseCmdPayload) => void,
+  ) {
+    this.reset(send);
+    this.initialized = false;
+    this.ensureInitialized(display, width, height);
+    return this.getCursorPosition();
+  }
+
   public reset(send?: (cmd: MouseCmdPayload) => void): void {
     this.clearLongPressTimer();
     if (this.dragLocked && send) {
@@ -254,9 +264,9 @@ export class TouchpadController {
     const minX = display?.x ?? 0;
     const minY = display?.y ?? 0;
     const w =
-      display && display.width > 0 ? display.width : Math.max(videoWidth, 1280);
+      display && display.width > 0 ? display.width : videoWidth || 1280;
     const h =
-      display && display.height > 0 ? display.height : Math.max(videoHeight, 720);
+      display && display.height > 0 ? display.height : videoHeight || 720;
     return {
       minX,
       maxX: minX + Math.max(w - 1, 0),

@@ -43,6 +43,7 @@ interface RemoteFileDrawerProps {
   channelState: FileChannelState;
   channelError: string;
   currentPath: string;
+  platform: string;
   entries: RemoteFileEntry[];
   loadingDir: boolean;
   includeHidden: boolean;
@@ -52,9 +53,9 @@ interface RemoteFileDrawerProps {
   onRefresh: () => void;
   onToggleHidden: () => void;
   onCreateDir: (name: string) => void;
-  onRename: (entry: RemoteFileEntry, newName: string) => void;
-  onDelete: (entry: RemoteFileEntry) => void;
-  onDownload: (entry: RemoteFileEntry) => void;
+  onRename: (path: string, newName: string) => void;
+  onDelete: (entry: RemoteFileEntry, path: string) => void;
+  onDownload: (entry: RemoteFileEntry, path: string) => void;
   onUploadFiles: (files: File[]) => void;
   onCancelTransfer: (jobId: number) => void;
   onClearFinishedTransfers: () => void;
@@ -78,6 +79,7 @@ export function RemoteFileDrawer({
   channelState,
   channelError,
   currentPath,
+  platform,
   entries,
   loadingDir,
   includeHidden,
@@ -104,9 +106,9 @@ export function RemoteFileDrawer({
   const [dragging, setDragging] = useState(false);
   const [creatingDir, setCreatingDir] = useState(false);
   const [newDirName, setNewDirName] = useState("");
-  const [renamingName, setRenamingName] = useState<string | null>(null);
+  const [renamingPath, setRenamingPath] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState("");
-  const [confirmDeleteName, setConfirmDeleteName] = useState<string | null>(null);
+  const [confirmDeletePath, setConfirmDeletePath] = useState<string | null>(null);
   const [editingPath, setEditingPath] = useState(false);
   const [pathDraft, setPathDraft] = useState("");
   const [filterText, setFilterText] = useState("");
@@ -129,6 +131,11 @@ export function RemoteFileDrawer({
       el.scrollLeft = el.scrollWidth;
     }
     setFilterText("");
+    setRenamingPath(null);
+    setRenameDraft("");
+    setConfirmDeletePath(null);
+    setCreatingDir(false);
+    setNewDirName("");
   }, [currentPath]);
 
   const sortedEntries = useMemo(() => {
@@ -146,7 +153,7 @@ export function RemoteFileDrawer({
       });
   }, [entries, filterText]);
 
-  const breadcrumbs = useMemo(() => splitPathBreadcrumbs(currentPath), [currentPath]);
+  const breadcrumbs = useMemo(() => splitPathBreadcrumbs(currentPath, platform), [currentPath, platform]);
 
   const handleDragEnter = (e: DragEvent) => {
     e.preventDefault();
@@ -212,28 +219,26 @@ export function RemoteFileDrawer({
 
   const handleCreateDirSubmit = (e: FormEvent) => {
     e.preventDefault();
-    const clean = newDirName.trim();
-    if (!clean) return;
-    onCreateDir(clean);
+    if (!newDirName) return;
+    onCreateDir(newDirName);
     setNewDirName("");
     setCreatingDir(false);
   };
 
   const handleRenameSubmit = (e: FormEvent, entry: RemoteFileEntry) => {
     e.preventDefault();
-    const clean = renameDraft.trim();
-    if (!clean || clean === entry.name) {
-      setRenamingName(null);
+    if (!renameDraft || renameDraft === entry.name) {
+      setRenamingPath(null);
       return;
     }
-    onRename(entry, clean);
-    setRenamingName(null);
+    if (renamingPath !== null) onRename(renamingPath, renameDraft);
+    setRenamingPath(null);
   };
 
   const handlePathSubmit = (e: FormEvent) => {
     e.preventDefault();
     setEditingPath(false);
-    onNavigate(pathDraft.trim());
+    onNavigate(pathDraft);
   };
 
   const hasFinishedTransfers = transfers.some((tr) => tr.status !== "active");
@@ -378,7 +383,7 @@ export function RemoteFileDrawer({
               <button
                 type="button"
                 disabled={!currentPath}
-                onClick={() => onNavigate(parentRemotePath(currentPath))}
+                onClick={() => onNavigate(parentRemotePath(currentPath, platform))}
                 title={t("remote.files.up")}
                 aria-label={t("remote.files.up")}
                 className="shrink-0 rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
@@ -427,11 +432,11 @@ export function RemoteFileDrawer({
                           key={bc.path}
                           className="inline-flex items-center gap-1"
                         >
-                          {idx > 0 && <span className="text-slate-600">/</span>}
+                          {idx > 0 && !breadcrumbs[idx - 1].path.endsWith("/") && <span className="text-slate-600">/</span>}
                           <button
                             type="button"
                             onClick={() => onNavigate(bc.path)}
-                            className="rounded px-1 text-slate-300 hover:bg-slate-800 hover:text-blue-300"
+                            className="rounded px-1 whitespace-pre text-slate-300 hover:bg-slate-800 hover:text-blue-300"
                           >
                             {bc.label}
                           </button>
@@ -581,16 +586,19 @@ export function RemoteFileDrawer({
                 {sortedEntries.map((entry) => {
                   const isDir = isDirEntry(entry);
                   const isDrive = entry.entry_type === 3;
-                  const isRenaming = renamingName === entry.name;
-                  const isConfirmDel = confirmDeleteName === entry.name;
-                  const fullPath = joinRemotePath(currentPath, entry.name);
+                  const fullPath = joinRemotePath(currentPath, entry.name, platform);
+                  const isRenaming = renamingPath === fullPath;
+                  const isConfirmDel = confirmDeletePath === fullPath;
                   const modDate = formatShortDate(entry.modified_time);
 
                   return (
                     <div
                       key={`${entry.entry_type}-${entry.name}`}
-                      className="group flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs transition hover:bg-slate-800/75"
+                      className="group flex flex-wrap items-center gap-2 rounded-lg px-2 py-1.5 text-xs transition hover:bg-slate-800/75"
                     >
+                      {(isRenaming || isConfirmDel) && (
+                        <code className="w-full break-all whitespace-pre-wrap text-slate-200">{fullPath}</code>
+                      )}
                       {isDrive ? (
                         <HardDrive className="h-4 w-4 shrink-0 text-cyan-400" />
                       ) : isDir ? (
@@ -612,7 +620,7 @@ export function RemoteFileDrawer({
                             onKeyDown={(e) => {
                               if (e.key === "Escape") {
                                 e.stopPropagation();
-                                setRenamingName(null);
+                                setRenamingPath(null);
                               }
                             }}
                             className="min-w-0 flex-1 rounded border border-blue-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
@@ -626,7 +634,7 @@ export function RemoteFileDrawer({
                           </button>
                           <button
                             type="button"
-                            onClick={() => setRenamingName(null)}
+                            onClick={() => setRenamingPath(null)}
                             aria-label={t("common.cancel")}
                             className="rounded p-1 text-slate-400 hover:bg-slate-700"
                           >
@@ -640,13 +648,11 @@ export function RemoteFileDrawer({
                             if (isDir) {
                               onNavigate(fullPath);
                             } else {
-                              onDownload(entry);
+                              onDownload(entry, fullPath);
                             }
                           }}
-                          title={
-                            modDate ? `${entry.name} (${modDate})` : entry.name
-                          }
-                          className="min-w-0 flex-1 truncate text-left text-slate-200 hover:text-blue-300"
+                          title={fullPath}
+                          className="min-w-0 flex-1 truncate text-left whitespace-pre text-slate-200 hover:text-blue-300"
                         >
                           {entry.name}
                         </button>
@@ -668,8 +674,8 @@ export function RemoteFileDrawer({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setConfirmDeleteName(null);
-                                  onDelete(entry);
+                                  setConfirmDeletePath(null);
+                                  onDelete(entry, fullPath);
                                 }}
                                 className="rounded bg-rose-600 px-1.5 py-0.5 text-[10px] font-medium text-white hover:bg-rose-500"
                               >
@@ -677,7 +683,7 @@ export function RemoteFileDrawer({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteName(null)}
+                                onClick={() => setConfirmDeletePath(null)}
                                 aria-label={t("common.cancel")}
                                 className="rounded p-1 text-slate-400 hover:bg-slate-700"
                               >
@@ -689,7 +695,7 @@ export function RemoteFileDrawer({
                               {!isDir && (
                                 <button
                                   type="button"
-                                  onClick={() => onDownload(entry)}
+                                  onClick={() => onDownload(entry, fullPath)}
                                   title={t("remote.files.download")}
                                   aria-label={`${t("remote.files.download")}: ${entry.name}`}
                                   className="rounded p-1 text-slate-400 opacity-85 transition hover:bg-slate-700 hover:text-blue-300 group-hover:opacity-100"
@@ -700,8 +706,8 @@ export function RemoteFileDrawer({
                               <button
                                 type="button"
                                 onClick={() => {
-                                  setConfirmDeleteName(null);
-                                  setRenamingName(entry.name);
+                                  setConfirmDeletePath(null);
+                                  setRenamingPath(fullPath);
                                   setRenameDraft(entry.name);
                                 }}
                                 title={t("remote.files.rename")}
@@ -712,7 +718,7 @@ export function RemoteFileDrawer({
                               </button>
                               <button
                                 type="button"
-                                onClick={() => setConfirmDeleteName(entry.name)}
+                                onClick={() => setConfirmDeletePath(fullPath)}
                                 title={t("remote.files.delete")}
                                 aria-label={`${t("remote.files.delete")}: ${entry.name}`}
                                 className="rounded p-1 text-slate-400 opacity-90 transition hover:bg-slate-700 hover:text-rose-400 sm:opacity-0 sm:group-focus-within:opacity-100 sm:group-hover:opacity-100"

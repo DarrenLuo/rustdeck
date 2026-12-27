@@ -184,7 +184,7 @@ export function SignalingRelaySection({
         );
       }
     } finally {
-      if (mountedRef.current && seq === reqSeqRef.current && !silent) {
+      if (mountedRef.current && seq === reqSeqRef.current) {
         setLoading(false);
       }
     }

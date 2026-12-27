@@ -1,6 +1,13 @@
 import type { ops as zhOps } from "../zh-CN/ops";
 
 export const ops: Record<keyof typeof zhOps, string> = {
+  "setup.provision.plaintextWarning": "This script will contain the permanent password in plaintext. Anyone with the file or clipboard contents can use it. Continue?",
+  "setup.provision.passwordHidden": "Password hidden in preview. Copying or downloading includes it in plaintext.",
+  "setup.provision.linuxRequirements": "Linux auto-install requires curl, Python 3 and sha256sum. Installation stops if the release checksum is missing or mismatched.",
+  "system.webhook.configured": "Secret configured",
+  "system.webhook.preserve": "Leave blank to keep the existing secret",
+  "system.webhook.clear": "Clear secret",
+  "system.backup.includeSecrets": "Include plaintext passwords and webhook secrets. Anyone with the file can read them. Store it encrypted.",
   // System: Webhook Providers
   "system.webhook.provider.generic.label": "Generic",
   "system.webhook.provider.generic.secretLabel": "Signing Secret (Optional)",
@@ -87,8 +94,8 @@ export const ops: Record<keyof typeof zhOps, string> = {
   // System: Backup & CLI
   "system.backup.title": "Backup Export & Import",
   "system.backup.subtitle": "Portable JSON snapshot (devices, groups & roles, policies, relay nodes, address books, webhooks; excludes user password hashes & tokens)",
-  "system.backup.desc": "Supports cross-instance restore and migration, merging idempotently by policy, relay, group, device ID, address book, and webhook name. Security note: exported files contain decrypted address-book device passwords and webhook secrets — store them encrypted.",
-  "system.backup.exportBtn": "Export Full JSON Backup",
+  "system.backup.desc": "Imports merge records by name or device ID. Exports omit device passwords and webhook secrets by default.",
+  "system.backup.exportBtn": "Export JSON backup",
   "system.backup.exporting": "Exporting...",
   "system.backup.exported": "Exported backup file {filename}",
   "system.backup.exportFailed": "Failed to export backup",

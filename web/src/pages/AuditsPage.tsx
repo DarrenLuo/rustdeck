@@ -220,7 +220,9 @@ export function AuditsPage({
           },
           ctrl.signal,
         );
-        if (seq !== reqSeqRef.current) return;
+        if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
+        const lastPage = Math.max(1, Math.ceil(res.total / pageSize));
+        if (page > lastPage) setPage(lastPage);
         setAudits(res.data);
         setTotal(res.total);
         if (page === 1) setNewLogsCount(0);
@@ -235,7 +237,7 @@ export function AuditsPage({
           );
         }
       } finally {
-        if (seq === reqSeqRef.current && !opts.silent) {
+        if (seq === reqSeqRef.current) {
           setLoading(false);
         }
       }
@@ -287,12 +289,6 @@ export function AuditsPage({
   ]);
 
   const totalPages = Math.max(1, Math.ceil(total / pageSize));
-
-  useEffect(() => {
-    if (page > totalPages) {
-      setPage(totalPages);
-    }
-  }, [page, totalPages]);
 
   const hasActiveFilters = Boolean(
     typeFilter !== "all" ||

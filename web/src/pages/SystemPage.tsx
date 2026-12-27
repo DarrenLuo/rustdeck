@@ -73,7 +73,7 @@ export function SystemPage({
         );
       }
     } finally {
-      if (seq === reqSeqRef.current && !silent) setLoading(false);
+      if (seq === reqSeqRef.current) setLoading(false);
     }
   }, []);
 
@@ -90,7 +90,6 @@ export function SystemPage({
         name: wh.name,
         provider: wh.provider,
         url: wh.url,
-        secret: wh.secret,
         events: wh.events,
         enabled: !wh.enabled,
       });
@@ -221,6 +220,9 @@ export function SystemPage({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-slate-100">
                         {wh.name}
+                        {wh.has_secret && (
+                          <span className="ml-2 text-xs text-emerald-400">{t("system.webhook.configured")}</span>
+                        )}
                       </span>
                       <ToneBadge tone={pMeta.tone}>
                         {t(pMeta.labelKey)}

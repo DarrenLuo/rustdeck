@@ -1,6 +1,7 @@
 import type { common as zhCommon } from "../zh-CN/common";
 
 export const common: Record<keyof typeof zhCommon, string> = {
+  "api.storageFailed": "Could not save the session. Allow site storage and try again.",
   // Brand & global
   "brand.tagline": "Open-Source Self-Hosted Control Plane for RustDesk",
   "brand.sidebarSubtitle": "Self-Hosted Console",

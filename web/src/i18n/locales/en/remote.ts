@@ -1,6 +1,17 @@
 import type { remote as zhRemote } from "../zh-CN/remote";
 
 export const remote: Record<keyof typeof zhRemote, string> = {
+  "remote.files.saveFailed": "The browser could not save the downloaded file.",
+  "remote.clipboard.pushFailed": "Remote clipboard update failed",
+  "remote.clipboard.timeout": "Clipboard update unconfirmed. Wait for a response or reconnect before sending again.",
+  "remote.clipboard.pending": "Waiting for confirmation",
+  "remote.clipboard.tooLarge": "Clipboard text must fit in 1 MiB of UTF-8 and the message in 6 MiB.",
+  "remote.clipboard.history": "Earlier clipboard text",
+  "remote.files.tooLarge": "Active downloads can total up to 256 MiB.",
+  "remote.files.invalidDownload": "Incomplete download or mismatched file information. The file was not saved.",
+  "remote.files.uploadFailed": "File upload failed or ended before all blocks were confirmed.",
+  "remote.terminal.retryOpen": "Retry opening terminal",
+  "remote.terminal.inputFailed": "Terminal input could not be sent in full. Check the shell before retrying.",
   "remote.action.webControl": "Web Remote",
   "remote.action.webControlTitle": "Start browser-based Web Remote Control in a new tab",
   "remote.page.title": "Web Remote Control",

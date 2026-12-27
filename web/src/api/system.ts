@@ -13,7 +13,8 @@ export interface UpsertWebhookPayload {
   name: string;
   provider: WebhookProvider;
   url: string;
-  secret: string;
+  secret?: string;
+  clear_secret?: boolean;
   events: string[];
   enabled: boolean;
 }
@@ -57,9 +58,9 @@ export async function testWebhook(
   );
 }
 
-export async function exportBackupBlob(): Promise<Blob> {
+export async function exportBackupBlob(includeSecrets = false): Promise<Blob> {
   return apiDownloadBlob(
-    "/api/console/backup/export",
+    includeSecrets ? "/api/console/backup/export?include_secrets=true" : "/api/console/backup/export",
     "application/json, */*",
   );
 }

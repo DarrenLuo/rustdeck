@@ -1,5 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useState } from "react";
 import { Loader2 } from "lucide-react";
+import { onSessionStorageChange } from "./api/client";
 import { ConfirmProvider } from "./components/ConfirmDialog";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { ThemeProvider } from "./components/ThemeProvider";
@@ -31,15 +32,22 @@ function resolveTerminalDeviceId(pathname: string): string | null {
   }
 }
 
-function resolveShareToken(pathname: string): string | null {
-  const m = pathname.match(/^\/share\/([^/]+)\/?$/);
-  if (!m) return null;
+function takeShareToken(): string | null {
+  const { pathname, hash } = window.location;
+  const legacy = pathname.match(/^\/share\/([^/]+)\/?$/);
+  if (!legacy && !/^\/share\/?$/.test(pathname)) return null;
+  const raw = legacy?.[1] ?? hash.slice(1);
+  if (!raw) return null;
+  window.history.replaceState(null, "", "/share");
   try {
-    return decodeURIComponent(m[1]);
+    return decodeURIComponent(raw);
   } catch {
-    return m[1];
+    return raw;
   }
 }
+
+// Scrub credentials before loading the guest page, including in Strict Mode.
+const initialShareToken = takeShareToken();
 
 function RootRouter() {
   const [remoteDeviceId, setRemoteDeviceId] = useState<string | null>(() =>
@@ -48,15 +56,13 @@ function RootRouter() {
   const [terminalDeviceId, setTerminalDeviceId] = useState<string | null>(() =>
     resolveTerminalDeviceId(window.location.pathname),
   );
-  const [shareToken, setShareToken] = useState<string | null>(() =>
-    resolveShareToken(window.location.pathname),
-  );
+  const [shareToken, setShareToken] = useState(initialShareToken);
 
   useEffect(() => {
     const onPopState = () => {
       setRemoteDeviceId(resolveRemoteDeviceId(window.location.pathname));
       setTerminalDeviceId(resolveTerminalDeviceId(window.location.pathname));
-      setShareToken(resolveShareToken(window.location.pathname));
+      setShareToken(takeShareToken());
     };
     window.addEventListener("popstate", onPopState);
     return () => window.removeEventListener("popstate", onPopState);
@@ -68,6 +74,11 @@ function RootRouter() {
     setTerminalDeviceId(null);
     setShareToken(null);
   }, []);
+
+  useEffect(() => {
+    if (remoteDeviceId === null && terminalDeviceId === null) return;
+    return onSessionStorageChange(exitRemoteToConsole);
+  }, [remoteDeviceId, terminalDeviceId, exitRemoteToConsole]);
 
   if (shareToken !== null) {
     return (
@@ -82,7 +93,7 @@ function RootRouter() {
           </div>
         }
       >
-        <GuestSharePage token={shareToken} />
+        <GuestSharePage key={shareToken} token={shareToken} />
       </Suspense>
     );
   }

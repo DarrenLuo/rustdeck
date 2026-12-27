@@ -1,4 +1,5 @@
 export const fleet = {
+  "devices.batch.unconfirmed": "服务器未确认操作结果",
   // Dashboard stats
   "dashboard.stat.onlineDevices": "在线设备",
   "dashboard.stat.totalCount": "共 {count} 台",

@@ -50,13 +50,15 @@ export function BackupAndCliSection({
   const { showToast } = useToast();
   const confirm = useConfirm();
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [includeSecrets, setIncludeSecrets] = useState(false);
   const [exporting, setExporting] = useState(false);
   const [importing, setImporting] = useState(false);
 
   const handleExport = async () => {
     setExporting(true);
     try {
-      const blob = await exportBackupBlob();
+      const blob = await exportBackupBlob(includeSecrets);
+      setIncludeSecrets(false);
       const filename = `rustdeck-backup-${todayStamp()}.json`;
       downloadBlob(blob, filename);
       showToast(t("system.backup.exported", { filename }), "success");
@@ -188,6 +190,11 @@ export function BackupAndCliSection({
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs leading-5 text-slate-400">
             {t("system.backup.desc")}
           </div>
+          <label className="flex items-start gap-2 text-sm text-amber-300">
+            <input type="checkbox" className="mt-1" disabled={exporting} checked={includeSecrets}
+              onChange={(event) => setIncludeSecrets(event.target.checked)} />
+            {t("system.backup.includeSecrets")}
+          </label>
         </div>
 
         <div className="mt-4 flex flex-wrap items-center gap-2.5">

@@ -51,69 +51,94 @@ export function buildFileUploadPacket(
   return out.buffer;
 }
 
-/** Detects whether a remote filesystem path uses Windows backslash conventions. */
-export function isWindowsPath(path: string): boolean {
-  return /^[A-Za-z]:/.test(path) || path.includes("\\");
+export const MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024;
+
+export function validDownloadSize(size: number, reserved = 0): boolean {
+  return Number.isSafeInteger(size) && size >= 0 && size <= MAX_DOWNLOAD_BYTES - reserved;
 }
 
-/** Joins a remote directory path and child name preserving Windows or POSIX separators. */
-export function joinRemotePath(dir: string, name: string): string {
-  const cleanDir = dir.trim();
-  const cleanName = name.trim();
-  if (!cleanDir) return cleanName;
-  const sep = isWindowsPath(cleanDir) ? "\\" : "/";
-  if (cleanDir.endsWith("\\") || cleanDir.endsWith("/")) {
-    return `${cleanDir}${cleanName}`;
+export class UploadWindow {
+  private offset = 0;
+  private nextId = 0;
+  private pumping = false;
+  private outstanding = new Map<number, number>();
+  ackedBytes = 0;
+  finishedSent = false;
+  cancelled = false;
+  readonly file: Blob;
+
+  constructor(file: Blob) {
+    this.file = file;
   }
-  return `${cleanDir}${sep}${cleanName}`;
-}
 
-/** Computes the parent directory of a remote path (`""` returns root/drives). */
-export function parentRemotePath(path: string): string {
-  const trimmed = path.trim();
-  if (!trimmed || trimmed === "/") return "";
-  if (isWindowsPath(trimmed)) {
-    const withoutTrailing = trimmed.replace(/\\+$/, "");
-    // Drive root like "C:" -> go up to drive list ("")
-    if (/^[A-Za-z]:$/.test(withoutTrailing)) {
-      return "";
-    }
-    const idx = withoutTrailing.lastIndexOf("\\");
-    if (idx < 0) return "";
-    const parent = withoutTrailing.slice(0, idx);
-    return /^[A-Za-z]:$/.test(parent) ? `${parent}\\` : parent;
+  acknowledge(id: number): boolean {
+    const length = this.outstanding.get(id);
+    if (length === undefined || this.cancelled) return false;
+    this.outstanding.delete(id);
+    this.ackedBytes += length;
+    return true;
   }
-  const withoutTrailing = trimmed.replace(/\/+$/, "");
-  const idx = withoutTrailing.lastIndexOf("/");
-  if (idx <= 0) return "/";
-  return withoutTrailing.slice(0, idx);
-}
 
-/** Splits a remote path into clickable breadcrumb segments. */
-export function splitPathBreadcrumbs(path: string): { label: string; path: string }[] {
-  const trimmed = path.trim();
-  if (!trimmed) return [];
-  if (isWindowsPath(trimmed)) {
-    const parts = trimmed.split("\\").filter(Boolean);
-    const out: { label: string; path: string }[] = [];
-    let acc = "";
-    for (let i = 0; i < parts.length; i++) {
-      const seg = parts[i];
-      if (i === 0 && /^[A-Za-z]:$/.test(seg)) {
-        acc = `${seg}\\`;
-      } else {
-        acc = acc.endsWith("\\") ? `${acc}${seg}` : `${acc}\\${seg}`;
+  // One writer per job. ACKs can arrive while a read is pending, so always
+  // recheck the window after emitting the next sequential block.
+  async pump(send: (id: number, data: ArrayBuffer) => void, finish: () => void) {
+    if (this.pumping || this.cancelled || this.finishedSent) return;
+    this.pumping = true;
+    try {
+      while (!this.cancelled && this.outstanding.size < FILE_UPLOAD_WINDOW) {
+        if (this.offset === this.file.size) {
+          if (!this.outstanding.size && this.ackedBytes === this.file.size) {
+            finish();
+            this.finishedSent = true;
+          }
+          return;
+        }
+        const end = Math.min(this.file.size, this.offset + FILE_UPLOAD_CHUNK_SIZE);
+        const data = await this.file.slice(this.offset, end).arrayBuffer();
+        if (this.cancelled) return;
+        if (data.byteLength !== end - this.offset) throw new Error("Incomplete file read");
+        const id = this.nextId++;
+        send(id, data);
+        this.outstanding.set(id, data.byteLength);
+        this.offset = end;
       }
-      out.push({ label: seg, path: acc });
+    } finally {
+      this.pumping = false;
     }
-    return out;
   }
-  const parts = trimmed.split("/").filter(Boolean);
-  const out: { label: string; path: string }[] = [{ label: "/", path: "/" }];
-  let acc = "";
-  for (const seg of parts) {
-    acc = `${acc}/${seg}`;
-    out.push({ label: seg, path: acc });
+}
+
+function windowsPeer(platform: string): boolean {
+  return /^win(dows|32|64)?\b/i.test(platform);
+}
+
+/** A backslash and leading/trailing whitespace are legal POSIX filename bytes. */
+export function joinRemotePath(dir: string, name: string, platform = ""): string {
+  const sep = windowsPeer(platform) ? "\\" : "/";
+  if (!dir || dir.endsWith(sep) || dir.endsWith("/")) return dir + name;
+  return dir + sep + name;
+}
+
+export function parentRemotePath(path: string, platform = ""): string {
+  const windows = windowsPeer(platform);
+  const base = windows ? path.replace(/[\\/]+$/, "") : path.replace(/\/+$/, "");
+  if (!base) return "";
+  const index = Math.max(base.lastIndexOf("/"), windows ? base.lastIndexOf("\\") : -1);
+  if (index < 0) return "";
+  if (!index || (windows && index === 2 && base[1] === ":")) return base.slice(0, index + 1);
+  return base.slice(0, index);
+}
+
+/** Slice the original path so breadcrumbs retain UNC prefixes and repeated separators. */
+export function splitPathBreadcrumbs(path: string, platform = ""): { label: string; path: string }[] {
+  const windows = windowsPeer(platform);
+  const out: { label: string; path: string }[] = [];
+  if (!windows && path.startsWith("/")) out.push({ label: "/", path: "/" });
+  for (const match of path.matchAll(windows ? /[^\\/]+/g : /[^/]+/g)) {
+    const label = match[0];
+    let end = match.index + label.length;
+    if (windows && /^[A-Za-z]:$/.test(label) && end < path.length) end++;
+    out.push({ label, path: path.slice(0, end) });
   }
   return out;
 }

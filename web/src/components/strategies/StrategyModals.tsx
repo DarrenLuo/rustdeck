@@ -169,39 +169,39 @@ export function StrategyFormModal({
       return;
     }
 
-    const cleanOptions: Record<string, string> = {};
-    for (const field of STRATEGY_PERMISSION_FIELDS) {
-      const v = (options[field.key] ?? "").trim();
-      if (v === "Y" || v === "N") cleanOptions[field.key] = v;
-    }
-    for (const sel of STRATEGY_ACCESS_SELECTS) {
-      const v = (options[sel.key] ?? "").trim();
-      if (v !== "") cleanOptions[sel.key] = v;
-    }
-
-    const timeoutRaw = (options[STRATEGY_TIMEOUT_FIELD.key] ?? "").trim();
-    if (timeoutRaw !== "") {
-      const num = Number(timeoutRaw);
-      if (!Number.isInteger(num) || num <= 0) {
-        setFormError(t("strategies.errTimeoutPositiveInt"));
-        return;
+    // Preserve custom values and even newer catalog values the current UI
+    // cannot represent. Only controls changed since opening the modal apply.
+    const original = editing?.config_options ?? {};
+    const cleanOptions = { ...original };
+    const fields = [
+      ...STRATEGY_PERMISSION_FIELDS,
+      ...STRATEGY_ACCESS_SELECTS,
+      ...STRATEGY_WHITELIST_FIELDS,
+      STRATEGY_TIMEOUT_FIELD,
+      STRATEGY_IDLE_HEARTBEAT_FIELD,
+    ];
+    for (const { key } of fields) {
+      if (options[key] === original[key]) continue;
+      const value = options[key]?.trim();
+      if (!value) {
+        delete cleanOptions[key];
+      } else if (key === STRATEGY_TIMEOUT_FIELD.key) {
+        const num = Number(value);
+        if (!Number.isInteger(num) || num <= 0) {
+          setFormError(t("strategies.errTimeoutPositiveInt"));
+          return;
+        }
+        cleanOptions[key] = String(num);
+      } else if (key === STRATEGY_IDLE_HEARTBEAT_FIELD.key) {
+        const num = Number(value);
+        if (!Number.isInteger(num) || num < 15 || num > 300) {
+          setFormError(t("strategies.errIdleHeartbeatRange"));
+          return;
+        }
+        cleanOptions[key] = String(num);
+      } else {
+        cleanOptions[key] = value;
       }
-      cleanOptions[STRATEGY_TIMEOUT_FIELD.key] = String(num);
-    }
-
-    const idleHbRaw = (options[STRATEGY_IDLE_HEARTBEAT_FIELD.key] ?? "").trim();
-    if (idleHbRaw !== "") {
-      const num = Number(idleHbRaw);
-      if (!Number.isInteger(num) || num < 15 || num > 300) {
-        setFormError(t("strategies.errIdleHeartbeatRange"));
-        return;
-      }
-      cleanOptions[STRATEGY_IDLE_HEARTBEAT_FIELD.key] = String(num);
-    }
-
-    for (const wl of STRATEGY_WHITELIST_FIELDS) {
-      const v = (options[wl.key] ?? "").trim();
-      if (v !== "") cleanOptions[wl.key] = v;
     }
 
     setFormError("");

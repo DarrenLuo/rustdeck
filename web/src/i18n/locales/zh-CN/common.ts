@@ -1,4 +1,5 @@
 export const common = {
+  "api.storageFailed": "无法保存会话，请允许网站存储后重试。",
   // Brand & global
   "brand.tagline": "开源自托管 RustDesk 控制平面",
   "brand.sidebarSubtitle": "自托管控制平面",

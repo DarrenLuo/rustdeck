@@ -182,9 +182,9 @@ export function DevicesTable({
   useEffect(() => {
     if (!menuState) return;
     const onPointerDown = (e: PointerEvent) => {
-      const target = e.target as Node | null;
-      if (target && menuRef.current?.contains(target)) return;
-      if (target && triggerRef.current?.contains(target)) return;
+      const target = e.target;
+      if (target instanceof Node && menuRef.current?.contains(target)) return;
+      if (target instanceof Node && triggerRef.current?.contains(target)) return;
       setMenuState(null);
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -194,8 +194,8 @@ export function DevicesTable({
       }
     };
     const onScrollOrResize = (e: Event) => {
-      const target = e.target as Node | null;
-      if (target && menuRef.current?.contains(target)) return;
+      const target = e.target;
+      if (target instanceof Node && menuRef.current?.contains(target)) return;
       setMenuState(null);
     };
     document.addEventListener("pointerdown", onPointerDown, true);
@@ -209,6 +209,11 @@ export function DevicesTable({
       window.removeEventListener("scroll", onScrollOrResize, true);
     };
   }, [menuState]);
+
+  const canOpenTerminal = (dev: Device, canOperate: boolean) =>
+    canOperate || Boolean(dev.device_group_id && groupMap.get(dev.device_group_id)?.members?.some(
+      (member) => member.user_id === currentUser.id && member.role === "control",
+    ));
 
   const getDevicePerms = (dev: Device) => {
     const canManage = currentUser.is_admin || dev.user_id === currentUser.id;
@@ -336,7 +341,7 @@ export function DevicesTable({
               <MonitorPlay className="h-3.5 w-3.5" aria-hidden="true" />
             </button>
           )}
-        {webRemoteEnabled && canOperate && dev.online && dev.status !== 0 && (
+        {webRemoteEnabled && canOpenTerminal(dev, canOperate) && dev.online && dev.status !== 0 && (
           <button
             type="button"
             onClick={() => openWebTerminalTab(dev.id)}
@@ -477,7 +482,7 @@ export function DevicesTable({
             <span>{t("devices.action.connect")}</span>
           </a>
         )}
-        {webRemoteEnabled && canOperate && dev.online && dev.status !== 0 && (
+        {webRemoteEnabled && canOpenTerminal(dev, canOperate) && dev.online && dev.status !== 0 && (
           <button
             type="button"
             role="menuitem"

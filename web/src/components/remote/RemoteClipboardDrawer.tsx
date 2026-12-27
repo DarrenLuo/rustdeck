@@ -18,7 +18,9 @@ interface RemoteClipboardDrawerProps {
   copiedRemoteClip: boolean;
   secureContext: boolean;
   onChangeLocalDraft: (val: string) => void;
-  onCopyRemote: () => void;
+  history: string[];
+  pending: boolean;
+  onCopyRemote: (text: string) => void;
   onReadLocal: () => void;
   onPush: () => void;
   onPushImage?: (file: Blob) => void;
@@ -34,6 +36,8 @@ export function RemoteClipboardDrawer({
   secureContext,
   onChangeLocalDraft,
   onCopyRemote,
+  history,
+  pending,
   onReadLocal,
   onPush,
   onPushImage,
@@ -72,7 +76,7 @@ export function RemoteClipboardDrawer({
   return (
     <aside
       aria-label={t("remote.clipboard.title")}
-      className="fixed top-16 right-4 z-40 w-[360px] max-w-[92vw] rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl select-text"
+      className="fixed top-16 right-4 z-40 max-h-[calc(100dvh-5rem)] w-[360px] overflow-y-auto max-w-[92vw] rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl select-text"
     >
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
@@ -96,7 +100,7 @@ export function RemoteClipboardDrawer({
             <button
               type="button"
               disabled={!remoteClipboard}
-              onClick={onCopyRemote}
+              onClick={() => onCopyRemote(remoteClipboard)}
               className="inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-blue-300 hover:bg-slate-800 disabled:opacity-40"
             >
               {copiedRemoteClip ? (
@@ -116,6 +120,19 @@ export function RemoteClipboardDrawer({
           </div>
         </div>
 
+        {history.length > 1 && (
+          <details className="text-xs text-slate-300">
+            <summary className="cursor-pointer">{t("remote.clipboard.history")}</summary>
+            {history.slice(1).filter(Boolean).map((text, index) => (
+              <div key={index} className="mt-1 flex items-center gap-2">
+                <span className="min-w-0 flex-1 truncate whitespace-pre">{text}</span>
+                <button type="button" className="text-blue-300" onClick={() => onCopyRemote(text)}>
+                  {t("remote.clipboard.copyLocal")}
+                </button>
+              </div>
+            ))}
+          </details>
+        )}
         {remoteClipboardImage && (
           <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-2.5">
             <div className="mb-1.5 flex items-center justify-between text-[11px] text-slate-400">
@@ -209,6 +226,7 @@ export function RemoteClipboardDrawer({
                   />
                   <button
                     type="button"
+                    disabled={pending}
                     onClick={() => imgInputRef.current?.click()}
                     title={t("remote.clipboard.sendImageTip")}
                     className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-[11px] font-medium text-slate-200 hover:bg-slate-700"
@@ -224,12 +242,12 @@ export function RemoteClipboardDrawer({
             </div>
             <button
               type="button"
-              disabled={!localClipboardDraft}
+              disabled={pending || !localClipboardDraft}
               onClick={onPush}
               className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white transition hover:bg-blue-500 disabled:opacity-40"
             >
               <Send className="h-3.5 w-3.5" />
-              <span>{t("remote.clipboard.sendBtn")}</span>
+              <span>{t(pending ? "remote.clipboard.pending" : "remote.clipboard.sendBtn")}</span>
             </button>
           </div>
         </div>

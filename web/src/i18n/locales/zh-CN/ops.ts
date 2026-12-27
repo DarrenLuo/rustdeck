@@ -1,4 +1,11 @@
 export const ops = {
+  "setup.provision.plaintextWarning": "脚本将包含明文永久密码，任何获得该文件或剪贴板内容的人都能使用此密码。是否继续？",
+  "setup.provision.passwordHidden": "预览中已隐藏密码，复制或下载脚本时将包含明文密码。",
+  "setup.provision.linuxRequirements": "Linux 自动安装需要 curl、Python 3 和 sha256sum。缺少发布校验值或校验失败时将停止安装。",
+  "system.webhook.configured": "已配置密钥",
+  "system.webhook.preserve": "留空以保留现有密钥",
+  "system.webhook.clear": "清除密钥",
+  "system.backup.includeSecrets": "包含明文密码和 Webhook 密钥。任何获得备份文件的人均可读取这些凭据，请加密保存。",
   // System: Webhook Providers
   "system.webhook.provider.generic.label": "通用",
   "system.webhook.provider.generic.secretLabel": "签名密钥 Secret (可选)",
@@ -85,8 +92,8 @@ export const ops = {
   // System: Backup & CLI
   "system.backup.title": "数据备份导出与导入",
   "system.backup.subtitle": "便携 JSON 快照（含设备、群组与角色、策略、中继节点、地址簿、Webhook；不含账号密码哈希与令牌）",
-  "system.backup.desc": "导入操作支持跨实例恢复与配置迁移，按策略名、中继名、群组名、设备 ID、地址簿与 Webhook 名称执行幂等合并。注意：导出文件包含解密后的地址簿设备密码与 Webhook 密钥，请妥善加密保管。",
-  "system.backup.exportBtn": "导出全量 JSON 备份",
+  "system.backup.desc": "导入时按名称或设备 ID 合并记录。导出时默认隐藏设备密码和 Webhook 密钥。",
+  "system.backup.exportBtn": "导出 JSON 备份",
   "system.backup.exporting": "导出中...",
   "system.backup.exported": "已导出备份文件 {filename}",
   "system.backup.exportFailed": "导出备份失败",

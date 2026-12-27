@@ -3,6 +3,17 @@
 // stacked layers never fight over Escape or corrupt document.body.style.overflow.
 
 const overlayStack: symbol[] = [];
+const dialogs = new Map<symbol, HTMLDialogElement>();
+const listeners = new Set<() => void>();
+
+export function activeDialog() {
+  return Array.from(dialogs.values()).at(-1) ?? null;
+}
+
+export function subscribeDialogs(listener: () => void) {
+  listeners.add(listener);
+  return () => { listeners.delete(listener); };
+}
 let bodyLockCount = 0;
 let savedBodyOverflow = "";
 
@@ -15,14 +26,19 @@ const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
-export function pushOverlay(token: symbol): void {
+export function pushOverlay(token: symbol, dialog?: HTMLDialogElement): void {
   overlayStack.push(token);
+  if (dialog) {
+    dialogs.set(token, dialog);
+    listeners.forEach((listener) => listener());
+  }
 }
 
 export function popOverlay(token: symbol): void {
   const idx = overlayStack.lastIndexOf(token);
   if (idx !== -1) {
     overlayStack.splice(idx, 1);
+    if (dialogs.delete(token)) listeners.forEach((listener) => listener());
   }
 }
 

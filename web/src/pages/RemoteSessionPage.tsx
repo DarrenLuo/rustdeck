@@ -12,6 +12,7 @@ import { Keyboard, ShieldAlert, Upload, X } from "lucide-react";
 import { ApiError, getStoredToken } from "../api/client";
 import {
   buildRemoteWsUrl,
+  isPeerTwoFactorChallenge,
   createRemoteTicket,
   openWebTerminalTab,
   type RemoteDisplayInfo,
@@ -51,8 +52,8 @@ import {
 } from "../remote/decoder";
 import {
   buildFileUploadPacket,
-  FILE_UPLOAD_CHUNK_SIZE,
-  FILE_UPLOAD_WINDOW,
+  UploadWindow,
+  validDownloadSize,
   joinRemotePath,
   parseFileDownloadPacket,
   triggerBrowserBlobDownload,
@@ -63,8 +64,9 @@ import {
   buildMouseButtonCmd,
   buildMouseMoveCmd,
   buildMouseWheelCmd,
-  buildReleaseAllModifiers,
-  buildReleasePressedCodes,
+  containedVideoRect,
+  releaseKey,
+  type KeyCmdPayload,
   buildShortcutSequence,
   buildTextSequenceCmd,
   extractEventModifiers,
@@ -76,6 +78,7 @@ import {
   type RemoteShortcutId,
   type WheelAccumulator,
 } from "../remote/input";
+import { clipboardFrame, MAX_CLIPBOARD_PNG } from "../remote/clipboard";
 import { TouchpadController } from "../remote/touchpad";
 import { cleanDeviceId, copyToClipboard, formatRustDeskId } from "../utils/format";
 import { readStorage, writeStorage } from "../utils/storage";
@@ -100,15 +103,8 @@ interface ActiveDownloadState {
 }
 
 interface ActiveUploadState {
-  file: File;
   name: string;
-  offset: number;
-  nextBlkId: number;
-  inFlight: number;
-  totalBytes: number;
-  ackedBytes: number;
-  finishedSent: boolean;
-  cancelled: boolean;
+  window: UploadWindow;
 }
 
 function detectCoarsePointer(): boolean {
@@ -219,7 +215,10 @@ export default function RemoteSessionPage({
   const [expiresAt, setExpiresAt] = useState<number | null>(
     () => guestTicket?.expires_at ?? null,
   );
-  const [remoteClipboard, setRemoteClipboard] = useState("");
+  const [clipboardHistory, setClipboardHistory] = useState<string[]>([]);
+  const remoteClipboard = clipboardHistory[0] ?? "";
+  const pendingClipboardRef = useRef<{ image: boolean; timer: number; expired: boolean } | null>(null);
+  const [clipboardPending, setClipboardPending] = useState(false);
   const [remoteClipboardImage, setRemoteClipboardImage] = useState<string | null>(null);
   const [routeReason, setRouteReason] = useState("");
   const [canvasDragging, setCanvasDragging] = useState(false);
@@ -228,6 +227,8 @@ export default function RemoteSessionPage({
   const [activeCursorCss, setActiveCursorCss] = useState<string>("default");
 
   // Mutable refs for hot paths (zero React re-renders per frame/mouse move)
+  const attemptIdRef = useRef(0);
+  const teardownRef = useRef<(() => void) | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const engineRef = useRef<RemoteVideoEngine | null>(null);
   const audioPlayerRef = useRef<RemoteAudioPlayer | null>(null);
@@ -254,8 +255,8 @@ export default function RemoteSessionPage({
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const authPasswordRef = useRef<HTMLInputElement | null>(null);
-  const pressedCodesRef = useRef<Set<string>>(new Set());
-  const pressedMouseButtonsRef = useRef<Set<number>>(new Set());
+  const pressedCodesRef = useRef(new Map<string, KeyCmdPayload>());
+  const pressedMouseButtonsRef = useRef(new Map<number, number>());
   const lastRemotePointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const isComposingRef = useRef(false);
   const cursorCacheRef = useRef<Map<string, string>>(new Map());
@@ -457,64 +458,62 @@ export default function RemoteSessionPage({
     }
   }, []);
 
+  const cancelTransfers = useCallback(() => {
+    for (const rt of uploadRuntimeRef.current.values()) rt.window.cancelled = true;
+    uploadRuntimeRef.current.clear();
+    downloadBuffersRef.current.clear();
+    pendingFileRefreshJobsRef.current.clear();
+    pendingCanvasDropFilesRef.current = [];
+    canvasDragDepthRef.current = 0;
+    setCanvasDragging(false);
+    hasActiveFileTransferRef.current = false;
+    setFileTransfers((prev) => prev.map((tr) =>
+      tr.status === "active" ? { ...tr, status: "cancelled" } : tr,
+    ));
+  }, []);
+
+  const failTransfer = useCallback((jobId: number, error: string) => {
+    downloadBuffersRef.current.delete(jobId);
+    const upload = uploadRuntimeRef.current.get(jobId);
+    if (upload) upload.window.cancelled = true;
+    uploadRuntimeRef.current.delete(jobId);
+    setFileTransfers((prev) => prev.map((tr) =>
+      tr.jobId === jobId ? { ...tr, status: "error", error } : tr,
+    ));
+    showToastRef.current(error, "error");
+    sendWsJson({ type: "file_cancel", job_id: jobId });
+  }, [sendWsJson]);
+
   const pumpUpload = useCallback((jobId: number) => {
     const rt = uploadRuntimeRef.current.get(jobId);
-    if (!rt || rt.cancelled || rt.finishedSent) return;
     const ws = wsRef.current;
-    if (!ws || ws.readyState !== WebSocket.OPEN) return;
-
-    while (!rt.cancelled && !rt.finishedSent && rt.inFlight < FILE_UPLOAD_WINDOW) {
-      if (rt.offset >= rt.file.size) {
-        if (rt.inFlight === 0) {
-          rt.finishedSent = true;
-          ws.send(JSON.stringify({ type: "file_upload_finish", job_id: jobId }));
-        }
-        break;
+    if (!rt || !ws) return;
+    const send = (payload: string | ArrayBuffer) => {
+      if (wsRef.current !== ws || ws.readyState !== WebSocket.OPEN) throw new Error();
+      ws.send(payload);
+    };
+    void rt.window.pump(
+      (id, buf) => send(buildFileUploadPacket(jobId, id, buf)),
+      () => send(JSON.stringify({ type: "file_upload_finish", job_id: jobId })),
+    ).catch(() => {
+      if (uploadRuntimeRef.current.get(jobId) === rt) {
+        failTransfer(jobId, tRef.current("remote.files.uploadFailed"));
       }
-      const start = rt.offset;
-      const end = Math.min(rt.file.size, start + FILE_UPLOAD_CHUNK_SIZE);
-      const blkId = rt.nextBlkId++;
-      rt.offset = end;
-      rt.inFlight += 1;
-
-      const slice = rt.file.slice(start, end);
-      void slice
-        .arrayBuffer()
-        .then((buf) => {
-          const cur = uploadRuntimeRef.current.get(jobId);
-          const sock = wsRef.current;
-          if (!cur || cur.cancelled || !sock || sock.readyState !== WebSocket.OPEN) {
-            return;
-          }
-          sock.send(buildFileUploadPacket(jobId, blkId, buf));
-        })
-        .catch((err) => {
-          const cur = uploadRuntimeRef.current.get(jobId);
-          if (!cur) return;
-          cur.cancelled = true;
-          uploadRuntimeRef.current.delete(jobId);
-          sendWsJson({ type: "file_cancel", job_id: jobId });
-          setFileTransfers((prev) =>
-            prev.map((tr) =>
-              tr.jobId === jobId
-                ? {
-                    ...tr,
-                    status: "error",
-                    error: err instanceof Error ? err.message : "Failed to read local file",
-                  }
-                : tr,
-            ),
-          );
-        });
-    }
-  }, [sendWsJson]);
+    });
+  }, [failTransfer]);
 
   // Main WebSocket + Decoder lifecycle (intentionally independent of `t` / `showToast`)
   useEffect(() => {
-    let cancelled = false;
+    const attempt = ++attemptIdRef.current;
+    const controller = new AbortController();
+    const stale = () => attempt !== attemptIdRef.current || controller.signal.aborted;
     clearReconnectTimers();
 
     const cleanup = () => {
+      if (controller.signal.aborted) return;
+      controller.abort();
+      attemptIdRef.current++;
+      teardownRef.current = null;
       clearReconnectTimers();
       if (moveRafRef.current !== null) {
         cancelAnimationFrame(moveRafRef.current);
@@ -522,12 +521,20 @@ export default function RemoteSessionPage({
       }
       pendingMoveRef.current = null;
       touchpadRef.current.reset();
-      downloadBuffersRef.current.clear();
-      for (const rt of uploadRuntimeRef.current.values()) {
-        rt.cancelled = true;
-      }
-      uploadRuntimeRef.current.clear();
-      pendingFileRefreshJobsRef.current.clear();
+      cancelTransfers();
+      if (pendingClipboardRef.current) window.clearTimeout(pendingClipboardRef.current.timer);
+      pendingClipboardRef.current = null;
+      setClipboardPending(false);
+      setClipboardUnread(false);
+      setCopiedRemoteClip(false);
+      setClipboardHistory([]);
+      setRemoteClipboardImage(null);
+      setLocalClipboardDraft("");
+      pressedCodesRef.current.clear();
+      pressedMouseButtonsRef.current.clear();
+      setAudioEnabled(false);
+      setFileLoadingDir(false);
+      setFileChannelState("idle");
       if (audioPlayerRef.current) {
         audioPlayerRef.current.destroy();
         audioPlayerRef.current = null;
@@ -554,8 +561,10 @@ export default function RemoteSessionPage({
       }
     };
 
+    teardownRef.current = cleanup;
+
     const scheduleAutoReconnect = (fallbackReason: string, fallbackStage: "closed" | "error") => {
-      clearReconnectTimers();
+      cleanup();
       if (
         isGuest ||
         !wasReadyRef.current ||
@@ -582,14 +591,13 @@ export default function RemoteSessionPage({
       }, 1000);
       reconnectTimerRef.current = window.setTimeout(() => {
         clearReconnectTimers();
-        if (!cancelled && !intentionalDisconnectRef.current) {
+        if (!intentionalDisconnectRef.current) {
           setSessionNonce((n) => n + 1);
         }
       }, delaySec * 1000);
     };
 
     const start = async () => {
-      cleanup();
       let disconnectHandled = false;
       intentionalDisconnectRef.current = false;
       cursorCacheRef.current.clear();
@@ -633,7 +641,7 @@ export default function RemoteSessionPage({
       }
 
       const probe = await probeBrowserDecoder();
-      if (cancelled) return;
+      if (stale()) return;
       setProbeInfo(probe);
       setDecoderMode(probe.mode);
 
@@ -649,9 +657,9 @@ export default function RemoteSessionPage({
         ticket = guestTicket;
       } else {
         try {
-          ticket = await createRemoteTicket(normalizedId);
+          ticket = await createRemoteTicket(normalizedId, "remote", controller.signal);
         } catch (err) {
-          if (cancelled) return;
+          if (stale()) return;
           const msg =
             err instanceof Error ? err.message : tRef.current("remote.error.connectionLost");
           // Auth / permission / not-found errors should not loop auto-reconnect
@@ -668,9 +676,10 @@ export default function RemoteSessionPage({
           return;
         }
       }
-      if (cancelled) return;
+      if (stale()) return;
       setTicketInfo(ticket);
       const initialRo = Boolean(ticket.read_only);
+      readOnlyRef.current = initialRo;
       setReadOnly(initialRo);
       setAllowFileTransfer(!initialRo && ticket.allow_file_transfer !== false);
       setWatermarkText(ticket.watermark ?? null);
@@ -680,24 +689,25 @@ export default function RemoteSessionPage({
 
       const engine = new RemoteVideoEngine(probe.mode, {
         onStats: (s) => {
-          if (!cancelled) setStats(s);
+          if (!stale()) setStats(s);
         },
         onResolution: (width, height) => {
-          if (!cancelled) {
+          if (!stale()) {
             setVideoSize({ width, height });
           }
         },
         onFrameDecoded: () => {
-          if (!cancelled) {
+          if (!stale()) {
             setHasVideoFrame(true);
             setWaitingFrameSlow(false);
           }
         },
         onRequestKeyframe: () => {
+          if (stale()) return;
           sendWsJson({ type: "refresh_video", display: currentDisplayRef.current });
         },
         onError: (msg) => {
-          if (!cancelled) {
+          if (!stale()) {
             if (msg.startsWith("MSE_UNSUPPORTED_CODEC:")) {
               const codec = msg.slice("MSE_UNSUPPORTED_CODEC:".length);
               showToastRef.current(
@@ -714,12 +724,13 @@ export default function RemoteSessionPage({
       engine.attachVideo(probe.mode === "mse" ? videoRef.current : null);
       engineRef.current = engine;
 
+      if (stale()) return;
       const ws = new WebSocket(buildRemoteWsUrl(ticket.ticket));
       ws.binaryType = "arraybuffer";
       wsRef.current = ws;
 
       ws.onopen = () => {
-        if (cancelled) return;
+        if (stale()) return;
         const cachedPw = sessionPasswordRef.current;
         ws.send(
           JSON.stringify({
@@ -733,7 +744,7 @@ export default function RemoteSessionPage({
       };
 
       ws.onmessage = (evt) => {
-        if (cancelled) return;
+        if (stale()) return;
         if (evt.data instanceof ArrayBuffer) {
           if (evt.data.byteLength === 0) return;
           const kind = new Uint8Array(evt.data, 0, 1)[0];
@@ -757,10 +768,15 @@ export default function RemoteSessionPage({
             if (parsed) {
               const dl = downloadBuffersRef.current.get(parsed.jobId);
               if (dl) {
+                if (parsed.fileNum !== 0 || parsed.payload.byteLength > dl.totalBytes - dl.receivedBytes) {
+                  failTransfer(parsed.jobId, tRef.current("remote.files.invalidDownload"));
+                  return;
+                }
+                if (!parsed.payload.byteLength) return;
                 dl.chunks.push(parsed.payload);
                 dl.receivedBytes += parsed.payload.byteLength;
                 const received = dl.receivedBytes;
-                const total = Math.max(dl.totalBytes, received);
+                const total = dl.totalBytes;
                 const now = performance.now();
                 const lastPaint = lastProgressPaintRef.current.get(parsed.jobId) ?? 0;
                 if (now - lastPaint >= 100 || received >= total) {
@@ -795,13 +811,20 @@ export default function RemoteSessionPage({
             break;
           case "auth_required":
             setAuthSubmitting(false);
+            if (isPeerTwoFactorChallenge(msg.reason) || isPeerTwoFactorChallenge(msg.message)) {
+              setAuth2faCode("");
+              setAuth2faMessage(msg.message ?? "");
+              stageRef.current = "auth_2fa_required";
+              setStage("auth_2fa_required");
+              break;
+            }
             if (msg.reason === "wrong_password") {
               sessionPasswordRef.current = null;
               setAuthPassword("");
               setShowPassword(false);
               window.setTimeout(() => authPasswordRef.current?.focus(), 20);
             }
-            setAuthReason(msg.reason);
+            setAuthReason(msg.reason === "wrong_password" ? "wrong_password" : "password_needed");
             setAuthMessage(msg.message ?? "");
             stageRef.current = "auth_required";
             setStage("auth_required");
@@ -811,6 +834,7 @@ export default function RemoteSessionPage({
             stageRef.current = "auth_waiting_accept";
             setStage("auth_waiting_accept");
             break;
+          case "tfa_check":
           case "auth_2fa_required":
             setAuthSubmitting(false);
             setAuth2faCode("");
@@ -833,6 +857,7 @@ export default function RemoteSessionPage({
             const isRo =
               typeof msg.read_only === "boolean" ? msg.read_only : readOnlyRef.current;
             if (typeof msg.read_only === "boolean") {
+              readOnlyRef.current = msg.read_only;
               setReadOnly(msg.read_only);
               if (msg.read_only) {
                 setClipboardOpen(false);
@@ -936,16 +961,29 @@ export default function RemoteSessionPage({
             };
             audioPlayerRef.current?.configureFormat(msg.sample_rate, msg.channels);
             break;
-          case "clipboard":
-            setRemoteClipboard(msg.text);
-            if (!clipboardOpenRef.current) {
-              setClipboardUnread(true);
-            }
-            if (window.isSecureContext && navigator.clipboard?.writeText) {
-              void navigator.clipboard.writeText(msg.text).catch(() => {});
+          case "clipboard_ack": {
+            const pending = pendingClipboardRef.current;
+            if (!pending) break;
+            window.clearTimeout(pending.timer);
+            pendingClipboardRef.current = null;
+            setClipboardPending(false);
+            if (pending.expired) break;
+            if (msg.ok === true) {
+              showToastRef.current(tRef.current(pending.image
+                ? "remote.clipboard.imageSentToast" : "remote.clipboard.sentToast"), "success");
+            } else {
+              showToastRef.current(msg.error || tRef.current("remote.clipboard.pushFailed"), "error");
             }
             break;
+          }
+          case "clipboard":
+            if (readOnlyRef.current) break;
+            setCopiedRemoteClip(false);
+            setClipboardHistory((prev) => [msg.text, ...prev.filter((item) => item !== msg.text)].slice(0, 5));
+            if (!clipboardOpenRef.current) setClipboardUnread(true);
+            break;
           case "clipboard_image":
+            if (readOnlyRef.current) break;
             setRemoteClipboardImage(msg.png_b64);
             if (!clipboardOpenRef.current) {
               setClipboardUnread(true);
@@ -991,6 +1029,7 @@ export default function RemoteSessionPage({
             }
             break;
           case "file_status":
+            if (msg.state === "closed" || msg.state === "error") cancelTransfers();
             setFileChannelState(msg.state);
             setFileChannelError(msg.message ?? "");
             if (msg.state === "ready") {
@@ -1006,13 +1045,8 @@ export default function RemoteSessionPage({
             break;
           case "file_download_meta": {
             const dl = downloadBuffersRef.current.get(msg.job_id);
-            if (dl && msg.file_size > 0) {
-              dl.totalBytes = msg.file_size;
-              setFileTransfers((prev) =>
-                prev.map((tr) =>
-                  tr.jobId === msg.job_id ? { ...tr, totalBytes: msg.file_size } : tr,
-                ),
-              );
+            if (dl && (msg.file_num !== 0 || msg.file_size !== dl.totalBytes)) {
+              failTransfer(msg.job_id, tRef.current("remote.files.invalidDownload"));
             }
             break;
           }
@@ -1021,16 +1055,11 @@ export default function RemoteSessionPage({
             break;
           case "file_upload_ack": {
             const rt = uploadRuntimeRef.current.get(msg.job_id);
-            if (rt) {
-              rt.inFlight = Math.max(0, rt.inFlight - 1);
-              rt.ackedBytes = Math.min(rt.totalBytes, rt.ackedBytes + FILE_UPLOAD_CHUNK_SIZE);
-              const transferred = Math.min(
-                rt.totalBytes,
-                Math.max(rt.ackedBytes, rt.offset - rt.inFlight * FILE_UPLOAD_CHUNK_SIZE),
-              );
+            if (rt?.window.acknowledge(msg.blk_id)) {
+              const transferred = rt.window.ackedBytes;
               const now = performance.now();
               const lastPaint = lastProgressPaintRef.current.get(msg.job_id) ?? 0;
-              if (now - lastPaint >= 100 || transferred >= rt.totalBytes) {
+              if (now - lastPaint >= 100 || transferred >= rt.window.file.size) {
                 lastProgressPaintRef.current.set(msg.job_id, now);
                 setFileTransfers((prev) =>
                   prev.map((tr) =>
@@ -1047,12 +1076,21 @@ export default function RemoteSessionPage({
           case "file_done": {
             const dl = downloadBuffersRef.current.get(msg.job_id);
             if (dl) {
+              if (msg.file_num !== 0 || dl.receivedBytes !== dl.totalBytes) {
+                failTransfer(msg.job_id, tRef.current("remote.files.invalidDownload"));
+                break;
+              }
               downloadBuffersRef.current.delete(msg.job_id);
-              triggerBrowserBlobDownload(dl.chunks, dl.name);
+              try {
+                triggerBrowserBlobDownload(dl.chunks, dl.name);
+              } catch {
+                failTransfer(msg.job_id, tRef.current("remote.files.saveFailed"));
+                break;
+              }
               setFileTransfers((prev) =>
                 prev.map((tr) =>
                   tr.jobId === msg.job_id
-                    ? { ...tr, status: "done", transferredBytes: Math.max(tr.totalBytes, dl.receivedBytes) }
+                    ? { ...tr, status: "done", transferredBytes: dl.receivedBytes }
                     : tr,
                 ),
               );
@@ -1063,6 +1101,10 @@ export default function RemoteSessionPage({
             }
             const up = uploadRuntimeRef.current.get(msg.job_id);
             if (up) {
+              if (!up.window.finishedSent || msg.file_num !== 0) {
+                failTransfer(msg.job_id, tRef.current("remote.files.uploadFailed"));
+                break;
+              }
               uploadRuntimeRef.current.delete(msg.job_id);
               setFileTransfers((prev) =>
                 prev.map((tr) =>
@@ -1095,7 +1137,7 @@ export default function RemoteSessionPage({
             downloadBuffersRef.current.delete(msg.job_id);
             const up = uploadRuntimeRef.current.get(msg.job_id);
             if (up) {
-              up.cancelled = true;
+              up.window.cancelled = true;
               uploadRuntimeRef.current.delete(msg.job_id);
             }
             pendingFileRefreshJobsRef.current.delete(msg.job_id);
@@ -1111,6 +1153,7 @@ export default function RemoteSessionPage({
             break;
           }
           case "closed": {
+            cleanup();
             disconnectHandled = true;
             intentionalDisconnectRef.current = true;
             sessionPasswordRef.current = null;
@@ -1140,6 +1183,7 @@ export default function RemoteSessionPage({
             break;
           }
           case "error": {
+            cleanup();
             disconnectHandled = true;
             const msgText = msg.message || tRef.current("remote.error.connectionLost");
             // Auth / permission / config errors should not auto-reconnect in a loop
@@ -1156,7 +1200,7 @@ export default function RemoteSessionPage({
       };
 
       ws.onerror = () => {
-        if (cancelled || disconnectHandled) return;
+        if (stale() || disconnectHandled) return;
         if (
           stageRef.current !== "closed" &&
           stageRef.current !== "error" &&
@@ -1168,7 +1212,7 @@ export default function RemoteSessionPage({
       };
 
       ws.onclose = () => {
-        if (cancelled || disconnectHandled) return;
+        if (stale() || disconnectHandled) return;
         if (
           stageRef.current !== "closed" &&
           stageRef.current !== "error" &&
@@ -1180,7 +1224,9 @@ export default function RemoteSessionPage({
       };
     };
 
-    void start();
+    void start().catch(() => {
+      if (!stale()) scheduleAutoReconnect(tRef.current("remote.error.connectionLost"), "error");
+    });
 
     // Warn before accidentally closing an active session or file transfer (do NOT kill WS on cancel!)
     const onBeforeUnload = (e: BeforeUnloadEvent) => {
@@ -1193,31 +1239,33 @@ export default function RemoteSessionPage({
     // Perform clean WebSocket teardown only once the page is actually unloading
     const onPageHide = () => {
       intentionalDisconnectRef.current = true;
-      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
-        try {
-          wsRef.current.send(JSON.stringify({ type: "disconnect" }));
-          wsRef.current.close(1000, "tab closed");
-        } catch {
-          // Ignore
-        }
-      }
+      clearReconnectTimers();
+      cleanup();
     };
 
     window.addEventListener("beforeunload", onBeforeUnload);
     window.addEventListener("pagehide", onPageHide);
 
     return () => {
-      cancelled = true;
+      clearReconnectTimers();
       window.removeEventListener("beforeunload", onBeforeUnload);
       window.removeEventListener("pagehide", onPageHide);
       cleanup();
     };
-  }, [normalizedId, guestTicket, isGuest, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload]);
+  }, [normalizedId, guestTicket, isGuest, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload, failTransfer, cancelTransfers]);
 
   const targetPlatform = useMemo(
     () => normalizeTargetPlatform(peerInfo?.platform || ticketInfo?.platform),
     [peerInfo?.platform, ticketInfo?.platform],
   );
+
+  const releaseHeldKeys = useCallback((nonModifiersOnly = false) => {
+    for (const [code, cmd] of pressedCodesRef.current) {
+      if (nonModifiersOnly && isModifierCode(code)) continue;
+      sendWsJson(releaseKey(cmd));
+      pressedCodesRef.current.delete(code);
+    }
+  }, [sendWsJson]);
 
   // Global keyboard & window-blur forwarding while streaming
   useEffect(() => {
@@ -1273,72 +1321,44 @@ export default function RemoteSessionPage({
       if (!cmd) return;
       e.preventDefault();
       e.stopPropagation();
-      if (e.code) pressedCodesRef.current.add(e.code);
+      const code = e.code || e.key;
+      const held = pressedCodesRef.current.get(code);
+      if (held) {
+        sendWsJson(held);
+        return;
+      }
+      if (cmd.down) pressedCodesRef.current.set(code, cmd);
       sendWsJson(cmd);
 
       // macOS browsers omit keyup on CapsLock toggle — send synthetic keyup immediately
       if (macClient && e.code === "CapsLock") {
         pressedCodesRef.current.delete("CapsLock");
-        const upCmd = buildKeyEventCmd(e, false, keyInputMode, targetPlatform, swapCmdCtrl);
-        if (upCmd) sendWsJson(upCmd);
+        sendWsJson(releaseKey(cmd));
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (readOnlyRef.current) return;
-      if (shouldSkipKeyCapture(e.target)) return;
-      if (
-        keyInputMode === "text" &&
-        (isComposingRef.current || e.isComposing || e.key === "Process" || e.keyCode === 229)
-      ) {
-        return;
-      }
-      if (e.code) pressedCodesRef.current.delete(e.code);
-      const cmd = buildKeyEventCmd(e, false, keyInputMode, targetPlatform, swapCmdCtrl);
-      if (cmd) {
-        e.preventDefault();
-        e.stopPropagation();
-        sendWsJson(cmd);
-      }
-
-      // macOS swallows keyup for non-modifier keys pressed while Meta (Cmd) was held
-      if (macClient && (e.code === "MetaLeft" || e.code === "MetaRight")) {
-        const stuckNonMods: string[] = [];
-        for (const code of pressedCodesRef.current) {
-          if (!isModifierCode(code)) {
-            stuckNonMods.push(code);
-          }
+      const code = e.code || e.key;
+      const held = pressedCodesRef.current.get(code);
+      if (held) {
+        if (!shouldSkipKeyCapture(e.target)) {
+          e.preventDefault();
+          e.stopPropagation();
         }
-        for (const code of stuckNonMods) {
-          pressedCodesRef.current.delete(code);
-        }
-        for (const rel of buildReleasePressedCodes(
-          stuckNonMods,
-          targetPlatform,
-          keyInputMode,
-          swapCmdCtrl,
-        )) {
-          sendWsJson(rel);
-        }
+        pressedCodesRef.current.delete(code);
+        sendWsJson(releaseKey(held));
       }
+      // macOS can swallow keyup for keys pressed while Cmd was held.
+      if (macClient && (code === "MetaLeft" || code === "MetaRight")) releaseHeldKeys(true);
     };
 
+    const onFocusIn = (e: FocusEvent) => {
+      if (shouldSkipKeyCapture(e.target)) releaseHeldKeys();
+    };
     const onBlur = () => {
-      const held = Array.from(pressedCodesRef.current);
-      pressedCodesRef.current.clear();
-      for (const cmd of buildReleasePressedCodes(
-        held,
-        targetPlatform,
-        keyInputMode,
-        swapCmdCtrl,
-      )) {
-        sendWsJson(cmd);
-      }
-      for (const cmd of buildReleaseAllModifiers()) {
-        sendWsJson(cmd);
-      }
+      releaseHeldKeys();
       // Also release any held mouse buttons and touchpad drag lock on focus loss
-      const heldButtons = Array.from(pressedMouseButtonsRef.current);
+      const heldButtons = Array.from(pressedMouseButtonsRef.current.values());
       pressedMouseButtonsRef.current.clear();
       const pt = lastRemotePointRef.current;
       for (const btn of heldButtons) {
@@ -1348,10 +1368,13 @@ export default function RemoteSessionPage({
       touchpadRef.current.reset(sendWsJson);
     };
 
+    window.addEventListener("focusin", onFocusIn, true);
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("keyup", onKeyUp, true);
     window.addEventListener("blur", onBlur);
     return () => {
+      releaseHeldKeys();
+      window.removeEventListener("focusin", onFocusIn, true);
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("keyup", onKeyUp, true);
       window.removeEventListener("blur", onBlur);
@@ -1367,6 +1390,7 @@ export default function RemoteSessionPage({
     swapCmdCtrl,
     targetPlatform,
     macClient,
+    releaseHeldKeys,
     sendWsJson,
   ]);
 
@@ -1531,7 +1555,6 @@ export default function RemoteSessionPage({
       const pt = resolvePointerCoords(e.clientX, e.clientY, e.currentTarget);
       if (!pt) return;
       lastRemotePointRef.current = pt;
-      pressedMouseButtonsRef.current.add(e.button);
       sendWsJson(buildMouseMoveCmd(pt.x, pt.y));
       const cmd = buildMouseButtonCmd(
         e.button,
@@ -1540,7 +1563,10 @@ export default function RemoteSessionPage({
         pt.y,
         extractEventModifiers(e, swapCmdCtrl),
       );
-      if (cmd) sendWsJson(cmd);
+      if (cmd) {
+        pressedMouseButtonsRef.current.set(e.pointerId, e.button);
+        sendWsJson(cmd);
+      }
     },
     [
       touchpadMode,
@@ -1568,12 +1594,14 @@ export default function RemoteSessionPage({
         }
         touchpadRef.current.onPointerUpOrCancel(
           e.pointerId,
-          e.type === "pointercancel",
+          e.type !== "pointerup",
           sendWsJson,
         );
         return;
       }
-      if (!e.isPrimary) return;
+      const button = pressedMouseButtonsRef.current.get(e.pointerId);
+      if (button === undefined) return;
+      pressedMouseButtonsRef.current.delete(e.pointerId);
       e.preventDefault();
       try {
         if (e.currentTarget.hasPointerCapture(e.pointerId)) {
@@ -1583,12 +1611,11 @@ export default function RemoteSessionPage({
         // Ignore
       }
       cancelPendingMouseMove();
-      pressedMouseButtonsRef.current.delete(e.button);
-      const pt = resolvePointerCoords(e.clientX, e.clientY, e.currentTarget);
-      if (!pt) return;
+      const pt = (e.type === "pointerup" && resolvePointerCoords(e.clientX, e.clientY, e.currentTarget))
+        || lastRemotePointRef.current;
       lastRemotePointRef.current = pt;
       const cmd = buildMouseButtonCmd(
-        e.button,
+        button,
         false,
         pt.x,
         pt.y,
@@ -1695,19 +1722,7 @@ export default function RemoteSessionPage({
 
   const handleToggleKeyInputMode = () => {
     const next: KeyboardInputMode = keyInputMode === "map" ? "text" : "map";
-    const held = Array.from(pressedCodesRef.current);
-    pressedCodesRef.current.clear();
-    for (const cmd of buildReleasePressedCodes(
-      held,
-      targetPlatform,
-      keyInputMode,
-      swapCmdCtrl,
-    )) {
-      sendWsJson(cmd);
-    }
-    for (const cmd of buildReleaseAllModifiers()) {
-      sendWsJson(cmd);
-    }
+    releaseHeldKeys();
     setKeyInputMode(next);
     if (next === "text") {
       window.setTimeout(() => imeInputRef.current?.focus({ preventScroll: true }), 20);
@@ -1717,6 +1732,7 @@ export default function RemoteSessionPage({
   };
 
   const handleToggleSwapCmdCtrl = () => {
+    releaseHeldKeys();
     setSwapCmdCtrl((prev) => {
       const next = !prev;
       writeStorage("rustdeck_swap_cmd_ctrl", next ? "1" : "0");
@@ -1728,16 +1744,10 @@ export default function RemoteSessionPage({
     intentionalDisconnectRef.current = true;
     sessionPasswordRef.current = null;
     clearReconnectTimers();
-    audioPlayerRef.current?.stop();
-    setAudioEnabled(false);
-    sendWsJson({ type: "disconnect" });
+    teardownRef.current?.();
+    stageRef.current = "closed";
     setEndReason(t("remote.closed.defaultReason"));
     setStage("closed");
-    try {
-      wsRef.current?.close(1000, "user disconnect");
-    } catch {
-      // Ignore
-    }
   };
 
   const handleManualReconnect = () => {
@@ -1769,7 +1779,12 @@ export default function RemoteSessionPage({
       });
     }
     const { sampleRate, channels } = audioFormatRef.current;
-    const started = await audioPlayerRef.current.start(sampleRate, channels);
+    const player = audioPlayerRef.current;
+    const started = await player.start(sampleRate, channels);
+    if (player !== audioPlayerRef.current) {
+      player.destroy();
+      return;
+    }
     if (!started) {
       setAudioEnabled(false);
       return;
@@ -1870,24 +1885,23 @@ export default function RemoteSessionPage({
     });
   };
 
+  const filePlatform = peerInfo?.platform || ticketInfo?.platform || "";
   const handleFileCreateDir = (name: string) => {
     const jobId = nextFileJobIdRef.current++;
     pendingFileRefreshJobsRef.current.add(jobId);
-    const fullPath = joinRemotePath(fileCurrentPathRef.current, name);
+    const fullPath = joinRemotePath(fileCurrentPathRef.current, name, filePlatform);
     sendWsJson({ type: "file_create_dir", job_id: jobId, path: fullPath });
   };
 
-  const handleFileRename = (entry: RemoteFileEntry, newName: string) => {
+  const handleFileRename = (fullPath: string, newName: string) => {
     const jobId = nextFileJobIdRef.current++;
     pendingFileRefreshJobsRef.current.add(jobId);
-    const fullPath = joinRemotePath(fileCurrentPathRef.current, entry.name);
     sendWsJson({ type: "file_rename", job_id: jobId, path: fullPath, new_name: newName });
   };
 
-  const handleFileDelete = (entry: RemoteFileEntry) => {
+  const handleFileDelete = (entry: RemoteFileEntry, fullPath: string) => {
     const jobId = nextFileJobIdRef.current++;
     pendingFileRefreshJobsRef.current.add(jobId);
-    const fullPath = joinRemotePath(fileCurrentPathRef.current, entry.name);
     const isDir = entry.entry_type === 0 || entry.entry_type === 2 || entry.entry_type === 3;
     if (isDir) {
       sendWsJson({ type: "file_remove_dir", job_id: jobId, path: fullPath, recursive: true });
@@ -1905,9 +1919,14 @@ export default function RemoteSessionPage({
     });
   };
 
-  const handleFileDownload = (entry: RemoteFileEntry) => {
+  const handleFileDownload = (entry: RemoteFileEntry, fullPath: string) => {
+    let reserved = 0;
+    for (const dl of downloadBuffersRef.current.values()) reserved += dl.totalBytes;
+    if (!validDownloadSize(entry.size, reserved)) {
+      showToast(t("remote.files.tooLarge"), "error");
+      return;
+    }
     const jobId = nextFileJobIdRef.current++;
-    const fullPath = joinRemotePath(fileCurrentPathRef.current, entry.name);
     downloadBuffersRef.current.set(jobId, {
       name: entry.name,
       chunks: [],
@@ -1928,6 +1947,7 @@ export default function RemoteSessionPage({
   };
 
   const handleFileUpload = async (files: File[]) => {
+    const attempt = attemptIdRef.current;
     const dirPath = fileCurrentPathRef.current;
     if (!dirPath || files.length === 0) return;
 
@@ -1946,27 +1966,18 @@ export default function RemoteSessionPage({
         confirmText: t("remote.files.overwriteBtn"),
         danger: true,
       });
-      if (!ok) return;
+      if (!ok || attemptIdRef.current !== attempt || fileCurrentPathRef.current !== dirPath) return;
     }
+    if (stageRef.current !== "ready" || readOnlyRef.current || fileChannelState !== "ready") return;
 
     for (const file of files) {
       const jobId = nextFileJobIdRef.current++;
-      uploadRuntimeRef.current.set(jobId, {
-        file,
-        name: file.name,
-        offset: 0,
-        nextBlkId: 0,
-        inFlight: 0,
-        totalBytes: file.size,
-        ackedBytes: 0,
-        finishedSent: false,
-        cancelled: false,
-      });
+      uploadRuntimeRef.current.set(jobId, { name: file.name, window: new UploadWindow(file) });
       appendTransferTask({
         jobId,
         direction: "upload",
         name: file.name,
-        remotePath: joinRemotePath(dirPath, file.name),
+        remotePath: joinRemotePath(dirPath, file.name, filePlatform),
         totalBytes: file.size,
         transferredBytes: 0,
         startedAt: Date.now(),
@@ -1987,7 +1998,7 @@ export default function RemoteSessionPage({
     downloadBuffersRef.current.delete(jobId);
     const up = uploadRuntimeRef.current.get(jobId);
     if (up) {
-      up.cancelled = true;
+      up.window.cancelled = true;
       uploadRuntimeRef.current.delete(jobId);
     }
     sendWsJson({ type: "file_cancel", job_id: jobId });
@@ -1996,25 +2007,55 @@ export default function RemoteSessionPage({
     );
   };
 
-  const handleCopyRemoteClipboard = async () => {
-    if (!remoteClipboard) return;
-    const ok = await copyToClipboard(remoteClipboard);
+  const handleCopyRemoteClipboard = async (text: string) => {
+    if (!text || readOnlyRef.current) return;
+    const ok = await copyToClipboard(text);
     if (ok) {
-      setCopiedRemoteClip(true);
+      setCopiedRemoteClip(text === remoteClipboard);
       showToast(t("remote.clipboard.copiedLocal"), "success");
       window.setTimeout(() => setCopiedRemoteClip(false), 1600);
+    } else {
+      showToast(t("common.copyFailed"), "error");
     }
   };
 
+  // The protocol has no request IDs. Keep one outstanding push so a delayed
+  // ACK can never be attributed to a different clipboard item.
+  const pushClipboard = useCallback((payload: Parameters<typeof clipboardFrame>[0]) => {
+    const ws = wsRef.current;
+    if (readOnlyRef.current || stageRef.current !== "ready") return;
+    if (pendingClipboardRef.current) {
+      showToastRef.current(tRef.current("remote.clipboard.pending"), "warning");
+      return;
+    }
+    const frame = clipboardFrame(payload);
+    if (!frame) {
+      showToastRef.current(tRef.current("remote.clipboard.tooLarge"), "error");
+      return;
+    }
+    try {
+      if (ws?.readyState !== WebSocket.OPEN) throw new Error();
+      ws.send(frame);
+      const timer = window.setTimeout(() => {
+        if (!pendingClipboardRef.current) return;
+        pendingClipboardRef.current.expired = true;
+        showToastRef.current(tRef.current("remote.clipboard.timeout"), "error");
+      }, 15_000);
+      pendingClipboardRef.current = { image: payload.type === "clipboard_image", timer, expired: false };
+      setClipboardPending(true);
+    } catch {
+      showToastRef.current(tRef.current("remote.clipboard.pushFailed"), "error");
+    }
+  }, []);
+
   const handlePushClipboard = () => {
-    if (!localClipboardDraft) return;
-    sendWsJson({ type: "clipboard", text: localClipboardDraft });
-    showToast(t("remote.clipboard.sentToast"), "success");
+    if (localClipboardDraft) pushClipboard({ type: "clipboard", text: localClipboardDraft });
   };
 
   const handlePushClipboardImage = useCallback(
     async (blob: Blob) => {
       if (readOnlyRef.current) return;
+      const attempt = attemptIdRef.current;
       try {
         let pngBlob = blob;
         if (blob.type !== "image/png") {
@@ -2023,32 +2064,35 @@ export default function RemoteSessionPage({
           off.width = bitmap.width;
           off.height = bitmap.height;
           const ctx = off.getContext("2d");
-          if (ctx) {
+          try {
+            if (!ctx) throw new Error();
             ctx.drawImage(bitmap, 0, 0);
             const converted = await new Promise<Blob | null>((resolve) =>
               off.toBlob(resolve, "image/png"),
             );
-            if (converted) pngBlob = converted;
+            if (!converted) throw new Error();
+            pngBlob = converted;
+          } finally {
+            bitmap.close();
           }
-          bitmap.close();
         }
-        if (pngBlob.size > 4 * 1024 * 1024) {
+        if (pngBlob.size > MAX_CLIPBOARD_PNG) {
           showToastRef.current(tRef.current("remote.clipboard.imageTooLarge"), "warning");
           return;
         }
         const buf = await pngBlob.arrayBuffer();
+        if (attemptIdRef.current !== attempt) return;
         const bytes = new Uint8Array(buf);
         let binary = "";
         for (let i = 0; i < bytes.length; i += 0x8000) {
           binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
         }
-        sendWsJson({ type: "clipboard_image", png_b64: btoa(binary) });
-        showToastRef.current(tRef.current("remote.clipboard.imageSentToast"), "success");
+        pushClipboard({ type: "clipboard_image", png_b64: btoa(binary) });
       } catch {
         showToastRef.current(tRef.current("remote.clipboard.readFailed"), "warning");
       }
     },
-    [sendWsJson],
+    [pushClipboard],
   );
 
   // Global image Ctrl+V / Cmd+V paste onto remote clipboard when focused on canvas
@@ -2227,20 +2271,45 @@ export default function RemoteSessionPage({
     stage === "ready" && !readOnly && mobileBarOpen && !clipboardOpen && !filesOpen;
   const hasActiveFileTransfer = fileTransfers.some((tr) => tr.status === "active");
 
-  // Compute virtual cursor percentage inside remote display for Touchpad Mode when host does not embed cursor
-  const virtualCursorPct = useMemo(() => {
-    if (!touchpadMode || cursorEmbedded || !virtualCursor || stage !== "ready") {
-      return null;
-    }
-    const dispW = activeDisplayInfo?.width || videoSize.width;
-    const dispH = activeDisplayInfo?.height || videoSize.height;
-    if (!dispW || !dispH) return null;
-    const ox = activeDisplayInfo?.x ?? 0;
-    const oy = activeDisplayInfo?.y ?? 0;
-    const px = Math.max(0, Math.min(100, ((virtualCursor.x - ox) / dispW) * 100));
-    const py = Math.max(0, Math.min(100, ((virtualCursor.y - oy) / dispH) * 100));
-    return { left: `${px}%`, top: `${py}%` };
-  }, [touchpadMode, cursorEmbedded, virtualCursor, stage, activeDisplayInfo, videoSize]);
+  const [surfaceSize, setSurfaceSize] = useState({ width: 0, height: 0 });
+  useEffect(() => {
+    const surface = canvasRef.current ?? videoRef.current;
+    if (!surface || !touchpadMode) return;
+    const observer = new ResizeObserver(([entry]) => {
+      setSurfaceSize({ width: entry.contentRect.width, height: entry.contentRect.height });
+    });
+    observer.observe(surface);
+    return () => observer.disconnect();
+  }, [decoderMode, touchpadMode]);
+
+  const displayWidth = activeDisplayInfo?.width || videoSize.width;
+  const displayHeight = activeDisplayInfo?.height || videoSize.height;
+  const originX = activeDisplayInfo?.x ?? 0;
+  const originY = activeDisplayInfo?.y ?? 0;
+  useEffect(() => {
+    if (!touchpadMode || stage !== "ready" || !displayWidth || !displayHeight) return;
+    const displays = peerInfoRef.current?.displays;
+    const selected = displays?.[currentDisplay] ?? displays?.[0];
+    setZoomScale(1);
+    setVirtualCursor(touchpadRef.current.recenter(selected, displayWidth, displayHeight, sendWsJson));
+  }, [currentDisplay, displayWidth, displayHeight, originX, originY, stage, touchpadMode, sendWsJson]);
+
+  // Project through the same contained video box as pointer input. The fit
+  // surface fills its parent, with zoom applied around its center.
+  const virtualCursorPosition = useMemo(() => {
+    const { width, height } = surfaceSize;
+    if (!touchpadMode || cursorEmbedded || !virtualCursor || stage !== "ready" ||
+        !width || !height || !displayWidth || !displayHeight) return null;
+    const zoom = zoomScale > 1.01 ? zoomScale : 1;
+    const box = containedVideoRect({
+      width: width * zoom, height: height * zoom,
+      left: width * (1 - zoom) / 2, top: height * (1 - zoom) / 2,
+    }, videoSize.width || displayWidth, videoSize.height || displayHeight);
+    const u = Math.max(0, Math.min(1, (virtualCursor.x - originX) / Math.max(1, displayWidth - 1)));
+    const v = Math.max(0, Math.min(1, (virtualCursor.y - originY) / Math.max(1, displayHeight - 1)));
+    return { left: box.left + u * box.width, top: box.top + v * box.height };
+  }, [touchpadMode, cursorEmbedded, virtualCursor, stage, displayWidth, displayHeight,
+      originX, originY, videoSize, zoomScale, surfaceSize]);
 
   return (
     <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-950 text-slate-100 select-none">
@@ -2414,7 +2483,7 @@ export default function RemoteSessionPage({
         )}
 
       {/* Bidirectional Text & Image Clipboard Drawer */}
-      {stage === "ready" && clipboardOpen && (
+      {stage === "ready" && !readOnly && clipboardOpen && (
         <RemoteClipboardDrawer
           remoteClipboard={remoteClipboard}
           remoteClipboardImage={remoteClipboardImage}
@@ -2422,7 +2491,9 @@ export default function RemoteSessionPage({
           copiedRemoteClip={copiedRemoteClip}
           secureContext={secureContext}
           onChangeLocalDraft={setLocalClipboardDraft}
-          onCopyRemote={() => void handleCopyRemoteClipboard()}
+          history={clipboardHistory}
+          pending={clipboardPending}
+          onCopyRemote={(text) => void handleCopyRemoteClipboard(text)}
           onReadLocal={() => void handleReadLocalClipboard()}
           onPush={handlePushClipboard}
           onPushImage={(blob) => void handlePushClipboardImage(blob)}
@@ -2437,6 +2508,7 @@ export default function RemoteSessionPage({
           channelState={fileChannelState}
           channelError={fileChannelError}
           currentPath={fileCurrentPath}
+          platform={filePlatform}
           entries={fileEntries}
           loadingDir={fileLoadingDir}
           includeHidden={fileIncludeHidden}
@@ -2503,6 +2575,7 @@ export default function RemoteSessionPage({
             onPointerDown={handleSurfacePointerDown}
             onPointerUp={releasePointerButton}
             onPointerCancel={releasePointerButton}
+            onLostPointerCapture={releasePointerButton}
           />
         ) : (
           <video
@@ -2517,15 +2590,16 @@ export default function RemoteSessionPage({
             onPointerDown={handleSurfacePointerDown}
             onPointerUp={releasePointerButton}
             onPointerCancel={releasePointerButton}
+            onLostPointerCapture={releasePointerButton}
           />
         )}
 
         {/* Synced Virtual Cursor Indicator in Touchpad Mode when remote cursor isn't embedded */}
-        {virtualCursorPct && scaleMode === "fit" && (
+        {virtualCursorPosition && scaleMode === "fit" && (
           <div
             aria-hidden="true"
             className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
-            style={virtualCursorPct}
+            style={virtualCursorPosition}
           >
             <div className="h-4 w-4 rounded-full border-2 border-cyan-300 bg-cyan-400/25 shadow-[0_0_10px_rgba(34,211,238,0.85)]" />
           </div>
