@@ -1,7 +1,10 @@
 # =============================================================================
 # RustDeck — Open-Source Self-Hosted Web Console & API Server for RustDesk
 #
-# 支持多种数据库与部署组合（开箱默认 SQLite，亦可按需开启内置全栈 / PostgreSQL / MySQL / 外部 hbbs+hbbr）：
+# 默认 SQLite 无需 .env 或数据库密码。启用内置数据库时，复制 .env.example 为 .env，
+# 仅为所选数据库的账号分别生成独立强密码（每项运行一次 openssl rand -hex 32）。
+# 新密码变量为空时兼容旧变量 RUSTDESK_PG_PASS、RUSTDESK_MYSQL_PASS、RUSTDESK_MYSQL_ROOT_PASS，无默认密码。
+# 默认使用 SQLite，亦可按需开启内置全栈 / PostgreSQL / MySQL / 外部 hbbs+hbbr：
 #   1) 默认 SQLite（仅运行 RustDeck API 与 Web 控制台，适合已有 hbbs/hbbr 或使用公共服务器的场景）：
 #        docker compose up -d
 #   2) 单容器内置全栈（推荐！零外部 hbbs/hbbr，由单个 rustdeck 容器接管 21114-21117 全部端口）：
@@ -10,14 +13,14 @@
 #   3) SQLite + 官方开源 hbbs/hbbr 外挂全栈：
 #        docker compose --profile full up -d
 #   4) 使用内置 PostgreSQL 16：
-#        先在 .env 中设置：
-#          RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+#        先在 .env 中设置 POSTGRES_PASSWORD，并将同一密码填入连接串：
+#          RUSTDESK_DATABASE_URL=postgres://rustdesk:<POSTGRES_PASSWORD>@postgres:5432/rustdesk
 #        再运行：
 #          docker compose --profile postgres up -d
 #        （可与全栈叠加：docker compose --profile postgres --profile full up -d）
 #   5) 使用内置 MySQL 8.4：
-#        先在 .env 中设置：
-#          RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+#        先在 .env 中设置 MYSQL_PASSWORD 和 MYSQL_ROOT_PASSWORD，并将普通用户密码填入连接串：
+#          RUSTDESK_DATABASE_URL=mysql://rustdesk:<MYSQL_PASSWORD>@mysql:3306/rustdesk
 #        再运行：
 #          docker compose --profile mysql up -d
 #        （可与全栈叠加：docker compose --profile mysql --profile full up -d）
@@ -50,7 +53,9 @@ services:
       # 如需通过本机 Caddy/Nginx 反代且不希望公网直连明文端口，可改为 "127.0.0.1:21114:21114"
       - "${RUSTDESK_API_HOST_PORT:-21114}:21114"
     volumes:
-      - ./data:/data
+      # 升级时先迁移旧目录中的 SQLite 数据与密钥。仅当 ./data 不含其他服务的数据时才可改用 ./data:/data。
+      # mkdir -p ./data && chown -R 10001:10001 ./data
+      - rustdeck_data:/data
     environment:
       # 容器内监听地址固定映射到 21114
       RUSTDESK_API_ADDR: 0.0.0.0:21114
@@ -66,16 +71,19 @@ services:
       RUSTDESK_ONLINE_TIMEOUT_SECS: ${RUSTDESK_ONLINE_TIMEOUT_SECS:-90}
       # 公网安全加固与运维配置
       RUSTDESK_TRUST_PROXY: ${RUSTDESK_TRUST_PROXY:-false}
+      RUSTDESK_UPDATE_CHECK: ${RUSTDESK_UPDATE_CHECK:-true}
+      RUSTDESK_PUBLIC_URL: ${RUSTDESK_PUBLIC_URL:-}
+      RUSTDESK_ALLOW_PRIVATE_OUTBOUND: ${RUSTDESK_ALLOW_PRIVATE_OUTBOUND:-false}
       RUSTDESK_ALLOW_UNBOUND_REGISTER: ${RUSTDESK_ALLOW_UNBOUND_REGISTER:-true}
       RUSTDESK_AUDIT_RETENTION_DAYS: ${RUSTDESK_AUDIT_RETENTION_DAYS:-90}
-      RUSTDESK_CORS_ORIGIN: "${RUSTDESK_CORS_ORIGIN:-*}"
+      RUSTDESK_CORS_ORIGIN: "${RUSTDESK_CORS_ORIGIN:-}"
       RUSTDESK_MAX_BODY_BYTES: ${RUSTDESK_MAX_BODY_BYTES:-2097152}
       # 可选：用于 Web 控制台「客户端接入」页面展示你的 ID/中继服务器与公钥
       RUSTDESK_ID_SERVER: ${RUSTDESK_ID_SERVER:-}
       RUSTDESK_RELAY_SERVER: ${RUSTDESK_RELAY_SERVER:-}
       RUSTDESK_KEY: ${RUSTDESK_KEY:-}
       # 可选：内置净室 Rendezvous 信令引擎 & 内置轻量中继引擎（默认关闭；使用 docker-compose.builtin.yml 一键启用并映射 21115-21117）
-      # 注意：容器内密钥路径固定为 /data/id_ed25519（映射到宿主机 ./data），防止 .env 中的相对路径写入临时容器层
+      # 注意：容器内密钥路径固定为 /data/id_ed25519（保存在 rustdeck_data 卷中），防止 .env 中的相对路径写入临时容器层
       RUSTDESK_RENDEZVOUS_ENABLED: ${RUSTDESK_RENDEZVOUS_ENABLED:-false}
       RUSTDESK_RENDEZVOUS_ADDR: ${RUSTDESK_RENDEZVOUS_ADDR:-0.0.0.0:21116}
       RUSTDESK_RENDEZVOUS_NAT_PORT: ${RUSTDESK_RENDEZVOUS_NAT_PORT:-0}
@@ -113,15 +121,16 @@ services:
       start_period: 5s
     networks:
       - rustdeck-net
+      - db_internal
 
   # ---------------------------------------------------------------------------
   # 可选数据库组件：PostgreSQL 16
   # 启用方式：
-  #   1) 在 .env 中设置：
-  #      RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+  #   1) 在 .env 中设置 POSTGRES_PASSWORD 并配置连接串：
+  #      RUSTDESK_DATABASE_URL=postgres://rustdesk:<POSTGRES_PASSWORD>@postgres:5432/rustdesk
   #   2) 运行：docker compose --profile postgres up -d
   #      （如需同时启动 hbbs/hbbr：docker compose --profile postgres --profile full up -d）
-  # 注意：如修改了 RUSTDESK_PG_PASS，请同步更新 RUSTDESK_DATABASE_URL 中的密码
+  # 将 <POSTGRES_PASSWORD> 替换为实际密码（URL 中的特殊字符需百分号编码）。
   # ---------------------------------------------------------------------------
   postgres:
     image: postgres:16-alpine
@@ -131,7 +140,7 @@ services:
     environment:
       POSTGRES_DB: rustdesk
       POSTGRES_USER: rustdesk
-      POSTGRES_PASSWORD: ${RUSTDESK_PG_PASS:-rustdesk123456}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-${RUSTDESK_PG_PASS:-}}
     volumes:
       - ./data/postgres:/var/lib/postgresql/data
     healthcheck:
@@ -141,16 +150,16 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - rustdeck-net
+      - db_internal
 
   # ---------------------------------------------------------------------------
   # 可选数据库组件：MySQL 8.4
   # 启用方式：
-  #   1) 在 .env 中设置：
-  #      RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+  #   1) 在 .env 中设置 MYSQL_PASSWORD 和 MYSQL_ROOT_PASSWORD 并配置连接串：
+  #      RUSTDESK_DATABASE_URL=mysql://rustdesk:<MYSQL_PASSWORD>@mysql:3306/rustdesk
   #   2) 运行：docker compose --profile mysql up -d
   #      （如需同时启动 hbbs/hbbr：docker compose --profile mysql --profile full up -d）
-  # 注意：如修改了 RUSTDESK_MYSQL_PASS，请同步更新 RUSTDESK_DATABASE_URL 中的密码
+  # 将 <MYSQL_PASSWORD> 替换为实际密码（URL 中的特殊字符需百分号编码）。请勿使用 root 账号连接。
   # ---------------------------------------------------------------------------
   mysql:
     image: mysql:8.4
@@ -160,8 +169,8 @@ services:
     environment:
       MYSQL_DATABASE: rustdesk
       MYSQL_USER: rustdesk
-      MYSQL_PASSWORD: ${RUSTDESK_MYSQL_PASS:-rustdesk123456}
-      MYSQL_ROOT_PASSWORD: ${RUSTDESK_MYSQL_ROOT_PASS:-root123456}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD:-${RUSTDESK_MYSQL_PASS:-}}
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD:-${RUSTDESK_MYSQL_ROOT_PASS:-}}
     volumes:
       - ./data/mysql:/var/lib/mysql
     healthcheck:
@@ -171,7 +180,7 @@ services:
       retries: 5
       start_period: 20s
     networks:
-      - rustdeck-net
+      - db_internal
 
   # ---------------------------------------------------------------------------
   # 可选全栈组件：官方开源 RustDesk ID/注册服务器 (hbbs)
@@ -219,3 +228,8 @@ services:
 networks:
   rustdeck-net:
     driver: bridge
+  db_internal:
+    internal: true
+
+volumes:
+  rustdeck_data:
