@@ -214,16 +214,18 @@ export function SystemPage({
               return (
                 <div
                   key={wh.id}
-                  className="flex flex-wrap items-start justify-between gap-4 px-5 py-4 transition hover:bg-slate-800/25"
+                  className="flex flex-col gap-3 px-5 py-4 transition-colors hover:bg-slate-800/25 sm:flex-row sm:items-start sm:justify-between sm:gap-4"
                 >
                   <div className="min-w-0 flex-1 space-y-2">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-medium text-slate-100">
                         {wh.name}
-                        {wh.has_secret && (
-                          <span className="ml-2 text-xs text-emerald-400">{t("system.webhook.configured")}</span>
-                        )}
                       </span>
+                      {wh.has_secret && (
+                        <ToneBadge tone="emerald">
+                          {t("system.webhook.configured")}
+                        </ToneBadge>
+                      )}
                       <ToneBadge tone={pMeta.tone}>
                         {t(pMeta.labelKey)}
                       </ToneBadge>

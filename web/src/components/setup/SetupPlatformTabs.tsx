@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState, type KeyboardEvent } from "react";
-import { Apple, Copy, Download, Monitor, Shield, Terminal } from "lucide-react";
+import { Apple, Copy, Download, Info, Monitor, Shield, ShieldAlert, Terminal } from "lucide-react";
 import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
 import type { DesktopOs } from "../../utils/format";
@@ -367,10 +367,19 @@ export function SetupPlatformTabs({
           </div>
 
           {permanentPassword && (
-            <p role="status" className="text-sm text-amber-300">{t("setup.provision.passwordHidden")}</p>
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-lg border border-amber-500/35 bg-amber-500/10 px-3.5 py-2.5 text-[13px] leading-relaxed text-amber-200"
+            >
+              <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-400" aria-hidden="true" />
+              <span>{t("setup.provision.passwordHidden")}</span>
+            </div>
           )}
           {autoInstall && platform === "linux" && (
-            <p className="text-xs text-slate-400">{t("setup.provision.linuxRequirements")}</p>
+            <div className="flex items-start gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--surface-0)] px-3 py-2 text-xs leading-5 text-slate-400">
+              <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" aria-hidden="true" />
+              <span>{t("setup.provision.linuxRequirements")}</span>
+            </div>
           )}
           <CodeBlock
             title={provisioning?.title ?? t("setup.provision.title")}

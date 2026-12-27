@@ -121,16 +121,29 @@ export function RemoteClipboardDrawer({
         </div>
 
         {history.length > 1 && (
-          <details className="text-xs text-slate-300">
-            <summary className="cursor-pointer">{t("remote.clipboard.history")}</summary>
-            {history.slice(1).filter(Boolean).map((text, index) => (
-              <div key={index} className="mt-1 flex items-center gap-2">
-                <span className="min-w-0 flex-1 truncate whitespace-pre">{text}</span>
-                <button type="button" className="text-blue-300" onClick={() => onCopyRemote(text)}>
-                  {t("remote.clipboard.copyLocal")}
-                </button>
-              </div>
-            ))}
+          <details className="rounded-xl border border-slate-800/90 bg-slate-950/60 px-3 py-2 text-xs text-slate-300">
+            <summary className="cursor-pointer select-none font-medium text-slate-300 transition-colors hover:text-slate-100">
+              {t("remote.clipboard.history")} ({history.slice(1).filter(Boolean).length})
+            </summary>
+            <div className="mt-2 space-y-1.5 border-t border-slate-800/80 pt-2">
+              {history.slice(1).filter(Boolean).map((text, index) => (
+                <div
+                  key={index}
+                  className="flex items-center justify-between gap-2 rounded-lg border border-slate-800/70 bg-slate-900/70 px-2.5 py-1.5"
+                >
+                  <span className="min-w-0 flex-1 truncate font-mono text-[11px] whitespace-pre text-slate-300">
+                    {text}
+                  </span>
+                  <button
+                    type="button"
+                    className="shrink-0 rounded-md border border-slate-700/80 bg-slate-800/80 px-2 py-0.5 text-[11px] font-medium text-blue-300 transition-colors hover:bg-slate-700 hover:text-blue-200"
+                    onClick={() => onCopyRemote(text)}
+                  >
+                    {t("remote.clipboard.copyLocal")}
+                  </button>
+                </div>
+              ))}
+            </div>
           </details>
         )}
         {remoteClipboardImage && (

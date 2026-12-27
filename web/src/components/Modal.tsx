@@ -7,7 +7,7 @@ import {
   type RefObject,
 } from "react";
 import { createPortal } from "react-dom";
-import { X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import { useI18n } from "../i18n";
 import { popOverlay, pushOverlay } from "./overlayManager";
 
@@ -246,9 +246,9 @@ export function Modal({
       <div className="surface-elevated flex max-h-[90dvh] w-full flex-col overflow-hidden rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)]">
         <div className="flex items-start justify-between gap-4 border-b border-[var(--border-subtle)] px-5 py-4">
           <div className="min-w-0">
-            <h1 id={titleId} className="truncate text-[17px] font-semibold tracking-[-0.02em] text-slate-100">
+            <h2 id={titleId} className="truncate text-[17px] font-semibold tracking-[-0.02em] text-slate-100">
               {title}
-            </h1>
+            </h2>
             {subtitle && (
               <p id={subtitleId} className="mt-0.5 text-[13px] text-slate-400">
                 {subtitle}
@@ -258,7 +258,7 @@ export function Modal({
           <button
             type="button"
             onClick={onClose}
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-800 hover:text-slate-100"
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 transition-colors hover:bg-slate-800 hover:text-slate-100"
             aria-label={t("common.closeModal")}
           >
             <X className="h-4 w-4" aria-hidden="true" />
@@ -267,8 +267,12 @@ export function Modal({
 
         <div data-rd-notifications="" className="max-h-[25dvh] overflow-y-auto empty:hidden" />
         {error && (
-          <div role="alert" className="max-h-32 overflow-auto border-b border-rose-500/30 bg-rose-500/10 px-5 py-3 text-sm break-words text-rose-300">
-            {error}
+          <div
+            role="alert"
+            className="flex max-h-32 items-start gap-2.5 overflow-auto border-b border-rose-500/30 bg-rose-500/10 px-5 py-3 text-[13px] leading-5 break-words text-rose-200"
+          >
+            <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+            <span className="min-w-0 flex-1">{error}</span>
           </div>
         )}
         <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>

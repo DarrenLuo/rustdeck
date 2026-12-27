@@ -611,7 +611,7 @@ export default function TerminalSessionPage({
                 disabled={shell !== "running"}
                 onClick={() => void handlePasteClipboard()}
                 title={t("remote.terminal.pasteClipboard")}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 hover:bg-slate-700"
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 transition-colors hover:bg-slate-700 disabled:cursor-not-allowed disabled:opacity-45"
               >
                 <ClipboardPaste className="h-3.5 w-3.5" aria-hidden="true" />
                 <span className="hidden md:inline">{t("remote.terminal.paste")}</span>
@@ -650,15 +650,32 @@ export default function TerminalSessionPage({
       </header>
 
       {stage === "ready" && shell === "failed" && (
-        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 bg-rose-500/10 px-4 py-3 text-sm text-rose-200">
-          <span>{openError}</span>
-          <button type="button" className="rounded-lg border border-rose-400/50 px-3 py-1" onClick={handleReopenShell}>
-            {t("remote.terminal.retryOpen")}
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 border-b border-rose-500/30 bg-rose-500/12 px-4 py-2.5 text-[13px] text-rose-200"
+        >
+          <span className="inline-flex items-center gap-2 font-medium">
+            <AlertTriangle className="h-4 w-4 shrink-0 text-rose-400" aria-hidden="true" />
+            <span>{openError}</span>
+          </span>
+          <button
+            type="button"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-400/50 bg-rose-500/20 px-3 py-1 text-xs font-medium text-rose-100 transition-colors hover:bg-rose-500/30"
+            onClick={handleReopenShell}
+          >
+            <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>{t("remote.terminal.retryOpen")}</span>
           </button>
         </div>
       )}
       {stage === "ready" && shell === "opening" && (
-        <div role="status" className="px-4 py-2 text-sm">{t("remote.terminal.connecting")}</div>
+        <div
+          role="status"
+          className="flex items-center gap-2 border-b border-slate-800/90 bg-slate-900/90 px-4 py-2 text-xs text-slate-300"
+        >
+          <Loader2 className="h-3.5 w-3.5 animate-spin text-emerald-400" aria-hidden="true" />
+          <span>{t("remote.terminal.connecting")}</span>
+        </div>
       )}
 
       {/* Main Terminal Viewport */}

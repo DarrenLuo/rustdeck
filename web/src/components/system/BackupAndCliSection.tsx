@@ -4,6 +4,7 @@ import {
   Download,
   HardDriveDownload,
   Loader2,
+  ShieldAlert,
   Terminal,
   Upload,
 } from "lucide-react";
@@ -21,7 +22,7 @@ interface BackupAndCliSectionProps {
 const CLI_SNIPPETS: Array<{ titleKey: TranslationKey; cmd: string }> = [
   {
     titleKey: "system.cli.resetPassword",
-    cmd: "rustdeck --db data/rustdesk.db reset-password --user admin --password NewStrongPassword123",
+    cmd: "printf '%s\\n' '<strong-password>' | rustdeck --db data/rustdesk.db reset-password --user admin --password-stdin",
   },
   {
     titleKey: "system.cli.reset2fa",
@@ -190,10 +191,29 @@ export function BackupAndCliSection({
           <div className="rounded-xl border border-slate-800 bg-slate-950/60 p-3.5 text-xs leading-5 text-slate-400">
             {t("system.backup.desc")}
           </div>
-          <label className="flex items-start gap-2 text-sm text-amber-300">
-            <input type="checkbox" className="mt-1" disabled={exporting} checked={includeSecrets}
-              onChange={(event) => setIncludeSecrets(event.target.checked)} />
-            {t("system.backup.includeSecrets")}
+          <label
+            className={`flex cursor-pointer items-start gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs leading-5 transition-colors ${
+              includeSecrets
+                ? "border-amber-500/45 bg-amber-500/10 text-amber-200"
+                : "border-slate-800 bg-slate-950/60 text-slate-300 hover:border-slate-700"
+            }`}
+          >
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 shrink-0 rounded border-slate-600 bg-slate-900 accent-amber-500"
+              disabled={exporting}
+              checked={includeSecrets}
+              onChange={(event) => setIncludeSecrets(event.target.checked)}
+            />
+            <span className="flex min-w-0 items-start gap-1.5">
+              <ShieldAlert
+                className={`mt-0.5 h-3.5 w-3.5 shrink-0 ${
+                  includeSecrets ? "text-amber-400" : "text-slate-500"
+                }`}
+                aria-hidden="true"
+              />
+              <span>{t("system.backup.includeSecrets")}</span>
+            </span>
           </label>
         </div>
 
@@ -272,7 +292,7 @@ export function BackupAndCliSection({
                 <button
                   type="button"
                   onClick={() => void handleCopyCmd(item.cmd)}
-                  className="inline-flex min-h-7 items-center gap-1 rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 transition hover:border-blue-500/40 hover:text-blue-300"
+                  className="inline-flex min-h-7 shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-slate-800 bg-slate-900 px-2.5 py-1 text-[11px] text-slate-300 transition-colors hover:border-blue-500/40 hover:text-blue-300"
                 >
                   <Copy className="h-3 w-3" />
                   <span>{t("common.copy")}</span>

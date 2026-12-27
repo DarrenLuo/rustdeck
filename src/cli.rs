@@ -107,7 +107,9 @@ fn read_secret(value: Option<String>, stdin: bool) -> AppResult<String> {
     std::io::stdin()
         .read_line(&mut line)
         .map_err(|_| AppError::bad_request("Failed to read secret from stdin"))?;
-    let line = line.trim_end_matches(['\r', '\n']);
+    let line = line
+        .trim_start_matches('\u{feff}')
+        .trim_end_matches(['\r', '\n']);
     if line.is_empty() {
         return Err(AppError::bad_request("Empty secret on stdin"));
     }

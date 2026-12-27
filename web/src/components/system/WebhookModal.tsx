@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Info, Loader2, Save } from "lucide-react";
+import { CheckCircle2, Info, Loader2, Save } from "lucide-react";
 import { createWebhook, updateWebhook } from "../../api/system";
 import type { WebhookConfig, WebhookProvider } from "../../api/types";
 import { useI18n } from "../../i18n";
@@ -83,7 +83,7 @@ export function WebhookModal({
       setFormError(t("system.webhook.modal.errUrlProtocol"));
       return;
     }
-    if (provider === "telegram" && !trimmedSecret && !editing?.has_secret) {
+    if (provider === "telegram" && !trimmedSecret && (!editing?.has_secret || clearSecret)) {
       setFormError(t("system.webhook.modal.errTelegramChatId"));
       return;
     }
@@ -258,11 +258,25 @@ export function WebhookModal({
         </label>
 
         {editing?.has_secret && (
-          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-            <span className="text-emerald-400">{t("system.webhook.configured")}</span>
-            <label className="flex items-center gap-2">
-              <input type="checkbox" checked={clearSecret} onChange={(e) => setClearSecret(e.target.checked)} />
-              {t("system.webhook.clear")}
+          <div
+            className={`flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
+              clearSecret
+                ? "border-amber-500/35 bg-amber-500/10 text-amber-200"
+                : "border-emerald-500/25 bg-emerald-500/8 text-emerald-300"
+            }`}
+          >
+            <span className="inline-flex items-center gap-1.5 font-medium">
+              <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{t("system.webhook.configured")}</span>
+            </span>
+            <label className="inline-flex cursor-pointer items-center gap-2 text-slate-200">
+              <input
+                type="checkbox"
+                checked={clearSecret}
+                onChange={(e) => setClearSecret(e.target.checked)}
+                className="h-3.5 w-3.5 rounded border-slate-600 bg-slate-950 accent-amber-500"
+              />
+              <span>{t("system.webhook.clear")}</span>
             </label>
           </div>
         )}
