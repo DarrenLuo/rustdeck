@@ -7,18 +7,28 @@ use crate::{
 use axum::{
     Json,
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::{StatusCode, header},
     response::IntoResponse,
 };
 use serde_json::{Value, json};
 
+#[derive(serde::Deserialize)]
+pub struct ExportOptions {
+    #[serde(default)]
+    include_secrets: bool,
+}
+
 pub async fn export_backup(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
+    Query(options): Query<ExportOptions>,
 ) -> AppResult<impl IntoResponse> {
     require_admin(&session)?;
-    let snapshot = state.store.export_backup().await?;
+    let snapshot = state
+        .store
+        .export_backup_with_options(options.include_secrets)
+        .await?;
     let payload = serde_json::to_vec_pretty(&snapshot)
         .map_err(|e| AppError::internal(format!("Failed to serialize backup snapshot: {e}")))?;
 
@@ -31,6 +41,10 @@ pub async fn export_backup(
                 "attachment; filename=\"rustdesk-backup.json\"",
             ),
         ],
+        [(
+            "X-RustDeck-Max-Import-Bytes",
+            super::backup_import_limit(state.config.max_body_bytes).to_string(),
+        )],
         payload,
     ))
 }
@@ -43,9 +57,7 @@ pub async fn import_backup(
     require_admin(&session)?;
     let snapshot: BackupSnapshot = parse_json_body(&body)?;
     let report = state.store.import_backup(snapshot, session.user.id).await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    super::refresh_relay_table(&state).await;
     Ok(Json(json!({
         "ok": true,
         "imported": report,

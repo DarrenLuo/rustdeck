@@ -5,6 +5,59 @@ use common::{login_like_flutter, post_heartbeat, post_sysinfo, send_empty, send_
 use serde_json::json;
 
 #[tokio::test]
+async fn batch_rejects_bad_inputs_before_changing_devices() {
+    use common::{expect_ok_json, login_as, post_json};
+    let app = setup_app().await;
+    let token = login_as(&app, "admin", "admin123456").await;
+    let id = "123456";
+    let devices = "/api/console/devices";
+    let batch = "/api/console/devices/batch";
+    expect_ok_json(
+        &app,
+        Method::POST,
+        devices,
+        Some(&token),
+        Some(json!({"id":id})),
+    )
+    .await;
+    let ids: Vec<_> = (123456..=123656).map(|i| i.to_string()).collect();
+    let (status, response, _) = post_json(
+        &app,
+        batch,
+        Some(&token),
+        Some(json!({"action":"delete","device_ids":ids})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response["error"],
+        "Batch size cannot exceed 200 devices per request"
+    );
+    for mut payload in [
+        json!({"action":"assign_group"}),
+        json!({"action":"assign_strategy"}),
+        json!({"action":"set_watch_offline"}),
+        json!({"action":"set_watch"}),
+        json!({"action":"set_watch","watch_enabled":"true"}),
+        json!({"action":"set_status"}),
+        json!({"action":"set_status","status":2}),
+    ] {
+        payload["device_ids"] = json!([id]);
+        let (status, _, raw) = post_json(&app, batch, Some(&token), Some(payload)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{raw}");
+    }
+    for mut payload in [
+        json!({"action":"assign_group","group_id":null}),
+        json!({"action":"assign_strategy","strategy_id":null}),
+        json!({"action":"set_watch","watch_enabled":true}),
+    ] {
+        payload["device_ids"] = json!(vec![id; 201]);
+        let result = expect_ok_json(&app, Method::POST, batch, Some(&token), Some(payload)).await;
+        assert_eq!(result["succeeded"], json!([id]));
+    }
+}
+
+#[tokio::test]
 async fn test_sysinfo_heartbeat_and_multi_machine_visibility() {
     let app = setup_app().await;
 

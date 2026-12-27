@@ -3,7 +3,7 @@
 //! Zero external OAuth/JWT crates required — reuses RustDeck's existing `reqwest` (rustls),
 //! `sha2`, `base64`, `rand`, and `serde_json` dependencies.
 
-use crate::store::OidcProviderRecord;
+use crate::{api::UserPayload, notify::validate_outbound_url, store::OidcProviderRecord};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
@@ -15,6 +15,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 const MAX_PENDING_FLOWS: usize = 512;
+const COMPLETION_TTL: Duration = Duration::from_secs(60);
 const FLOW_TTL: Duration = Duration::from_secs(300);
 const DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(600);
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -37,7 +38,9 @@ pub struct OidcIdentity {
 
 #[derive(Debug, Clone)]
 pub enum OidcFlowKind {
-    Web,
+    Web {
+        browser_nonce: String,
+    },
     Native {
         poll_code: String,
         device_id: String,
@@ -52,6 +55,7 @@ pub enum OidcFlowKind {
 pub struct PendingOidcFlow {
     pub provider_name: String,
     pub code_verifier: String,
+    pub nonce: String,
     pub redirect_uri: String,
     pub kind: OidcFlowKind,
     pub created_at: Instant,
@@ -69,19 +73,34 @@ pub struct NativeAuthComplete {
 struct NativePollEntry {
     device_id: String,
     device_uuid: String,
-    created_at: Instant,
+    deadline: Instant,
     outcome: Option<Result<NativeAuthComplete, String>>,
 }
 
-#[derive(Debug, Clone)]
+struct WebExchange {
+    browser_nonce: String,
+    access_token: String,
+    user: UserPayload,
+    deadline: Instant,
+}
+
+#[derive(Clone, Deserialize)]
+struct DiscoveryDoc {
+    authorization_endpoint: String,
+    token_endpoint: String,
+    #[serde(default)]
+    userinfo_endpoint: String,
+}
+
 struct CachedDiscovery {
-    endpoints: ResolvedOidcEndpoints,
+    doc: DiscoveryDoc,
     fetched_at: Instant,
 }
 
 #[derive(Default)]
 struct OidcRuntimeState {
     by_state: HashMap<String, PendingOidcFlow>,
+    web_exchanges: HashMap<String, WebExchange>,
     native_polls: HashMap<String, NativePollEntry>,
     discovery_cache: HashMap<String, CachedDiscovery>,
 }
@@ -89,7 +108,6 @@ struct OidcRuntimeState {
 /// Manages bounded in-memory PKCE states, native client poll codes, and Discovery caching.
 pub struct OidcFlowManager {
     inner: Mutex<OidcRuntimeState>,
-    http: reqwest::Client,
 }
 
 impl Default for OidcFlowManager {
@@ -100,41 +118,42 @@ impl Default for OidcFlowManager {
 
 impl OidcFlowManager {
     pub fn new() -> Self {
-        let http = reqwest::Client::builder()
-            .timeout(HTTP_TIMEOUT)
-            .user_agent("RustDeck-OIDC/0.6")
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
             inner: Mutex::new(OidcRuntimeState::default()),
-            http,
         }
     }
 
-    pub fn http(&self) -> &reqwest::Client {
-        &self.http
+    async fn http(&self, url: &str, allow_private: bool) -> Result<reqwest::Client, String> {
+        let target = validate_outbound_url(url, allow_private).await?;
+        target.client(
+            reqwest::Client::builder()
+                .timeout(HTTP_TIMEOUT)
+                .redirect(reqwest::redirect::Policy::none())
+                .user_agent("RustDeck-OIDC/0.6"),
+        )
     }
 
     fn prune(state: &mut OidcRuntimeState, now: Instant) {
         state
             .by_state
             .retain(|_, v| now.saturating_duration_since(v.created_at) < FLOW_TTL);
-        state
-            .native_polls
-            .retain(|_, v| now.saturating_duration_since(v.created_at) < FLOW_TTL);
+        state.native_polls.retain(|_, entry| now < entry.deadline);
+        state.web_exchanges.retain(|_, entry| now < entry.deadline);
         state
             .discovery_cache
             .retain(|_, v| now.saturating_duration_since(v.fetched_at) < DISCOVERY_CACHE_TTL);
     }
 
-    /// Creates and stores a new Web Console PKCE flow, returning `(state, code_challenge)`.
+    /// Creates and stores a new Web Console PKCE flow, returning `(state, code_challenge, nonce)`.
     pub fn start_web_flow(
         &self,
         provider_name: String,
         redirect_uri: String,
-    ) -> Result<(String, String), String> {
+        browser_nonce: String,
+    ) -> Result<(String, String, String), String> {
         let (verifier, challenge) = generate_pkce_pair();
         let state_token = random_url_token(24);
+        let nonce = random_url_token(24);
         let now = Instant::now();
 
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
@@ -147,15 +166,16 @@ impl OidcFlowManager {
             PendingOidcFlow {
                 provider_name,
                 code_verifier: verifier,
+                nonce: nonce.clone(),
                 redirect_uri,
-                kind: OidcFlowKind::Web,
+                kind: OidcFlowKind::Web { browser_nonce },
                 created_at: now,
             },
         );
-        Ok((state_token, challenge))
+        Ok((state_token, challenge, nonce))
     }
 
-    /// Creates and stores a native RustDesk client PKCE flow, returning `(state, poll_code, code_challenge)`.
+    /// Creates and stores a native RustDesk client PKCE flow, returning `(state, poll_code, code_challenge, nonce)`.
     #[allow(clippy::too_many_arguments)]
     pub fn start_native_flow(
         &self,
@@ -166,9 +186,10 @@ impl OidcFlowManager {
         device_name: String,
         device_os: String,
         client_ip: String,
-    ) -> Result<(String, String, String), String> {
+    ) -> Result<(String, String, String, String), String> {
         let (verifier, challenge) = generate_pkce_pair();
         let state_token = random_url_token(24);
+        let nonce = random_url_token(24);
         let poll_code = random_url_token(24);
         let now = Instant::now();
 
@@ -185,7 +206,7 @@ impl OidcFlowManager {
             NativePollEntry {
                 device_id: device_id.clone(),
                 device_uuid: device_uuid.clone(),
-                created_at: now,
+                deadline: now + FLOW_TTL,
                 outcome: None,
             },
         );
@@ -194,6 +215,7 @@ impl OidcFlowManager {
             PendingOidcFlow {
                 provider_name,
                 code_verifier: verifier,
+                nonce: nonce.clone(),
                 redirect_uri,
                 kind: OidcFlowKind::Native {
                     poll_code: poll_code.clone(),
@@ -206,7 +228,7 @@ impl OidcFlowManager {
                 created_at: now,
             },
         );
-        Ok((state_token, poll_code, challenge))
+        Ok((state_token, poll_code, challenge, nonce))
     }
 
     /// Atomically consumes a pending flow by its OAuth `state` parameter.
@@ -214,7 +236,12 @@ impl OidcFlowManager {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune(&mut guard, now);
-        guard.by_state.remove(state_token.trim())
+        let flow = guard.by_state.remove(state_token.trim())?;
+        if let OidcFlowKind::Native { poll_code, .. } = &flow.kind {
+            let entry = guard.native_polls.get_mut(poll_code)?;
+            entry.deadline = entry.deadline.max(now + COMPLETION_TTL);
+        }
+        Some(flow)
     }
 
     /// Records the completed result for a native client poll code.
@@ -222,13 +249,59 @@ impl OidcFlowManager {
         &self,
         poll_code: &str,
         outcome: Result<NativeAuthComplete, String>,
-    ) {
+    ) -> bool {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune(&mut guard, now);
         if let Some(entry) = guard.native_polls.get_mut(poll_code) {
+            entry.deadline = entry.deadline.max(now + COMPLETION_TTL);
             entry.outcome = Some(outcome);
+            return true;
         }
+        false
+    }
+
+    pub fn issue_web_exchange(
+        &self,
+        browser_nonce: String,
+        access_token: String,
+        user: UserPayload,
+    ) -> Option<String> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let now = Instant::now();
+        Self::prune(&mut guard, now);
+        if guard.web_exchanges.len() >= MAX_PENDING_FLOWS {
+            return None;
+        }
+        let code = random_url_token(32);
+        guard.web_exchanges.insert(
+            code.clone(),
+            WebExchange {
+                browser_nonce,
+                access_token,
+                user,
+                deadline: now + COMPLETION_TTL,
+            },
+        );
+        Some(code)
+    }
+
+    pub fn consume_web_exchange(
+        &self,
+        code: &str,
+        browser_nonce: &str,
+    ) -> Option<(String, UserPayload)> {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        Self::prune(&mut guard, Instant::now());
+        let entry = guard.web_exchanges.get(code)?;
+        if !crate::api::metrics::constant_time_eq(
+            entry.browser_nonce.as_bytes(),
+            browser_nonce.as_bytes(),
+        ) {
+            return None;
+        }
+        let consumed = guard.web_exchanges.remove(code)?;
+        Some((consumed.access_token, consumed.user))
     }
 
     /// Polls a native client OIDC login code.
@@ -271,6 +344,7 @@ impl OidcFlowManager {
     pub async fn resolve_endpoints(
         &self,
         provider: &OidcProviderRecord,
+        allow_private: bool,
     ) -> Result<ResolvedOidcEndpoints, String> {
         if !provider.auth_url.trim().is_empty() && !provider.token_url.trim().is_empty() {
             return Ok(ResolvedOidcEndpoints {
@@ -285,39 +359,45 @@ impl OidcFlowManager {
             return Err("OIDC provider missing both issuer and explicit endpoints".to_string());
         }
 
-        {
-            let now = Instant::now();
-            let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            if let Some(cached) = guard.discovery_cache.get(issuer)
-                && now.saturating_duration_since(cached.fetched_at) < DISCOVERY_CACHE_TTL
-            {
-                return Ok(cached.endpoints.clone());
+        let cached = {
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            Self::prune(&mut guard, Instant::now());
+            guard
+                .discovery_cache
+                .get(issuer)
+                .map(|cached| cached.doc.clone())
+        };
+        let doc = if let Some(doc) = cached {
+            doc
+        } else {
+            let discovery_url = format!("{issuer}/.well-known/openid-configuration");
+            let resp = self
+                .http(&discovery_url, allow_private)
+                .await?
+                .get(&discovery_url)
+                .send()
+                .await
+                .map_err(|_| "Failed to fetch OIDC discovery document")?;
+            if !resp.status().is_success() {
+                return Err(format!(
+                    "OIDC discovery returned HTTP {}",
+                    resp.status().as_u16()
+                ));
             }
-        }
-
-        let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-        let resp = self.http.get(&discovery_url).send().await.map_err(|e| {
-            format!("Failed to fetch OIDC discovery document ({discovery_url}): {e}")
-        })?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "OIDC discovery returned HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
-
-        #[derive(Deserialize)]
-        struct DiscoveryDoc {
-            authorization_endpoint: String,
-            token_endpoint: String,
-            #[serde(default)]
-            userinfo_endpoint: String,
-        }
-
-        let doc: DiscoveryDoc = resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid OIDC discovery JSON: {e}"))?;
+            let doc: DiscoveryDoc = resp
+                .json()
+                .await
+                .map_err(|_| "Invalid OIDC discovery JSON")?;
+            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+            guard.discovery_cache.insert(
+                issuer.to_owned(),
+                CachedDiscovery {
+                    doc: doc.clone(),
+                    fetched_at: Instant::now(),
+                },
+            );
+            doc
+        };
 
         let endpoints = ResolvedOidcEndpoints {
             auth_url: if !provider.auth_url.trim().is_empty() {
@@ -337,19 +417,6 @@ impl OidcFlowManager {
             },
         };
 
-        {
-            let now = Instant::now();
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            Self::prune(&mut guard, now);
-            guard.discovery_cache.insert(
-                issuer.to_string(),
-                CachedDiscovery {
-                    endpoints: endpoints.clone(),
-                    fetched_at: now,
-                },
-            );
-        }
-
         Ok(endpoints)
     }
 
@@ -359,35 +426,34 @@ impl OidcFlowManager {
         provider: &OidcProviderRecord,
         endpoints: &ResolvedOidcEndpoints,
         code: &str,
-        code_verifier: &str,
-        redirect_uri: &str,
+        flow: &PendingOidcFlow,
+        allow_private: bool,
     ) -> Result<OidcIdentity, String> {
         let mut form: Vec<(&str, &str)> = vec![
             ("grant_type", "authorization_code"),
             ("code", code),
-            ("redirect_uri", redirect_uri),
+            ("redirect_uri", &flow.redirect_uri),
             ("client_id", provider.client_id.trim()),
-            ("code_verifier", code_verifier),
+            ("code_verifier", &flow.code_verifier),
         ];
         if !provider.client_secret.trim().is_empty() {
             form.push(("client_secret", provider.client_secret.trim()));
         }
 
         let token_resp = self
-            .http
+            .http(&endpoints.token_url, allow_private)
+            .await?
             .post(&endpoints.token_url)
             .header("Accept", "application/json")
             .form(&form)
             .send()
             .await
-            .map_err(|e| format!("OIDC token request failed: {e}"))?;
+            .map_err(|_| "OIDC token request failed")?;
 
         if !token_resp.status().is_success() {
-            let status = token_resp.status().as_u16();
-            let body = token_resp.text().await.unwrap_or_default();
             return Err(format!(
-                "OIDC token exchange failed (HTTP {status}): {}",
-                body.chars().take(240).collect::<String>()
+                "OIDC token exchange failed (HTTP {})",
+                token_resp.status().as_u16()
             ));
         }
 
@@ -410,38 +476,41 @@ impl OidcFlowManager {
             .unwrap_or("")
             .trim()
             .to_string();
-        let id_token = token_json
-            .get("id_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-
-        let mut merged_claims = serde_json::Map::new();
-        if !id_token.is_empty()
-            && let Some(jwt_claims) = decode_jwt_payload_claims(&id_token)
-            && let Some(obj) = jwt_claims.as_object()
-        {
-            for (k, v) in obj {
-                merged_claims.insert(k.clone(), v.clone());
+        // Reject invalid ID tokens before considering any claims (including userinfo).
+        let mut merged_claims = match token_json.get("id_token") {
+            None => serde_json::Map::new(),
+            Some(value) => {
+                let jwt = value.as_str().ok_or("Invalid OIDC id_token")?;
+                let claims = decode_jwt_payload_claims(jwt).ok_or("Malformed OIDC id_token")?;
+                validate_id_claims(&claims, provider, &flow.nonce, crate::store::now_ts())?;
+                let Value::Object(claims) = claims else {
+                    return Err("Invalid OIDC claims".into());
+                };
+                claims
             }
-        }
+        };
 
         if !endpoints.userinfo_url.trim().is_empty() && !access_token.is_empty() {
             let ui_resp = self
-                .http
+                .http(&endpoints.userinfo_url, allow_private)
+                .await?
                 .get(&endpoints.userinfo_url)
                 .header("Accept", "application/json")
                 .bearer_auth(&access_token)
                 .send()
                 .await
-                .map_err(|e| format!("OIDC userinfo request failed: {e}"))?;
+                .map_err(|_| "OIDC userinfo request failed")?;
             if ui_resp.status().is_success() {
-                if let Ok(Value::Object(obj)) = ui_resp.json::<Value>().await {
-                    for (k, v) in obj {
-                        merged_claims.insert(k, v);
-                    }
+                let obj = ui_resp
+                    .json::<serde_json::Map<String, Value>>()
+                    .await
+                    .map_err(|_| "Invalid OIDC userinfo response")?;
+                if let Some(subject) = merged_claims.get("sub")
+                    && obj.get("sub") != Some(subject)
+                {
+                    return Err("OIDC userinfo subject mismatch".into());
                 }
+                merged_claims.extend(obj);
             } else if merged_claims.is_empty() {
                 return Err(format!(
                     "OIDC userinfo endpoint failed with HTTP {}",
@@ -456,6 +525,44 @@ impl OidcFlowManager {
             &provider.groups_claim,
         )
     }
+}
+
+fn validate_id_claims(
+    claims: &Value,
+    provider: &OidcProviderRecord,
+    nonce: &str,
+    now: i64,
+) -> Result<(), String> {
+    let issuer = provider.issuer.trim().trim_end_matches('/');
+    if !issuer.is_empty() && claims["iss"].as_str().map(|s| s.trim_end_matches('/')) != Some(issuer)
+    {
+        return Err("OIDC issuer mismatch".into());
+    }
+    let client_id = provider.client_id.trim();
+    let valid_audience = match &claims["aud"] {
+        Value::String(aud) => aud == client_id,
+        Value::Array(aud) => aud.iter().all(Value::is_string) && aud.iter().any(|v| v == client_id),
+        _ => false,
+    };
+    if !valid_audience || claims.get("azp").is_some_and(|v| v != client_id) {
+        return Err("OIDC audience mismatch".into());
+    }
+    if claims["exp"].as_i64().is_none_or(|exp| exp <= now - 60)
+        || claims
+            .get("nbf")
+            .is_some_and(|v| v.as_i64().is_none_or(|nbf| nbf > now + 60))
+    {
+        return Err("OIDC ID token expired or not yet valid".into());
+    }
+    if (claims.get("nonce").is_some() || provider.scopes.split_whitespace().any(|s| s == "openid"))
+        && claims["nonce"].as_str() != Some(nonce)
+    {
+        return Err("OIDC nonce mismatch".into());
+    }
+    if claims["sub"].as_str().is_none_or(|s| s.trim().is_empty()) {
+        return Err("OIDC ID token missing subject".into());
+    }
+    Ok(())
 }
 
 pub fn generate_pkce_pair() -> (String, String) {
@@ -494,6 +601,7 @@ pub fn build_authorization_url(
     scopes: &str,
     state: &str,
     code_challenge: &str,
+    nonce: &str,
 ) -> String {
     let sep = if auth_endpoint.contains('?') {
         '&'
@@ -501,17 +609,24 @@ pub fn build_authorization_url(
         '?'
     };
     format!(
-        "{auth_endpoint}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256",
+        "{auth_endpoint}{sep}response_type=code&client_id={}&redirect_uri={}&scope={}&state={}&code_challenge={}&code_challenge_method=S256&nonce={}",
         percent_encode(client_id.trim()),
         percent_encode(redirect_uri),
         percent_encode(scopes.trim()),
         percent_encode(state),
         percent_encode(code_challenge),
+        percent_encode(nonce),
     )
 }
 
 pub fn decode_jwt_payload_claims(jwt: &str) -> Option<Value> {
-    let payload_b64 = jwt.split('.').nth(1)?;
+    let mut parts = jwt.split('.');
+    let header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    parts.next()?;
+    if header.is_empty() || parts.next().is_some() {
+        return None;
+    }
     let bytes = URL_SAFE_NO_PAD.decode(payload_b64.trim()).ok()?;
     serde_json::from_slice(&bytes).ok()
 }
@@ -598,6 +713,164 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    fn provider() -> OidcProviderRecord {
+        OidcProviderRecord {
+            id: 1,
+            name: "corp".into(),
+            display_name: "Corp".into(),
+            issuer: "https://idp.example.org/".into(),
+            client_id: " client ".into(),
+            scopes: "openid email".into(),
+            client_secret: String::new(),
+            auth_url: String::new(),
+            token_url: String::new(),
+            userinfo_url: String::new(),
+            username_claim: String::new(),
+            groups_claim: String::new(),
+            admin_group: String::new(),
+            auto_create_users: true,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn id_token_requires_valid_issuer_audience_dates_and_nonce() {
+        let mut provider = provider();
+        let mut claims = json!({"iss":"https://idp.example.org","aud":["client","second"],
+            "exp":1200, "nbf":1060, "nonce":"expected", "sub":"alice"});
+        assert!(validate_id_claims(&claims, &provider, "expected", 1000).is_ok());
+        claims["aud"] = json!("client");
+        assert!(validate_id_claims(&claims, &provider, "expected", 1000).is_ok());
+        for (field, wrong) in [
+            ("iss", json!("https://wrong.org")),
+            ("aud", json!("wrong")),
+            ("aud", json!(["client", 2])),
+            ("exp", json!(940)),
+            ("exp", json!("1234")),
+            ("nbf", json!(1061)),
+            ("nonce", json!("old")),
+            ("azp", json!("another")),
+        ] {
+            let mut invalid = claims.clone();
+            invalid[field] = wrong;
+            assert!(
+                validate_id_claims(&invalid, &provider, "expected", 1000).is_err(),
+                "{field}"
+            );
+        }
+        for field in ["iss", "aud", "exp", "nonce", "sub"] {
+            let mut missing = claims.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(
+                validate_id_claims(&missing, &provider, "expected", 1000).is_err(),
+                "{field}"
+            );
+        }
+        provider.scopes = "profile".into();
+        assert!(validate_id_claims(&claims, &provider, "wrong", 1000).is_err());
+        claims.as_object_mut().unwrap().remove("nonce");
+        assert!(validate_id_claims(&claims, &provider, "unused", 1000).is_ok());
+    }
+
+    #[tokio::test]
+    async fn discovery_cache_does_not_reuse_provider_overrides() {
+        let manager = OidcFlowManager::new();
+        let mut provider = provider();
+        manager.inner.lock().unwrap().discovery_cache.insert(
+            "https://idp.example.org".into(),
+            CachedDiscovery {
+                doc: DiscoveryDoc {
+                    authorization_endpoint: "auth".into(),
+                    token_endpoint: "token".into(),
+                    userinfo_endpoint: "user".into(),
+                },
+                fetched_at: Instant::now(),
+            },
+        );
+        provider.auth_url = "override".into();
+        provider.userinfo_url = "custom".into();
+        let first = manager.resolve_endpoints(&provider, false).await.unwrap();
+        assert_eq!(
+            (first.auth_url.as_str(), first.userinfo_url.as_str()),
+            ("override", "custom")
+        );
+        provider.auth_url.clear();
+        provider.userinfo_url.clear();
+        provider.token_url = "changed".into();
+        let second = manager.resolve_endpoints(&provider, false).await.unwrap();
+        assert_eq!(
+            (
+                second.auth_url.as_str(),
+                second.token_url.as_str(),
+                second.userinfo_url.as_str()
+            ),
+            ("auth", "changed", "user")
+        );
+    }
+
+    #[test]
+    fn web_exchange_expires_even_with_a_valid_cookie() {
+        let manager = OidcFlowManager::new();
+        let user = UserPayload {
+            id: 1,
+            name: "user".into(),
+            display_name: String::new(),
+            email: String::new(),
+            note: String::new(),
+            avatar: String::new(),
+            status: 1,
+            is_admin: false,
+            totp_enabled: false,
+        };
+        let code = manager
+            .issue_web_exchange("browser".into(), "session".into(), user)
+            .unwrap();
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .web_exchanges
+            .get_mut(&code)
+            .unwrap()
+            .deadline = Instant::now();
+        assert!(manager.consume_web_exchange(&code, "browser").is_none());
+    }
+
+    #[test]
+    fn native_callback_reserves_completion_window() {
+        let manager = OidcFlowManager::new();
+        let (state, code, _, nonce) = manager
+            .start_native_flow(
+                "corp".into(),
+                "callback".into(),
+                "id".into(),
+                "uuid".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+            )
+            .unwrap();
+        manager
+            .inner
+            .lock()
+            .unwrap()
+            .native_polls
+            .get_mut(&code)
+            .unwrap()
+            .deadline = Instant::now() + Duration::from_secs(1);
+        let start = Instant::now();
+        assert_eq!(manager.consume_state(&state).unwrap().nonce, nonce);
+        assert!(
+            manager.inner.lock().unwrap().native_polls[&code].deadline >= start + COMPLETION_TTL
+        );
+        assert!(manager.complete_native_poll(&code, Err("cancelled".into())));
+        assert_eq!(
+            manager.poll_native(&code, "id", "uuid").unwrap_err(),
+            "cancelled"
+        );
+        assert!(!manager.complete_native_poll(&code, Err("late".into())));
+    }
+
     #[test]
     fn pkce_and_auth_url_format_correctly() {
         let (verifier, challenge) = generate_pkce_pair();
@@ -612,7 +885,9 @@ mod tests {
             "openid profile email",
             "state123",
             &challenge,
+            "nonce123",
         );
+        assert!(url.contains("&nonce=nonce123"));
         assert!(url.starts_with("https://idp.example.com/authorize?response_type=code&"));
         assert!(url.contains("code_challenge_method=S256"));
         assert!(url.contains("scope=openid%20profile%20email"));

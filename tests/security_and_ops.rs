@@ -431,6 +431,200 @@ async fn test_device_wol_and_watch_offline_fields() {
 }
 
 #[tokio::test]
+async fn cors_default_blocks_cross_origin_and_explicit_wildcard_allows_it() {
+    for (origin, expected) in [("  ", None), ("*", Some("*"))] {
+        let mut cfg = test_config();
+        cfg.cors_origin = origin.into();
+        let app = build_app(Store::open(":memory:").await.unwrap(), cfg);
+        let (_, headers, _) = send_raw_with_headers(
+            &app,
+            Method::GET,
+            "/healthz",
+            None,
+            None,
+            &[("origin", "https://foreign.example.org")],
+            String::new(),
+        )
+        .await;
+        assert_eq!(
+            headers
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .map(|v| v.to_str().unwrap()),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
+async fn webhook_policy_and_provider_errors_are_enforced_at_delivery() {
+    use axum::{Json, Router, routing::post};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/notify", listener.local_addr().unwrap());
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    let handler = Router::new().route(
+        "/notify",
+        post(move || {
+            let tx = tx.clone();
+            async move {
+                let _ = tx.send(()).await;
+                Json(json!({"errcode":40013,"errmsg":"invalid corporate id"}))
+            }
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, handler).await.unwrap() });
+    let (app, store) = setup_app_with_config(test_config()).await;
+    let token = login_as(&app, "admin", "admin123456").await;
+    let mut cfg = test_config();
+    cfg.allow_private_outbound = false;
+    let restricted = build_app(store.clone(), cfg);
+    let payload = json!({"name":"Ops","provider":"wecom","url":url,"events":["conn_incoming"]});
+    let route = "/api/console/webhooks";
+    let (status, _, _) = post_json(&restricted, route, Some(&token), Some(payload.clone())).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let created = expect_ok_json(
+        &app,
+        Method::POST,
+        route,
+        Some(&token),
+        Some(payload.clone()),
+    )
+    .await;
+    let update = format!("{route}/{}", created["id"]);
+    let (status, _, _) = put_json(&restricted, &update, Some(&token), Some(payload)).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let test = format!("{update}/test");
+    let (status, _, body) = post_json(&restricted, &test, Some(&token), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(!body.contains("40013"));
+    assert!(rx.try_recv().is_err());
+    let (status, _, body) = post_json(&app, &test, Some(&token), None).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(body.contains("errcode=40013"), "{body}");
+    assert!(rx.try_recv().is_ok());
+
+    for _ in 0..2 {
+        expect_ok_json(
+            &app,
+            Method::POST,
+            "/api/audit/conn",
+            None,
+            Some(json!({"id":"123456","peer_id":"987654","action":"new","nonce":"retry-alert"})),
+        )
+        .await;
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), rx.recv())
+            .await
+            .is_err()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn audit_note_authorization_and_first_write_window() {
+    use sea_orm::{ConnectionTrait, Database};
+    let path = std::env::temp_dir().join(format!("rustdeck_audit_{}.db", uuid::Uuid::new_v4()));
+    let _cleanup = TempSqliteCleanup(path.clone());
+    let mut cfg = test_config();
+    cfg.db = path.to_string_lossy().into_owned();
+    let (app, store) = setup_app_with_config(cfg).await;
+    let admin = login_as(&app, "admin", "admin123456").await;
+    let user = store
+        .create_user("tenant", "password123", "", "", "", false)
+        .await
+        .unwrap();
+    let tenant = login_as(&app, "tenant", "password123").await;
+    let pat = store
+        .create_api_token(&user, "owner", &["devices:write".into()], None)
+        .await
+        .unwrap()
+        .token;
+    for (id, token) in [("500001", &admin), ("500002", &tenant)] {
+        expect_ok_json(
+            &app,
+            Method::POST,
+            "/api/console/devices",
+            Some(token),
+            Some(json!({"id":id})),
+        )
+        .await;
+    }
+    let make_note = |id| json!({"id":id, "action":"new"});
+    let other = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        Some(make_note("500001")),
+    )
+    .await;
+    let own = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        Some(make_note("500002")),
+    )
+    .await;
+    let body = |row: &Value| Some(json!({"guid":row["guid"], "note":"test"}));
+    for t in [&tenant, &pat] {
+        assert_eq!(
+            put_json(&app, "/api/audit", Some(t), body(&other)).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            put_json(&app, "/api/audit", Some(t), body(&own)).await.0,
+            StatusCode::OK
+        );
+    }
+    assert_eq!(
+        put_json(&app, "/api/audit", Some("bad"), body(&other))
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        put_json(&app, "/api/audit", None, body(&other)).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        put_json(&app, "/api/audit", None, body(&other)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let old = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        Some(make_note("500001")),
+    )
+    .await;
+    let db = Database::connect(sqlite_url_for(&path)).await.unwrap();
+    db.execute_unprepared(
+        "UPDATE audit_logs SET created_at = created_at - 601 WHERE audit_type = 'file'",
+    )
+    .await
+    .unwrap();
+    db.close().await.unwrap();
+    assert_eq!(
+        put_json(&app, "/api/audit", None, body(&old)).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        put_json(&app, "/api/audit", Some(&admin), body(&old))
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
 async fn test_webhooks_crud_and_permissions() {
     let app = setup_app().await;
     let admin_token = login_as(&app, "admin", "admin123456").await;
@@ -524,7 +718,8 @@ async fn test_webhooks_crud_and_permissions() {
     assert_eq!(created["name"], "Ops Generic");
     assert_eq!(created["provider"], "generic");
     assert_eq!(created["url"], "https://hooks.example.com/rustdesk");
-    assert_eq!(created["secret"], "my-secret");
+    assert_eq!(created["has_secret"], true);
+    assert!(created.get("secret").is_none());
     assert_eq!(
         created["events"],
         json!(["conn_incoming", "login_rate_limited"])
@@ -542,6 +737,8 @@ async fn test_webhooks_crud_and_permissions() {
     .await;
     assert_eq!(listed["data"].as_array().unwrap().len(), 1);
     assert_eq!(listed["data"][0]["id"], wh_id);
+    assert_eq!(listed["data"][0]["has_secret"], true);
+    assert!(listed["data"][0].get("secret").is_none());
 
     // 5. Admin updates webhook
     let updated = expect_ok_json(
@@ -566,6 +763,21 @@ async fn test_webhooks_crud_and_permissions() {
         updated["events"],
         json!(["device_offline", "device_online"])
     );
+
+    assert_eq!(updated["has_secret"], true);
+    assert!(updated.get("secret").is_none());
+    let mut clear = updated.clone();
+    clear["clear_secret"] = json!(true);
+    let cleared = expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/webhooks/{wh_id}"),
+        Some(&admin_token),
+        Some(clear),
+    )
+    .await;
+    assert_eq!(cleared["has_secret"], false);
+    assert!(cleared.get("secret").is_none());
 
     // Non-admin gets 403 on update & delete
     let (status, _, _) = put_json(
@@ -787,7 +999,7 @@ async fn test_backup_export_and_import_round_trip() {
             "name": "Backup Alert",
             "provider": "bark",
             "url": "https://api.day.app/testkey",
-            "secret": "",
+            "secret": "private-backup-secret",
             "events": ["conn_incoming", "device_offline"],
             "enabled": true
         })),
@@ -813,7 +1025,21 @@ async fn test_backup_export_and_import_round_trip() {
     assert!(!raw_backup.contains("$2a$"));
     assert!(!raw_backup.contains(&token_a));
 
-    let snapshot: Value = serde_json::from_str(&raw_backup).expect("valid backup JSON");
+    assert_eq!(headers["x-rustdeck-max-import-bytes"], "33554432");
+    assert!(!raw_backup.contains("private-backup-secret"));
+    let redacted: Value = serde_json::from_str(&raw_backup).expect("valid backup JSON");
+    assert_eq!(redacted["secrets_redacted"], true);
+    let mut snapshot = expect_ok_json(
+        &app_a,
+        Method::GET,
+        "/api/console/backup/export?include_secrets=true",
+        Some(&token_a),
+        None,
+    )
+    .await;
+    assert_eq!(snapshot["secrets_redacted"], false);
+    assert_eq!(snapshot["webhooks"][0]["secret"], "private-backup-secret");
+    snapshot["padding"] = json!("x".repeat(2 * 1024 * 1024));
     assert_eq!(snapshot["version"], 1);
 
     // --- App B: Import into fresh instance & verify everything restored ---
@@ -1003,6 +1229,38 @@ async fn test_backup_export_and_import_round_trip() {
     )
     .await;
     assert_eq!(hooks_after["data"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn audit_export_handles_out_of_order_timestamps_across_500_rows() {
+    use sea_orm::{ConnectionTrait, Database};
+    let path = std::env::temp_dir().join(format!("rustdeck_export_{}.db", uuid::Uuid::new_v4()));
+    let _cleanup = TempSqliteCleanup(path.clone());
+    let mut cfg = test_config();
+    cfg.db = path.to_string_lossy().into_owned();
+    let (app, _store) = setup_app_with_config(cfg).await;
+    let admin = login_as(&app, "admin", "admin123456").await;
+    let db = Database::connect(sqlite_url_for(&path)).await.unwrap();
+    db.execute_unprepared("WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<550)
+        INSERT INTO audit_logs(guid,audit_type,device_id,peer_id,conn_id,session_id,action,ip,info_json,note,nonce,created_at)
+        SELECT 'guid-'||n, 'file', '555555', '', 0, 0, 'upload', '', '{}', '', '', 1000 - n FROM seq")
+        .await.unwrap();
+    db.close().await.unwrap();
+    let (status, _, csv) = send_empty(
+        &app,
+        Method::GET,
+        "/api/console/audits/export?audit_type=file",
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let ids: Vec<i64> = csv
+        .lines()
+        .skip(1)
+        .map(|row| row.split(',').next().unwrap().parse().unwrap())
+        .collect();
+    assert_eq!(ids.len(), 550);
+    assert!(ids.windows(2).all(|pair| pair[0] > pair[1]));
 }
 
 #[tokio::test]
@@ -1449,6 +1707,66 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
     // Release SQLite file locks before TempSqliteCleanup removes temp files on Windows
     drop(app_b);
     drop(store_b);
+}
+
+#[tokio::test]
+async fn failed_setup_login_and_optional_device_enrollment_are_explicit() {
+    use sea_orm::{ConnectionTrait, Database};
+    let path = std::env::temp_dir().join(format!("rustdeck_partial_{}.db", uuid::Uuid::new_v4()));
+    let _cleanup = TempSqliteCleanup(path.clone());
+    let store = Store::open(&sqlite_url_for(&path)).await.unwrap();
+    let db = Database::connect(sqlite_url_for(&path)).await.unwrap();
+    db.execute_unprepared("CREATE TRIGGER reject_auto_login BEFORE INSERT ON tokens BEGIN SELECT RAISE(ABORT,'token failure'); END")
+        .await.unwrap();
+    let setup_token = rustdeck::api::console::setup::SetupTokenGuard::generate_token();
+    let app = rustdeck::build_app_with_setup_token(
+        store.clone(),
+        test_config(),
+        Some(setup_token.clone()),
+    );
+    let setup = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/setup/init",
+        None,
+        Some(json!({"setup_token":setup_token,"username":"admin","password":"admin123456"})),
+    )
+    .await;
+    assert_eq!(setup["initialized"], true);
+    assert!(setup.get("access_token").is_none());
+    db.execute_unprepared("DROP TRIGGER reject_auto_login")
+        .await
+        .unwrap();
+    let token = login_as(&app, "admin", "admin123456").await;
+    db.execute_unprepared("CREATE TRIGGER reject_enrollment BEFORE INSERT ON ab_peers BEGIN SELECT RAISE(ABORT,'enrollment failure'); END")
+        .await.unwrap();
+    let created = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices",
+        Some(&token),
+        Some(json!({"id":"876543","add_to_ab":true})),
+    )
+    .await;
+    assert_eq!(created["id"], "876543");
+    assert!(
+        created["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("enrollment failed")
+    );
+    let (status, _, _) = post_json(
+        &app,
+        "/api/login",
+        None,
+        Some(json!({
+            "username":"admin","password":"admin123456","id":"665544","uuid":"device-id"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(store.list_sessions(None, &token).await.unwrap().len(), 1);
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

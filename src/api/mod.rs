@@ -484,7 +484,8 @@ fn enforce_pat_route_scope(
     }
 
     // 5. Device mutations & live disconnect
-    if (is_post && path == "/api/console/devices")
+    if (is_put && path == "/api/audit")
+        || (is_post && path == "/api/console/devices")
         || ((is_put || is_delete) && path.starts_with("/api/console/devices/"))
         || (is_post
             && path.starts_with("/api/console/devices/")
@@ -782,7 +783,10 @@ async fn security_headers_middleware(
 fn build_cors_layer(cors_origin: &str) -> CorsLayer {
     let trimmed = cors_origin.trim();
     let base = CorsLayer::new().allow_methods(Any).allow_headers(Any);
-    if trimmed.is_empty() || trimmed == "*" {
+    if trimmed.is_empty() {
+        return base.allow_origin(AllowOrigin::list(Vec::<HeaderValue>::new()));
+    }
+    if trimmed == "*" {
         return base.allow_origin(Any);
     }
 
@@ -790,6 +794,7 @@ fn build_cors_layer(cors_origin: &str) -> CorsLayer {
         .split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
+        .filter(|s| *s != "*")
         .filter_map(|origin| match HeaderValue::from_str(origin) {
             Ok(val) => Some(val),
             Err(err) => {
@@ -826,10 +831,19 @@ pub fn router(state: AppState) -> Router {
         .route("/api/logout", post(auth::logout))
         .route("/api/public/oidc/providers", get(oidc::public_providers))
         .route("/api/oidc/web/start/{name}", get(oidc::web_start))
+        .route("/api/oidc/web/exchange", post(oidc::web_exchange))
         .route("/api/oidc/auth", post(oidc::native_auth))
         .route("/api/oidc/callback", get(oidc::callback))
         .route("/api/oidc/auth-query", get(oidc::native_auth_query))
         // Public Guest Share Links (rate-limited, no login cookie required)
+        .route(
+            "/api/public/share/info",
+            post(console::shares::public_share_info_body),
+        )
+        .route(
+            "/api/public/share/ticket",
+            post(console::shares::public_share_ticket_body),
+        )
         .route(
             "/api/public/share/{token}",
             get(console::shares::public_share_info),
@@ -868,7 +882,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/ab/tag/{guid}", delete(ab::delete_tags))
         .route("/api/ab", get(ab::legacy_get).post(ab::legacy_post))
         // Web Management Console API
-        .merge(console::router())
+        .merge(console::router(state.config.max_body_bytes))
         .fallback(serve_spa)
         .layer(DefaultBodyLimit::max(max_body_bytes))
         .layer(cors)
@@ -878,10 +892,18 @@ pub fn router(state: AppState) -> Router {
         ))
         .layer(
             TraceLayer::new_for_http().make_span_with(|req: &axum::http::Request<Body>| {
+                let path = match req.uri().path() {
+                    "/api/public/share/info" | "/api/public/share/ticket" => req.uri().path(),
+                    path if path.starts_with("/api/public/share/") => {
+                        "/api/public/share/<redacted>"
+                    }
+                    path if path.starts_with("/share/") => "/share/<redacted>",
+                    path => path,
+                };
                 tracing::info_span!(
                     "http_request",
                     method = %req.method(),
-                    path = %req.uri().path(),
+                    path = %path,
                 )
             }),
         )

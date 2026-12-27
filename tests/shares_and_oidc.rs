@@ -10,7 +10,7 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use common::{
     delete_json, expect_ok_json, get_json, login_as, post_json, post_sysinfo, put_json, send_empty,
-    send_raw, setup_app_with_config, test_config,
+    send_raw, send_raw_with_headers, setup_app_with_config, test_config,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -251,6 +251,58 @@ async fn test_group_fine_grained_roles_and_watermark() {
 // =============================================================================
 
 #[tokio::test]
+async fn guest_ticket_capacity_does_not_spend_a_share_use() {
+    let (app, store) = setup_app_with_config(test_config()).await;
+    let admin = login_as(&app, "admin", "admin123456").await;
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices",
+        Some(&admin),
+        Some(json!({"id":"445566"})),
+    )
+    .await;
+    let create = "/api/console/devices/445566/shares";
+    let pool = expect_ok_json(
+        &app,
+        Method::POST,
+        create,
+        Some(&admin),
+        Some(json!({"max_uses":20})),
+    )
+    .await;
+    let once = expect_ok_json(
+        &app,
+        Method::POST,
+        create,
+        Some(&admin),
+        Some(json!({"max_uses":1})),
+    )
+    .await;
+    let ticket = "/api/public/share/ticket";
+    for _ in 0..8 {
+        expect_ok_json(
+            &app,
+            Method::POST,
+            ticket,
+            None,
+            Some(json!({"token":pool["token"]})),
+        )
+        .await;
+    }
+    let (status, _, _) = post_json(&app, ticket, None, Some(json!({"token":once["token"]}))).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    let actor = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let shares = store.list_remote_shares(&actor, None).await.unwrap();
+    let untouched = shares
+        .iter()
+        .find(|s| s.id == once["share"]["id"].as_i64().unwrap())
+        .unwrap();
+    assert_eq!(untouched.used_count, 0);
+    assert_eq!(untouched.last_used_at, 0);
+}
+
+#[tokio::test]
 async fn test_guest_share_passcode_max_uses_and_revocation() {
     let cfg = test_config();
     let (app, _store) = setup_app_with_config(cfg).await;
@@ -280,6 +332,7 @@ async fn test_guest_share_passcode_max_uses_and_revocation() {
     )
     .await;
     let token = created["token"].as_str().unwrap().to_string();
+    assert_eq!(created["share_path"], format!("/share#{token}"));
     assert!(token.len() >= 32, "share token must be high-entropy");
 
     // Public info works without auth & shows requires_passcode = true
@@ -308,10 +361,10 @@ async fn test_guest_share_passcode_max_uses_and_revocation() {
 
     let info_after_wrong = expect_ok_json(
         &app,
-        Method::GET,
-        &format!("/api/public/share/{token}"),
+        Method::POST,
+        "/api/public/share/info",
         None,
-        None,
+        Some(json!({"token":token})),
     )
     .await;
     assert_eq!(info_after_wrong["remaining_uses"], 1);
@@ -320,9 +373,9 @@ async fn test_guest_share_passcode_max_uses_and_revocation() {
     let ticket_ok = expect_ok_json(
         &app,
         Method::POST,
-        &format!("/api/public/share/{token}/ticket"),
+        "/api/public/share/ticket",
         None,
-        Some(json!({ "guest_name": "Guest1", "passcode": "TopSecret9" })),
+        Some(json!({ "token":token, "guest_name": "Guest1", "passcode": "TopSecret9" })),
     )
     .await;
     assert_eq!(ticket_ok["read_only"], true);
@@ -414,6 +467,7 @@ struct MockIdpState {
 
 #[derive(Clone)]
 struct MockCodeGrant {
+    nonce: String,
     code_challenge: String,
     sub: String,
     preferred_username: String,
@@ -473,6 +527,9 @@ async fn mock_oidc_token(
     let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
     let claims = json!({
         "iss": st.issuer,
+        "aud": form.client_id,
+        "exp": common::now_unix_secs() + 300,
+        "nonce": grant.nonce,
         "sub": grant.sub,
         "preferred_username": grant.preferred_username,
         "name": format!("Display {}", grant.preferred_username),
@@ -554,6 +611,65 @@ fn percent_decode_simple(s: &str) -> String {
         i += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+async fn web_login_token(app: &Router, start: &HeaderMap, callback: &HeaderMap) -> String {
+    let cookie = start[header::SET_COOKIE].to_str().unwrap();
+    assert!(cookie.starts_with("rustdeck_oidc_nonce="));
+    assert!(cookie.contains("HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age=300"));
+    let cookie = cookie.split(';').next().unwrap();
+    let location = callback[header::LOCATION].to_str().unwrap();
+    let code = location
+        .strip_prefix("/#oidc_code=")
+        .unwrap_or_else(|| panic!("Unexpected redirect {location}"));
+    let body = json!({"code": code}).to_string();
+    let path = "/api/oidc/web/exchange";
+    for invalid in ["unrelated=y", "rustdeck_oidc_nonce=wrong"] {
+        let (status, _, _) = send_raw_with_headers(
+            app,
+            Method::POST,
+            path,
+            None,
+            None,
+            &[("cookie", invalid)],
+            body.clone(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+    let (status, headers, raw) = send_raw_with_headers(
+        app,
+        Method::POST,
+        path,
+        None,
+        None,
+        &[("cookie", cookie)],
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    assert!(
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .contains("Max-Age=0")
+    );
+    let result: Value = serde_json::from_str(&raw).unwrap();
+    assert!(result["user"]["id"].is_i64());
+    let token = result["access_token"].as_str().unwrap();
+    assert!(!location.contains(token));
+    let (replay, _, _) = send_raw_with_headers(
+        app,
+        Method::POST,
+        path,
+        None,
+        None,
+        &[("cookie", cookie)],
+        body,
+    )
+    .await;
+    assert_eq!(replay, StatusCode::UNAUTHORIZED);
+    token.to_owned()
 }
 
 #[tokio::test]
@@ -647,6 +763,108 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     assert_eq!(pub_list["data"][0]["name"], "corp-sso");
     assert_eq!(pub_list["data"][0]["display_name"], "Corp SSO");
 
+    let (status, _, _) = send_raw_with_headers(
+        &app,
+        Method::POST,
+        "/api/oidc/auth",
+        None,
+        None,
+        &[("host", "api.example.org")],
+        json!({"op":"corp-sso","apiDomain":"https://elsewhere.example.org"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let mut config = test_config();
+    config.public_url = "https://public.example.org/".into();
+    let canonical = rustdeck::build_app(_store.clone(), config);
+    let (status, headers, _) = send_raw_with_headers(
+        &canonical,
+        Method::GET,
+        "/api/oidc/web/start/corp-sso",
+        None,
+        None,
+        &[
+            ("host", "other.org"),
+            ("x-forwarded-host", "spoof.example.org"),
+        ],
+        String::new(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    assert!(
+        headers[header::SET_COOKIE]
+            .to_str()
+            .unwrap()
+            .ends_with("; Secure")
+    );
+    assert_eq!(
+        parse_query_params(headers[header::LOCATION].to_str().unwrap())["redirect_uri"],
+        "https://public.example.org/api/oidc/callback"
+    );
+
+    let native = expect_ok_json(
+        &canonical,
+        Method::POST,
+        "/api/oidc/auth",
+        None,
+        Some(json!({"op":"corp-sso","apiDomain":"https://elsewhere.example.org"})),
+    )
+    .await;
+    assert_eq!(
+        parse_query_params(native["url"].as_str().unwrap())["redirect_uri"],
+        "https://public.example.org/api/oidc/callback"
+    );
+    let mut config = test_config();
+    config.allow_private_outbound = false;
+    let restricted = rustdeck::build_app(_store.clone(), config);
+    let (status, _, _) = send_empty(
+        &restricted,
+        Method::GET,
+        "/api/oidc/web/start/corp-sso",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // The mock userinfo endpoint also returns valid claims. An invalid ID token
+    // must still fail the entire callback before the user is provisioned.
+    let (_, start, _) = send_empty(&app, Method::GET, "/api/oidc/web/start/corp-sso", None).await;
+    let params = parse_query_params(start[header::LOCATION].to_str().unwrap());
+    idp_state.codes.lock().unwrap().insert(
+        "bad_nonce".into(),
+        MockCodeGrant {
+            nonce: "wrong".into(),
+            code_challenge: params["code_challenge"].clone(),
+            sub: "unauthorized".into(),
+            preferred_username: "no-login".into(),
+            email: "invalid@example.org".into(),
+            groups: vec![],
+        },
+    );
+    let (_, callback, _) = send_empty(
+        &app,
+        Method::GET,
+        &format!(
+            "/api/oidc/callback?code=bad_nonce&state={}",
+            params["state"]
+        ),
+        None,
+    )
+    .await;
+    assert!(
+        callback[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/#oidc_error=")
+    );
+    assert!(
+        _store
+            .get_user_by_username("no-login")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
     // 3. Full Web Console PKCE S256 SSO Flow + Admin Group Sync
     let (st, hdrs, _) = send_empty(&app, Method::GET, "/api/oidc/web/start/corp-sso", None).await;
     assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
@@ -665,6 +883,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     idp_state.codes.lock().unwrap().insert(
         "code_alice_1".to_string(),
         MockCodeGrant {
+            nonce: auth_params["nonce"].clone(),
             code_challenge: challenge1,
             sub: "sub-alice-001".to_string(),
             preferred_username: "alice.sso".to_string(),
@@ -681,12 +900,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     )
     .await;
     assert_eq!(st, StatusCode::TEMPORARY_REDIRECT);
-    let cb_loc = cb_hdrs.get(header::LOCATION).unwrap().to_str().unwrap();
-    assert!(
-        cb_loc.starts_with("/#oidc_token="),
-        "Web OIDC token MUST be passed strictly in URL fragment (#), got: {cb_loc}"
-    );
-    let alice_token = cb_loc.strip_prefix("/#oidc_token=").unwrap().to_string();
+    let alice_token = web_login_token(&app, &hdrs, &cb_hdrs).await;
 
     // Verify issued token works on /api/console/overview and granted is_admin = true
     let alice_ov = expect_ok_json(
@@ -707,6 +921,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     idp_state.codes.lock().unwrap().insert(
         "code_alice_2".to_string(),
         MockCodeGrant {
+            nonce: params2["nonce"].clone(),
             code_challenge: params2.get("code_challenge").unwrap().clone(),
             sub: "sub-alice-001".to_string(),
             preferred_username: "alice.sso".to_string(),
@@ -724,14 +939,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
         None,
     )
     .await;
-    let alice_token2 = cb_hdrs2
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_prefix("/#oidc_token=")
-        .unwrap()
-        .to_string();
+    let alice_token2 = web_login_token(&app, &hdrs2, &cb_hdrs2).await;
     let alice_ov2 = expect_ok_json(
         &app,
         Method::GET,
@@ -752,6 +960,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     idp_state.codes.lock().unwrap().insert(
         "code_collision".to_string(),
         MockCodeGrant {
+            nonce: params3["nonce"].clone(),
             code_challenge: params3.get("code_challenge").unwrap().clone(),
             sub: "external-sub-999".to_string(),
             preferred_username: "admin".to_string(), // collides with local unlinked admin!
@@ -769,14 +978,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
         None,
     )
     .await;
-    let spoof_token = cb_hdrs3
-        .get(header::LOCATION)
-        .unwrap()
-        .to_str()
-        .unwrap()
-        .strip_prefix("/#oidc_token=")
-        .unwrap()
-        .to_string();
+    let spoof_token = web_login_token(&app, &hdrs3, &cb_hdrs3).await;
     let spoof_ov = expect_ok_json(
         &app,
         Method::GET,
@@ -829,6 +1031,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     idp_state.codes.lock().unwrap().insert(
         "code_native_1".to_string(),
         MockCodeGrant {
+            nonce: native_params["nonce"].clone(),
             code_challenge: native_params.get("code_challenge").unwrap().clone(),
             sub: "sub-bob-native".to_string(),
             preferred_username: "bob.native".to_string(),
@@ -919,6 +1122,7 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     idp_state.codes.lock().unwrap().insert(
         "code_alice_relogin".to_string(),
         MockCodeGrant {
+            nonce: params_relogin["nonce"].clone(),
             code_challenge: params_relogin.get("code_challenge").unwrap().clone(),
             sub: "sub-alice-001".to_string(),
             preferred_username: "alice.sso".to_string(),
@@ -937,11 +1141,12 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     )
     .await;
     assert_eq!(st_relogin, StatusCode::TEMPORARY_REDIRECT);
-    let relogin_loc = cb_relogin.get(header::LOCATION).unwrap().to_str().unwrap();
-    assert!(
-        relogin_loc.starts_with("/#oidc_token="),
-        "deleted OIDC user must be able to re-login cleanly without orphan link lockout, got: {relogin_loc}"
-    );
+    web_login_token(&app, &hdrs_relogin, &cb_relogin).await;
+
+    let (_, _, metrics) = send_empty(&app, Method::GET, "/metrics", Some(&admin_token)).await;
+    // One password login, four successful web exchanges and one native login.
+    assert!(metrics.contains("rustdeck_login_attempts_total{result=\"success\"} 6"));
+    assert!(metrics.contains("rustdeck_login_attempts_total{result=\"failure\"} 1"));
 
     // 7. Admin updates provider (without re-sending client_secret -> keeps existing) & deletes provider
     let (st, updated_p, raw) = put_json(

@@ -23,6 +23,31 @@ async fn submit_tfa_step2(app: &axum::Router, payload: Value) -> (StatusCode, Va
 }
 
 #[tokio::test]
+async fn invalid_second_factor_and_throttling_are_counted() {
+    let app = setup_app().await;
+    let admin = login_as(&app, "admin", "admin123456").await;
+    for attempt in 0..6 {
+        let (status, _, _) = submit_tfa_step2(
+            &app,
+            json!({"username":"test","secret":"expired","tfaCode":"123456"}),
+        )
+        .await;
+        assert_eq!(
+            status,
+            if attempt < 5 {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::TOO_MANY_REQUESTS
+            }
+        );
+    }
+    let (status, _, text) = common::send_empty(&app, Method::GET, "/metrics", Some(&admin)).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(text.contains("rustdeck_login_attempts_total{result=\"failure\"} 5"));
+    assert!(text.contains("rustdeck_login_attempts_total{result=\"rate_limited\"} 1"));
+}
+
+#[tokio::test]
 async fn test_login_options_and_auth_without_content_type() {
     let app = setup_app().await;
 

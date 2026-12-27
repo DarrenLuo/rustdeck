@@ -324,6 +324,23 @@ async fn test_legacy_address_book_v1_round_trip() {
     )
     .await;
 
+    for invalid in [
+        json!({}),
+        json!([{"peers": [], "tags": []}]),
+        json!({"data":null}),
+        json!({"data":""}),
+        json!({"data":"  "}),
+        json!({"data":"{"}),
+        json!({"data":"[]"}),
+        json!({"data":{}}),
+        json!({"data":{"peers":[]}}),
+        json!({"data":{"tags":[]}}),
+        json!({"data":{"tags":[],"peers":[{"id":"123456"},{"id":""}]}}),
+        json!({"data":{"tags":[],"peers":[{"id":"bad/id"}]}}),
+    ] {
+        let (status, _, text) = post_json(&app, "/api/ab", Some(&token), Some(invalid)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
+    }
     let resp = expect_ok_json(&app, Method::GET, "/api/ab", Some(&token), None).await;
     assert_eq!(resp["licensed_devices"], 0);
     let data_str = resp["data"].as_str().expect("legacy ab data string");
@@ -350,6 +367,18 @@ async fn test_legacy_address_book_v1_round_trip() {
     let tag_colors: Value = serde_json::from_str(tag_colors_str).expect("tag_colors map");
     assert_eq!(tag_colors["lab"], 4280391411_i64);
     assert_eq!(tag_colors["gpu"], 4294198070_i64);
+    expect_ok_empty_json(
+        &app,
+        Method::POST,
+        "/api/ab",
+        Some(&token),
+        Some(json!({"data":{"peers": [], "tags": []}})),
+    )
+    .await;
+    let after = expect_ok_json(&app, Method::GET, "/api/ab", Some(&token), None).await;
+    let data: Value = serde_json::from_str(after["data"].as_str().unwrap()).unwrap();
+    assert_eq!(data["peers"], json!([]));
+    assert_eq!(data["tags"], json!([]));
 }
 
 #[tokio::test]

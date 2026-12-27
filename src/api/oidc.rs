@@ -67,21 +67,30 @@ pub struct OidcCallbackParams {
 
 fn resolve_public_base_url(
     headers: &HeaderMap,
-    trust_proxy: bool,
+    config: &crate::config::Config,
     api_domain_hint: Option<&str>,
-) -> String {
-    if let Some(hint) = api_domain_hint {
-        let trimmed = hint.trim().trim_end_matches('/');
-        if trimmed.starts_with("https://") || trimmed.starts_with("http://") {
-            return trimmed.to_string();
+) -> AppResult<String> {
+    let configured = config.public_url.trim().trim_end_matches('/');
+    if !configured.is_empty() {
+        let url = reqwest::Url::parse(configured)
+            .map_err(|_| AppError::bad_request("Invalid public URL"))?;
+        if !matches!(url.scheme(), "https" | "http")
+            || url.host_str().is_none()
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(AppError::bad_request("Invalid public URL"));
         }
+        return Ok(url.as_str().trim_end_matches('/').to_owned());
     }
-
+    let trust_proxy = config.trust_proxy;
     let proto = if trust_proxy {
         headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.split(',').next_back())
             .map(str::trim)
             .filter(|s| *s == "https" || *s == "http")
             .unwrap_or("http")
@@ -93,7 +102,7 @@ fn resolve_public_base_url(
         headers
             .get("x-forwarded-host")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.split(',').next_back())
             .map(str::trim)
             .filter(|s| !s.is_empty())
     } else {
@@ -105,10 +114,79 @@ fn resolve_public_base_url(
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-    })
-    .unwrap_or("localhost:21114");
+    });
+    let hint = api_domain_hint.unwrap_or_default().trim();
+    if !hint.is_empty() && host.is_none() {
+        return Err(AppError::bad_request(
+            "Cannot validate apiDomain without Host",
+        ));
+    }
+    let host = host.unwrap_or("localhost:21114");
+    if host.contains('@') || host.parse::<axum::http::uri::Authority>().is_err() {
+        return Err(AppError::bad_request("Invalid request Host"));
+    }
+    if !hint.is_empty() {
+        let url =
+            reqwest::Url::parse(hint).map_err(|_| AppError::bad_request("Invalid apiDomain"))?;
+        let expected = reqwest::Url::parse(&format!("{}://{host}", url.scheme()))
+            .map_err(|_| AppError::bad_request("Invalid request Host"))?;
+        if !matches!(url.scheme(), "http" | "https")
+            || url.origin() != expected.origin()
+            || (proto == "https" && url.scheme() != "https")
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            return Err(AppError::bad_request(
+                "apiDomain must match the request host",
+            ));
+        }
+        return Ok(expected.origin().ascii_serialization());
+    }
 
-    format!("{proto}://{host}")
+    Ok(format!("{proto}://{host}"))
+}
+
+fn nonce_cookie(value: &str, secure: bool, max_age: u16) -> String {
+    let secure = if secure { "; Secure" } else { "" };
+    format!(
+        "rustdeck_oidc_nonce={value}; HttpOnly; SameSite=Lax; Path=/api/oidc; Max-Age={max_age}{secure}"
+    )
+}
+
+#[derive(Deserialize)]
+struct ExchangeRequest {
+    #[serde(default)]
+    code: String,
+}
+
+pub async fn web_exchange(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> AppResult<Response> {
+    let invalid = || AppError::unauthorized("Invalid or expired OIDC exchange");
+    let req: ExchangeRequest = parse_json_body(&body).map_err(|_| invalid())?;
+    let browser_nonce = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|cookies| cookies.split(';'))
+        .find_map(|pair| pair.trim_start().strip_prefix("rustdeck_oidc_nonce="))
+        .ok_or_else(invalid)?;
+    let secure = resolve_public_base_url(&headers, &state.config, None)?.starts_with("https://");
+    let (access_token, user) = state
+        .oidc_flows
+        .consume_web_exchange(&req.code, browser_nonce)
+        .ok_or_else(invalid)?;
+    state.metrics.record_login_success();
+    Ok((
+        [(header::SET_COOKIE, nonce_cookie("", secure, 0))],
+        Json(json!({ "access_token": access_token, "user": user })),
+    )
+        .into_response())
 }
 
 fn escape_html(raw: &str) -> String {
@@ -143,6 +221,7 @@ pub async fn web_start(
     Path(name): Path<String>,
 ) -> AppResult<Response> {
     if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+        state.metrics.record_login_rate_limited();
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, retry_after.to_string())],
@@ -160,16 +239,21 @@ pub async fn web_start(
 
     let endpoints = state
         .oidc_flows
-        .resolve_endpoints(&provider)
+        .resolve_endpoints(&provider, state.config.allow_private_outbound)
         .await
         .map_err(AppError::bad_request)?;
 
-    let base_url = resolve_public_base_url(&headers, state.config.trust_proxy, None);
+    let base_url = resolve_public_base_url(&headers, &state.config, None)?;
+    let browser_nonce = crate::oidc::random_url_token(32);
     let redirect_uri = format!("{base_url}/api/oidc/callback");
 
-    let (state_token, challenge) = state
+    let (state_token, challenge, nonce) = state
         .oidc_flows
-        .start_web_flow(provider.name.clone(), redirect_uri.clone())
+        .start_web_flow(
+            provider.name.clone(),
+            redirect_uri.clone(),
+            browser_nonce.clone(),
+        )
         .map_err(AppError::too_many_requests)?;
 
     let auth_url = build_authorization_url(
@@ -179,8 +263,14 @@ pub async fn web_start(
         &provider.scopes,
         &state_token,
         &challenge,
+        &nonce,
     );
-    Ok(Redirect::temporary(&auth_url).into_response())
+    let cookie = nonce_cookie(&browser_nonce, base_url.starts_with("https://"), 300);
+    Ok((
+        [(header::SET_COOKIE, cookie)],
+        Redirect::temporary(&auth_url),
+    )
+        .into_response())
 }
 
 /// `POST /api/oidc/auth` — Official RustDesk desktop/mobile client OIDC initiation endpoint.
@@ -191,6 +281,7 @@ pub async fn native_auth(
     body: Bytes,
 ) -> AppResult<Response> {
     if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+        state.metrics.record_login_rate_limited();
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
             [(header::RETRY_AFTER, retry_after.to_string())],
@@ -200,6 +291,7 @@ pub async fn native_auth(
     }
 
     let req: NativeOidcAuthRequest = parse_json_body(&body)?;
+    let base_url = resolve_public_base_url(&headers, &state.config, Some(&req.api_domain))?;
     let op = req
         .op
         .trim()
@@ -216,19 +308,14 @@ pub async fn native_auth(
 
     let endpoints = state
         .oidc_flows
-        .resolve_endpoints(&provider)
+        .resolve_endpoints(&provider, state.config.allow_private_outbound)
         .await
         .map_err(AppError::bad_request)?;
 
-    let base_url = resolve_public_base_url(
-        &headers,
-        state.config.trust_proxy,
-        Some(req.api_domain.as_str()),
-    );
     let redirect_uri = format!("{base_url}/api/oidc/callback");
 
     let clean_id = clean_device_id(&req.id);
-    let (state_token, poll_code, challenge) = state
+    let (state_token, poll_code, challenge, nonce) = state
         .oidc_flows
         .start_native_flow(
             provider.name.clone(),
@@ -248,6 +335,7 @@ pub async fn native_auth(
         &provider.scopes,
         &state_token,
         &challenge,
+        &nonce,
     );
 
     Ok(Json(json!({
@@ -272,8 +360,9 @@ pub async fn callback(
         .into_response();
     };
 
-    let is_web = matches!(flow.kind, OidcFlowKind::Web);
+    let is_web = matches!(flow.kind, OidcFlowKind::Web { .. });
     let fail_response = |err_msg: String| -> Response {
+        state.metrics.record_login_failure();
         if let OidcFlowKind::Native { ref poll_code, .. } = flow.kind {
             state
                 .oidc_flows
@@ -310,7 +399,11 @@ pub async fn callback(
         Err(e) => return fail_response(format!("Database error: {e}")),
     };
 
-    let endpoints = match state.oidc_flows.resolve_endpoints(&provider).await {
+    let endpoints = match state
+        .oidc_flows
+        .resolve_endpoints(&provider, state.config.allow_private_outbound)
+        .await
+    {
         Ok(ep) => ep,
         Err(err) => return fail_response(err),
     };
@@ -321,8 +414,8 @@ pub async fn callback(
             &provider,
             &endpoints,
             params.code.trim(),
-            &flow.code_verifier,
-            &flow.redirect_uri,
+            &flow,
+            state.config.allow_private_outbound,
         )
         .await
     {
@@ -351,7 +444,7 @@ pub async fn callback(
 
     let (eff_device_id, eff_device_uuid, eff_device_name, eff_device_os, eff_ip) = match &flow.kind
     {
-        OidcFlowKind::Web => (
+        OidcFlowKind::Web { .. } => (
             String::new(),
             String::new(),
             "Web Console (SSO)".to_string(),
@@ -416,6 +509,52 @@ pub async fn callback(
             .await;
     }
 
+    let response = match &flow.kind {
+        OidcFlowKind::Web { browser_nonce } => {
+            let Some(code) = state.oidc_flows.issue_web_exchange(
+                browser_nonce.clone(),
+                token.clone(),
+                UserPayload::from(&user),
+            ) else {
+                let _ = state.store.revoke_token(&token).await;
+                return fail_response("Too many pending OIDC exchanges".to_owned());
+            };
+            Redirect::temporary(&format!("/#oidc_code={code}")).into_response()
+        }
+        OidcFlowKind::Native { poll_code, .. } => {
+            let user_payload = UserPayload::from(&user);
+            let user_val = json!({
+                "name": user_payload.name,
+                "display_name": user_payload.display_name,
+                "email": user_payload.email,
+                "note": user_payload.note,
+                "avatar": user_payload.avatar,
+                "status": user_payload.status,
+                "is_admin": user_payload.is_admin,
+                "info": {},
+                "third_auth_type": provider.name,
+            });
+            if !state.oidc_flows.complete_native_poll(
+                poll_code,
+                Ok(NativeAuthComplete {
+                    access_token: token.clone(),
+                    token_type: "access_token".to_string(),
+                    user: user_val,
+                }),
+            ) {
+                let _ = state.store.revoke_token(&token).await;
+                return fail_response("Native sign-in expired. Please try again.".into());
+            }
+            state.metrics.record_login_success();
+            render_native_callback_html(
+                true,
+                "Sign-In Complete",
+                "You are now signed in to RustDeck. You may close this browser tab and return to the RustDesk app.",
+            )
+            .into_response()
+        }
+    };
+
     let _ = state
         .store
         .record_audit(CreateAuditInput {
@@ -438,7 +577,7 @@ pub async fn callback(
         })
         .await;
 
-    notify::dispatch_event(
+    notify::dispatch_event_with_options(
         state.store.clone(),
         notify::EVENT_LOGIN_SUCCESS,
         format!("SSO login: {}", user.username),
@@ -451,6 +590,7 @@ pub async fn callback(
             "provider": provider.name,
             "ip": eff_ip,
         }),
+        state.config.allow_private_outbound,
     );
 
     info!(
@@ -460,41 +600,7 @@ pub async fn callback(
         "OIDC authentication succeeded"
     );
 
-    match flow.kind {
-        OidcFlowKind::Web => {
-            // Pass token strictly in URL fragment (#) so it never reaches server/proxy logs or Referer
-            let target = format!("/#oidc_token={}", percent_encode(&token));
-            Redirect::temporary(&target).into_response()
-        }
-        OidcFlowKind::Native { poll_code, .. } => {
-            let user_payload = UserPayload::from(user);
-            let user_val = json!({
-                "name": user_payload.name,
-                "display_name": user_payload.display_name,
-                "email": user_payload.email,
-                "note": user_payload.note,
-                "avatar": user_payload.avatar,
-                "status": user_payload.status,
-                "is_admin": user_payload.is_admin,
-                "info": {},
-                "third_auth_type": provider.name,
-            });
-            state.oidc_flows.complete_native_poll(
-                &poll_code,
-                Ok(NativeAuthComplete {
-                    access_token: token,
-                    token_type: "access_token".to_string(),
-                    user: user_val,
-                }),
-            );
-            render_native_callback_html(
-                true,
-                "Sign-In Complete",
-                "You are now signed in to RustDeck. You may close this browser tab and return to the RustDesk app.",
-            )
-            .into_response()
-        }
-    }
+    response
 }
 
 /// `GET /api/oidc/auth-query` — Official RustDesk native client OIDC polling endpoint.

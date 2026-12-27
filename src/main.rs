@@ -513,7 +513,7 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
             password,
             display_name,
         } => {
-            let db_url = cfg.effective_database_url();
+            let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
                     .await?;
@@ -524,7 +524,7 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
             );
         }
         CliCommand::ResetPassword { user, password } => {
-            let db_url = cfg.effective_database_url();
+            let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
                     .await?;
@@ -535,7 +535,7 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
             );
         }
         CliCommand::Reset2fa { user } => {
-            let db_url = cfg.effective_database_url();
+            let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
                     .await?;
@@ -565,20 +565,11 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
             run_healthcheck(&cfg.addr, url.as_deref(), timeout_secs).await?;
         }
         CliCommand::EncryptSecrets { old_key } => {
-            let db_url = cfg.effective_database_url();
+            let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
                     .await?;
-            let report = run_encrypt_secrets(&store, &old_key, &cfg.master_key).await?;
-            println!(
-                "Re-encrypted {} secret record(s): users_totp={}, webhooks={}, oidc_providers={}, address_books={}, ab_peers={}",
-                report.total(),
-                report.users_totp,
-                report.webhooks,
-                report.oidc_providers,
-                report.address_books,
-                report.ab_peers
-            );
+            run_encrypt_secrets(&store, &old_key, &cfg.master_key).await?;
         }
     }
     Ok(())

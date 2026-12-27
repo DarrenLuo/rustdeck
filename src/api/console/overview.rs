@@ -11,8 +11,8 @@ use serde_json::{Value, json};
 
 #[derive(Debug, Default, Deserialize)]
 struct ChangePasswordRequest {
-    #[serde(default)]
-    old_password: String,
+    #[serde(default, alias = "old_password")]
+    current_password: String,
     #[serde(default)]
     new_password: String,
 }
@@ -290,17 +290,18 @@ pub async fn change_password(
     let req: ChangePasswordRequest = parse_json_body(&body)?;
     match state
         .store
-        .change_password(session.user.id, &req.old_password, &req.new_password)
+        .change_password_and_revoke_sessions(
+            session.user.id,
+            &req.current_password,
+            &req.new_password,
+            &session.token,
+        )
         .await
     {
         Ok(()) => {
             state
                 .login_limiter
                 .record_success(&client_ip, &session.user.username);
-            let _ = state
-                .store
-                .revoke_other_sessions(session.user.id, &session.token)
-                .await;
             Ok(Json(json!({ "ok": true })))
         }
         Err(err) => {

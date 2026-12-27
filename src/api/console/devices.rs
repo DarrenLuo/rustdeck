@@ -109,7 +109,7 @@ pub async fn create_device(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
     body: Bytes,
-) -> AppResult<Json<Device>> {
+) -> AppResult<Json<Value>> {
     let req: CreateDeviceRequest = parse_json_body(&body)?;
     let device_id = clean_device_id(&req.id);
     if device_id.is_empty() {
@@ -144,8 +144,9 @@ pub async fn create_device(
         )
         .await?;
 
+    let mut warnings = Vec::new();
     if mac_address.is_some() || wol_broadcast.is_some() || watch_offline.is_some() {
-        dev = state
+        match state
             .store
             .update_device(
                 &device_id,
@@ -157,19 +158,32 @@ pub async fn create_device(
                 },
                 timeout,
             )
-            .await?;
+            .await
+        {
+            Ok(updated) => dev = updated,
+            Err(error) => {
+                tracing::warn!(%device_id, %error, "Failed to save wake or monitoring settings");
+                warnings.push("Device created, but wake or monitoring settings were not saved");
+            }
+        }
     }
 
     if req.add_to_ab.unwrap_or(true)
         && let Some(owner_id) = dev.user_id
-    {
-        state
+        && let Err(error) = state
             .store
             .ensure_device_in_personal_ab(owner_id, &dev)
-            .await?;
+            .await
+    {
+        tracing::warn!(%device_id, %error, "Failed to enroll new device in address book");
+        warnings.push("Device created, but address book enrollment failed");
     }
 
-    Ok(Json(dev))
+    let mut result = json!(dev);
+    if !warnings.is_empty() {
+        result["warnings"] = json!(warnings);
+    }
+    Ok(Json(result))
 }
 
 pub async fn update_device(
@@ -235,43 +249,9 @@ pub async fn claim_device(
 ) -> AppResult<Json<Device>> {
     let device_id = clean_device_id(&id);
     let timeout = state.config.online_timeout();
-    let existing = state
-        .store
-        .get_device_by_device_id(&device_id, timeout)
-        .await?;
-
-    if !session.user.is_admin {
-        if existing.status != 1 {
-            return Err(AppError::forbidden("Device is disabled"));
-        }
-        if existing.user_id.is_some() && existing.user_id != Some(session.user.id) {
-            return Err(AppError::forbidden(
-                "Device is already bound to another user",
-            ));
-        }
-        if let Some(group_id) = existing.device_group_id {
-            let accessible_groups = state
-                .store
-                .list_accessible_device_groups(&session.user)
-                .await?;
-            if !accessible_groups.iter().any(|g| g.id == group_id) {
-                return Err(AppError::forbidden(
-                    "You do not have permission to claim devices in this group",
-                ));
-            }
-        }
-    }
-
     let updated = state
         .store
-        .update_device(
-            &device_id,
-            UpdateDeviceInput {
-                user_id: Some(Some(session.user.id)),
-                ..Default::default()
-            },
-            timeout,
-        )
+        .claim_device_atomic(&session.user, &device_id, timeout)
         .await?;
 
     state
@@ -541,6 +521,8 @@ struct BatchDevicesRequest {
     #[serde(default)]
     watch_offline: Option<bool>,
     #[serde(default)]
+    watch_enabled: Option<bool>,
+    #[serde(default)]
     status: Option<i64>,
 }
 
@@ -556,10 +538,16 @@ pub async fn batch_devices(
     let action = req.action.trim().to_ascii_lowercase();
     if !matches!(
         action.as_str(),
-        "assign_group" | "assign_strategy" | "set_watch_offline" | "set_status" | "wol" | "delete"
+        "assign_group"
+            | "assign_strategy"
+            | "set_watch"
+            | "set_watch_offline"
+            | "set_status"
+            | "wol"
+            | "delete"
     ) {
         return Err(AppError::bad_request(
-            "Unsupported batch action (allowed: assign_group, assign_strategy, set_watch_offline, set_status, wol, delete)",
+            "Unsupported batch action (allowed: assign_group, assign_strategy, set_watch, set_watch_offline, set_status, wol, delete)",
         ));
     }
 
@@ -589,8 +577,10 @@ pub async fn batch_devices(
         let clean = clean_device_id(raw);
         if !clean.is_empty() && seen.insert(clean.clone()) {
             ids.push(clean);
-            if ids.len() >= MAX_BATCH_DEVICES {
-                break;
+            if ids.len() > MAX_BATCH_DEVICES {
+                return Err(AppError::bad_request(
+                    "Batch size cannot exceed 200 devices per request",
+                ));
             }
         }
     }
@@ -599,6 +589,26 @@ pub async fn batch_devices(
     }
 
     let timeout = state.config.online_timeout();
+    match action.as_str() {
+        "assign_group" if req.group_id.is_none() => {
+            return Err(AppError::bad_request("Provide group_id or null to clear"));
+        }
+        "assign_strategy" if req.strategy_id.is_none() => {
+            return Err(AppError::bad_request(
+                "Provide strategy_id or null to clear",
+            ));
+        }
+        "set_status" if !matches!(req.status, Some(0 | 1)) => {
+            return Err(AppError::bad_request("status must be 0 or 1"));
+        }
+        "set_watch" if req.watch_enabled.is_none() => {
+            return Err(AppError::bad_request("watch_enabled must be boolean"));
+        }
+        "set_watch_offline" if req.watch_offline.is_none() => {
+            return Err(AppError::bad_request("watch_offline must be boolean"));
+        }
+        _ => {}
+    }
     let mut succeeded: Vec<String> = Vec::new();
     let mut failed: Vec<Value> = Vec::new();
 
@@ -621,7 +631,7 @@ pub async fn batch_devices(
                 .update_device(
                     &device_id,
                     UpdateDeviceInput {
-                        device_group_id: Some(req.group_id.flatten()),
+                        device_group_id: req.group_id,
                         ..Default::default()
                     },
                     timeout,
@@ -633,29 +643,26 @@ pub async fn batch_devices(
                 .update_device(
                     &device_id,
                     UpdateDeviceInput {
-                        strategy_id: Some(req.strategy_id.flatten()),
+                        strategy_id: req.strategy_id,
                         ..Default::default()
                     },
                     timeout,
                 )
                 .await
                 .map(|_| ()),
-            "set_status" => {
-                let st = if req.status.unwrap_or(1) == 0 { 0 } else { 1 };
-                state
-                    .store
-                    .update_device(
-                        &device_id,
-                        UpdateDeviceInput {
-                            status: Some(st),
-                            ..Default::default()
-                        },
-                        timeout,
-                    )
-                    .await
-                    .map(|_| ())
-            }
-            "set_watch_offline" => {
+            "set_status" => state
+                .store
+                .update_device(
+                    &device_id,
+                    UpdateDeviceInput {
+                        status: req.status,
+                        ..Default::default()
+                    },
+                    timeout,
+                )
+                .await
+                .map(|_| ()),
+            "set_watch" | "set_watch_offline" => {
                 if !session.user.is_admin && existing.user_id != Some(session.user.id) {
                     Err(AppError::forbidden(
                         "You do not have permission to edit this device",
@@ -666,7 +673,11 @@ pub async fn batch_devices(
                         .update_device(
                             &device_id,
                             UpdateDeviceInput {
-                                watch_offline: Some(req.watch_offline.unwrap_or(true)),
+                                watch_offline: if action == "set_watch" {
+                                    req.watch_enabled
+                                } else {
+                                    req.watch_offline
+                                },
                                 ..Default::default()
                             },
                             timeout,

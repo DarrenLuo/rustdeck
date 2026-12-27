@@ -124,6 +124,15 @@ pub async fn setup_status(State(state): State<AppState>) -> AppResult<Response> 
     Ok(resp)
 }
 
+fn initialized_without_login(error: &AppError) -> Response {
+    tracing::warn!(%error, "Initial admin created but setup could not complete automatic login");
+    Json(json!({
+        "initialized": true,
+        "message": "Administrator created. Sign in normally to continue."
+    }))
+    .into_response()
+}
+
 /// Public first-run endpoint to create the initial administrator account.
 /// Protected by:
 /// 1. IP sliding-window rate limiter (5 failures / 5 minutes)
@@ -165,10 +174,19 @@ pub async fn setup_init(
         return Err(AppError::forbidden("Invalid setup token"));
     }
 
-    let created = state
+    let created = match state
         .store
         .init_initial_admin(&req.username, &req.password, &req.display_name)
-        .await?;
+        .await
+    {
+        Ok(created) => created,
+        // The store commits the account before creating its personal address book.
+        Err(error @ AppError::Internal(_)) if state.store.has_any_user().await? => {
+            state.setup_token.consume();
+            return Ok(initialized_without_login(&error));
+        }
+        Err(error) => return Err(error),
+    };
 
     state.setup_token.consume();
     state
@@ -186,7 +204,7 @@ pub async fn setup_init(
         req.device_os.trim()
     };
 
-    let access_token = state
+    let access_token = match state
         .store
         .create_token_with_meta(
             created.id,
@@ -197,7 +215,11 @@ pub async fn setup_init(
             &client_ip,
             state.config.token_ttl_days(),
         )
-        .await?;
+        .await
+    {
+        Ok(token) => token,
+        Err(error) => return Ok(initialized_without_login(&error)),
+    };
 
     let _ = state
         .store

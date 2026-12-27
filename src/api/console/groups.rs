@@ -93,9 +93,7 @@ pub async fn create_group(
             req.relay_node_id.flatten(),
         )
         .await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    super::refresh_relay_table(&state).await;
     Ok(Json(group))
 }
 
@@ -124,9 +122,7 @@ pub async fn update_group(
             req.relay_node_id,
         )
         .await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    super::refresh_relay_table(&state).await;
     Ok(Json(group))
 }
 
@@ -137,8 +133,6 @@ pub async fn delete_group(
 ) -> AppResult<Json<Value>> {
     require_admin(&session)?;
     state.store.delete_device_group(id).await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    super::refresh_relay_table(&state).await;
     Ok(Json(json!({ "ok": true })))
 }

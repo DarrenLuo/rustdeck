@@ -1,6 +1,7 @@
 use crate::error::{AppError, AppResult};
 use crate::store::{Store, WebhookConfig};
 use serde_json::{Value, json};
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -16,16 +17,89 @@ pub const EVENT_DEVICE_OFFLINE: &str = "device_offline";
 pub const EVENT_DEVICE_ONLINE: &str = "device_online";
 pub const EVENT_TEST: &str = "test";
 
-fn http_client() -> &'static reqwest::Client {
-    static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .timeout(Duration::from_secs(8))
-            .redirect(reqwest::redirect::Policy::none())
-            .user_agent("rustdeck")
+fn restricted_address(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_link_local()
+                || ip.is_private()
+                || ip.is_multicast()
+                || ip.is_documentation()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 198 && (18..=19).contains(&b))
+        }
+        IpAddr::V6(ip) => {
+            let [a, b, ..] = ip.segments();
+            ip.is_loopback()
+                || ip.is_unspecified()
+                || ip.is_multicast()
+                || ip.is_unicast_link_local()
+                || ip.is_unique_local()
+                || (a == 0x2001 && b == 0xdb8)
+                || (a & 0xfff0 == 0x3ff0)
+                || ip.to_ipv4().is_some()
+        }
+    }
+}
+
+pub(crate) struct OutboundTarget {
+    url: reqwest::Url,
+    addresses: Vec<SocketAddr>,
+}
+
+impl OutboundTarget {
+    /// Pin checked DNS answers for this request, preserving the original Host and TLS name.
+    pub(crate) fn client(
+        &self,
+        builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::Client, String> {
+        let mut builder = builder
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(domain) = self.url.domain()
+            && !self.addresses.is_empty()
+        {
+            builder = builder.resolve_to_addrs(domain, &self.addresses);
+        }
+        builder
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+            .map_err(|_| "Failed to initialize outbound HTTP client".to_owned())
+    }
+}
+
+pub(crate) async fn validate_outbound_url(
+    raw: &str,
+    allow_private: bool,
+) -> Result<OutboundTarget, String> {
+    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "Invalid outbound URL")?;
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
+        return Err("Expected an HTTP(S) URL without embedded credentials".into());
+    }
+    let host = url.host_str().ok_or("Missing outbound host")?;
+    let port = url.port_or_known_default().ok_or("Missing outbound port")?;
+    let mut addresses = Vec::new();
+    if !allow_private {
+        let host = host.trim_start_matches('[').trim_end_matches(']');
+        addresses = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::net::lookup_host((host, port)),
+        )
+        .await
+        .map_err(|_| "Outbound DNS lookup timed out")?
+        .map_err(|_| "Failed to resolve outbound host")?
+        .collect();
+        if addresses.is_empty() || addresses.iter().any(|addr| restricted_address(addr.ip())) {
+            return Err("Outbound address is not allowed by server policy".into());
+        }
+    }
+    Ok(OutboundTarget { url, addresses })
 }
 
 fn dispatch_semaphore() -> &'static Arc<Semaphore> {
@@ -94,16 +168,21 @@ pub async fn send_single_webhook(
     title: &str,
     message: &str,
     data: Value,
+    allow_private: bool,
 ) -> AppResult<u16> {
-    let url = wh.url.trim();
-    if !(url.starts_with("http://") || url.starts_with("https://")) {
-        return Err(AppError::bad_request(
-            "Webhook URL must start with http:// or https://",
-        ));
-    }
+    let target = validate_outbound_url(&wh.url, allow_private)
+        .await
+        .map_err(AppError::bad_request)?;
+    let client = target
+        .client(
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(8))
+                .user_agent("rustdeck"),
+        )
+        .map_err(AppError::bad_request)?;
 
     let payload = build_webhook_payload(&wh.provider, event, title, message, &wh.secret, &data);
-    let mut req = http_client().post(url).json(&payload);
+    let mut req = client.post(target.url).json(&payload);
 
     let secret = wh.secret.trim();
     if !secret.is_empty() && !wh.provider.trim().eq_ignore_ascii_case("telegram") {
@@ -117,43 +196,82 @@ pub async fn send_single_webhook(
 
     let status = resp.status();
     let code = status.as_u16();
-    if status.is_success() {
-        Ok(code)
-    } else {
-        let mut buf = Vec::new();
-        while let Ok(Some(chunk)) = resp.chunk().await {
-            let remaining = MAX_WEBHOOK_ERROR_BODY_BYTES.saturating_sub(buf.len());
-            if remaining == 0 {
-                break;
-            }
-            let take = chunk.len().min(remaining);
-            buf.extend_from_slice(&chunk[..take]);
-            if buf.len() >= MAX_WEBHOOK_ERROR_BODY_BYTES {
-                break;
-            }
-        }
-        let body_text = String::from_utf8_lossy(&buf);
-        let snippet: String = body_text.trim().chars().take(200).collect();
-        if snippet.is_empty() {
-            Err(AppError::bad_request(format!(
-                "Webhook returned HTTP {code}"
-            )))
-        } else {
-            Err(AppError::bad_request(format!(
-                "Webhook returned HTTP {code}: {snippet}"
-            )))
-        }
+    let provider = wh.provider.trim().to_ascii_lowercase();
+    let field = match provider.as_str() {
+        "wecom" | "dingtalk" => "errcode",
+        "feishu" => "code",
+        "telegram" => "ok",
+        _ if status.is_success() => return Ok(code),
+        _ => "",
+    };
+    let mut buf = Vec::new();
+    while buf.len() < MAX_WEBHOOK_ERROR_BODY_BYTES {
+        let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|_| AppError::bad_request("Webhook response interrupted"))?
+        else {
+            break;
+        };
+        let take = chunk.len().min(MAX_WEBHOOK_ERROR_BODY_BYTES - buf.len());
+        buf.extend_from_slice(&chunk[..take]);
     }
+    if !status.is_success() {
+        let snippet: String = String::from_utf8_lossy(&buf)
+            .trim()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(200)
+            .collect();
+        return Err(AppError::bad_request(format!(
+            "Webhook returned HTTP {code}: {snippet}"
+        )));
+    }
+
+    let body: Value = serde_json::from_slice(&buf).map_err(|_| {
+        AppError::bad_request(format!("Invalid or oversized {provider} webhook response"))
+    })?;
+    let result = &body[field];
+    let ok = if field == "ok" {
+        result == true
+    } else {
+        result == 0 || result == "0"
+    };
+    if !ok {
+        let detail: String = result.to_string().chars().take(64).collect();
+        return Err(AppError::bad_request(format!(
+            "{provider} webhook delivery failed ({field}={detail})"
+        )));
+    }
+    Ok(code)
 }
 
-/// Asynchronously dispatches an event to all enabled Webhooks subscribed to `event`
-/// on a bounded detached Tokio task so callers are never blocked by outbound HTTP latency.
+/// Background and remote session callers only have a Store. Use the same
+/// process settings as the server, failing closed outside the server CLI.
 pub fn dispatch_event(
     store: Store,
     event: &'static str,
     title: String,
     message: String,
     data: Value,
+) {
+    use clap::Parser;
+    static ALLOW_PRIVATE: OnceLock<bool> = OnceLock::new();
+    let allow_private = *ALLOW_PRIVATE.get_or_init(|| {
+        crate::cli::Cli::try_parse().is_ok_and(|cli| cli.config.allow_private_outbound)
+    });
+    dispatch_event_with_options(store, event, title, message, data, allow_private);
+}
+
+/// Asynchronously dispatches an event to all enabled Webhooks subscribed to `event`
+/// on a bounded detached Tokio task so callers are never blocked by outbound HTTP latency.
+pub(crate) fn dispatch_event_with_options(
+    store: Store,
+    event: &'static str,
+    title: String,
+    message: String,
+    data: Value,
+    allow_private: bool,
 ) {
     let Ok(permit) = dispatch_semaphore().clone().try_acquire_owned() else {
         warn!(
@@ -174,7 +292,9 @@ pub fn dispatch_event(
         };
 
         for wh in webhooks {
-            match send_single_webhook(&wh, event, &title, &message, data.clone()).await {
+            match send_single_webhook(&wh, event, &title, &message, data.clone(), allow_private)
+                .await
+            {
                 Ok(status) => {
                     debug!(
                         webhook_id = wh.id,
@@ -203,6 +323,44 @@ pub fn dispatch_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn outbound_policy_blocks_special_addresses_and_invalid_schemes() {
+        for host in [
+            "127.1.2.3",
+            "127.1",
+            "0.0.0.0",
+            "10.1.2.3",
+            "172.31.1.1",
+            "192.168.1.2",
+            "100.64.0.1",
+            "169.254.169.254",
+            "192.0.2.1",
+            "224.1.1.1",
+            "[::]",
+            "[::1]",
+            "[::ffff:127.0.0.1]",
+            "[fd00:ec2::254]",
+            "[fe80::1]",
+            "[ff02::2]",
+            "[2001:db8::1]",
+            "localhost",
+        ] {
+            let url = format!("http://{host}/");
+            assert!(validate_outbound_url(&url, false).await.is_err(), "{host}");
+            assert!(validate_outbound_url(&url, true).await.is_ok(), "{host}");
+        }
+        assert!(
+            validate_outbound_url("https://1.1.1.1", false)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_outbound_url("ftp://example.org", true)
+                .await
+                .is_err()
+        );
+    }
 
     #[test]
     fn payload_formats_for_all_six_providers() {

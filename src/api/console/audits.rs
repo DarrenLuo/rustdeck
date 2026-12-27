@@ -137,42 +137,24 @@ pub async fn export_audits(
     let from_ts = parse_i64_opt(query.from_ts.as_deref());
     let to_ts = parse_i64_opt(query.to_ts.as_deref());
 
-    // Keyset cursor export (`id < last_id`) guarantees zero duplicates or skipped rows
-    // even if new audit records arrive concurrently while exporting.
-    let mut rows: Vec<AuditLog> = Vec::new();
-    let mut before_id: Option<i64> = None;
-
-    while rows.len() < MAX_EXPORT_ROWS {
-        let remaining = (MAX_EXPORT_ROWS - rows.len()) as u64;
-        let batch_size = remaining.min(MAX_PAGE_SIZE);
-        let (batch, _) = state
-            .store
-            .list_audit_logs_paginated(StoreAuditQuery {
-                page: 1,
-                page_size: batch_size,
-                audit_type: audit_type.clone(),
-                device_id: device_id.clone(),
-                keyword: keyword.clone(),
-                from_ts,
-                to_ts,
-                before_id,
-                allowed_device_ids: allowed_device_ids.clone(),
-                allowed_username: allowed_username.clone(),
-            })
-            .await?;
-
-        if batch.is_empty() {
-            break;
-        }
-        let next_before = batch.last().map(|r| r.id);
-        let fetched = batch.len() as u64;
-        rows.extend(batch);
-        if fetched < batch_size || next_before == before_id {
-            break;
-        }
-        before_id = next_before;
-    }
-    rows.truncate(MAX_EXPORT_ROWS);
+    // The store supports the entire 5,000-row export in one ordered SELECT.
+    // Avoid crossing snapshots or mixing a created_at sort with an id-only cursor.
+    let (mut rows, _) = state
+        .store
+        .list_audit_logs_paginated(StoreAuditQuery {
+            page: 1,
+            page_size: MAX_EXPORT_ROWS as u64,
+            audit_type,
+            device_id,
+            keyword,
+            from_ts,
+            to_ts,
+            before_id: None,
+            allowed_device_ids,
+            allowed_username,
+        })
+        .await?;
+    rows.sort_unstable_by_key(|row| std::cmp::Reverse(row.id));
 
     let csv = render_audits_csv(&rows);
 

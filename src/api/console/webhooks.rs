@@ -1,8 +1,9 @@
 use super::require_admin;
 use crate::{
     api::{AppState, AuthSession, parse_json_body},
-    error::AppResult,
-    store::{UpsertWebhookInput, WebhookConfig},
+    error::{AppError, AppResult},
+    notify::validate_outbound_url,
+    store::{UpsertWebhookInput, WebhookPublicView},
 };
 use axum::{
     Json,
@@ -16,7 +17,13 @@ pub async fn list_webhooks(
     AuthSession(session): AuthSession,
 ) -> AppResult<Json<Value>> {
     require_admin(&session)?;
-    let webhooks = state.store.list_webhooks().await?;
+    let webhooks: Vec<_> = state
+        .store
+        .list_webhooks()
+        .await?
+        .iter()
+        .map(|wh| wh.public_view())
+        .collect();
     Ok(Json(json!({ "data": webhooks })))
 }
 
@@ -24,11 +31,14 @@ pub async fn create_webhook(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
     body: Bytes,
-) -> AppResult<Json<WebhookConfig>> {
+) -> AppResult<Json<WebhookPublicView>> {
     require_admin(&session)?;
     let input: UpsertWebhookInput = parse_json_body(&body)?;
+    validate_outbound_url(&input.url, state.config.allow_private_outbound)
+        .await
+        .map_err(AppError::bad_request)?;
     let webhook = state.store.create_webhook(input).await?;
-    Ok(Json(webhook))
+    Ok(Json(webhook.public_view()))
 }
 
 pub async fn update_webhook(
@@ -36,11 +46,27 @@ pub async fn update_webhook(
     AuthSession(session): AuthSession,
     Path(id): Path<i64>,
     body: Bytes,
-) -> AppResult<Json<WebhookConfig>> {
+) -> AppResult<Json<WebhookPublicView>> {
     require_admin(&session)?;
-    let input: UpsertWebhookInput = parse_json_body(&body)?;
-    let webhook = state.store.update_webhook(id, input).await?;
-    Ok(Json(webhook))
+    #[derive(serde::Deserialize)]
+    struct Update {
+        #[serde(flatten)]
+        input: UpsertWebhookInput,
+        #[serde(default)]
+        clear_secret: bool,
+    }
+    let Update {
+        input,
+        clear_secret,
+    } = parse_json_body(&body)?;
+    validate_outbound_url(&input.url, state.config.allow_private_outbound)
+        .await
+        .map_err(AppError::bad_request)?;
+    let webhook = state
+        .store
+        .update_webhook_with_options(id, input, clear_secret)
+        .await?;
+    Ok(Json(webhook.public_view()))
 }
 
 pub async fn delete_webhook(
@@ -66,6 +92,7 @@ pub async fn test_webhook(
         "测试通知",
         "这是一条来自 RustDeck 的测试通知。",
         json!({ "webhook_id": wh.id }),
+        state.config.allow_private_outbound,
     )
     .await?;
     Ok(Json(json!({

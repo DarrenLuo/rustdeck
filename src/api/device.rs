@@ -170,6 +170,10 @@ pub async fn heartbeat(
     if state.store.update_live_conns(&device_id, &conns) {
         state.events.emit("conns");
     }
+    let strategy = state
+        .store
+        .get_effective_strategy_for_device(&device_id)
+        .await?;
     let disconnects = state.store.take_pending_disconnects(&device_id);
 
     let mut resp = serde_json::Map::new();
@@ -181,17 +185,14 @@ pub async fn heartbeat(
     }
 
     let client_modified_at = req.modified_at.unwrap_or(0);
-    if let Some(strategy) = state
-        .store
-        .get_effective_strategy_for_device(&device_id)
-        .await?
-        && strategy.updated_at != client_modified_at
+    if let Some(strategy) = strategy
+        && strategy.revision != client_modified_at
     {
         resp.insert(
             "strategy".to_string(),
             json!({ "config_options": strategy.config_options }),
         );
-        resp.insert("modified_at".to_string(), json!(strategy.updated_at));
+        resp.insert("modified_at".to_string(), json!(strategy.revision));
     }
 
     Ok(Json(Value::Object(resp)).into_response())
@@ -227,15 +228,31 @@ pub async fn update_audit(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
-    if let Some(token) = extract_bearer_token(&headers) {
-        state
-            .store
-            .validate_token(token)
-            .await
-            .map_err(|_| AppError::unauthorized("Unauthorized"))?;
-    } else if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
-        return Ok(rate_limited_response(retry_after));
-    }
+    use crate::store::entities::{
+        audit_log::{Column, Entity},
+        device, device_group_access,
+    };
+    use sea_orm::{
+        ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect, QueryTrait, sea_query::Expr,
+    };
+
+    let session = if headers.contains_key(header::AUTHORIZATION) {
+        let token =
+            extract_bearer_token(&headers).ok_or_else(|| AppError::unauthorized("Unauthorized"))?;
+        let session = if token.starts_with(crate::store::PAT_PREFIX) {
+            let session = state.store.validate_api_token(token, &client_ip).await?;
+            super::enforce_pat_route_scope(&session, &axum::http::Method::PUT, "/api/audit")?;
+            session
+        } else {
+            state.store.validate_token(token).await?
+        };
+        Some(session)
+    } else {
+        if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+            return Ok(rate_limited_response(retry_after));
+        }
+        None
+    };
 
     let req: UpdateAuditNoteRequest = parse_json_body(&body)?;
     let guid = req.guid.unwrap_or_default();
@@ -244,7 +261,40 @@ pub async fn update_audit(
         return Err(AppError::bad_request("Missing guid"));
     }
     let note = req.note.unwrap_or_default();
-    state.store.update_audit_note(guid, &note).await?;
+    // Apply authorization on the UPDATE itself so concurrent changes in group
+    // membership, device ownership or the note cannot invalidate a prior read.
+    let mut update = Entity::update_many()
+        .col_expr(Column::Note, Expr::value(note.trim().to_owned()))
+        .filter(Column::Guid.eq(guid));
+    if let Some(session) = session {
+        if !session.user.is_admin {
+            let groups = device_group_access::Entity::find()
+                .select_only()
+                .column(device_group_access::Column::GroupId)
+                .filter(device_group_access::Column::UserId.eq(session.user.id))
+                .into_query();
+            let devices = device::Entity::find()
+                .select_only()
+                .column(device::Column::DeviceId)
+                .filter(
+                    Condition::any()
+                        .add(device::Column::UserId.eq(session.user.id))
+                        .add(device::Column::DeviceGroupId.in_subquery(groups)),
+                )
+                .into_query();
+            update = update
+                .filter(Column::AuditType.ne("login"))
+                .filter(Column::DeviceId.in_subquery(devices));
+        }
+    } else {
+        let now = crate::store::now_ts();
+        update = update
+            .filter(Column::Note.eq(""))
+            .filter(Column::CreatedAt.between(now - 600, now));
+    }
+    if update.exec(state.store.db()).await?.rows_affected == 0 {
+        return Err(AppError::forbidden("Audit note cannot be updated"));
+    }
 
     Ok((StatusCode::OK, "").into_response())
 }
@@ -494,9 +544,9 @@ async fn record_audit_event(
         String::new()
     };
 
-    let guid = state
+    let (guid, inserted) = state
         .store
-        .record_audit(CreateAuditInput {
+        .record_audit_with_status(CreateAuditInput {
             audit_type: audit_type.to_string(),
             device_id,
             peer_id,
@@ -515,7 +565,7 @@ async fn record_audit_event(
         state.events.emit("conns");
     }
 
-    if should_notify_conn {
+    if inserted && should_notify_conn {
         let display_dev = if notify_device_id.is_empty() {
             "未知设备"
         } else {
@@ -528,7 +578,7 @@ async fn record_audit_event(
         } else {
             &notify_ip
         };
-        crate::notify::dispatch_event(
+        crate::notify::dispatch_event_with_options(
             state.store.clone(),
             crate::notify::EVENT_CONN_INCOMING,
             format!("远控连入提醒: {display_dev}"),
@@ -544,6 +594,7 @@ async fn record_audit_event(
                 "conn_id": conn_id,
                 "guid": guid,
             }),
+            state.config.allow_private_outbound,
         );
     }
 

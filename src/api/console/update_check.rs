@@ -89,25 +89,76 @@ struct GithubLatestRelease {
     html_url: String,
 }
 
-/// Parses a `vX.Y.Z` / `X.Y.Z` semver prefix into `(major, minor, patch)`.
-pub(crate) fn parse_semver_triple(raw: &str) -> Option<(u64, u64, u64)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?.trim();
+// SemVer ordering: numbers precede text, shorter equal-prefix lists
+// sort first, and a stable release beats any prerelease.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum Identifier<'a> {
+    Numeric(usize, &'a str),
+    Text(&'a str),
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Version<'a> {
+    core: [Identifier<'a>; 3],
+    stable: bool,
+    prerelease: Vec<Identifier<'a>>,
+}
+
+fn parse_version(raw: &str) -> Option<Version<'_>> {
+    fn valid(id: &str) -> bool {
+        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }
+    fn numeric(id: &str) -> Option<Identifier<'_>> {
+        // Compare by length then lexicographically so very long numbers cannot overflow.
+        (!id.is_empty()
+            && (id == "0" || !id.starts_with('0'))
+            && id.bytes().all(|b| b.is_ascii_digit()))
+        .then_some(Identifier::Numeric(id.len(), id))
+    }
+    let raw = raw.trim();
+    let raw = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
+    let raw = if let Some((version, build)) = raw.split_once('+') {
+        if !build.split('.').all(valid) {
+            return None;
+        }
+        version
+    } else {
+        raw
+    };
+    let (core, pre) = raw
+        .split_once('-')
+        .map_or((raw, None), |(c, p)| (c, Some(p)));
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts
-        .next()
-        .and_then(|p| p.parse::<u64>().ok())
-        .unwrap_or(0);
-    Some((major, minor, patch))
+    let core = [
+        numeric(parts.next()?)?,
+        numeric(parts.next()?)?,
+        numeric(parts.next()?)?,
+    ];
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut prerelease = Vec::new();
+    if let Some(pre) = pre {
+        for id in pre.split('.') {
+            if !valid(id) {
+                return None;
+            }
+            prerelease.push(if id.bytes().all(|b| b.is_ascii_digit()) {
+                numeric(id)?
+            } else {
+                Identifier::Text(id)
+            });
+        }
+    }
+    Some(Version {
+        core,
+        stable: pre.is_none(),
+        prerelease,
+    })
 }
 
 pub(crate) fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_semver_triple(current), parse_semver_triple(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
-        _ => false,
-    }
+    matches!((parse_version(current), parse_version(candidate)), (Some(cur), Some(cand)) if cand > cur)
 }
 
 async fn fetch_latest_release(current: &str, fallback_url: &str) -> UpdateCheckResponse {
@@ -228,8 +279,24 @@ mod tests {
 
     #[test]
     fn compares_semver_versions_cleanly() {
-        assert_eq!(parse_semver_triple("v1.0.0"), Some((1, 0, 0)));
-        assert_eq!(parse_semver_triple("0.9.0-rc.1"), Some((0, 9, 0)));
+        for pair in [
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0",
+        ]
+        .windows(2)
+        {
+            assert!(is_newer_version(pair[0], pair[1]));
+            assert!(!is_newer_version(pair[1], pair[0]));
+        }
+        assert!(!is_newer_version("1.0.0+1", "1.0.0+2"));
+        assert!(!is_newer_version("1.0.0", "2.0.0-rc.01"));
+        assert!(!is_newer_version("1.0.0", "2.0.0-alpha..1"));
         assert!(is_newer_version("0.9.0", "v1.0.0"));
         assert!(is_newer_version("1.0.0", "1.0.1"));
         assert!(is_newer_version("1.0.9", "1.1.0"));

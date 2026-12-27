@@ -28,6 +28,14 @@ use axum::{
 use qrcode::{EcLevel, QrCode, render::svg};
 use serde::{Deserialize, Deserializer};
 
+async fn refresh_relay_table(state: &AppState) {
+    if let Some(rz) = &state.rendezvous
+        && let Err(error) = rz.try_refresh_relay_table().await
+    {
+        tracing::warn!(%error, "Could not refresh relay table after committing changes");
+    }
+}
+
 pub(crate) fn require_admin(session: &TokenSession) -> AppResult<()> {
     if !session.user.is_admin {
         return Err(AppError::forbidden("Admin permission required"));
@@ -57,7 +65,11 @@ pub(crate) fn render_qr_svg(payload: &str, min_size: u32) -> Result<String, Stri
         .build())
 }
 
-pub fn router() -> Router<AppState> {
+pub(super) fn backup_import_limit(max_body_bytes: usize) -> usize {
+    max_body_bytes.max(32 * 1024 * 1024)
+}
+
+pub fn router(max_body_bytes: usize) -> Router<AppState> {
     Router::new()
         // First-Run Initial Setup (public only while database has no users)
         .route("/api/console/setup/status", get(setup::setup_status))
@@ -226,5 +238,10 @@ pub fn router() -> Router<AppState> {
         )
         // Console Backup & Restore (Admin)
         .route("/api/console/backup/export", get(backup::export_backup))
-        .route("/api/console/backup/import", post(backup::import_backup))
+        .route(
+            "/api/console/backup/import",
+            post(backup::import_backup).layer(axum::extract::DefaultBodyLimit::max(
+                backup_import_limit(max_body_bytes),
+            )),
+        )
 }

@@ -157,11 +157,33 @@ struct PeerEntry {
     last_ip: String,
     last_seen: Option<Instant>,
     persisted: bool,
+    last_db_touch: Option<Instant>,
     transport: Option<PeerTransport>,
     reg_pk_window: (u32, Option<Instant>),
 }
 
 impl PeerEntry {
+    // Only refresh a persisted identity after accepting its transport or heartbeat.
+    fn mark_seen(&mut self, core: &RendezvousCore, peer_id: &str) {
+        let now = Instant::now();
+        self.last_seen = Some(now);
+        if !self.persisted
+            || self
+                .last_db_touch
+                .is_some_and(|ts| ts.elapsed() < Duration::from_secs(3600))
+        {
+            return;
+        }
+        self.last_db_touch = Some(now);
+        let store = core.store.clone();
+        let peer_id = peer_id.to_owned();
+        tokio::spawn(async move {
+            if let Err(error) = store.touch_rendezvous_peer_last_seen(&peer_id).await {
+                warn!(%peer_id, %error, "Failed to refresh rendezvous peer last seen");
+            }
+        });
+    }
+
     fn is_online(&self) -> bool {
         self.transport.is_some()
             && self
@@ -933,7 +955,7 @@ async fn handle_tcp_connection(
                     let mut w = entry.write().await;
                     if matches!(w.transport, Some(PeerTransport::Tcp { conn_id: cid, .. }) if cid == conn_id)
                     {
-                        w.last_seen = Some(Instant::now());
+                        w.mark_seen(&core, peer_id);
                     } else {
                         // Connection was superseded; close cleanly
                         break;
@@ -1140,7 +1162,7 @@ async fn handle_register_peer_udp(core: &RendezvousCore, id: &str, addr: SocketA
         w.pk.len() != PEER_PUBLIC_KEY_LEN || w.uuid.is_empty() || ip_changed || active_tcp;
     if !request_pk {
         w.transport = Some(PeerTransport::Udp(addr));
-        w.last_seen = Some(Instant::now());
+        w.mark_seen(core, id);
     }
     request_pk
 }
@@ -1232,12 +1254,13 @@ async fn handle_register_pk(
             return REG_PK_SERVER_ERROR;
         }
         w.persisted = true;
+        w.last_db_touch = Some(now);
     }
 
     w.uuid = rk.uuid.clone();
     w.pk = rk.pk.clone();
     w.last_ip = ip_str;
-    w.last_seen = Some(Instant::now());
+    w.mark_seen(core, &rk.id);
     w.transport = Some(transport);
     REG_PK_OK
 }
@@ -2127,6 +2150,51 @@ mod tests {
         }
         handle.try_refresh_relay_table().await.unwrap();
         assert_eq!(host().await, "other.example.com:21117");
+    }
+
+    #[tokio::test]
+    async fn accepted_peer_heartbeat_refreshes_storage_once_per_hour() {
+        use crate::store::entities::rendezvous_peer::{Column, Entity};
+        use sea_orm::{EntityTrait, sea_query::Expr};
+        let store = Store::open(":memory:").await.unwrap();
+        let handle = isolated_handle(store.clone()).await;
+        let core = &handle.core;
+        let request = RegisterPkMsg {
+            id: "123456789".to_owned(),
+            uuid: b"persisted".to_vec(),
+            pk: vec![1; 32],
+            ..Default::default()
+        };
+        let addr = "127.0.0.1:9999".parse().unwrap();
+        assert_eq!(
+            handle_register_pk(core, &request, PeerTransport::Udp(addr)).await,
+            REG_PK_OK
+        );
+        let peer = core.peers.read().await[&request.id].clone();
+        let persisted_at = peer.read().await.last_db_touch.unwrap();
+        assert!(!handle_register_peer_udp(core, &request.id, addr).await);
+        assert_eq!(peer.read().await.last_db_touch, Some(persisted_at));
+        Entity::update_many()
+            .col_expr(Column::LastSeenAt, Expr::value(0_i64))
+            .exec(store.db())
+            .await
+            .unwrap();
+        peer.write().await.last_db_touch = Some(persisted_at - Duration::from_secs(3601));
+        assert!(!handle_register_peer_udp(core, &request.id, addr).await);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while Entity::find_by_id(request.id.clone())
+                .one(store.db())
+                .await
+                .unwrap()
+                .unwrap()
+                .last_seen_at
+                == 0
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[tokio::test]

@@ -69,7 +69,10 @@ pub async fn login_options(State(state): State<AppState>) -> Json<Vec<String>> {
         .store
         .list_enabled_oidc_public()
         .await
-        .unwrap_or_default();
+        .unwrap_or_else(|error| {
+            tracing::warn!(%error, "Failed to load enabled OIDC login providers");
+            Vec::new()
+        });
     if providers.is_empty() {
         return Json(Vec::new());
     }
@@ -107,6 +110,7 @@ pub async fn login(
             .login_limiter
             .check_allowed(&client_ip, &trimmed_username)
         {
+            state.metrics.record_login_rate_limited();
             return Ok((
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, retry_after.to_string())],
@@ -133,6 +137,7 @@ pub async fn login(
             .to_string();
 
         if code.is_empty() {
+            state.metrics.record_login_failure();
             return Err(AppError::bad_request("Invalid verification code"));
         }
 
@@ -142,6 +147,7 @@ pub async fn login(
                 state
                     .login_limiter
                     .record_failure(&client_ip, &trimmed_username);
+                state.metrics.record_login_failure();
                 return Err(AppError::bad_request(
                     "Verification session expired, please login again",
                 ));
@@ -152,6 +158,7 @@ pub async fn login(
         let user = match state.store.get_user_by_id(challenge.user_id).await {
             Ok(u) => u,
             Err(AppError::NotFound(_)) => {
+                state.metrics.record_login_failure();
                 return Err(AppError::bad_request(
                     "Verification session expired, please login again",
                 ));
@@ -163,6 +170,7 @@ pub async fn login(
             .login_limiter
             .check_allowed(&client_ip, &user.username)
         {
+            state.metrics.record_login_rate_limited();
             return Ok((
                 StatusCode::TOO_MANY_REQUESTS,
                 [(header::RETRY_AFTER, retry_after.to_string())],
@@ -175,10 +183,12 @@ pub async fn login(
         }
 
         if user.status != 1 {
+            state.metrics.record_login_failure();
             return Err(AppError::forbidden("User account is disabled"));
         }
 
         if !trimmed_username.is_empty() && trimmed_username != user.username {
+            state.metrics.record_login_failure();
             return Err(AppError::bad_request(
                 "Verification session expired, please login again",
             ));
@@ -234,10 +244,12 @@ pub async fn login(
                 &login_type,
             )
             .await;
+            state.metrics.record_login_failure();
             return Err(AppError::bad_request("Invalid verification code"));
         }
 
         if let Err(err) = state.store.consume_tfa_challenge(&secret).await {
+            state.metrics.record_login_failure();
             return match err {
                 AppError::Unauthorized(_) => Err(AppError::bad_request(
                     "Verification session expired, please login again",
@@ -295,7 +307,7 @@ pub async fn login(
         } else {
             &client_ip
         };
-        crate::notify::dispatch_event(
+        crate::notify::dispatch_event_with_options(
             state.store.clone(),
             crate::notify::EVENT_LOGIN_RATE_LIMITED,
             format!("登录防爆破限流告警: {display_user}"),
@@ -307,6 +319,7 @@ pub async fn login(
                 "ip": client_ip,
                 "retry_after": retry_after,
             }),
+            state.config.allow_private_outbound,
         );
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
@@ -401,25 +414,12 @@ async fn finish_login(
     ctx: LoginDeviceContext,
     audit_action: &str,
 ) -> AppResult<Response> {
-    let token = state
-        .store
-        .create_token_with_meta(
-            user.id,
-            &ctx.device_id,
-            &ctx.device_uuid,
-            &ctx.device_name,
-            &ctx.device_os,
-            &ctx.ip,
-            state.config.token_ttl_days(),
-        )
-        .await?;
-
     if !ctx.device_id.is_empty() {
         let upserted = state
             .store
             .upsert_device_on_login(LoginDeviceUpsert {
                 device_id: ctx.device_id.clone(),
-                uuid: ctx.device_uuid,
+                uuid: ctx.device_uuid.clone(),
                 user_id: user.id,
                 is_admin: user.is_admin,
                 hostname: ctx.device_name.clone(),
@@ -437,6 +437,19 @@ async fn finish_login(
                 .await?;
         }
     }
+
+    let token = state
+        .store
+        .create_token_with_meta(
+            user.id,
+            &ctx.device_id,
+            &ctx.device_uuid,
+            &ctx.device_name,
+            &ctx.device_os,
+            &ctx.ip,
+            state.config.token_ttl_days(),
+        )
+        .await?;
 
     record_login_audit(
         state,
@@ -460,7 +473,7 @@ async fn finish_login(
     } else {
         &ctx.ip
     };
-    crate::notify::dispatch_event(
+    crate::notify::dispatch_event_with_options(
         state.store.clone(),
         crate::notify::EVENT_LOGIN_SUCCESS,
         format!("账号登录通知: {}", user.username),
@@ -476,6 +489,7 @@ async fn finish_login(
             "ip": ctx.ip,
             "action": audit_action,
         }),
+        state.config.allow_private_outbound,
     );
 
     state.metrics.record_login_success();

@@ -34,7 +34,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
     .await;
     assert_eq!(status, StatusCode::OK, "create strategy failed: {raw}");
     let strat_id = strat["id"].as_i64().expect("strategy id");
-    let strat_updated_v1 = strat["updated_at"].as_i64().expect("strategy updated_at");
+    let strat_revision_v1 = strat["revision"].as_i64().expect("strategy revision");
     let opts = strat["config_options"]
         .as_object()
         .expect("config_options obj");
@@ -107,7 +107,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         "assign device to group failed: {raw}"
     );
 
-    // 3. Heartbeat with modified_at: 0 -> receives strategy.config_options + modified_at == updated_at
+    // 3. Heartbeat with modified_at: 0 -> receives strategy.config_options + modified_at == revision
     let (status, hb1, text) = post_heartbeat(
         &app,
         Some("text/plain"),
@@ -120,7 +120,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "heartbeat 1 failed: {text}");
-    assert_eq!(hb1["modified_at"], strat_updated_v1);
+    assert_eq!(hb1["modified_at"], strat_revision_v1);
     let pushed_opts = hb1["strategy"]["config_options"]
         .as_object()
         .expect("heartbeat strategy.config_options");
@@ -142,7 +142,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
             "id": "555111222",
             "uuid": "u-strat",
             "ver": 10307,
-            "modified_at": strat_updated_v1
+            "modified_at": strat_revision_v1
         }),
     )
     .await;
@@ -156,7 +156,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         "matching modified_at must not re-send modified_at: {hb2}"
     );
 
-    // 5. Admin updates strategy -> updated_at strictly advances -> heartbeat with old modified_at receives update
+    // 5. Admin updates strategy -> revision strictly advances -> heartbeat with old modified_at receives update
     let (status, strat_v2, raw) = send_json(
         &app,
         Method::PUT,
@@ -174,10 +174,10 @@ async fn test_strategy_push_and_blocked_option_filtering() {
     )
     .await;
     assert_eq!(status, StatusCode::OK, "update strategy failed: {raw}");
-    let strat_updated_v2 = strat_v2["updated_at"].as_i64().unwrap();
+    let strat_revision_v2 = strat_v2["revision"].as_i64().unwrap();
     assert!(
-        strat_updated_v2 > strat_updated_v1,
-        "updated_at must strictly advance: v1={strat_updated_v1}, v2={strat_updated_v2}"
+        strat_revision_v2 > strat_revision_v1,
+        "revision must strictly advance: v1={strat_revision_v1}, v2={strat_revision_v2}"
     );
     assert!(
         strat_v2["config_options"].get("relay-server").is_none(),
@@ -191,12 +191,12 @@ async fn test_strategy_push_and_blocked_option_filtering() {
             "id": "555111222",
             "uuid": "u-strat",
             "ver": 10307,
-            "modified_at": strat_updated_v1
+            "modified_at": strat_revision_v1
         }),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "heartbeat 3 failed: {text}");
-    assert_eq!(hb3["modified_at"], strat_updated_v2);
+    assert_eq!(hb3["modified_at"], strat_revision_v2);
     assert_eq!(hb3["strategy"]["config_options"]["enable-clipboard"], "Y");
     assert_eq!(
         hb3["strategy"]["config_options"]["enable-file-transfer"],
@@ -226,7 +226,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
         "create direct strategy failed: {raw}"
     );
     let direct_id = direct_strat["id"].as_i64().unwrap();
-    let direct_updated = direct_strat["updated_at"].as_i64().unwrap();
+    let direct_revision = direct_strat["revision"].as_i64().unwrap();
 
     let (status, updated_dev, raw) = send_json(
         &app,
@@ -251,7 +251,7 @@ async fn test_strategy_push_and_blocked_option_filtering() {
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(hb4["modified_at"], direct_updated);
+    assert_eq!(hb4["modified_at"], direct_revision);
     assert_eq!(hb4["strategy"]["config_options"]["access-mode"], "view");
 }
 

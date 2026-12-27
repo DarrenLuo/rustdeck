@@ -101,17 +101,9 @@ struct TagRenamePayload {
     new: Option<String>,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct LegacyAbPostPayload {
-    #[serde(default)]
-    data: Option<Value>,
-}
-
-#[derive(Debug, Default, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct LegacyAbInnerPayload {
-    #[serde(default)]
-    tags: Vec<Value>,
-    #[serde(default)]
+    tags: Vec<String>,
     peers: Vec<AddPeerPayload>,
     #[serde(default)]
     tag_colors: Option<Value>,
@@ -173,9 +165,11 @@ pub async fn list_peers(
         return Err(AppError::forbidden("No read permission for address book"));
     }
 
-    let peers = state.store.list_ab_peers(guid).await?;
     let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
-    let (total, data) = paginate(peers, page, page_size);
+    let (data, total) = state
+        .store
+        .list_ab_peers_paginated(guid, page, page_size)
+        .await?;
 
     Ok(Json(json!({
         "total": total,
@@ -435,26 +429,30 @@ pub async fn legacy_post(
     AuthSession(session): AuthSession,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
-    let req: LegacyAbPostPayload = parse_json_body(&body)?;
-    let inner: LegacyAbInnerPayload = match req.data {
-        Some(Value::String(s)) => {
-            if s.trim().is_empty() {
-                LegacyAbInnerPayload::default()
-            } else {
-                serde_json::from_str(&s)
-                    .map_err(|e| AppError::bad_request(format!("Invalid legacy ab data: {e}")))?
-            }
-        }
-        Some(val @ Value::Object(_)) => serde_json::from_value(val)
-            .map_err(|e| AppError::bad_request(format!("Invalid legacy ab data: {e}")))?,
-        _ => LegacyAbInnerPayload::default(),
+    let mut req: Map<String, Value> = parse_json_body(&body)?;
+    let data = match req
+        .remove("data")
+        .ok_or_else(|| AppError::bad_request("Missing legacy ab data"))?
+    {
+        Value::String(raw) => serde_json::from_str(&raw)
+            .map_err(|_| AppError::bad_request("Invalid legacy ab JSON"))?,
+        value => value,
     };
+    if !data.is_object() {
+        return Err(AppError::bad_request("Legacy ab data must be an object"));
+    }
+    let inner: LegacyAbInnerPayload = serde_json::from_value(data)
+        .map_err(|e| AppError::bad_request(format!("Invalid legacy ab data: {e}")))?;
 
     let color_map = parse_legacy_tag_colors(inner.tag_colors);
     let mut tags: Vec<AbTag> = Vec::new();
     let mut seen_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for name in extract_string_tags(inner.tags) {
+    for tag in inner.tags {
+        let name = tag.trim().to_owned();
+        if name.is_empty() {
+            return Err(AppError::bad_request("Invalid legacy address book tag"));
+        }
         if seen_tags.insert(name.clone()) {
             let color = color_map.get(&name).copied().unwrap_or(DEFAULT_TAG_COLOR);
             tags.push(AbTag { name, color });
@@ -472,9 +470,11 @@ pub async fn legacy_post(
 
     let mut peers: Vec<AddABPeerInput> = Vec::new();
     for p in inner.peers {
-        if let Ok(input) = p.into_add_input() {
-            peers.push(input);
+        let input = p.into_add_input()?;
+        if !crate::rendezvous::wire::is_valid_peer_id(&input.id) {
+            return Err(AppError::bad_request("Invalid peer id"));
         }
+        peers.push(input);
     }
 
     state
