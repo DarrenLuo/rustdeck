@@ -7,7 +7,7 @@
 
 use crate::store::now_ts;
 use serde::Serialize;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 
 const CHANNEL_CAPACITY: usize = 256;
 
@@ -20,6 +20,8 @@ pub struct ConsoleEvent {
 #[derive(Debug, Clone)]
 pub struct ConsoleEventHub {
     tx: broadcast::Sender<ConsoleEvent>,
+    shutdown_tx: watch::Sender<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl Default for ConsoleEventHub {
@@ -31,7 +33,41 @@ impl Default for ConsoleEventHub {
 impl ConsoleEventHub {
     pub fn new() -> Self {
         let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
-        Self { tx }
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        Self {
+            tx,
+            shutdown_tx,
+            shutdown_rx,
+        }
+    }
+
+    pub fn with_shutdown(mut external: watch::Receiver<bool>) -> Self {
+        let hub = Self::new();
+        if *external.borrow() {
+            hub.shutdown();
+        } else {
+            // One forwarder per router. Stop when the hub and all streams are gone.
+            let tx = hub.shutdown_tx.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tx.closed() => {}
+                    result = external.wait_for(|v| *v) => {
+                        if result.is_ok() {
+                            tx.send_replace(true);
+                        }
+                    }
+                }
+            });
+        }
+        hub
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_rx.clone()
+    }
+
+    pub fn shutdown(&self) {
+        self.shutdown_tx.send_replace(true);
     }
 
     /// Publishes a coarse-grained topic notification to all active SSE subscribers.
@@ -57,5 +93,18 @@ mod tests {
         let ev = rx.recv().await.expect("receive console event");
         assert_eq!(ev.kind, "devices");
         assert!(ev.ts > 0);
+    }
+
+    #[tokio::test]
+    async fn shutdown_is_sticky_for_late_subscribers() {
+        let hub = ConsoleEventHub::new();
+        hub.clone().shutdown();
+        assert!(*hub.subscribe_shutdown().borrow());
+        let (_tx, rx) = watch::channel(true);
+        assert!(
+            *ConsoleEventHub::with_shutdown(rx)
+                .subscribe_shutdown()
+                .borrow()
+        );
     }
 }

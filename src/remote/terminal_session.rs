@@ -6,8 +6,9 @@
 
 use crate::remote::RemoteSessionManager;
 use crate::remote::peer_session::{
-    RemoteNetworkTarget, SessionOutcome, VerifiedCredential, establish_and_handshake_peer,
-    send_ws_json,
+    RemoteNetworkTarget, SessionOutcome, SessionTasks, VerifiedCredential,
+    establish_and_handshake_peer, is_two_factor_challenge, send_ws_json, send_ws_message,
+    wait_for_kick,
 };
 use crate::remote::wire::{
     OptionConfig, PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc, PeerTerminalResponse,
@@ -77,6 +78,7 @@ enum TerminalBrowserCmd {
         #[serde(default)]
         remember_password: bool,
     },
+    #[serde(rename = "auth_2fa", alias = "auth2fa")]
     Auth2fa {
         code: String,
     },
@@ -130,7 +132,7 @@ async fn recv_term_cmd(ws: &mut WebSocket) -> Result<Option<TerminalBrowserCmd>,
                 return Ok(Some(cmd));
             }
             Ok(WsMessage::Ping(p)) => {
-                let _ = ws.send(WsMessage::Pong(p)).await;
+                send_ws_message(ws, WsMessage::Pong(p)).await?;
             }
             Ok(WsMessage::Close(_)) => return Ok(None),
             Ok(_) => {}
@@ -234,7 +236,9 @@ pub async fn run_web_terminal_bridge(
                 return Err(reason);
             }
             PeerMessage::TestDelay { time, from_client } if !from_client => {
-                let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                peer_writer
+                    .send_raw(&encode_test_delay(time, false))
+                    .await?;
             }
             _ => {}
         }
@@ -348,20 +352,18 @@ pub async fn run_web_terminal_bridge(
 
     let peer_info = loop {
         tokio::select! {
-            changed = kick_rx.changed() => {
-                if changed.is_ok() && *kick_rx.borrow() {
-                    send_ws_json(&mut ws, json!({
-                        "type": "closed",
-                        "reason": "Disconnected by administrator",
-                        "reason_code": "admin_kicked",
-                    })).await;
-                    return Ok(SessionOutcome {
-                        transport: transport.to_string(),
-                        route_reason: route_reason.to_string(),
-                        peer_hostname: String::new(),
-                        close_reason: "Disconnected by administrator".to_string(),
-                    });
-                }
+            _ = wait_for_kick(&mut kick_rx) => {
+                send_ws_json(&mut ws, json!({
+                    "type": "closed",
+                    "reason": "Disconnected by administrator",
+                    "reason_code": "admin_kicked",
+                })).await;
+                return Ok(SessionOutcome {
+                    transport: transport.to_string(),
+                    route_reason: route_reason.to_string(),
+                    peer_hostname: String::new(),
+                    close_reason: "Disconnected by administrator".to_string(),
+                });
             }
             _ = tokio::time::sleep_until(auth_deadline) => {
                 let err = "Authentication timed out".to_string();
@@ -369,7 +371,7 @@ pub async fn run_web_terminal_bridge(
                 return Err(err);
             }
             _ = auth_ping.tick() => {
-                if ws.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                if send_ws_message(&mut ws, WsMessage::Ping(Vec::new().into())).await.is_err() {
                     return Ok(SessionOutcome {
                         transport: transport.to_string(),
                         route_reason: route_reason.to_string(),
@@ -421,6 +423,7 @@ pub async fn run_web_terminal_bridge(
                             send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
                             return Err(e);
                         }
+                        awaiting_login_response = true;
                     }
                     Ok(Some(_)) => {}
                     Err(e) => {
@@ -435,6 +438,14 @@ pub async fn run_web_terminal_bridge(
                         break pi;
                     }
                     Ok(Some(PeerMessage::LoginResponse(PeerLoginOutcome::Error(err_msg)))) => {
+                        if is_two_factor_challenge(&err_msg) {
+                            pending_auto_attempts.clear();
+                            awaiting_login_response = false;
+                            send_ws_json(&mut ws, json!({
+                                "type": "auth_2fa_required", "message": err_msg,
+                            })).await;
+                            continue;
+                        }
                         if let Some((next_pw, _)) = pending_auto_attempts.first().cloned() {
                             pending_auto_attempts.remove(0);
                             if let Err(e) = peer_writer.send_raw(&build_login(next_pw)).await {
@@ -446,17 +457,13 @@ pub async fn run_web_terminal_bridge(
                         awaiting_login_response = false;
                         pending_manual_password = None;
                         want_remember_password = false;
-                        if err_msg == "tfa_check" {
-                            send_ws_json(&mut ws, json!({ "type": "auth_2fa_required", "message": "Enter two-factor code" })).await;
-                        } else {
-                            send_ws_json(&mut ws, json!({
-                                "type": "auth_required",
-                                "reason": err_msg,
-                                "has_saved_password": has_saved,
-                                "transport": transport,
-                                "route_reason": route_reason,
-                            })).await;
-                        }
+                        send_ws_json(&mut ws, json!({
+                            "type": "auth_required",
+                            "reason": err_msg,
+                            "has_saved_password": has_saved,
+                            "transport": transport,
+                            "route_reason": route_reason,
+                        })).await;
                     }
                     Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason)))) => {
                         send_ws_json(&mut ws, json!({ "type": "closed", "reason": reason })).await;
@@ -468,7 +475,7 @@ pub async fn run_web_terminal_bridge(
                         });
                     }
                     Ok(Some(PeerMessage::TestDelay { time, from_client })) if !from_client => {
-                        let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                        peer_writer.send_raw(&encode_test_delay(time, false)).await?;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
@@ -543,29 +550,30 @@ pub async fn run_web_terminal_bridge(
     let (ws_out_tx, mut ws_out_rx) = mpsc::channel::<WsMessage>(WS_OUT_QUEUE);
     let (peer_out_tx, mut peer_out_rx) = mpsc::channel::<Vec<u8>>(PEER_OUT_QUEUE);
 
-    let ws_writer_task = tokio::spawn(async move {
+    let mut tasks = SessionTasks::default();
+    tasks.writers.spawn(async move {
         while let Some(msg) = ws_out_rx.recv().await {
-            if tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg))
+            tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg))
                 .await
-                .is_err()
-            {
-                break;
-            }
+                .map_err(|_| "Terminal WebSocket write timed out".to_owned())?
+                .map_err(|err| format!("Terminal WebSocket write failed: {err}"))?;
         }
-        let _ = ws_sink.close().await;
+        ws_sink
+            .close()
+            .await
+            .map_err(|err| format!("WebSocket close failed: {err}"))
     });
 
-    let peer_writer_task = tokio::spawn(async move {
+    let peer_writer_task = tasks.writers.spawn(async move {
         while let Some(frame) = peer_out_rx.recv().await {
-            if peer_writer.send_raw(&frame).await.is_err() {
-                break;
-            }
+            peer_writer.send_raw(&frame).await?;
         }
+        Ok(())
     });
 
     let ws_tx_reader = ws_out_tx.clone();
     let peer_tx_reader = peer_out_tx.clone();
-    let peer_reader_task = tokio::spawn(async move {
+    tasks.reader.spawn(async move {
         let mut close_reason = "Peer disconnected".to_string();
         loop {
             match peer_reader.next_message().await {
@@ -579,7 +587,7 @@ pub async fn run_web_terminal_bridge(
                         persistent_sessions,
                         replay_terminal_output,
                     } => {
-                        let _ = ws_tx_reader
+                        if ws_tx_reader
                             .send(WsMessage::Text(
                                 json!({
                                     "type": "terminal_opened",
@@ -594,7 +602,11 @@ pub async fn run_web_terminal_bridge(
                                 .to_string()
                                 .into(),
                             ))
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     PeerTerminalResponse::Data {
                         terminal_id,
@@ -627,7 +639,7 @@ pub async fn run_web_terminal_bridge(
                         terminal_id,
                         exit_code,
                     } => {
-                        let _ = ws_tx_reader
+                        if ws_tx_reader
                             .send(WsMessage::Text(
                                 json!({
                                     "type": "terminal_closed",
@@ -637,13 +649,17 @@ pub async fn run_web_terminal_bridge(
                                 .to_string()
                                 .into(),
                             ))
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                     PeerTerminalResponse::Error {
                         terminal_id,
                         message,
                     } => {
-                        let _ = ws_tx_reader
+                        if ws_tx_reader
                             .send(WsMessage::Text(
                                 json!({
                                     "type": "terminal_error",
@@ -653,7 +669,11 @@ pub async fn run_web_terminal_bridge(
                                 .to_string()
                                 .into(),
                             ))
-                            .await;
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
                     }
                 },
                 Ok(Some(PeerMessage::TestDelay { time, from_client })) => {
@@ -707,111 +727,89 @@ pub async fn run_web_terminal_bridge(
     rtt_ticker.tick().await;
 
     let mut final_reason = "Browser disconnected".to_string();
-    let mut peer_reader_fut = peer_reader_task;
 
     loop {
         tokio::select! {
-            changed = kick_rx.changed() => {
-                if changed.is_ok() && *kick_rx.borrow() {
-                    final_reason = "Disconnected by administrator".to_string();
-                    let _ = ws_out_tx
-                        .send(WsMessage::Text(
-                            json!({
-                                "type": "closed",
-                                "reason": final_reason,
-                                "reason_code": "admin_kicked",
-                            })
-                            .to_string()
-                            .into(),
-                        ))
-                        .await;
-                    break;
-                }
+            _ = wait_for_kick(&mut kick_rx) => {
+                final_reason = "Disconnected by administrator".to_string();
+                let _ = ws_out_tx
+                    .try_send(WsMessage::Text(
+                        json!({
+                            "type": "closed",
+                            "reason": final_reason,
+                            "reason_code": "admin_kicked",
+                        })
+                        .to_string()
+                        .into(),
+                    ));
+                break;
             }
             _ = rtt_ticker.tick() => {
                 let _ = peer_out_tx.try_send(encode_test_delay(now_millis(), true));
             }
-            peer_done = &mut peer_reader_fut => {
-                if let Ok(reason) = peer_done {
-                    final_reason = reason;
-                }
+            reason = tasks.wait_for_exit() => {
+                final_reason = reason;
                 break;
             }
             ws_item = ws_stream.next() => {
-                match ws_item {
-                    Some(Ok(WsMessage::Binary(bin))) => {
-                        if bin.len() >= 2 && bin[0] == WS_BIN_TERMINAL_DATA {
-                            let tid = i32::from(bin[1]);
-                            let data = &bin[2..];
-                            if !data.is_empty() && data.len() <= 256 * 1024 {
-                                let _ = peer_out_tx.send(encode_terminal_data(tid, data)).await;
-                            }
-                        }
+                // Don't park the cancellation and RTT loop behind a full peer queue.
+                // Ordered terminal input cannot be dropped, so fail the session on overload.
+                let frame = match ws_item {
+                    Some(Ok(WsMessage::Binary(bin))) if bin.len() > 2
+                        && bin[0] == WS_BIN_TERMINAL_DATA && bin.len() <= 2 + 256 * 1024 => {
+                        encode_terminal_data(i32::from(bin[1]), &bin[2..])
                     }
-                    Some(Ok(WsMessage::Text(txt))) => {
-                        match serde_json::from_str::<TerminalBrowserCmd>(&txt) {
-                            Ok(TerminalBrowserCmd::Input { terminal_id, data }) => {
-                                if !data.is_empty() && data.len() <= 256 * 1024 {
-                                    let _ = peer_out_tx
-                                        .send(encode_terminal_data(terminal_id, data.as_bytes()))
-                                        .await;
-                                }
-                            }
-                            Ok(TerminalBrowserCmd::Resize { terminal_id, rows, cols }) => {
-                                let _ = peer_out_tx
-                                    .send(encode_terminal_resize(
-                                        terminal_id,
-                                        rows.clamp(4, 200),
-                                        cols.clamp(10, 400),
-                                    ))
-                                    .await;
-                            }
-                            Ok(TerminalBrowserCmd::Open { terminal_id, rows, cols }) => {
-                                let _ = peer_out_tx
-                                    .send(encode_terminal_open(
-                                        terminal_id,
-                                        rows.clamp(4, 200),
-                                        cols.clamp(10, 400),
-                                    ))
-                                    .await;
-                            }
-                            Ok(TerminalBrowserCmd::Close { terminal_id }) => {
-                                let _ = peer_out_tx
-                                    .send(encode_terminal_close(terminal_id))
-                                    .await;
-                            }
-                            Ok(TerminalBrowserCmd::Disconnect) => {
-                                let _ = peer_out_tx.send(encode_terminal_close(0)).await;
-                                final_reason = "Disconnected by user".to_string();
-                                break;
-                            }
-                            Ok(_) => {}
-                            Err(e) => {
-                                warn!(error = %e, "Ignoring malformed terminal command");
-                            }
+                    Some(Ok(WsMessage::Text(txt))) => match serde_json::from_str::<TerminalBrowserCmd>(&txt) {
+                        Ok(TerminalBrowserCmd::Input { terminal_id, data })
+                            if !data.is_empty() && data.len() <= 256 * 1024 =>
+                                encode_terminal_data(terminal_id, data.as_bytes()),
+                        Ok(TerminalBrowserCmd::Resize { terminal_id, rows, cols }) =>
+                            encode_terminal_resize(terminal_id, rows.clamp(4, 200), cols.clamp(10, 400)),
+                        Ok(TerminalBrowserCmd::Open { terminal_id, rows, cols }) =>
+                            encode_terminal_open(terminal_id, rows.clamp(4, 200), cols.clamp(10, 400)),
+                        Ok(TerminalBrowserCmd::Close { terminal_id }) => encode_terminal_close(terminal_id),
+                        Ok(TerminalBrowserCmd::Disconnect) => {
+                            let _ = peer_out_tx.try_send(encode_terminal_close(0));
+                            final_reason = "Disconnected by user".to_owned();
+                            break;
                         }
-                    }
+                        Ok(_) => continue,
+                        Err(e) => {
+                            warn!(error = %e, "Ignoring malformed terminal command");
+                            continue;
+                        }
+                    },
                     Some(Ok(WsMessage::Ping(p))) => {
                         let _ = ws_out_tx.try_send(WsMessage::Pong(p));
+                        continue;
                     }
                     Some(Ok(WsMessage::Close(_))) | None => {
                         let _ = peer_out_tx.try_send(encode_terminal_close(0));
                         break;
                     }
-                    Some(Ok(_)) => {}
+                    Some(Ok(_)) => continue,
                     Some(Err(e)) => {
                         final_reason = format!("WebSocket read error: {e}");
                         break;
                     }
+                };
+                if peer_out_tx.try_send(frame).is_err() {
+                    final_reason = "Terminal peer queue unavailable".to_owned();
+                    break;
                 }
             }
         }
     }
 
+    // The reader owns clones of both senders and can itself be blocked on a
+    // send. Abort and join it before closing the queues and draining writers.
+    tasks.reader.shutdown().await;
+    if *kick_rx.borrow() {
+        peer_writer_task.abort();
+    }
     drop(peer_out_tx);
     drop(ws_out_tx);
-    let _ = tokio::time::timeout(Duration::from_secs(2), peer_writer_task).await;
-    let _ = tokio::time::timeout(Duration::from_secs(2), ws_writer_task).await;
+    tasks.drain_writers(Duration::from_millis(500)).await;
 
     Ok(SessionOutcome {
         transport: transport.to_string(),
@@ -819,4 +817,18 @@ pub async fn run_web_terminal_bridge(
         peer_hostname,
         close_reason: final_reason,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn terminal_accepts_both_two_factor_command_names() {
+        for tag in ["auth_2fa", "auth2fa"] {
+            let cmd: TerminalBrowserCmd =
+                serde_json::from_value(json!({"type":tag, "code":"012345"})).unwrap();
+            assert!(matches!(cmd, TerminalBrowserCmd::Auth2fa { code } if code == "012345"));
+        }
+    }
 }

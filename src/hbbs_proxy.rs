@@ -536,20 +536,57 @@ async fn handle_connection(
                     .map_err(|_| "timed out forwarding buffered plaintext bytes".to_string())?
                     .map_err(|e| format!("failed to forward buffered plaintext bytes: {e}"))?;
             }
-            tokio::select! {
-                res = tokio::time::timeout(
-                    PROXY_IDLE_TIMEOUT,
-                    tokio::io::copy_bidirectional(&mut client, &mut upstream),
-                ) => {
-                    match res {
-                        Ok(Ok(_)) => Ok(()),
-                        Ok(Err(e)) => Err(format!("plaintext passthrough error: {e}")),
-                        Err(_) => Ok(()),
-                    }
-                }
-                _ = wait_watch_true(&mut shutdown_rx) => Ok(()),
-            }
+            pump_plaintext(client, upstream, PROXY_IDLE_TIMEOUT, &mut shutdown_rx)
+                .await
+                .map_err(|e| format!("plaintext passthrough error: {e}"))
         }
+    }
+}
+
+// Both directions renew one inactivity deadline. Recheck the latest transfer
+// after sleeping, so high throughput doesn't create a timer per packet.
+async fn wait_for_idle(activity: &watch::Sender<tokio::time::Instant>, idle: Duration) {
+    loop {
+        let deadline = *activity.borrow() + idle;
+        tokio::time::sleep_until(deadline).await;
+        if activity.borrow().elapsed() >= idle {
+            return;
+        }
+    }
+}
+
+async fn copy_active(
+    mut reader: impl AsyncRead + Unpin,
+    mut writer: impl AsyncWrite + Unpin,
+    activity: &watch::Sender<tokio::time::Instant>,
+) -> io::Result<()> {
+    let mut buf = vec![0; 32 * 1024];
+    loop {
+        let n = reader.read(&mut buf).await?;
+        if n == 0 {
+            return writer.shutdown().await;
+        }
+        writer.write_all(&buf[..n]).await?;
+        activity.send_replace(tokio::time::Instant::now());
+    }
+}
+
+async fn pump_plaintext(
+    mut client: TcpStream,
+    mut upstream: TcpStream,
+    idle: Duration,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> io::Result<()> {
+    let (cr, cw) = client.split();
+    let (ur, uw) = upstream.split();
+    let (activity, _) = watch::channel(tokio::time::Instant::now());
+    tokio::select! {
+        res = futures_util::future::try_join(
+            copy_active(cr, uw, &activity),
+            copy_active(ur, cw, &activity),
+        ) => res.map(|_| ()),
+        _ = wait_for_idle(&activity, idle) => Ok(()),
+        _ = wait_watch_true(shutdown_rx) => Ok(()),
     }
 }
 
@@ -574,16 +611,14 @@ async fn pump_encrypted(
     let (mut client_read, mut client_write) = client.into_split();
     let (mut upstream_read, mut upstream_write) = upstream.into_split();
     let mut upstream_frames = FrameReader::new(MAX_FRAME_LEN);
+    let (activity, _) = watch::channel(tokio::time::Instant::now());
 
-    let c2u = async move {
+    let c2u = async {
         loop {
-            let next = tokio::time::timeout(
-                PROXY_IDLE_TIMEOUT,
-                client_frames.next_frame(&mut client_read),
-            )
-            .await
-            .map_err(|_| "client idle timeout".to_string())?
-            .map_err(|e| format!("client read error: {e}"))?;
+            let next = client_frames
+                .next_frame(&mut client_read)
+                .await
+                .map_err(|e| format!("client read error: {e}"))?;
             let Some(enc_frame) = next else {
                 break;
             };
@@ -591,20 +626,18 @@ async fn pump_encrypted(
             write_frame_with_timeout(&mut upstream_write, &plain, FRAME_WRITE_TIMEOUT)
                 .await
                 .map_err(|e| format!("upstream write error: {e}"))?;
+            activity.send_replace(tokio::time::Instant::now());
         }
         let _ = upstream_write.shutdown().await;
         Ok::<(), String>(())
     };
 
-    let u2c = async move {
+    let u2c = async {
         loop {
-            let next = tokio::time::timeout(
-                PROXY_IDLE_TIMEOUT,
-                upstream_frames.next_frame(&mut upstream_read),
-            )
-            .await
-            .map_err(|_| "upstream idle timeout".to_string())?
-            .map_err(|e| format!("upstream read error: {e}"))?;
+            let next = upstream_frames
+                .next_frame(&mut upstream_read)
+                .await
+                .map_err(|e| format!("upstream read error: {e}"))?;
             let Some(plain_frame) = next else {
                 break;
             };
@@ -612,6 +645,7 @@ async fn pump_encrypted(
             write_frame_with_timeout(&mut client_write, &enc, FRAME_WRITE_TIMEOUT)
                 .await
                 .map_err(|e| format!("client write error: {e}"))?;
+            activity.send_replace(tokio::time::Instant::now());
         }
         let _ = client_write.shutdown().await;
         Ok::<(), String>(())
@@ -632,6 +666,7 @@ async fn pump_encrypted(
             let _ = tokio::time::timeout(HALF_CLOSE_DRAIN_TIMEOUT, &mut c2u).await;
             Ok(())
         }
+        _ = wait_for_idle(&activity, PROXY_IDLE_TIMEOUT) => Ok(()),
         _ = wait_watch_true(&mut shutdown_rx) => Ok(()),
     }
 }
@@ -816,9 +851,18 @@ impl FrameReader {
         &mut self,
         reader: &mut R,
     ) -> io::Result<Option<Vec<u8>>> {
+        self.next_frame_with_limit(reader, self.max_len).await
+    }
+
+    pub(crate) async fn next_frame_with_limit<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        limit: usize,
+    ) -> io::Result<Option<Vec<u8>>> {
+        let limit = limit.min(self.max_len);
         let mut tmp = [0u8; 8192];
         loop {
-            if let Some(frame) = self.try_extract_frame()? {
+            if let Some(frame) = self.try_extract_frame(limit)? {
                 return Ok(Some(frame));
             }
             match reader.read(&mut tmp).await {
@@ -831,15 +875,7 @@ impl FrameReader {
                         "truncated frame payload",
                     ));
                 }
-                Ok(n) => {
-                    self.buf.extend_from_slice(&tmp[..n]);
-                    if self.buf.len() > self.max_len.saturating_add(4 + 16_384) {
-                        // Validate header immediately so oversized frames fail fast
-                        if let Some(frame) = self.try_extract_frame()? {
-                            return Ok(Some(frame));
-                        }
-                    }
-                }
+                Ok(n) => self.buf.extend_from_slice(&tmp[..n]),
                 Err(err) if err.kind() == io::ErrorKind::ConnectionReset && self.buf.is_empty() => {
                     return Ok(None);
                 }
@@ -848,7 +884,7 @@ impl FrameReader {
         }
     }
 
-    fn try_extract_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
+    fn try_extract_frame(&mut self, limit: usize) -> io::Result<Option<Vec<u8>>> {
         if self.buf.is_empty() {
             return Ok(None);
         }
@@ -859,10 +895,10 @@ impl FrameReader {
         let mut hdr = [0u8; 4];
         hdr[..head_len].copy_from_slice(&self.buf[..head_len]);
         let payload_len = (u32::from_le_bytes(hdr) >> 2) as usize;
-        if payload_len > self.max_len {
+        if payload_len > limit {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("frame length {payload_len} exceeds cap {}", self.max_len),
+                format!("frame length {payload_len} exceeds cap {limit}"),
             ));
         }
         let total = head_len + payload_len;
@@ -1294,6 +1330,86 @@ mod tests {
         nacl_64[63] ^= 0xFF;
         let bad_b64 = BASE64_STANDARD.encode(nacl_64);
         assert!(parse_ed25519_secret_key(bad_b64.as_bytes()).is_err());
+    }
+
+    #[tokio::test]
+    async fn frame_write_timeout_covers_partial_payload() {
+        let (mut writer, mut reader) = tokio::io::duplex(4);
+        let err = write_frame_with_timeout(&mut writer, &[1; 128], Duration::from_millis(20))
+            .await
+            .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        drop(writer);
+        let mut partial = Vec::new();
+        reader.read_to_end(&mut partial).await.unwrap();
+        assert_eq!(partial.len(), 4);
+    }
+
+    #[tokio::test]
+    async fn interrupted_frame_reads_preserve_partial_header_payload_and_next_frame() {
+        let mut encoded = Vec::new();
+        let payload = vec![0xab; 128];
+        write_frame(&mut encoded, &payload).await.unwrap();
+        write_frame(&mut encoded, b"second").await.unwrap();
+        let (mut tx, mut rx) = tokio::io::duplex(256);
+        let mut frames = FrameReader::new(128);
+        for part in [&encoded[..1], &encoded[1..4], &encoded[4..100]] {
+            tx.write_all(part).await.unwrap();
+            tokio::select! {
+                biased;
+                frame = frames.next_frame(&mut rx) => panic!("premature frame: {frame:?}"),
+                _ = std::future::ready(()) => {}
+            }
+        }
+        tx.write_all(&encoded[100..]).await.unwrap();
+        assert_eq!(frames.next_frame(&mut rx).await.unwrap(), Some(payload));
+        // Enforce the current limit even on data buffered by the previous call.
+        let err = frames.next_frame_with_limit(&mut rx, 5).await.unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            frames.next_frame(&mut rx).await.unwrap().unwrap(),
+            b"second"
+        );
+        drop(tx);
+        assert!(frames.next_frame(&mut rx).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn plaintext_proxy_renews_idle_timeout_in_either_direction() {
+        async fn pair() -> (TcpStream, TcpStream) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let stream = TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            (stream, listener.accept().await.unwrap().0)
+        }
+        let (mut browser, client) = pair().await;
+        let (mut server, upstream) = pair().await;
+        let (_stop, mut rx) = watch::channel(false);
+        let idle = Duration::from_millis(500);
+        let task = tokio::spawn(async move {
+            pump_plaintext(client, upstream, idle, &mut rx)
+                .await
+                .unwrap();
+        });
+        for i in 0..12 {
+            tokio::time::sleep(idle / 5).await;
+            let (from, to) = if i < 6 {
+                (&mut browser, &mut server)
+            } else {
+                (&mut server, &mut browser)
+            };
+            from.write_u8(i).await.unwrap();
+            assert_eq!(
+                tokio::time::timeout(idle, to.read_u8())
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                i
+            );
+        }
+        assert!(!task.is_finished());
+        tokio::time::timeout(idle * 3, task).await.unwrap().unwrap();
     }
 
     #[tokio::test]

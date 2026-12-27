@@ -1,7 +1,7 @@
 use clap::Parser;
 use rustdeck::{
     api::console::setup::SetupTokenGuard,
-    background, build_app_with_services,
+    background, build_app_with_services_and_shutdown,
     cli::{
         Cli, CliCommand, run_encrypt_secrets, run_healthcheck, run_init_admin, run_migrate_data,
         run_reset_2fa, run_reset_password,
@@ -21,7 +21,11 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
-use tracing::{info, warn};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout_at};
+use tracing::{error, info, warn};
+
+const DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Load .env synchronously before spawning any threads (sound for Rust 2024 set_var)
@@ -273,7 +277,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
-    let mut service_handles: Vec<tokio::task::JoinHandle<()>> = Vec::new();
+    let mut service_handles = Vec::new();
 
     // Start Built-in Rendezvous Signaling Engine
     let rendezvous_handle =
@@ -302,7 +306,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                 shutdown_tx.subscribe(),
             )
             .await?;
-            service_handles.extend(handles);
+            service_handles.extend(handles.into_iter().map(|task| ("Rendezvous", task)));
             Some(handle)
         } else {
             None
@@ -334,7 +338,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         if let Some(ref rz) = rendezvous_handle {
             rz.attach_builtin_relay(handle.clone()).await;
         }
-        service_handles.push(task);
+        service_handles.push(("built-in relay", task));
         Some(handle)
     } else {
         None
@@ -379,6 +383,13 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             None
         };
 
+    if let Some((tcp, udp)) = proxy_handle {
+        service_handles.push(("hbbs TCP proxy", tcp));
+        if let Some(udp) = udp {
+            service_handles.push(("hbbs UDP proxy", udp));
+        }
+    }
+
     let bg_handles = background::spawn_background_tasks_with_rendezvous(
         store.clone(),
         cfg.clone(),
@@ -387,13 +398,14 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let remote_manager = Arc::new(RemoteSessionManager::new(cfg.web_remote_max_sessions));
-    let app = build_app_with_services(
+    let app = build_app_with_services_and_shutdown(
         store,
         cfg.clone(),
         setup_token.clone(),
         remote_manager.clone(),
         rendezvous_handle,
         builtin_relay_handle,
+        shutdown_tx.subscribe(),
     );
     info!("Listening on http://{local_addr}");
 
@@ -413,7 +425,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let mut server_shutdown_rx = shutdown_tx.subscribe();
-    let serve_result = axum::serve(
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
@@ -422,27 +434,76 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
             .wait_for(|shutting_down| *shutting_down)
             .await;
     })
-    .await;
-
-    let _ = shutdown_tx.send(true);
-    signal_task.abort();
-    remote_manager.shutdown_all();
-    if let Some((tcp_handle, udp_handle)) = proxy_handle {
-        let _ = tokio::time::timeout(Duration::from_secs(3), tcp_handle).await;
-        if let Some(udp_handle) = udp_handle {
-            let _ = tokio::time::timeout(Duration::from_secs(3), udp_handle).await;
+    .into_future();
+    tokio::pin!(server);
+    let mut stop = shutdown_tx.subscribe();
+    let mut service_failure = None;
+    let serve_result = tokio::select! {
+        biased;
+        _ = stop.wait_for(|v| *v) => None,
+        failure = first_service_exit(&mut service_handles), if !service_handles.is_empty() => {
+            if !*shutdown_tx.borrow() {
+                error!(%failure, "Critical service stopped unexpectedly, shutting down");
+                service_failure = Some(failure);
+            }
+            None
         }
+        result = &mut server => Some(result),
+    };
+
+    let deadline = Instant::now() + DRAIN_TIMEOUT;
+    shutdown_tx.send_replace(true);
+    remote_manager.shutdown_all();
+    signal_task.abort();
+    service_handles.extend(bg_handles.into_iter().map(|task| ("background", task)));
+    let drain_http = async {
+        if let Some(result) = serve_result {
+            return result;
+        }
+        timeout_at(deadline, server).await.map_err(|_| {
+            error!("HTTP graceful shutdown exceeded drain deadline");
+            std::io::Error::new(std::io::ErrorKind::TimedOut, "HTTP drain timed out")
+        })?
+    };
+    let drain_tasks = futures_util::future::join_all(
+        service_handles
+            .into_iter()
+            .map(|(name, task)| drain_service(name, task, deadline)),
+    );
+    let (http_result, _) = tokio::join!(drain_http, drain_tasks);
+    if let Err(err) = signal_task.await
+        && !err.is_cancelled()
+    {
+        warn!(error = %err, "Signal handler failed");
     }
-    for handle in service_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
+    if let Some(failure) = service_failure {
+        return Err(failure.into());
     }
-    for handle in bg_handles {
-        let _ = tokio::time::timeout(Duration::from_secs(3), handle).await;
-    }
-    serve_result?;
+    http_result?;
 
     info!("Server shut down cleanly");
     Ok(())
+}
+
+async fn first_service_exit(services: &mut Vec<(&'static str, JoinHandle<()>)>) -> String {
+    let (result, index, _) =
+        futures_util::future::select_all(services.iter_mut().map(|(_, task)| task)).await;
+    let (name, _) = services.swap_remove(index);
+    match result {
+        Ok(()) => format!("{name} exited unexpectedly"),
+        Err(err) => format!("{name} task failed: {err}"),
+    }
+}
+
+async fn drain_service(name: &'static str, mut task: JoinHandle<()>, deadline: Instant) {
+    match timeout_at(deadline, &mut task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => error!(name, error = %err, "Service task failed during shutdown"),
+        Err(_) => {
+            warn!(name, "Service shutdown exceeded drain deadline, aborting");
+            task.abort();
+        }
+    }
 }
 
 async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std::error::Error>> {
@@ -553,4 +614,40 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
 
     info!("Shutdown signal received, stopping server...");
     let _ = shutdown_tx.send(true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn supervisor_detects_early_return_and_panic_and_bounds_drain() {
+        let mut services = vec![
+            ("stuck", tokio::spawn(std::future::pending())),
+            ("relay", tokio::spawn(async {})),
+        ];
+        assert_eq!(
+            first_service_exit(&mut services).await,
+            "relay exited unexpectedly"
+        );
+        services.push((
+            "proxy",
+            tokio::spawn(async { panic!("test service panic") }),
+        ));
+        assert!(
+            first_service_exit(&mut services)
+                .await
+                .starts_with("proxy task failed")
+        );
+        let (name, task) = services.pop().unwrap();
+        let abort = task.abort_handle();
+        drain_service(name, task, Instant::now()).await;
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !abort.is_finished() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+    }
 }

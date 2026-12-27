@@ -288,8 +288,9 @@ pub async fn remote_ws(
     };
 
     Ok(ws
-        .max_frame_size(4 * 1024 * 1024)
-        .max_message_size(4 * 1024 * 1024)
+        // Allow the JSON/base64 envelope of a 4 MiB PNG. The bridge caps decoded data.
+        .max_frame_size(6 * 1024 * 1024)
+        .max_message_size(6 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let is_terminal = payload.session_mode == RemoteSessionMode::Terminal;

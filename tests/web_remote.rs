@@ -272,9 +272,12 @@ impl TestWsClient {
         frame.push(0x81); // FIN + Text
         if payload.len() < 126 {
             frame.push(0x80 | (payload.len() as u8));
-        } else {
+        } else if payload.len() <= usize::from(u16::MAX) {
             frame.push(0x80 | 126);
             frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+        } else {
+            frame.push(0x80 | 127);
+            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
         }
         frame.extend_from_slice(&mask);
         for (i, &b) in payload.iter().enumerate() {
@@ -367,6 +370,209 @@ impl TestWsClient {
 // =============================================================================
 // Tests
 // =============================================================================
+
+#[tokio::test]
+async fn active_console_sse_stops_on_shutdown() {
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use rustdeck::{build_app_with_services_and_shutdown, remote::RemoteSessionManager};
+    use tower::ServiceExt;
+
+    let cfg = test_config();
+    let (_, store) = setup_app_with_config(cfg.clone()).await;
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let app = build_app_with_services_and_shutdown(
+        store,
+        cfg,
+        None,
+        std::sync::Arc::new(RemoteSessionManager::new(4)),
+        None,
+        None,
+        rx,
+    );
+    let token = login_as(&app, "admin", "admin123456").await;
+    let req = Request::get("/api/console/events")
+        .header("authorization", format!("Bearer {token}"))
+        .body(Body::empty())
+        .unwrap();
+    let response = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let hello = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(hello.starts_with(b"event: hello"));
+    let next = body.frame();
+    tokio::pin!(next);
+    tokio::select! {
+        biased;
+        _ = &mut next => panic!("SSE ended before shutdown"),
+        _ = std::future::ready(()) => {}
+    }
+    tx.send(true).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), next)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    drop(app);
+}
+
+async fn exercise_two_factor_login(mode: &str) {
+    use rustdeck::remote::wire::{encode_auth_2fa, encode_terminal_open};
+
+    let hbbs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = test_config();
+    cfg.key.clear();
+    cfg.hbbs_upstream = hbbs.local_addr().unwrap().to_string();
+    cfg.hbbs_relay_upstream = relay.local_addr().unwrap().to_string();
+    let (app, _store) = setup_app_with_config(cfg).await;
+    let token = login_as(&app, "admin", "admin123456").await;
+    let ab = expect_ok_json(&app, Method::POST, "/api/ab/personal", Some(&token), None).await;
+    // A saved prehash also queues a plaintext fallback. A 2FA challenge must
+    // take precedence over that pending second password attempt.
+    expect_ok_empty_json(
+        &app,
+        Method::POST,
+        &format!("/api/ab/peer/add/{}", ab["guid"].as_str().unwrap()),
+        Some(&token),
+        Some(json!({"id":"200002","password":BASE64_STANDARD.encode([7; 32])})),
+    )
+    .await;
+    let ticket = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&token),
+        Some(json!({"device_id":"200002", "mode":mode})),
+    )
+    .await;
+    assert_eq!(ticket["has_saved_password"], true);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let path = format!(
+        "/api/console/remote/ws?ticket={}",
+        ticket["ticket"].as_str().unwrap()
+    );
+    let mut ws = TestWsClient::connect(addr, &path).await.unwrap();
+    ws.send_text(r#"{"type":"hello","use_saved_password":true}"#)
+        .await;
+
+    let (mut signaling, _) = hbbs.accept().await.unwrap();
+    read_hbb_frame(&mut signaling).await;
+    let mut response = Vec::new();
+    pb_str(2, "test-2fa", &mut response);
+    pb_str(4, &relay.local_addr().unwrap().to_string(), &mut response);
+    let mut message = Vec::new();
+    pb_bytes(19, &response, &mut message);
+    write_hbb_frame(&mut signaling, &message).await;
+
+    let (mut peer, _) = relay.accept().await.unwrap();
+    read_hbb_frame(&mut peer).await; // relay registration
+    assert!(read_hbb_frame(&mut peer).await.is_empty()); // keyless handshake
+    let mut hash = Vec::new();
+    pb_str(1, "salt", &mut hash);
+    pb_str(2, "challenge", &mut hash);
+    let mut msg = Vec::new();
+    pb_bytes(9, &hash, &mut msg);
+    write_hbb_frame(&mut peer, &msg).await;
+    assert_eq!(read_hbb_frame(&mut peer).await[0], (7 << 3) | 2);
+    for (challenge, tag, code) in [
+        ("tfa_check", "auth_2fa", "123456"),
+        ("Wrong password: 2FA verification", "auth2fa", "654321"),
+    ] {
+        let mut error = Vec::new();
+        pb_str(1, challenge, &mut error);
+        let mut msg = Vec::new();
+        pb_bytes(8, &error, &mut msg);
+        write_hbb_frame(&mut peer, &msg).await;
+        loop {
+            let ev = ws.recv_json().await;
+            if ev["type"] != "status" {
+                assert_eq!(ev["type"], "auth_2fa_required", "{ev}");
+                break;
+            }
+        }
+        ws.send_text(&json!({"type":tag, "code":code}).to_string())
+            .await;
+        assert_eq!(read_hbb_frame(&mut peer).await, encode_auth_2fa(code));
+    }
+
+    let mut info = Vec::new();
+    pb_str(2, "test-peer", &mut info);
+    let mut response = Vec::new();
+    pb_bytes(2, &info, &mut response);
+    let mut msg = Vec::new();
+    pb_bytes(8, &response, &mut msg);
+    write_hbb_frame(&mut peer, &msg).await;
+    let ready = ws.recv_json().await;
+    assert_eq!(ready["type"], "ready", "{ready}");
+    assert_eq!(ready["peer_info"]["hostname"], "test-peer");
+    if mode == "terminal" {
+        assert_eq!(
+            read_hbb_frame(&mut peer).await,
+            encode_terminal_open(0, 24, 80)
+        );
+    } else {
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        png.resize(4 * 1024 * 1024, 0);
+        ws.send_text(
+            &json!({"type":"clipboard_image","png_b64":BASE64_STANDARD.encode(&png)}).to_string(),
+        )
+        .await;
+        assert_eq!(
+            ws.recv_json().await,
+            json!({"type":"clipboard_ack","ok":true})
+        );
+        loop {
+            if let PeerMessage::Clipboard(cb) =
+                decode_peer_message(&read_hbb_frame(&mut peer).await).unwrap()
+            {
+                assert_eq!(cb.content.len(), png.len());
+                break;
+            }
+        }
+        png.push(0);
+        for rejected in [
+            json!({"type":"clipboard_image","png_b64":BASE64_STANDARD.encode(png)}),
+            json!({"type":"clipboard","text":"x".repeat(1024 * 1024 + 1)}),
+        ] {
+            ws.send_text(&rejected.to_string()).await;
+            let ack = ws.recv_json().await;
+            assert_eq!(ack["type"], "clipboard_ack");
+            assert_eq!(ack["ok"], false);
+            assert!(ack["error"].is_string());
+        }
+    }
+    ws.send_text(r#"{"type":"disconnect"}"#).await;
+    // Keep the server and browser alive. Only bridge teardown can close this leg.
+    tokio::time::timeout(Duration::from_secs(2), peer.read_to_end(&mut Vec::new()))
+        .await
+        .expect("peer socket leaked after browser disconnect")
+        .unwrap();
+    server.abort();
+}
+
+#[tokio::test]
+async fn desktop_auth_2fa_and_alias_reach_ready_and_ack_clipboard() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise_two_factor_login("desktop"),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn terminal_auth_2fa_and_alias_reach_ready_and_release_socket() {
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        exercise_two_factor_login("terminal"),
+    )
+    .await
+    .unwrap();
+}
 
 #[tokio::test]
 async fn test_web_remote_ticket_rbac_and_disabled_gate() {
@@ -818,7 +1024,10 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         .await;
     ws.send_text(&json!({ "type": "clipboard", "text": "hello from browser" }).to_string())
         .await;
-
+    assert_eq!(
+        ws.recv_json().await,
+        json!({"type":"clipboard_ack", "ok":true})
+    );
     let (saw_mouse, saw_clip) = tokio::time::timeout(Duration::from_secs(5), peer_events_rx)
         .await
         .expect("peer should receive browser events")
@@ -1897,6 +2106,10 @@ async fn test_web_remote_guest_share_read_only_watermark_and_live_revoke_kick() 
         .await;
     ws.send_text(&json!({ "type": "clipboard", "text": "forbidden" }).to_string())
         .await;
+    let ack = ws.recv_json().await;
+    assert_eq!(ack["type"], "clipboard_ack");
+    assert_eq!(ack["ok"], false);
+    assert!(ack["error"].as_str().unwrap().contains("read-only"));
     ws.send_text(&json!({ "type": "file_open", "path": "" }).to_string())
         .await;
     ws.send_text(&json!({ "type": "refresh_video", "display": 0 }).to_string())

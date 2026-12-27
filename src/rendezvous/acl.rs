@@ -1,6 +1,7 @@
 //! Signaling-level Zero-Trust Access Control (ACL) and deterministic multi-`hbbr` relay routing.
 
 use crate::config::RendezvousAclMode;
+use crate::error::AppResult;
 use crate::rendezvous::wire::build_view_only_permissions_mask;
 use crate::store::{IpCidr, RelayNode, Store, parse_cidr_list, unmap_ipv4};
 use std::collections::HashMap;
@@ -50,19 +51,18 @@ pub struct RelayRoutingTable {
 }
 
 impl RelayRoutingTable {
-    pub async fn load_from_store(store: &Store) -> Self {
+    pub async fn load_from_store(store: &Store) -> AppResult<Self> {
         let nodes = store
             .list_relay_nodes()
-            .await
-            .unwrap_or_default()
+            .await?
             .iter()
             .map(CachedRelayNode::from_model)
             .collect();
-        let group_relay_map = store.list_group_relay_bindings().await.unwrap_or_default();
-        Self {
+        let group_relay_map = store.list_group_relay_bindings().await?;
+        Ok(Self {
             nodes,
             group_relay_map,
-        }
+        })
     }
 
     /// Returns true if any enabled relay pool node or fallback relay is configured.
