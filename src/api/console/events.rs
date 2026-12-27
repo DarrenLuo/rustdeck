@@ -11,7 +11,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use futures_util::stream::{self, StreamExt};
+use futures_util::stream;
 use serde_json::json;
 use std::convert::Infallible;
 use std::time::Duration;
@@ -22,39 +22,39 @@ pub async fn stream_events(
     AuthSession(_session): AuthSession,
 ) -> impl IntoResponse {
     let rx = state.events.subscribe();
+    let shutdown_rx = state.events.subscribe_shutdown();
 
-    let hello = stream::once(async {
-        let payload = json!({
-            "kind": "hello",
-            "version": env!("CARGO_PKG_VERSION"),
-            "ts": now_ts(),
-        })
-        .to_string();
-        Ok::<Event, Infallible>(Event::default().event("hello").data(payload))
-    });
-
-    let live = stream::unfold(rx, |mut rx| async move {
-        match rx.recv().await {
-            Ok(ev) => {
-                let payload = serde_json::to_string(&ev)
-                    .unwrap_or_else(|_| format!(r#"{{"kind":"{}","ts":{}}}"#, ev.kind, ev.ts));
-                Some((
-                    Ok::<Event, Infallible>(Event::default().event("update").data(payload)),
-                    rx,
-                ))
+    let live = stream::unfold(
+        (rx, shutdown_rx, true),
+        |(mut rx, mut shutdown_rx, hello)| async move {
+            if *shutdown_rx.borrow() {
+                return None;
             }
-            Err(RecvError::Lagged(_)) => {
-                let payload = json!({ "kind": "all", "ts": now_ts() }).to_string();
-                Some((
-                    Ok::<Event, Infallible>(Event::default().event("update").data(payload)),
-                    rx,
-                ))
+            if hello {
+                let payload = json!({
+                    "kind": "hello",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "ts": now_ts(),
+                });
+                let event = Event::default().event("hello").data(payload.to_string());
+                return Some((Ok::<Event, Infallible>(event), (rx, shutdown_rx, false)));
             }
-            Err(RecvError::Closed) => None,
-        }
-    });
+            let received = tokio::select! {
+                biased;
+                _ = shutdown_rx.wait_for(|v| *v) => return None,
+                received = rx.recv() => received,
+            };
+            let payload = match received {
+                Ok(ev) => json!(ev),
+                Err(RecvError::Lagged(_)) => json!({ "kind": "all", "ts": now_ts() }),
+                Err(RecvError::Closed) => return None,
+            };
+            let event = Event::default().event("update").data(payload.to_string());
+            Some((Ok(event), (rx, shutdown_rx, false)))
+        },
+    );
 
-    let sse = Sse::new(hello.chain(live)).keep_alive(
+    let sse = Sse::new(live).keep_alive(
         KeepAlive::new()
             .interval(Duration::from_secs(20))
             .text("keep-alive"),

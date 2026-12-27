@@ -89,6 +89,39 @@ pub async fn probe_relay_host(host: &str) -> (bool, Option<i32>) {
     }
 }
 
+/// Track successful timeline writes independently of the last poll used for webhooks.
+/// Keep a failed offline observation until it is durable, even if the device recovers.
+#[derive(Default)]
+struct TimelineState {
+    recorded: Option<bool>,
+    pending_offline_ip: Option<String>,
+}
+
+impl TimelineState {
+    async fn record(&mut self, store: &Store, id: &str, online: bool, ip: &str) {
+        if !online && self.recorded != Some(false) && self.pending_offline_ip.is_none() {
+            self.pending_offline_ip = Some(ip.to_owned());
+        }
+        if let Some(pending_ip) = &self.pending_offline_ip {
+            if let Err(err) = store
+                .record_device_status_event(id, false, pending_ip)
+                .await
+            {
+                warn!(id, %err, "Failed to record offline event, will retry next poll");
+                return;
+            }
+            self.pending_offline_ip = None;
+            self.recorded = Some(false);
+        }
+        if online && self.recorded != Some(true) {
+            match store.record_device_status_event(id, true, ip).await {
+                Ok(_) => self.recorded = Some(true),
+                Err(err) => warn!(id, %err, "Failed to record online event, will retry next poll"),
+            }
+        }
+    }
+}
+
 /// Spawns periodic background maintenance tasks bound to the server's graceful shutdown signal:
 /// 1. Hourly database cleanup of expired tokens, expired 2FA challenges, and old audit logs.
 /// 2. 30-second watcher monitoring `watch_offline` devices and dispatching offline/online Webhooks.
@@ -199,8 +232,10 @@ pub fn spawn_background_tasks_with_rendezvous(
                                 break;
                             }
                         }
-                        if let Some(ref rz) = probe_rz {
-                            rz.refresh_relay_table().await;
+                        if let Some(ref rz) = probe_rz
+                            && let Err(err) = rz.try_refresh_relay_table().await
+                        {
+                            warn!(%err, "Background relay refresh failed, retaining previous routing table");
                         }
                     }
                 }
@@ -221,6 +256,7 @@ pub fn spawn_background_tasks_with_rendezvous(
         let mut ticker = interval(Duration::from_secs(30));
         ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         let mut was_online: HashMap<String, bool> = HashMap::new();
+        let mut timeline = HashMap::<String, TimelineState>::new();
         let mut alerted_offline: HashSet<String> = HashSet::new();
 
         loop {
@@ -239,12 +275,11 @@ pub fn spawn_background_tasks_with_rendezvous(
                                     format!("{} ({})", dev.hostname.trim(), dev_id)
                                 };
 
+                                if dev.last_seen_at > 0 || dev.online || timeline.contains_key(&dev_id) {
+                                    timeline.entry(dev_id.clone()).or_default()
+                                        .record(&store, &dev_id, dev.online, &dev.ip).await;
+                                }
                                 if let Some(&prev_online) = was_online.get(&dev_id) {
-                                    if prev_online != dev.online {
-                                        let _ = store
-                                            .record_device_status_event(&dev_id, dev.online, &dev.ip)
-                                            .await;
-                                    }
                                     if dev.watch_offline {
                                         if prev_online && !dev.online {
                                             alerted_offline.insert(dev_id.clone());
@@ -286,16 +321,13 @@ pub fn spawn_background_tasks_with_rendezvous(
                                     } else {
                                         alerted_offline.remove(&dev_id);
                                     }
-                                } else if dev.last_seen_at > 0 {
-                                    let _ = store
-                                        .record_device_status_event(&dev_id, dev.online, &dev.ip)
-                                        .await;
                                 }
 
                                 was_online.insert(dev_id, dev.online);
                             }
 
                             was_online.retain(|id, _| seen_ids.contains(id));
+                            timeline.retain(|id, _| seen_ids.contains(id));
                             alerted_offline.retain(|id| seen_ids.contains(id));
                         }
                         Err(err) => {
@@ -313,4 +345,49 @@ pub fn spawn_background_tasks_with_rendezvous(
     });
 
     vec![cleanup_handle, watcher_handle, prober_handle]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::entities::device_status_event;
+    use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder};
+
+    #[tokio::test]
+    async fn offline_write_is_retried_before_recording_recovery() {
+        let store = Store::open(":memory:").await.unwrap();
+        let mut state = TimelineState::default();
+        state.record(&store, "123456", true, "10.0.0.1").await;
+        store
+            .db()
+            .execute_unprepared(
+                "CREATE TRIGGER fail_event BEFORE INSERT ON device_status_events
+             BEGIN SELECT RAISE(FAIL, 'temporary failure'); END",
+            )
+            .await
+            .unwrap();
+        state.record(&store, "123456", false, "10.0.0.1").await;
+        assert_eq!(state.recorded, Some(true));
+        assert_eq!(state.pending_offline_ip.as_deref(), Some("10.0.0.1"));
+        store
+            .db()
+            .execute_unprepared("DROP TRIGGER fail_event")
+            .await
+            .unwrap();
+        state.record(&store, "123456", true, "10.0.0.2").await;
+        assert!(state.pending_offline_ip.is_none());
+        let events = device_status_event::Entity::find()
+            .order_by_asc(device_status_event::Column::Id)
+            .all(store.db())
+            .await
+            .unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .map(|row| row.status.as_str())
+                .collect::<Vec<_>>(),
+            ["online", "offline", "online"]
+        );
+        assert_eq!(events[1].ip, "10.0.0.1");
+    }
 }

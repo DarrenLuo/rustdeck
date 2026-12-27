@@ -758,6 +758,25 @@ async fn test_rendezvous_punch_hole_tcp_udp_lan_and_webrtc_ice() {
     };
     assert_eq!(c_ice.candidate, "cand-from-peer");
 
+    // Each connection fails mid-frame after already acquiring live state. A
+    // truncated payload must follow the same cleanup path as a clean EOF.
+    assert!(handle.metrics_snapshot().await.pending_controllers > 0);
+    for stream in [&mut ctrl_rtc, &mut ctrl_udp, &mut ctrl_lan, &mut peer_b] {
+        stream.write_all(&[40, 1, 2]).await.unwrap(); // ten-byte frame, two payload bytes
+        stream.shutdown().await.unwrap();
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let metrics = handle.metrics_snapshot().await;
+            if metrics.pending_controllers == 0 && metrics.tcp_signaling_peers == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("truncated transactions leaked signaling state");
+
     let _ = shut_tx.send(true);
     for t in tasks {
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
@@ -1259,6 +1278,47 @@ async fn test_builtin_relay_pairing_forwarding_kick_and_multi_relay_pool_api() {
         let _ = tokio::time::timeout(Duration::from_secs(2), t).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(2), relay_task).await;
+}
+
+#[tokio::test]
+async fn relay_shutdown_joins_partial_handshakes_before_draining_waiters() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (tx, rx) = watch::channel(false);
+    let (relay, task) =
+        spawn_builtin_relay_server(listener, addr.to_string(), false, String::new(), rx).unwrap();
+    let mut partial = TcpStream::connect(addr).await.unwrap();
+    partial.write_all(&[0x01]).await.unwrap(); // only the first byte of a two-byte header
+    let mut waiting = TcpStream::connect(addr).await.unwrap();
+    write_rd_frame(
+        &mut waiting,
+        &encode_request_relay_full(&RequestRelayMsg {
+            id: "123456789".to_owned(),
+            uuid: "7a66e71c-81de-4199-88ce-4fa8908a430a".to_owned(),
+            ..Default::default()
+        }),
+    )
+    .await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while relay.metrics_snapshot().await.waiting_peers != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap();
+    for mut socket in [partial, waiting] {
+        let result = tokio::time::timeout(Duration::from_secs(1), socket.read_u8())
+            .await
+            .expect("relay leg still open after shutdown");
+        assert!(result.is_err(), "unexpected relay data");
+    }
+    assert_eq!(relay.metrics_snapshot().await.waiting_peers, 0);
+    assert_eq!(relay.metrics_snapshot().await.active_streams, 0);
 }
 
 // =============================================================================

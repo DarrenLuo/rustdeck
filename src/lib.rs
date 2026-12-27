@@ -19,6 +19,7 @@ pub mod wol;
 
 use axum::Router;
 use std::sync::Arc;
+use tokio::sync::watch;
 
 pub fn build_app(store: store::Store, config: config::Config) -> Router {
     build_app_with_setup_token(store, config, None)
@@ -52,6 +53,46 @@ pub fn build_app_with_services(
     rendezvous: Option<rendezvous::RendezvousHandle>,
     builtin_relay: Option<relay::BuiltinRelayHandle>,
 ) -> Router {
+    build_app_with_events(
+        store,
+        config,
+        setup_token,
+        remote_manager,
+        rendezvous,
+        builtin_relay,
+        events::ConsoleEventHub::new(),
+    )
+}
+
+pub fn build_app_with_services_and_shutdown(
+    store: store::Store,
+    config: config::Config,
+    setup_token: Option<String>,
+    remote_manager: Arc<remote::RemoteSessionManager>,
+    rendezvous: Option<rendezvous::RendezvousHandle>,
+    builtin_relay: Option<relay::BuiltinRelayHandle>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> Router {
+    build_app_with_events(
+        store,
+        config,
+        setup_token,
+        remote_manager,
+        rendezvous,
+        builtin_relay,
+        events::ConsoleEventHub::with_shutdown(shutdown_rx),
+    )
+}
+
+fn build_app_with_events(
+    store: store::Store,
+    config: config::Config,
+    setup_token: Option<String>,
+    remote_manager: Arc<remote::RemoteSessionManager>,
+    rendezvous: Option<rendezvous::RendezvousHandle>,
+    builtin_relay: Option<relay::BuiltinRelayHandle>,
+    events: events::ConsoleEventHub,
+) -> Router {
     let state = api::AppState {
         store,
         config,
@@ -61,7 +102,7 @@ pub fn build_app_with_services(
         remote_manager,
         oidc_flows: Arc::new(oidc::OidcFlowManager::new()),
         metrics: Arc::new(metrics::MetricsRegistry::new()),
-        events: Arc::new(events::ConsoleEventHub::new()),
+        events: Arc::new(events),
         update_checker: Arc::new(api::console::update_check::UpdateChecker::new()),
         rendezvous,
         builtin_relay,

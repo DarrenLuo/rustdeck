@@ -80,6 +80,17 @@ pub async fn list_relays(
     Ok(Json(json!({ "data": data })))
 }
 
+// A relay mutation is already committed when the live routing refresh runs.
+// Preserve its audit entry even when the refresh subsequently fails.
+async fn refresh_after_change(state: &AppState) -> AppResult<()> {
+    if let Some(ref rz) = state.rendezvous {
+        rz.try_refresh_relay_table().await.inspect_err(|err| {
+            tracing::warn!(%err, "Relay change saved, retaining previous routing table until refresh succeeds");
+        })?;
+    }
+    Ok(())
+}
+
 pub async fn create_relay(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
@@ -89,9 +100,7 @@ pub async fn create_relay(
     require_admin(&session)?;
     let input: RelayNodeInput = parse_json_body(&body)?;
     let created = state.store.create_relay_node(input).await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    let refresh = refresh_after_change(&state).await;
     let _ = state
         .store
         .record_audit(CreateAuditInput {
@@ -113,6 +122,7 @@ pub async fn create_relay(
             nonce: String::new(),
         })
         .await;
+    refresh?;
     Ok(Json(created))
 }
 
@@ -126,9 +136,7 @@ pub async fn update_relay(
     require_admin(&session)?;
     let input: RelayNodeInput = parse_json_body(&body)?;
     let updated = state.store.update_relay_node(id, input).await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    let refresh = refresh_after_change(&state).await;
     let _ = state
         .store
         .record_audit(CreateAuditInput {
@@ -151,6 +159,7 @@ pub async fn update_relay(
         })
         .await;
     state.events.emit("relays");
+    refresh?;
     Ok(Json(updated))
 }
 
@@ -163,9 +172,7 @@ pub async fn delete_relay(
     require_admin(&session)?;
     let existing = state.store.get_relay_node(id).await?;
     state.store.delete_relay_node(id).await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    let refresh = refresh_after_change(&state).await;
     let _ = state
         .store
         .record_audit(CreateAuditInput {
@@ -186,6 +193,7 @@ pub async fn delete_relay(
             nonce: String::new(),
         })
         .await;
+    refresh?;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -202,9 +210,7 @@ pub async fn probe_relay(
         .store
         .record_relay_probe_result(id, &node.host, healthy, latency_ms)
         .await?;
-    if let Some(ref rz) = state.rendezvous {
-        rz.refresh_relay_table().await;
-    }
+    let refresh = refresh_after_change(&state).await;
     let _ = state
         .store
         .record_audit(CreateAuditInput {
@@ -228,6 +234,7 @@ pub async fn probe_relay(
         })
         .await;
     state.events.emit("relays");
+    refresh?;
     Ok(Json(updated))
 }
 

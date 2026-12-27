@@ -309,30 +309,18 @@ async fn run_accept_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_RELAY_CONNS));
+    let mut legs = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("Built-in Relay engine shutting down");
-                    // Abort and clear all waiting half-paired legs
-                    {
-                        let mut waiting = core.waiting.lock().await;
-                        for (_, leg) in waiting.drain() {
-                            leg.expire_handle.abort();
-                        }
-                    }
-                    // Signal all active relay streams to close cleanly
-                    {
-                        let guard = core.active.lock().await;
-                        for entry in guard.values() {
-                            let _ = entry.cancel_tx.send(true);
-                        }
-                    }
-                    break;
+            biased;
+            _ = wait_watch_true(&mut shutdown_rx) => break,
+            result = legs.join_next(), if !legs.is_empty() => {
+                if let Some(Err(err)) = result {
+                    warn!(%err, "Relay connection task failed");
                 }
                 continue;
             }
+            res = listener.accept() => res,
         };
 
         let (stream, raw_addr) = match accepted {
@@ -378,10 +366,19 @@ async fn run_accept_loop(
 
         let core_clone = core.clone();
         let shut = shutdown_rx.clone();
-        tokio::spawn(async move {
+        legs.spawn(async move {
             let _ip_guard = ip_guard;
             handle_relay_leg(core_clone, stream, addr, permit, shut).await;
         });
+    }
+
+    info!("Built-in Relay engine shutting down");
+    // Each task owns its socket from the first handshake byte through pairing
+    // and forwarding. No task can insert a new waiting leg after this join.
+    legs.shutdown().await;
+    core.active.lock().await.clear();
+    for (_, leg) in core.waiting.lock().await.drain() {
+        leg.expire_handle.abort();
     }
 }
 

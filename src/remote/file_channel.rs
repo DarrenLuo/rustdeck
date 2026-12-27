@@ -98,6 +98,7 @@ pub(crate) struct FileChannelConfig {
 pub(crate) struct FileChannelHandle {
     cmd_tx: mpsc::Sender<FileCmd>,
     task: JoinHandle<()>,
+    ws_ctrl_tx: mpsc::Sender<WsMessage>,
 }
 
 impl FileChannelHandle {
@@ -107,23 +108,46 @@ impl FileChannelHandle {
         ws_file_tx: mpsc::Sender<WsMessage>,
     ) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<FileCmd>(FILE_CMD_QUEUE);
-        let task = tokio::spawn(run_file_channel(cfg, cmd_rx, ws_ctrl_tx, ws_file_tx));
-        Self { cmd_tx, task }
+        let task = tokio::spawn(run_file_channel(
+            cfg,
+            cmd_rx,
+            ws_ctrl_tx.clone(),
+            ws_file_tx,
+        ));
+        Self {
+            cmd_tx,
+            task,
+            ws_ctrl_tx,
+        }
     }
 
     pub(crate) fn is_finished(&self) -> bool {
         self.task.is_finished()
     }
 
-    pub(crate) async fn send(&self, cmd: FileCmd) -> Result<(), String> {
-        self.cmd_tx
-            .send(cmd)
-            .await
-            .map_err(|_| "File transfer channel is closed".to_string())
+    pub(crate) fn send(&self, cmd: FileCmd) {
+        // Never block the parent bridge's kick/expiry/disconnect loop. Dropping
+        // an upload block would corrupt the file, so close this channel instead.
+        if self.cmd_tx.try_send(cmd).is_err() {
+            self.task.abort();
+            let _ = self.ws_ctrl_tx.try_send(WsMessage::Text(
+                json!({
+                    "type": "file_status", "state": "error",
+                    "message": "File transfer queue unavailable, reopen the file channel"
+                })
+                .to_string()
+                .into(),
+            ));
+        }
     }
 
-    pub(crate) fn close(self) {
+    pub(crate) async fn close(mut self) {
         self.task.abort();
+        if let Err(err) = (&mut self.task).await
+            && !err.is_cancelled()
+        {
+            warn!(%err, "File channel task failed");
+        }
     }
 }
 
@@ -214,7 +238,13 @@ async fn run_file_channel(
         match tokio::time::timeout(FILE_HANDSHAKE_TIMEOUT, peer_reader.next_message()).await {
             Ok(Ok(Some(PeerMessage::Hash { salt, challenge }))) => break (salt, challenge),
             Ok(Ok(Some(PeerMessage::TestDelay { time, from_client }))) if !from_client => {
-                let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                if peer_writer
+                    .send_raw(&encode_test_delay(time, false))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
             Ok(Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason))))) => {
                 let _ = emit_ctrl(
@@ -319,7 +349,13 @@ async fn run_file_channel(
                 return;
             }
             Ok(Ok(Some(PeerMessage::TestDelay { time, from_client }))) if !from_client => {
-                let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                if peer_writer
+                    .send_raw(&encode_test_delay(time, false))
+                    .await
+                    .is_err()
+                {
+                    return;
+                }
             }
             Ok(Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason))))) => {
                 let _ = emit_ctrl(
@@ -447,7 +483,7 @@ async fn run_file_channel(
                                                     "error": format!("Failed to decompress file chunk: {err}")
                                                 }),
                                             ).await;
-                                            let _ = peer_writer.send_raw(&encode_file_cancel(id)).await;
+                                            if peer_writer.send_raw(&encode_file_cancel(id)).await.is_err() { return; }
                                             continue;
                                         }
                                     }
@@ -494,7 +530,7 @@ async fn run_file_channel(
                         }
                     }
                     Ok(Some(PeerMessage::TestDelay { time, from_client })) if !from_client => {
-                        let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                        if peer_writer.send_raw(&encode_test_delay(time, false)).await.is_err() { return; }
                     }
                     Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason)))) => {
                         let _ = emit_ctrl(

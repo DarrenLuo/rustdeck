@@ -5,8 +5,8 @@
 //! SHA-256 challenge authentication, and zero-transcoding video/input/clipboard streaming.
 
 use crate::hbbs_proxy::{
-    DirectionCipher, KX_SPLIT_INITIATOR, KX_SPLIT_RESPONDER, KX_VERSION_LATEST, derive_v1_subkey,
-    read_frame, read_frame_with_limit, write_frame,
+    DirectionCipher, FRAME_WRITE_TIMEOUT, FrameReader, KX_SPLIT_INITIATOR, KX_SPLIT_RESPONDER,
+    KX_VERSION_LATEST, derive_v1_subkey, read_frame, write_frame_with_timeout,
 };
 use crate::remote::file_channel::{
     FileChannelConfig, FileChannelHandle, FileCmd, MAX_UPLOAD_CHUNK_BYTES,
@@ -38,10 +38,12 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
+use tokio::task::JoinSet;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -192,6 +194,7 @@ enum BrowserCmd {
         #[serde(default)]
         remember_password: bool,
     },
+    #[serde(rename = "auth_2fa", alias = "auth2fa")]
     Auth2fa {
         code: String,
     },
@@ -498,12 +501,15 @@ fn parse_verifying_key(pub_b64: &str) -> Option<VerifyingKey> {
 
 pub(crate) struct PeerReader {
     read: OwnedReadHalf,
+    frames: FrameReader,
     cipher: Option<DirectionCipher>,
 }
 
 impl PeerReader {
     pub(crate) async fn next_message(&mut self) -> Result<Option<PeerMessage>, String> {
-        let Some(mut frame) = read_frame_with_limit(&mut self.read, MAX_PEER_FRAME_LEN)
+        let Some(mut frame) = self
+            .frames
+            .next_frame_with_limit(&mut self.read, MAX_PEER_FRAME_LEN)
             .await
             .map_err(|e| format!("peer read error: {e}"))?
         else {
@@ -531,9 +537,15 @@ impl PeerWriter {
         } else {
             plaintext.to_vec()
         };
-        write_frame(&mut self.write, &payload)
-            .await
-            .map_err(|e| format!("peer write error: {e}"))
+        if let Err(err) =
+            write_frame_with_timeout(&mut self.write, &payload, FRAME_WRITE_TIMEOUT).await
+        {
+            // A partial frame cannot be retried safely. Close the write half
+            // before reporting an error to a potentially slow browser.
+            let _ = self.write.shutdown().await;
+            return Err(format!("peer write error: {err}"));
+        }
+        Ok(())
     }
 }
 
@@ -600,7 +612,7 @@ async fn connect_via_hbbr_once(
         secure,
         internal_tok,
     );
-    write_frame(&mut hbbs, &req)
+    write_frame_with_timeout(&mut hbbs, &req, FRAME_WRITE_TIMEOUT)
         .await
         .map_err(|e| format!("Failed to send RequestRelay to hbbs: {e}"))?;
 
@@ -774,7 +786,7 @@ async fn dial_hbbr(
     let _ = conn.set_nodelay(true);
 
     let req = encode_request_relay(peer_id, uuid, "", licence_key, false);
-    write_frame(&mut conn, &req)
+    write_frame_with_timeout(&mut conn, &req, FRAME_WRITE_TIMEOUT)
         .await
         .map_err(|e| format!("Failed to register relay UUID with hbbr: {e}"))?;
     Ok(conn)
@@ -824,7 +836,7 @@ async fn query_hbbs_punch_hole(
                 false,
                 internal_tok,
             );
-            write_frame(&mut hbbs, &punch_req)
+            write_frame_with_timeout(&mut hbbs, &punch_req, FRAME_WRITE_TIMEOUT)
                 .await
                 .map_err(|e| format!("Failed to send PunchHoleRequest: {e}"))?;
             read_non_kx_rendezvous(&mut hbbs).await
@@ -1016,12 +1028,16 @@ async fn handshake_peer_e2ee(
     let trimmed_key = server_pub_key.trim();
     if trimmed_key.is_empty() {
         // Explicit key-less deployment fallback: send empty Message so peer proceeds cleanly.
-        write_frame(&mut stream, &encode_empty_message())
+        write_frame_with_timeout(&mut stream, &encode_empty_message(), FRAME_WRITE_TIMEOUT)
             .await
             .map_err(|e| format!("failed to send empty handshake message: {e}"))?;
         let (read, write) = stream.into_split();
         return Ok((
-            PeerReader { read, cipher: None },
+            PeerReader {
+                read,
+                frames: FrameReader::new(MAX_PEER_FRAME_LEN),
+                cipher: None,
+            },
             PeerWriter {
                 write,
                 cipher: None,
@@ -1093,7 +1109,7 @@ async fn handshake_peer_e2ee(
 
     let picked = verified.kx_version.min(KX_VERSION_LATEST);
     let pk_msg = encode_public_key_msg(&our_pk, &sealed_key, picked);
-    write_frame(&mut stream, &pk_msg)
+    write_frame_with_timeout(&mut stream, &pk_msg, FRAME_WRITE_TIMEOUT)
         .await
         .map_err(|e| format!("failed to send PublicKey message to peer: {e}"))?;
 
@@ -1126,6 +1142,7 @@ async fn handshake_peer_e2ee(
     Ok((
         PeerReader {
             read,
+            frames: FrameReader::new(MAX_PEER_FRAME_LEN),
             cipher: Some(recv_cipher),
         },
         PeerWriter {
@@ -1135,8 +1152,103 @@ async fn handshake_peer_e2ee(
     ))
 }
 
+pub(super) async fn wait_for_kick(kick_rx: &mut watch::Receiver<bool>) {
+    let _ = kick_rx.wait_for(|v| *v).await;
+}
+
+pub(super) fn is_two_factor_challenge(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    ["tfa_check", "2fa", "two-factor", "verification"]
+        .iter()
+        .any(|marker| lower.contains(marker))
+}
+
+pub(super) async fn send_ws_message(ws: &mut WebSocket, msg: WsMessage) -> Result<(), String> {
+    tokio::time::timeout(WS_WRITE_TIMEOUT, ws.send(msg))
+        .await
+        .map_err(|_| "WebSocket write timed out".to_owned())?
+        .map_err(|err| format!("WebSocket write failed: {err}"))
+}
+
 pub(crate) async fn send_ws_json(ws: &mut WebSocket, val: serde_json::Value) {
-    let _ = ws.send(WsMessage::Text(val.to_string().into())).await;
+    if let Err(err) = send_ws_message(ws, WsMessage::Text(val.to_string().into())).await {
+        debug!(%err, "Could not deliver browser status");
+    }
+}
+
+/// Reader sends can wait on a full browser queue. Keep the session supervisor
+/// independent of these sends, and own every task even if the bridge is dropped.
+#[derive(Default)]
+pub(super) struct SessionTasks {
+    pub(super) reader: JoinSet<String>,
+    pub(super) writers: JoinSet<Result<(), String>>,
+}
+
+impl SessionTasks {
+    pub(super) async fn wait_for_exit(&mut self) -> String {
+        tokio::select! {
+            Some(reader) = self.reader.join_next() => reader.unwrap_or_else(|err| format!("Peer reader failed: {err}")),
+            Some(writer) = self.writers.join_next() => match writer {
+                Ok(Ok(())) => "Session writer stopped".to_owned(),
+                Ok(Err(err)) => err,
+                Err(err) => format!("Session writer failed: {err}"),
+            }
+        }
+    }
+
+    pub(super) async fn drain_writers(&mut self, timeout: Duration) {
+        let drain = async {
+            while let Some(task) = self.writers.join_next().await {
+                match task {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => debug!(%err, "Writer stopped during teardown"),
+                    Err(err) if err.is_cancelled() => {}
+                    Err(err) => warn!(%err, "Writer failed during teardown"),
+                }
+            }
+        };
+        if tokio::time::timeout(timeout, drain).await.is_err() {
+            // JoinSet::shutdown aborts and joins every remaining writer.
+            self.writers.shutdown().await;
+        }
+    }
+}
+
+fn push_clipboard(
+    cmd: BrowserCmd,
+    read_only: bool,
+    peer: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), &'static str> {
+    if read_only {
+        return Err("Clipboard is disabled in read-only mode");
+    }
+    let payload = match cmd {
+        BrowserCmd::Clipboard { text } => {
+            if text.len() > MAX_CLIPBOARD_DECOMPRESSED {
+                return Err("Clipboard text exceeds 1 MiB");
+            }
+            encode_clipboard_text(&text)
+        }
+        BrowserCmd::ClipboardImage { png_b64 } => {
+            let encoded = png_b64.trim();
+            if encoded.len() > MAX_CLIPBOARD_IMAGE_BYTES.div_ceil(3) * 4 {
+                return Err("Clipboard image exceeds 4 MiB");
+            }
+            let png = BASE64_STANDARD
+                .decode(encoded)
+                .map_err(|_| "Invalid clipboard image encoding")?;
+            if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err("Clipboard image exceeds 4 MiB");
+            }
+            if !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+                return Err("Clipboard image must be a PNG");
+            }
+            encode_clipboard_image_png(&png)
+        }
+        _ => return Err("Invalid clipboard command"),
+    };
+    peer.try_send(payload)
+        .map_err(|_| "Peer clipboard queue unavailable")
 }
 
 /// Runs the complete WebSocket <-> RustDesk peer session lifecycle.
@@ -1232,7 +1344,9 @@ pub async fn run_web_remote_bridge(
         match msg {
             PeerMessage::Hash { salt, challenge } => break (salt, challenge),
             PeerMessage::TestDelay { time, from_client } if !from_client => {
-                let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                peer_writer
+                    .send_raw(&encode_test_delay(time, false))
+                    .await?;
             }
             PeerMessage::Misc(PeerMisc::CloseReason(reason)) => {
                 let msg = format!("Peer closed connection: {reason}");
@@ -1352,43 +1466,23 @@ pub async fn run_web_remote_bridge(
     auth_ws_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
     let peer_info: PeerInfo = loop {
-        if *kick_rx.borrow() {
-            send_ws_json(
-                &mut ws,
-                json!({
-                    "type": "closed",
-                    "reason": "Disconnected by administrator",
-                    "reason_code": "admin_kicked",
-                }),
-            )
-            .await;
-            return Ok(SessionOutcome {
-                transport: transport.to_string(),
-                route_reason: route_reason.to_string(),
-                peer_hostname: String::new(),
-                close_reason: "Disconnected by administrator".to_string(),
-            });
-        }
-
         tokio::select! {
-            _ = kick_rx.changed() => {
-                if *kick_rx.borrow() {
-                    send_ws_json(
-                        &mut ws,
-                        json!({
-                            "type": "closed",
-                            "reason": "Disconnected by administrator",
-                            "reason_code": "admin_kicked",
-                        }),
-                    )
-                    .await;
-                    return Ok(SessionOutcome {
-                        transport: transport.to_string(),
-                        route_reason: route_reason.to_string(),
-                        peer_hostname: String::new(),
-                        close_reason: "Disconnected by administrator".to_string(),
-                    });
-                }
+            _ = wait_for_kick(&mut kick_rx) => {
+                send_ws_json(
+                    &mut ws,
+                    json!({
+                        "type": "closed",
+                        "reason": "Disconnected by administrator",
+                        "reason_code": "admin_kicked",
+                    }),
+                )
+                .await;
+                return Ok(SessionOutcome {
+                    transport: transport.to_string(),
+                    route_reason: route_reason.to_string(),
+                    peer_hostname: String::new(),
+                    close_reason: "Disconnected by administrator".to_string(),
+                });
             }
             _ = tokio::time::sleep_until(auth_deadline) => {
                 let err = "Authentication timed out".to_string();
@@ -1397,7 +1491,7 @@ pub async fn run_web_remote_bridge(
             }
             _ = auth_ws_ping.tick() => {
                 // Keep reverse-proxy WebSockets alive while user enters password or waits for Accept.
-                if ws.send(WsMessage::Ping(Vec::new().into())).await.is_err() {
+                if send_ws_message(&mut ws, WsMessage::Ping(Vec::new().into())).await.is_err() {
                     return Ok(SessionOutcome {
                         transport: transport.to_string(),
                         route_reason: route_reason.to_string(),
@@ -1479,7 +1573,13 @@ pub async fn run_web_remote_bridge(
                     PeerMessage::LoginResponse(PeerLoginOutcome::PeerInfo(pi)) => break pi,
                     PeerMessage::LoginResponse(PeerLoginOutcome::Error(err)) => {
                         let lower = err.to_ascii_lowercase();
-                        if lower.contains("wrong password") {
+                        if is_two_factor_challenge(&err) {
+                            pending_auto_attempts.clear();
+                            send_ws_json(&mut ws, json!({
+                                "type": "auth_2fa_required",
+                                "message": err,
+                            })).await;
+                        } else if lower.contains("wrong password") {
                             if !pending_auto_attempts.is_empty() {
                                 let (next_attempt, cred) = pending_auto_attempts.remove(0);
                                 last_attempted_cred = cred;
@@ -1512,18 +1612,6 @@ pub async fn run_web_remote_bridge(
                                 }),
                             )
                             .await;
-                        } else if lower.contains("2fa")
-                            || lower.contains("verification")
-                            || lower.contains("two-factor")
-                        {
-                            send_ws_json(
-                                &mut ws,
-                                json!({
-                                    "type": "auth_2fa_required",
-                                    "message": err
-                                }),
-                            )
-                            .await;
                         } else {
                             send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
                             return Err(err);
@@ -1546,7 +1634,7 @@ pub async fn run_web_remote_bridge(
                         });
                     }
                     PeerMessage::TestDelay { time, from_client } if !from_client => {
-                        let _ = peer_writer.send_raw(&encode_test_delay(time, false)).await;
+                        peer_writer.send_raw(&encode_test_delay(time, false)).await?;
                     }
                     _ => {}
                 }
@@ -1637,7 +1725,8 @@ pub async fn run_web_remote_bridge(
     // Control messages ALWAYS take strict priority (ensuring audio_format, display_changed,
     // and file_download_meta arrive ahead of media/chunk packets), while file chunks and
     // video/audio frames alternate fairly under load so neither starves the other.
-    let ws_writer_task = tokio::spawn(async move {
+    let mut tasks = SessionTasks::default();
+    tasks.writers.spawn(async move {
         let mut ctrl_open = true;
         let mut file_open = true;
         let mut video_open = true;
@@ -1713,17 +1802,19 @@ pub async fn run_web_remote_bridge(
             if let Some(msg) = next_msg {
                 match tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg)).await {
                     Ok(Ok(())) => {}
-                    Ok(Err(_)) | Err(_) => break,
+                    Ok(Err(err)) => return Err(format!("WebSocket write error: {err}")),
+                    Err(_) => return Err("WebSocket write timed out".to_owned()),
                 }
             }
         }
         let _ = tokio::time::timeout(Duration::from_millis(200), ws_sink.close()).await;
+        Ok(())
     });
 
     // Task 2: drain outbound RustDesk messages to peer (keys/clicks/QoS strictly prioritized over mouse moves)
     let mut ping_interval = tokio::time::interval(RTT_PING_INTERVAL);
     ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let peer_writer_task = tokio::spawn(async move {
+    let peer_writer_task = tasks.writers.spawn(async move {
         let mut ctrl_open = true;
         let mut mouse_open = true;
         while ctrl_open || mouse_open {
@@ -1732,9 +1823,7 @@ pub async fn run_web_remote_bridge(
                 maybe_ctrl = peer_ctrl_rx.recv(), if ctrl_open => {
                     match maybe_ctrl {
                         Some(msg) => {
-                            if peer_writer.send_raw(&msg).await.is_err() {
-                                break;
-                            }
+                            peer_writer.send_raw(&msg).await?;
                         }
                         None => {
                             ctrl_open = false;
@@ -1744,9 +1833,7 @@ pub async fn run_web_remote_bridge(
                 maybe_mouse = peer_mouse_rx.recv(), if mouse_open => {
                     match maybe_mouse {
                         Some(msg) => {
-                            if peer_writer.send_raw(&msg).await.is_err() {
-                                break;
-                            }
+                            peer_writer.send_raw(&msg).await?;
                         }
                         None => {
                             mouse_open = false;
@@ -1755,19 +1842,18 @@ pub async fn run_web_remote_bridge(
                 }
                 _ = ping_interval.tick() => {
                     let ping = encode_test_delay(now_millis(), true);
-                    if peer_writer.send_raw(&ping).await.is_err() {
-                        break;
-                    }
+                    peer_writer.send_raw(&ping).await?;
                 }
             }
         }
+        Ok(())
     });
 
     // Task 3: peer -> browser reader with per-display keyframe latch on delta drops
     let peer_ctrl_for_reader = peer_ctrl_tx.clone();
     let ws_ctrl_for_reader = ws_ctrl_tx.clone();
     let ws_video_for_reader = ws_video_tx.clone();
-    let peer_reader_task = tokio::spawn(async move {
+    tasks.reader.spawn(async move {
         let mut close_reason = "Peer closed connection".to_string();
         let mut drop_deltas_until_keyframe: HashMap<i32, bool> = HashMap::new();
         let mut last_drop_refresh: Option<tokio::time::Instant> = None;
@@ -1996,7 +2082,7 @@ pub async fn run_web_remote_bridge(
     });
 
     // Task 4: browser -> peer command loop (runs in current task alongside kick watch & expiry timer)
-    let mut final_reason = "Disconnected".to_string();
+    let final_reason;
     let mut file_channel: Option<FileChannelHandle> = None;
     let use_toggle_privacy_msg = peer_version_at_least(&peer_version, 1, 2, 4);
     let session_expiry_instant = params.expires_at.map(|exp_ts| {
@@ -2004,7 +2090,6 @@ pub async fn run_web_remote_bridge(
         let remaining_secs = (exp_ts - now_s).max(0) as u64;
         tokio::time::Instant::now() + Duration::from_secs(remaining_secs)
     });
-    tokio::pin!(peer_reader_task);
 
     loop {
         tokio::select! {
@@ -2016,7 +2101,7 @@ pub async fn run_web_remote_bridge(
                 }
             } => {
                 final_reason = "Share link expired".to_string();
-                let _ = ws_ctrl_tx.send(WsMessage::Text(
+                let _ = ws_ctrl_tx.try_send(WsMessage::Text(
                     json!({
                         "type": "closed",
                         "reason": final_reason,
@@ -2024,33 +2109,30 @@ pub async fn run_web_remote_bridge(
                     })
                     .to_string()
                     .into()
-                )).await;
+                ));
                 break;
             }
-            _ = kick_rx.changed() => {
-                if *kick_rx.borrow() {
-                    final_reason = "Disconnected by administrator".to_string();
-                    let _ = ws_ctrl_tx.send(WsMessage::Text(
-                        json!({
-                            "type": "closed",
-                            "reason": final_reason,
-                            "reason_code": "admin_kicked",
-                        })
-                        .to_string()
-                        .into()
-                    )).await;
-                    break;
-                }
+            _ = wait_for_kick(&mut kick_rx) => {
+                final_reason = "Disconnected by administrator".to_string();
+                let _ = ws_ctrl_tx.try_send(WsMessage::Text(
+                    json!({
+                        "type": "closed",
+                        "reason": final_reason,
+                        "reason_code": "admin_kicked",
+                    })
+                    .to_string()
+                    .into()
+                ));
+                break;
             }
-            peer_done = &mut peer_reader_task => {
-                if let Ok(reason) = peer_done {
-                    final_reason = reason;
-                }
+            reason = tasks.wait_for_exit() => {
+                final_reason = reason;
                 break;
             }
             ws_item = ws_stream.next() => {
                 match ws_item {
                     Some(Ok(WsMessage::Text(txt))) => {
+                        let mut control_frame = None;
                         match serde_json::from_str::<BrowserCmd>(&txt) {
                             Ok(BrowserCmd::Mouse { mask, x, y, modifiers }) => {
                                 if params.read_only {
@@ -2062,7 +2144,7 @@ pub async fn run_web_remote_bridge(
                                     let _ = peer_mouse_tx.try_send(payload);
                                 } else {
                                     // Button down/up and wheel go on the high-priority control lane
-                                    let _ = peer_ctrl_tx.try_send(payload);
+                                    control_frame = Some(payload);
                                 }
                             }
                             Ok(BrowserCmd::Key { down, press, control_key, chr, unicode, seq, modifiers, mode }) => {
@@ -2079,7 +2161,7 @@ pub async fn run_web_remote_bridge(
                                     seq.map(PeerKeyUnion::Seq)
                                 };
                                 if let Some(union) = union {
-                                    let _ = peer_ctrl_tx.try_send(encode_key_event(&PeerKeyEvent {
+                                    control_frame = Some(encode_key_event(&PeerKeyEvent {
                                         down,
                                         press,
                                         union,
@@ -2088,37 +2170,22 @@ pub async fn run_web_remote_bridge(
                                     }));
                                 }
                             }
-                            Ok(BrowserCmd::Clipboard { text }) => {
-                                if params.read_only {
-                                    continue;
-                                }
-                                if text.len() <= MAX_CLIPBOARD_DECOMPRESSED {
-                                    let _ = peer_ctrl_tx.send(encode_clipboard_text(&text)).await;
-                                }
-                            }
-                            Ok(BrowserCmd::ClipboardImage { png_b64 }) => {
-                                if params.read_only {
-                                    continue;
-                                }
-                                // Reject oversize base64 before decoding to protect bridge memory
-                                if png_b64.len() <= (MAX_CLIPBOARD_IMAGE_BYTES * 4 / 3) + 16
-                                    && let Ok(png_bytes) = BASE64_STANDARD.decode(png_b64.trim())
-                                    && png_bytes.len() >= 8
-                                    && png_bytes.len() <= MAX_CLIPBOARD_IMAGE_BYTES
-                                    && png_bytes.starts_with(b"\x89PNG\r\n\x1a\n")
-                                {
-                                    let _ = peer_ctrl_tx
-                                        .send(encode_clipboard_image_png(&png_bytes))
-                                        .await;
+                            Ok(cmd @ (BrowserCmd::Clipboard { .. } | BrowserCmd::ClipboardImage { .. })) => {
+                                let ack = match push_clipboard(cmd, params.read_only, &peer_ctrl_tx) {
+                                    Ok(()) => json!({"type": "clipboard_ack", "ok": true}),
+                                    Err(error) => json!({"type": "clipboard_ack", "ok": false, "error": error}),
+                                };
+                                if ws_ctrl_tx.try_send(WsMessage::Text(ack.to_string().into())).is_err() {
+                                    final_reason = "Browser control queue unavailable".to_owned();
+                                    break;
                                 }
                             }
-                            Ok(BrowserCmd::SwitchDisplay { display }) => {
-                                if display >= 0 {
-                                    let _ = peer_ctrl_tx.send(encode_misc_switch_display(display)).await;
-                                    let _ = peer_ctrl_tx
-                                        .send(encode_misc_capture_displays_set(display))
-                                        .await;
+                            Ok(BrowserCmd::SwitchDisplay { display }) if display >= 0 => {
+                                if peer_ctrl_tx.try_send(encode_misc_switch_display(display)).is_err() {
+                                    final_reason = "Peer control queue unavailable".to_owned();
+                                    break;
                                 }
+                                control_frame = Some(encode_misc_capture_displays_set(display));
                             }
                             Ok(BrowserCmd::SetQuality { quality }) => {
                                 let opt = OptionConfig {
@@ -2126,14 +2193,14 @@ pub async fn run_web_remote_bridge(
                                     custom_fps: quality_to_fps(&quality),
                                     ..Default::default()
                                 };
-                                let _ = peer_ctrl_tx.send(encode_misc_option(&opt)).await;
+                                control_frame = Some(encode_misc_option(&opt));
                             }
                             Ok(BrowserCmd::SetAudio { enabled }) => {
                                 let opt = OptionConfig {
                                     disable_audio: if enabled { 1 } else { 2 }, // 1=No(enabled), 2=Yes(disabled)
                                     ..Default::default()
                                 };
-                                let _ = peer_ctrl_tx.send(encode_misc_option(&opt)).await;
+                                control_frame = Some(encode_misc_option(&opt));
                             }
                             Ok(BrowserCmd::SetPrivacyMode { enabled }) => {
                                 if params.read_only {
@@ -2147,15 +2214,15 @@ pub async fn run_web_remote_bridge(
                                         ..Default::default()
                                     })
                                 };
-                                let _ = peer_ctrl_tx.send(wire_msg).await;
+                                control_frame = Some(wire_msg);
                             }
                             Ok(BrowserCmd::RefreshVideo { display }) => {
                                 let valid_display = display.filter(|&d| d >= 0);
-                                let _ = peer_ctrl_tx.send(encode_misc_refresh_video(valid_display)).await;
+                                control_frame = Some(encode_misc_refresh_video(valid_display));
                             }
                             Ok(BrowserCmd::FileOpen { path, include_hidden }) => {
                                 if !eff_allow_ft {
-                                    let _ = ws_file_tx.send(WsMessage::Text(
+                                    let _ = ws_file_tx.try_send(WsMessage::Text(
                                         json!({
                                             "type": "file_status",
                                             "state": "error",
@@ -2163,14 +2230,14 @@ pub async fn run_web_remote_bridge(
                                         })
                                         .to_string()
                                         .into(),
-                                    )).await;
+                                    ));
                                     continue;
                                 }
                                 if file_channel.as_ref().is_some_and(|ch| ch.is_finished()) {
                                     file_channel = None;
                                 }
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::ReadDir { path, include_hidden }).await;
+                                    ch.send(FileCmd::ReadDir { path, include_hidden });
                                 } else {
                                     file_channel = Some(FileChannelHandle::spawn(
                                         FileChannelConfig {
@@ -2192,58 +2259,58 @@ pub async fn run_web_remote_bridge(
                             }
                             Ok(BrowserCmd::FileClose) => {
                                 if let Some(ch) = file_channel.take() {
-                                    ch.close();
+                                    ch.close().await;
                                 }
                             }
                             Ok(BrowserCmd::FileReadDir { path, include_hidden }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::ReadDir { path, include_hidden }).await;
+                                    ch.send(FileCmd::ReadDir { path, include_hidden });
                                 }
                             }
                             Ok(BrowserCmd::FileCreateDir { job_id, path }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::CreateDir { job_id, path }).await;
+                                    ch.send(FileCmd::CreateDir { job_id, path });
                                 }
                             }
                             Ok(BrowserCmd::FileRename { job_id, path, new_name }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::Rename { job_id, path, new_name }).await;
+                                    ch.send(FileCmd::Rename { job_id, path, new_name });
                                 }
                             }
                             Ok(BrowserCmd::FileRemoveFile { job_id, path }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::RemoveFile { job_id, path }).await;
+                                    ch.send(FileCmd::RemoveFile { job_id, path });
                                 }
                             }
                             Ok(BrowserCmd::FileRemoveDir { job_id, path, recursive }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::RemoveDir { job_id, path, recursive }).await;
+                                    ch.send(FileCmd::RemoveDir { job_id, path, recursive });
                                 }
                             }
                             Ok(BrowserCmd::FileDownload { job_id, path }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::Download { job_id, path }).await;
+                                    ch.send(FileCmd::Download { job_id, path });
                                 }
                             }
                             Ok(BrowserCmd::FileUploadStart { job_id, dir_path, file_name, file_size, modified_time }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::UploadStart {
+                                    ch.send(FileCmd::UploadStart {
                                         job_id,
                                         dir_path,
                                         file_name,
                                         file_size,
                                         modified_time,
-                                    }).await;
+                                    });
                                 }
                             }
                             Ok(BrowserCmd::FileUploadFinish { job_id }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::UploadFinish { job_id }).await;
+                                    ch.send(FileCmd::UploadFinish { job_id });
                                 }
                             }
                             Ok(BrowserCmd::FileCancel { job_id }) => {
                                 if let Some(ref ch) = file_channel {
-                                    let _ = ch.send(FileCmd::Cancel { job_id }).await;
+                                    ch.send(FileCmd::Cancel { job_id });
                                 }
                             }
                             Ok(BrowserCmd::Ping) => {
@@ -2258,6 +2325,14 @@ pub async fn run_web_remote_bridge(
                                 debug!(error = %err, "Ignoring malformed browser remote command");
                             }
                         }
+                        // Never delay kick, expiry, or disconnect behind a stalled writer.
+                        // Losing an ordered event (especially a key-up) is unsafe.
+                        if let Some(frame) = control_frame
+                            && peer_ctrl_tx.try_send(frame).is_err()
+                        {
+                            final_reason = "Peer control queue unavailable".to_owned();
+                            break;
+                        }
                     }
                     Some(Ok(WsMessage::Binary(bin))) => {
                         if !eff_allow_ft {
@@ -2271,13 +2346,11 @@ pub async fn run_web_remote_bridge(
                             {
                                 let job_id = i32::from_le_bytes([bin[1], bin[2], bin[3], bin[4]]);
                                 let blk_id = u32::from_le_bytes([bin[5], bin[6], bin[7], bin[8]]);
-                                let _ = ch
-                                    .send(FileCmd::UploadChunk {
+                                ch.send(FileCmd::UploadChunk {
                                         job_id,
                                         blk_id,
                                         data: payload.to_vec(),
-                                    })
-                                    .await;
+                                    });
                             }
                         }
                     }
@@ -2298,23 +2371,18 @@ pub async fn run_web_remote_bridge(
         }
     }
 
+    tasks.reader.shutdown().await;
+    // Don't forward stale input after a kick or share expiry.
+    peer_writer_task.abort();
     if let Some(ch) = file_channel.take() {
-        ch.close();
+        ch.close().await;
     }
     drop(peer_ctrl_tx);
     drop(peer_mouse_tx);
     drop(ws_ctrl_tx);
     drop(ws_file_tx);
     drop(ws_video_tx);
-    peer_reader_task.abort();
-    peer_writer_task.abort();
-    let ws_writer_abort = ws_writer_task.abort_handle();
-    if tokio::time::timeout(Duration::from_millis(250), ws_writer_task)
-        .await
-        .is_err()
-    {
-        ws_writer_abort.abort();
-    }
+    tasks.drain_writers(Duration::from_millis(250)).await;
 
     Ok(SessionOutcome {
         transport: transport.to_string(),
@@ -2403,7 +2471,7 @@ async fn recv_browser_cmd(ws: &mut WebSocket) -> Result<Option<BrowserCmd>, Stri
                 return Ok(Some(cmd));
             }
             Ok(WsMessage::Ping(p)) => {
-                let _ = ws.send(WsMessage::Pong(p)).await;
+                send_ws_message(ws, WsMessage::Pong(p)).await?;
             }
             Ok(WsMessage::Close(_)) => return Ok(None),
             Ok(_) => {}
@@ -2411,4 +2479,68 @@ async fn recv_browser_cmd(ws: &mut WebSocket) -> Result<Option<BrowserCmd>, Stri
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn desktop_accepts_both_two_factor_command_names() {
+        for tag in ["auth_2fa", "auth2fa"] {
+            let cmd: BrowserCmd =
+                serde_json::from_value(json!({"type":tag, "code":"012345"})).unwrap();
+            assert!(matches!(cmd, BrowserCmd::Auth2fa { code } if code == "012345"));
+        }
+    }
+
+    #[tokio::test]
+    async fn writer_failure_interrupts_blocked_reader_and_teardown_joins_stragglers() {
+        let mut tasks = SessionTasks::default();
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.send(1).await.unwrap();
+        tasks.reader.spawn(async move {
+            let _ = tx.send(2).await;
+            "unexpected send".to_owned()
+        });
+        let (held, mut released) = mpsc::channel::<()>(1);
+        tasks.writers.spawn(async move {
+            let _guard = held;
+            std::future::pending().await
+        });
+        tasks
+            .writers
+            .spawn(async { Err("peer write timed out".to_owned()) });
+        let reason = tokio::time::timeout(Duration::from_secs(1), tasks.wait_for_exit())
+            .await
+            .unwrap();
+        assert_eq!(reason, "peer write timed out");
+        tasks.reader.shutdown().await;
+        assert!(rx.is_closed());
+        assert_eq!(rx.recv().await, Some(1));
+        tasks.drain_writers(Duration::from_millis(10)).await;
+        assert!(released.recv().await.is_none());
+        assert!(tasks.writers.is_empty());
+    }
+
+    #[test]
+    fn clipboard_limits_and_queue_saturation_are_explicit() {
+        let (tx, _rx) = mpsc::channel(1);
+        let text = || BrowserCmd::Clipboard {
+            text: "x".repeat(MAX_CLIPBOARD_DECOMPRESSED),
+        };
+        assert!(push_clipboard(text(), true, &tx).is_err());
+        assert!(
+            push_clipboard(
+                BrowserCmd::ClipboardImage {
+                    png_b64: "invalid".into()
+                },
+                false,
+                &tx
+            )
+            .is_err()
+        );
+        push_clipboard(text(), false, &tx).unwrap();
+        assert!(push_clipboard(text(), false, &tx).is_err());
+    }
 }

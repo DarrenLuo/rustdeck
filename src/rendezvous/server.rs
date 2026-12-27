@@ -11,6 +11,7 @@
 //! - Sticky multi-`hbbr` relay pool routing & Split-Horizon LAN/WAN detection.
 
 use crate::config::RendezvousAclMode;
+use crate::error::AppResult;
 use crate::hbbs_proxy::{
     DirectionCipher, FRAME_WRITE_TIMEOUT, FrameReader, NegotiatedStream,
     accept_key_exchange_or_plaintext, write_frame_with_timeout,
@@ -149,6 +150,7 @@ impl PeerTransport {
     }
 }
 
+#[derive(Default)]
 struct PeerEntry {
     uuid: Vec<u8>,
     pk: Vec<u8>,
@@ -291,11 +293,19 @@ impl RendezvousHandle {
         })
     }
 
-    /// Serialized reload of managed `relay_nodes` and group relay bindings from the database.
+    /// Best-effort refresh for legacy callers that have already committed their changes.
     pub async fn refresh_relay_table(&self) {
+        if let Err(err) = self.try_refresh_relay_table().await {
+            warn!(error = %err, "Relay refresh failed, retaining previous routing table");
+        }
+    }
+
+    /// Publish a new snapshot only after both database queries succeed.
+    pub async fn try_refresh_relay_table(&self) -> AppResult<()> {
         let _guard = self.core.relay_refresh_lock.lock().await;
-        let fresh = RelayRoutingTable::load_from_store(&self.core.store).await;
+        let fresh = RelayRoutingTable::load_from_store(&self.core.store).await?;
         *self.core.relay_table.write().await = fresh;
+        Ok(())
     }
 
     /// Collects live gauges and cumulative counters for `/metrics` and Console API.
@@ -362,7 +372,9 @@ pub async fn spawn_rendezvous_server(
         .local_addr()
         .map_err(|e| format!("failed to query rendezvous NAT TCP local_addr: {e}"))?;
     let udp_is_v6 = udp_socket.local_addr().is_ok_and(|a| a.is_ipv6());
-    let relay_table = RelayRoutingTable::load_from_store(&store).await;
+    let relay_table = RelayRoutingTable::load_from_store(&store)
+        .await
+        .map_err(|err| format!("Failed to load relay routing table: {err}"))?;
 
     let core = Arc::new(RendezvousCore {
         store,
@@ -494,10 +506,7 @@ async fn run_cleanup_loop(core: Arc<RendezvousCore>, mut shutdown_rx: watch::Rec
                 if !to_evict.is_empty() {
                     let mut map = core.peers.write().await;
                     for id in to_evict {
-                        let should_remove = map
-                            .get(&id)
-                            .and_then(|entry| entry.try_read().ok().map(|r| r.is_evictable()))
-                            .unwrap_or(false);
+                        let should_remove = map.get(&id).is_some_and(can_evict_peer);
                         if should_remove {
                             map.remove(&id);
                         }
@@ -850,7 +859,7 @@ async fn handle_tcp_connection(
 
     let conn_id = core.next_conn_id.fetch_add(1, Ordering::Relaxed);
     let mut registered_tcp_peer_id: Option<String> = None;
-    let mut is_pending_controller = false;
+    let mut outcome = Ok(());
     let mut pending_frame = initial_frame;
     let mut last_rx = Instant::now();
     let mut keepalive_tick = tokio::time::interval(TCP_PEER_PING_INTERVAL);
@@ -907,8 +916,13 @@ async fn handle_tcp_connection(
             }
         };
 
-        let Some(plain_frame) = frame_res? else {
-            break;
+        let plain_frame = match frame_res {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
+            Err(err) => {
+                outcome = Err(err);
+                break;
+            }
         };
 
         if plain_frame.is_empty() {
@@ -942,10 +956,8 @@ async fn handle_tcp_connection(
                     conn_id,
                 };
                 let result = handle_register_pk(&core, &rk, transport).await;
-                let resp = encode_register_pk_response(result, TCP_PEER_KEEPALIVE_SECS);
-                if !send_ctrl_frame(&out_tx, resp).await {
-                    break;
-                }
+                // Record ownership before sending. Even a failed acknowledgement must
+                // clear the transport installed by handle_register_pk.
                 if result == REG_PK_OK {
                     if let Some(prev_id) = registered_tcp_peer_id.as_deref()
                         && prev_id != peer_id
@@ -953,20 +965,19 @@ async fn handle_tcp_connection(
                         clear_tcp_peer_transport(&core, prev_id, conn_id).await;
                     }
                     registered_tcp_peer_id = Some(peer_id);
-                } else if result == REG_PK_UUID_MISMATCH {
-                    // Keep the TCP stream open so official clients can inline-regenerate a fresh ID
-                    // and retry RegisterPk in 1 RTT (bounded by IP_REG_PK_LIMIT).
-                    continue;
-                } else {
+                }
+                let resp = encode_register_pk_response(result, TCP_PEER_KEEPALIVE_SECS);
+                // A UUID mismatch allows the client to retry with a regenerated ID.
+                if !send_ctrl_frame(&out_tx, resp).await
+                    || !matches!(result, REG_PK_OK | REG_PK_UUID_MISMATCH)
+                {
                     break;
                 }
             }
             RendezvousMsg::PunchHoleRequest(phr) => {
                 let allowed =
                     handle_punch_hole_request(&core, addr, conn_id, phr, is_secured, &out_tx).await;
-                if allowed {
-                    is_pending_controller = true;
-                } else {
+                if !allowed {
                     break;
                 }
             }
@@ -977,9 +988,7 @@ async fn handle_tcp_connection(
                 }
                 let allowed =
                     handle_request_relay(&core, addr, conn_id, rr, is_secured, &out_tx).await;
-                if allowed {
-                    is_pending_controller = true;
-                } else {
+                if !allowed {
                     break;
                 }
             }
@@ -1011,7 +1020,7 @@ async fn handle_tcp_connection(
     }
 
     // Cleanup pending controller slot if owned by this connection
-    if is_pending_controller {
+    {
         let mut pending = core.pending_controllers.lock().await;
         if pending.get(&addr).is_some_and(|p| p.conn_id == conn_id) {
             pending.remove(&addr);
@@ -1024,13 +1033,15 @@ async fn handle_tcp_connection(
     }
 
     drop(out_tx);
-    if tokio::time::timeout(Duration::from_secs(2), &mut writer_task)
-        .await
-        .is_err()
-    {
-        writer_task.abort();
+    match tokio::time::timeout(Duration::from_secs(2), &mut writer_task).await {
+        Ok(Ok(())) => {}
+        Ok(Err(err)) => warn!(%addr, %err, "Rendezvous TCP writer failed"),
+        Err(_) => {
+            writer_task.abort();
+            let _ = writer_task.await;
+        }
     }
-    Ok(())
+    outcome
 }
 
 fn decrypt_incoming(
@@ -1048,59 +1059,69 @@ fn decrypt_incoming(
 // Core protocol handlers
 // =============================================================================
 
+// A registration may already hold an Arc and be about to take its write lock.
+// Never remove its map slot while that reference is live.
+fn can_evict_peer(entry: &Arc<RwLock<PeerEntry>>) -> bool {
+    Arc::strong_count(entry) == 1 && entry.try_read().is_ok_and(|r| r.is_evictable())
+}
+
+async fn load_peer(core: &RendezvousCore, peer_id: &str) -> AppResult<Option<PeerEntry>> {
+    Ok(core
+        .store
+        .get_rendezvous_peer(peer_id)
+        .await?
+        .map(|rec| PeerEntry {
+            uuid: rec.uuid,
+            pk: rec.pk,
+            last_ip: rec.last_ip,
+            persisted: true,
+            ..PeerEntry::default()
+        }))
+}
+
+/// Read-only lookups may use an uncached DB record at capacity.
 async fn get_or_load_peer(core: &RendezvousCore, peer_id: &str) -> Option<Arc<RwLock<PeerEntry>>> {
     if let Some(existing) = core.peers.read().await.get(peer_id).cloned() {
         return Some(existing);
     }
-    let db_rec = core
-        .store
-        .get_rendezvous_peer(peer_id)
-        .await
-        .ok()
-        .flatten()?;
-    let entry = Arc::new(RwLock::new(PeerEntry {
-        uuid: db_rec.uuid,
-        pk: db_rec.pk,
-        last_ip: db_rec.last_ip,
-        last_seen: None,
-        persisted: true,
-        transport: None,
-        reg_pk_window: (0, None),
-    }));
+    let entry = Arc::new(RwLock::new(load_peer(core, peer_id).await.ok()??));
     let mut map = core.peers.write().await;
     if map.len() >= MAX_CACHED_PEERS {
-        // Prefer keeping existing entries bounded; drop cache insert if already saturated
-        return Some(entry);
+        return Some(map.get(peer_id).cloned().unwrap_or(entry));
     }
     Some(map.entry(peer_id.to_string()).or_insert(entry).clone())
 }
 
+/// Live registrations must own a cache slot before changing a transport.
 async fn get_or_create_peer(
     core: &RendezvousCore,
     peer_id: &str,
 ) -> Option<Arc<RwLock<PeerEntry>>> {
-    if let Some(existing) = get_or_load_peer(core, peer_id).await {
+    if let Some(existing) = core.peers.read().await.get(peer_id).cloned() {
         return Some(existing);
     }
+    let entry = match load_peer(core, peer_id).await {
+        Ok(peer) => peer.unwrap_or_default(),
+        Err(err) => {
+            warn!(peer_id, %err, "Failed to load registration identity");
+            return None;
+        }
+    };
     let mut map = core.peers.write().await;
-    if map.len() >= MAX_CACHED_PEERS && !map.contains_key(peer_id) {
-        return None;
+    if let Some(existing) = map.get(peer_id) {
+        return Some(existing.clone());
     }
-    Some(
-        map.entry(peer_id.to_string())
-            .or_insert_with(|| {
-                Arc::new(RwLock::new(PeerEntry {
-                    uuid: Vec::new(),
-                    pk: Vec::new(),
-                    last_ip: String::new(),
-                    last_seen: None,
-                    persisted: false,
-                    transport: None,
-                    reg_pk_window: (0, None),
-                }))
-            })
-            .clone(),
-    )
+    if map.len() >= MAX_CACHED_PEERS {
+        let victim = map
+            .iter()
+            .find(|(_, entry)| can_evict_peer(entry))?
+            .0
+            .clone();
+        map.remove(&victim);
+    }
+    let entry = Arc::new(RwLock::new(entry));
+    map.insert(peer_id.to_string(), entry.clone());
+    Some(entry)
 }
 
 async fn handle_register_peer_udp(core: &RendezvousCore, id: &str, addr: SocketAddr) -> bool {
@@ -2034,4 +2055,131 @@ async fn build_signed_peer_pk(core: &RendezvousCore, version: &str, peer_id: &st
         return Vec::new();
     }
     sign_id_pk(&core.signing_key, peer_id, &peer_pk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rendezvous::wire::RegisterPkMsg;
+    use sea_orm::ConnectionTrait;
+
+    async fn isolated_handle(store: Store) -> RendezvousHandle {
+        let (tx, rx) = watch::channel(false);
+        let (handle, tasks) = spawn_rendezvous_server(
+            store,
+            crate::rendezvous::generate_compliant_signing_key(),
+            SignalingPolicy {
+                acl_mode: RendezvousAclMode::Permissive,
+                require_key: false,
+                expected_public_key: String::new(),
+                lan_cidrs: vec![],
+                always_relay: false,
+                ip_allowlist: vec![],
+                ip_denylist: vec![],
+                default_relay_host: String::new(),
+                internal_web_token: generate_internal_web_token(),
+            },
+            PEER_ONLINE_TTL,
+            UdpSocket::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            TcpListener::bind("127.0.0.1:0").await.unwrap(),
+            rx,
+        )
+        .await
+        .unwrap();
+        // Keep the core for direct protocol calls without a concurrent sweeper.
+        tx.send(true).unwrap();
+        for task in tasks {
+            task.await.unwrap();
+        }
+        handle
+    }
+
+    #[tokio::test]
+    async fn relay_refresh_keeps_last_good_snapshot_if_either_query_fails() {
+        let store = Store::open(":memory:").await.unwrap();
+        let node = serde_json::from_value(serde_json::json!({
+            "name": "healthy", "host": "relay.example.com:21117"
+        }))
+        .unwrap();
+        store.create_relay_node(node).await.unwrap();
+        let handle = isolated_handle(store.clone()).await;
+        let host = || async { handle.core.relay_table.read().await.nodes[0].host.clone() };
+        assert_eq!(host().await, "relay.example.com:21117");
+        store
+            .db()
+            .execute_unprepared("UPDATE relay_nodes SET host = 'other.example.com:21117'")
+            .await
+            .unwrap();
+        for table in ["device_groups", "relay_nodes"] {
+            store
+                .db()
+                .execute_unprepared(&format!("ALTER TABLE {table} RENAME TO unavailable"))
+                .await
+                .unwrap();
+            assert!(handle.try_refresh_relay_table().await.is_err());
+            assert_eq!(host().await, "relay.example.com:21117");
+            store
+                .db()
+                .execute_unprepared(&format!("ALTER TABLE unavailable RENAME TO {table}"))
+                .await
+                .unwrap();
+        }
+        handle.try_refresh_relay_table().await.unwrap();
+        assert_eq!(host().await, "other.example.com:21117");
+    }
+
+    #[tokio::test]
+    async fn registration_at_capacity_requires_a_live_cache_slot_even_for_persisted_ids() {
+        let store = Store::open(":memory:").await.unwrap();
+        let request = RegisterPkMsg {
+            id: "123456789".to_owned(),
+            uuid: b"persisted".to_vec(),
+            pk: vec![1; 32],
+            ..Default::default()
+        };
+        store
+            .upsert_rendezvous_peer(&request.id, &request.uuid, &request.pk, "127.0.0.1")
+            .await
+            .unwrap();
+        let handle = isolated_handle(store).await;
+        let core = &handle.core;
+        let transport = PeerTransport::Udp("127.0.0.1:9999".parse().unwrap());
+        {
+            let mut map = core.peers.write().await;
+            for i in 0..MAX_CACHED_PEERS {
+                map.insert(
+                    i.to_string(),
+                    Arc::new(RwLock::new(PeerEntry {
+                        transport: Some(transport.clone()),
+                        last_seen: Some(Instant::now()),
+                        ..PeerEntry::default()
+                    })),
+                );
+            }
+        }
+        assert!(get_or_load_peer(core, &request.id).await.is_some());
+        assert_eq!(
+            handle_register_pk(core, &request, transport.clone()).await,
+            REG_PK_SERVER_ERROR
+        );
+        assert!(!core.peers.read().await.contains_key(&request.id));
+
+        // Simulate a concurrent registration holding the only offline slot.
+        let offline = core.peers.read().await["0"].clone();
+        *offline.write().await = PeerEntry::default();
+        assert_eq!(
+            handle_register_pk(core, &request, transport.clone()).await,
+            REG_PK_SERVER_ERROR
+        );
+        drop(offline);
+        assert_eq!(
+            handle_register_pk(core, &request, transport).await,
+            REG_PK_OK
+        );
+        let map = core.peers.read().await;
+        assert_eq!(map.len(), MAX_CACHED_PEERS);
+        assert!(!map.contains_key("0"));
+        assert!(map[&request.id].read().await.is_online());
+    }
 }
