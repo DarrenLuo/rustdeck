@@ -41,12 +41,50 @@ use live_conns::LiveRuntime;
 use migration::Migrator;
 use sea_orm::{
     ColumnTrait, ConnectOptions, ConnectionTrait, Database, DatabaseBackend, DatabaseConnection,
-    EntityTrait, PaginatorTrait, QueryFilter,
+    DatabaseTransaction, EntityTrait, PaginatorTrait, QueryFilter, TransactionTrait,
 };
 use sea_orm_migration::MigratorTrait;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Take a database row lock before the first consistent read, including when
+/// no user, strategy, personal address book or default relay exists yet.
+#[derive(Clone, Copy)]
+pub(crate) enum WriteGuard {
+    Accounts = 1,
+    Strategies = 2,
+    Relays = 3,
+    Books = 4,
+    Audits = 5,
+}
+pub(crate) async fn lock_writers(tx: &DatabaseTransaction, guard: WriteGuard) -> AppResult<()> {
+    let result = tx
+        .execute_unprepared(&format!(
+            "UPDATE store_guards SET revision=revision+1 WHERE id={}",
+            guard as i32
+        ))
+        .await?;
+    if result.rows_affected() != 1 {
+        return Err(AppError::internal("Missing store guard"));
+    }
+    Ok(())
+}
+
+pub(crate) async fn snapshot_transaction(
+    db: &DatabaseConnection,
+) -> AppResult<DatabaseTransaction> {
+    if db.get_database_backend() == DatabaseBackend::Postgres {
+        Ok(db
+            .begin_with_config(
+                Some(sea_orm::IsolationLevel::RepeatableRead),
+                Some(sea_orm::AccessMode::ReadOnly),
+            )
+            .await?)
+    } else {
+        Ok(db.begin().await?)
+    }
+}
 
 #[derive(Clone)]
 pub struct Store {
@@ -56,6 +94,11 @@ pub struct Store {
 }
 
 impl Store {
+    async fn guarded_transaction(&self, guard: WriteGuard) -> AppResult<DatabaseTransaction> {
+        let tx = self.db.begin().await?;
+        lock_writers(&tx, guard).await?;
+        Ok(tx)
+    }
     pub async fn open(db_url_or_path: &str) -> AppResult<Self> {
         Self::open_with_options(db_url_or_path, 16, 1).await
     }

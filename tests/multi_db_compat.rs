@@ -42,7 +42,7 @@ async fn test_multi_db_compat_and_v100_features() {
         "sqlite"
     };
 
-    let (app, _store) = setup_app_with_config(cfg).await;
+    let (app, store) = setup_app_with_config(cfg).await;
     let admin_token = login_as(&app, "admin", "admin123456").await;
 
     // 1. Verify active backend, version & COUNT(*) overview on the configured DB dialect
@@ -156,6 +156,25 @@ async fn test_multi_db_compat_and_v100_features() {
     )
     .await;
 
+    let readonly = store.get_user_by_id(viewer_id).await.unwrap();
+    assert!(matches!(
+        store
+            .claim_device_atomic(&readonly, "880000001", Duration::from_secs(90))
+            .await,
+        Err(rustdeck::error::AppError::Forbidden(_))
+    ));
+    store
+        .touch_device_user_if_unbound("880000001", "mu-1", viewer_id, false, "")
+        .await
+        .unwrap();
+    assert_eq!(
+        store
+            .get_device_by_device_id("880000001", Duration::from_secs(90))
+            .await
+            .unwrap()
+            .user_id,
+        None
+    );
     // Verify stable online-first hostname A-Z ordering across all DB dialects
     let devs = expect_ok_json(
         &app,
@@ -310,4 +329,230 @@ async fn test_multi_db_compat_and_v100_features() {
     .await;
     assert_eq!(csv_status, StatusCode::OK);
     assert!(csv_body.contains("created_at") || csv_body.contains("audit_type"));
+
+    // Exercise collations, encrypted TEXT columns and conditional writes on the live dialect.
+    use rustdeck::store::{
+        AddABPeerInput, AuditQuery, CreateRemoteShareInput, UpsertOidcProviderInput,
+        UpsertWebhookInput,
+    };
+    let store = store.with_cipher(
+        rustdeck::crypto::SecretCipher::from_master_key_str(&"12".repeat(32)).unwrap(),
+    );
+    let admin = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let book = store.ensure_personal_ab(admin.id).await.unwrap();
+    store.upsert_ab_tag(&book.guid, "OnCall", 17).await.unwrap();
+    store
+        .rename_ab_tag(&book.guid, "OnCall", "ONCALL")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_ab_tags(&book.guid).await.unwrap()[0].name,
+        "ONCALL"
+    );
+    let secret = "long-secret-".repeat(90);
+    store
+        .upsert_ab_peer(
+            &book.guid,
+            AddABPeerInput {
+                id: "880000001".into(),
+                password: secret.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.list_ab_peers(&book.guid).await.unwrap()[0].password,
+        secret
+    );
+    let hook = store
+        .create_webhook(UpsertWebhookInput {
+            name: "CI".into(),
+            url: "https://example.test/hook".into(),
+            provider: "generic".into(),
+            secret: secret.clone(),
+            enabled: false,
+            events: vec![],
+        })
+        .await
+        .unwrap();
+    assert_eq!(store.get_webhook(hook.id).await.unwrap().secret, secret);
+    let input = UpsertOidcProviderInput {
+        name: "ci".into(),
+        issuer: "https://example.test/".into(),
+        client_id: "ci".into(),
+        client_secret: Some(secret.clone()),
+        enabled: true,
+        auto_create_users: true,
+        ..Default::default()
+    };
+    store.create_oidc_provider(input).await.unwrap();
+    let provider = store
+        .get_oidc_provider_by_name("ci")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(provider.client_secret, secret);
+    let linked = store
+        .resolve_or_provision_oidc_user(&provider, "Subject", "ci1", "", "", &[])
+        .await
+        .unwrap();
+    match store
+        .resolve_or_provision_oidc_user(&provider, "subject", "ci2", "", "", &[])
+        .await
+    {
+        Ok(other) => assert_ne!(other.id, linked.id),
+        Err(rustdeck::error::AppError::Forbidden(_)) => {}
+        Err(error) => panic!("Unexpected OIDC error {error}"),
+    }
+    let share = store
+        .create_remote_share(
+            &admin,
+            CreateRemoteShareInput {
+                device_id: "880000001".into(),
+                max_uses: 1,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let (first, second) = tokio::join!(
+        store.consume_remote_share(&share.token, None),
+        store.consume_remote_share(&share.token, None)
+    );
+    assert_ne!(first.is_ok(), second.is_ok(), "{first:?} {second:?}");
+    let backup = store.export_backup_with_options(false).await.unwrap();
+    assert!(backup.secrets_redacted);
+    assert!(backup.webhooks.iter().all(|w| w.secret.is_empty()));
+    store
+        .list_audit_logs_paginated(AuditQuery {
+            allowed_device_ids: Some((880000001..880000501).map(|i| i.to_string()).collect()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_rollback_relays_and_security_migration() {
+    use rustdeck::store::migration::Migrator;
+    use sea_orm_migration::{MigratorTrait, SchemaManager};
+    let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
+    Migrator::up(&db, None).await.unwrap();
+    Migrator::down(&db, Some(2)).await.unwrap();
+    let manager = SchemaManager::new(&db);
+    assert!(
+        !manager
+            .has_column("device_groups", "relay_node_id")
+            .await
+            .unwrap()
+    );
+    Migrator::up(&db, None).await.unwrap();
+    for (tbl, idx) in [
+        ("device_groups", "idx_device_groups_relay_node_id"),
+        ("oidc_user_links", "idx_oidc_user_links_provider_id_sub"),
+        ("remote_shares", "idx_remote_shares_created_by_user_id"),
+        ("api_tokens", "idx_api_tokens_expires_at"),
+    ] {
+        assert!(manager.has_index(tbl, idx).await.unwrap());
+    }
+}
+
+#[tokio::test]
+async fn legacy_sqlite_rolls_back_every_table_and_preserves_roles() {
+    use rustdeck::store::migration::legacy_sqlite::upgrade_if_needed;
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    use sea_orm_migration::SchemaManager;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    for ddl in [
+        "CREATE TABLE users(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE strategies(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE device_groups(id INTEGER PRIMARY KEY)",
+        "CREATE TABLE device_group_access(device_group_id INTEGER, user_id INTEGER,role TEXT)",
+        "INSERT INTO device_group_access VALUES(2,1,'view_only')",
+        "CREATE TABLE address_books(guid TEXT,name TEXT,owner_id INTEGER,is_personal INTEGER,note TEXT,info TEXT,default_password TEXT,created_at INTEGER,updated_at INTEGER)",
+        r#"INSERT INTO address_books VALUES ('book','one',1,0,'','{"custom":true}','test',1,2)"#,
+    ] {
+        db.execute_unprepared(ddl).await.unwrap();
+    }
+    assert!(upgrade_if_needed(&db).await.is_err());
+    let manager = SchemaManager::new(&db);
+    assert!(
+        manager
+            .has_column("device_group_access", "device_group_id")
+            .await
+            .unwrap()
+    );
+    assert!(!manager.has_column("users", "totp_enabled").await.unwrap());
+    db.execute_unprepared("INSERT INTO users VALUES(1)")
+        .await
+        .unwrap();
+    db.execute_unprepared("INSERT INTO device_groups VALUES(2)")
+        .await
+        .unwrap();
+    upgrade_if_needed(&db).await.unwrap();
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Sqlite,
+            "SELECT role,info FROM device_group_access CROSS JOIN address_books",
+        ))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.try_get::<String>("", "role").unwrap(), "view_only");
+    let info: serde_json::Value =
+        serde_json::from_str(&row.try_get::<String>("", "info").unwrap()).unwrap();
+    assert_eq!(info, json!({"custom":true,"password":"test"}));
+}
+
+#[tokio::test]
+async fn only_unique_constraints_are_conflicts() {
+    use rustdeck::error::AppError;
+    use sea_orm::{ConnectionTrait, Database};
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    db.execute_unprepared(
+        "CREATE TABLE data(id INTEGER PRIMARY KEY,n INTEGER UNIQUE NOT NULL CHECK(n>0))",
+    )
+    .await
+    .unwrap();
+    db.execute_unprepared("INSERT INTO data VALUES(1,1)")
+        .await
+        .unwrap();
+    for (stmt, conflict) in [
+        ("INSERT INTO data VALUES(2,1)", true),
+        ("INSERT INTO data VALUES(2,NULL)", false),
+        ("INSERT INTO data VALUES(2,-1)", false),
+    ] {
+        let err = db.execute_unprepared(stmt).await.unwrap_err();
+        assert_eq!(
+            matches!(AppError::from(err), AppError::Conflict(_)),
+            conflict
+        );
+    }
+}
+
+#[tokio::test]
+async fn security_migration_backfills_link_identity_and_timestamps() {
+    use rustdeck::store::migration::Migrator;
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    use sea_orm_migration::MigratorTrait;
+    let db = Database::connect("sqlite::memory:").await.unwrap();
+    Migrator::up(&db, Some(5)).await.unwrap();
+    for sql in [
+        "INSERT INTO oidc_providers (id,name,display_name,issuer,client_id,created_at,updated_at) VALUES(7,'old','Old','https://idp.test/','client',1,2)",
+        "INSERT INTO oidc_user_links (provider_name,subject,user_id,created_at) VALUES('old','CaseSensitive',1,2)",
+        "INSERT INTO strategies(name,note,config_options_json,created_at,updated_at) VALUES ('strategy','','{}',1,8)",
+        "INSERT INTO rendezvous_peers(peer_id,uuid_b64,pk_b64,updated_at) VALUES('peer','','',9)",
+    ] {
+        db.execute_unprepared(sql).await.unwrap();
+    }
+    Migrator::up(&db, None).await.unwrap();
+    let row=db.query_one_raw(Statement::from_string(DatabaseBackend::Sqlite,"SELECT provider_id,issuer,revision,last_seen_at FROM oidc_user_links CROSS JOIN strategies CROSS JOIN rendezvous_peers")).await.unwrap().unwrap();
+    assert_eq!(row.try_get::<i64>("", "provider_id").unwrap(), 7);
+    assert_eq!(
+        row.try_get::<String>("", "issuer").unwrap(),
+        "https://idp.test"
+    );
+    assert_eq!(row.try_get::<i64>("", "revision").unwrap(), 8);
+    assert_eq!(row.try_get::<i64>("", "last_seen_at").unwrap(), 9);
 }

@@ -28,12 +28,45 @@ pub struct WebhookConfig {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct WebhookPublicView {
+    pub id: i64,
+    pub name: String,
+    pub provider: String,
+    pub url: String,
+    pub has_secret: bool,
+    pub events: Vec<String>,
+    pub enabled: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl WebhookConfig {
+    pub fn public_view(&self) -> WebhookPublicView {
+        WebhookPublicView {
+            id: self.id,
+            name: self.name.clone(),
+            provider: self.provider.clone(),
+            url: self.url.clone(),
+            has_secret: !self.secret.is_empty(),
+            events: self.events.clone(),
+            enabled: self.enabled,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+fn optional_secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct UpsertWebhookInput {
     pub name: String,
     pub provider: String,
     pub url: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_secret")]
     pub secret: String,
     #[serde(default)]
     pub events: Vec<String>,
@@ -171,6 +204,14 @@ impl Store {
         id: i64,
         input: UpsertWebhookInput,
     ) -> AppResult<WebhookConfig> {
+        self.update_webhook_with_options(id, input, false).await
+    }
+    pub async fn update_webhook_with_options(
+        &self,
+        id: i64,
+        input: UpsertWebhookInput,
+        clear_secret: bool,
+    ) -> AppResult<WebhookConfig> {
         let norm = validate_and_normalize_webhook(
             &input.name,
             &input.provider,
@@ -191,7 +232,11 @@ impl Store {
         active.name = Set(norm.name);
         active.provider = Set(norm.provider);
         active.url = Set(norm.url);
-        active.secret = Set(stored_secret);
+        if clear_secret {
+            active.secret = Set(String::new());
+        } else if !norm.secret.is_empty() {
+            active.secret = Set(stored_secret);
+        }
         active.events_json = Set(norm.events_json);
         active.enabled = Set(norm.enabled);
         active.updated_at = Set(now_ts());

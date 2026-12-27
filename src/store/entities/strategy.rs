@@ -10,6 +10,7 @@ pub struct Model {
     pub note: String,
     pub config_options_json: String,
     pub created_at: i64,
+    pub revision: i64,
     pub updated_at: i64,
 }
 

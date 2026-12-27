@@ -6,7 +6,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use sea_orm::sea_query::OnConflict;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryOrder, QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -372,7 +372,7 @@ impl Store {
         let notes = input.notes.trim().chars().take(500).collect::<String>();
         let now = now_ts();
 
-        let tx = self.db().begin().await?;
+        let tx = self.guarded_transaction(super::WriteGuard::Relays).await?;
         let dup = relay_node::Entity::find()
             .filter(relay_node::Column::Name.eq(name))
             .one(&tx)
@@ -437,7 +437,7 @@ impl Store {
         let notes = input.notes.trim().chars().take(500).collect::<String>();
         let now = now_ts();
 
-        let tx = self.db().begin().await?;
+        let tx = self.guarded_transaction(super::WriteGuard::Relays).await?;
         let existing = relay_node::Entity::find_by_id(id)
             .one(&tx)
             .await?
@@ -487,7 +487,7 @@ impl Store {
     }
 
     pub async fn delete_relay_node(&self, id: i64) -> AppResult<()> {
-        let tx = self.db().begin().await?;
+        let tx = self.guarded_transaction(super::WriteGuard::Relays).await?;
         // Clear any group references to this relay node in a single atomic statement
         device_group::Entity::update_many()
             .col_expr(
@@ -591,6 +591,17 @@ impl Store {
         }))
     }
 
+    pub async fn touch_rendezvous_peer_last_seen(&self, peer_id: &str) -> AppResult<()> {
+        rendezvous_peer::Entity::update_many()
+            .col_expr(
+                rendezvous_peer::Column::LastSeenAt,
+                sea_orm::sea_query::Expr::value(now_ts()),
+            )
+            .filter(rendezvous_peer::Column::PeerId.eq(peer_id))
+            .exec(self.db())
+            .await?;
+        Ok(())
+    }
     pub async fn upsert_rendezvous_peer(
         &self,
         peer_id: &str,
@@ -613,6 +624,7 @@ impl Store {
             uuid_b64: Set(uuid_b64),
             pk_b64: Set(pk_b64),
             last_ip: Set(ip_clean),
+            last_seen_at: Set(now),
             updated_at: Set(now),
         };
         rendezvous_peer::Entity::insert(model)
@@ -623,6 +635,7 @@ impl Store {
                         rendezvous_peer::Column::PkB64,
                         rendezvous_peer::Column::LastIp,
                         rendezvous_peer::Column::UpdatedAt,
+                        rendezvous_peer::Column::LastSeenAt,
                     ])
                     .to_owned(),
             )

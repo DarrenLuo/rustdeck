@@ -4,6 +4,7 @@ mod m20260102_000002_webhooks_and_wol;
 mod m20260103_000003_shares_oidc_and_roles;
 mod m20260104_000004_pat_and_device_events;
 mod m20260105_000005_rendezvous_and_relays;
+mod m20260106_000006_security_and_integrity;
 
 use sea_orm_migration::prelude::*;
 
@@ -18,6 +19,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260103_000003_shares_oidc_and_roles::Migration),
             Box::new(m20260104_000004_pat_and_device_events::Migration),
             Box::new(m20260105_000005_rendezvous_and_relays::Migration),
+            Box::new(m20260106_000006_security_and_integrity::Migration),
         ]
     }
 }
@@ -39,6 +41,7 @@ mod tests {
         alter_statements as v5_alter_statements, index_statements as v5_index_statements,
         table_statements as v5_table_statements,
     };
+    use super::m20260106_000006_security_and_integrity as v6;
     use sea_orm_migration::prelude::{MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder};
     use std::collections::HashSet;
 
@@ -76,10 +79,12 @@ mod tests {
         tables.extend(v5_tables);
         assert_eq!(tables.len(), 20, "expected 20 total schema tables");
 
+        tables.push(v6::guard_table());
         let mut indexes: Vec<_> = index_statements().into_iter().map(|(_, _, s)| s).collect();
         indexes.extend(v3_index_statements().into_iter().map(|(_, _, s)| s));
         indexes.extend(v4_index_statements().into_iter().map(|(_, _, s)| s));
         indexes.extend(v5_index_statements().into_iter().map(|(_, _, s)| s));
+        indexes.extend(v6::index_statements().into_iter().map(|(_, _, s)| s));
         assert!(!indexes.is_empty(), "expected non-empty index list");
 
         // Track TEXT columns per table on MySQL so we can verify neither PRIMARY KEY,
@@ -165,6 +170,24 @@ mod tests {
         let v5_alters = v5_alter_statements();
         assert_eq!(v5_alters.len(), 1, "expected 1 v5 alter statement");
         alters.extend(v5_alters.into_iter().map(|(_, col, stmt)| (col, stmt)));
+        alters.extend(
+            v6::alter_statements()
+                .into_iter()
+                .map(|(_, col, s)| (col, s)),
+        );
+        for (table, col, stmt) in v6::widen_secrets() {
+            let mysql = stmt.to_string(MysqlQueryBuilder).to_uppercase();
+            assert!(
+                mysql.contains("MODIFY") && mysql.contains("TEXT") && !mysql.contains("DEFAULT"),
+                "{mysql}"
+            );
+            assert!(
+                stmt.to_string(PostgresQueryBuilder)
+                    .to_uppercase()
+                    .contains("TYPE TEXT")
+            );
+            mysql_text_cols.insert((table.into(), col.into()));
+        }
         for (col_name, stmt) in &alters {
             let sqlite_sql = stmt.to_string(SqliteQueryBuilder);
             let pg_sql = stmt.to_string(PostgresQueryBuilder);

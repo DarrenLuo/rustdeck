@@ -175,6 +175,17 @@ impl MigrationTrait for Migration {
     }
 
     async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+        let idx = "idx_device_groups_relay_node_id";
+        if manager.has_index("device_groups", idx).await? {
+            manager
+                .drop_index(
+                    Index::drop()
+                        .table(DeviceGroups::Table)
+                        .name(idx)
+                        .to_owned(),
+                )
+                .await?;
+        }
         if manager.has_column("device_groups", "relay_node_id").await? {
             manager
                 .alter_table(

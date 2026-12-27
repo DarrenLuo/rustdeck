@@ -8,6 +8,7 @@ pub struct Model {
     pub uuid_b64: String,
     pub pk_b64: String,
     pub last_ip: String,
+    pub last_seen_at: i64,
     pub updated_at: i64,
 }
 

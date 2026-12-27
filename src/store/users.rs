@@ -88,6 +88,25 @@ pub(super) fn model_to_user(m: user::Model) -> User {
     }
 }
 
+pub(super) async fn require_other_admin(
+    tx: &sea_orm::DatabaseTransaction,
+    id: i64,
+) -> AppResult<()> {
+    if user::Entity::find()
+        .filter(user::Column::IsAdmin.eq(1))
+        .filter(user::Column::Status.eq(1))
+        .filter(user::Column::Id.ne(id))
+        .one(tx)
+        .await?
+        .is_none()
+    {
+        return Err(AppError::bad_request(
+            "Cannot remove, demote or disable the last active administrator",
+        ));
+    }
+    Ok(())
+}
+
 impl Store {
     /// Returns `true` if at least one user account already exists in the database.
     pub async fn has_any_user(&self) -> AppResult<bool> {
@@ -136,7 +155,9 @@ impl Store {
         let password_hash = hash_password(password).await?;
         let now = now_ts();
 
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
         if user::Entity::find().count(&tx).await? > 0 {
             tx.commit().await?;
             return Err(AppError::forbidden("Instance is already initialized"));
@@ -187,7 +208,9 @@ impl Store {
         let display_name = display_name.trim().to_string();
         let now = now_ts();
 
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
         let count = user::Entity::find().count(&tx).await?;
         if count > 0 {
             tx.commit().await?;
@@ -237,7 +260,9 @@ impl Store {
         let note = note.trim().to_string();
         let now = now_ts();
 
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
         let exists = user::Entity::find()
             .filter(user::Column::Username.eq(&username))
             .one(&tx)
@@ -391,7 +416,9 @@ impl Store {
         };
 
         let now = now_ts();
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
 
         let existing = user::Entity::find_by_id(id)
             .one(&tx)
@@ -404,16 +431,7 @@ impl Store {
         let will_be_active_admin = next_is_admin && status == 1;
 
         if was_active_admin && !will_be_active_admin {
-            let active_admins = user::Entity::find()
-                .filter(user::Column::IsAdmin.ne(0))
-                .filter(user::Column::Status.eq(1))
-                .count(&tx)
-                .await?;
-            if active_admins <= 1 {
-                return Err(AppError::bad_request(
-                    "Cannot demote or disable the last active administrator",
-                ));
-            }
+            require_other_admin(&tx, id).await?;
         }
 
         let had_password_reset = new_hash.is_some();
@@ -441,7 +459,11 @@ impl Store {
 
         let updated = active.update(&tx).await?;
 
+        if status != 1 {
+            super::shares::revoke_creator_shares(&tx, id).await?;
+        }
         if status != 1 || had_password_reset {
+            super::two_fa::clear_pending_challenges(&tx, id).await?;
             token::Entity::delete_many()
                 .filter(token::Column::UserId.eq(id))
                 .exec(&tx)
@@ -453,26 +475,21 @@ impl Store {
     }
 
     pub async fn delete_user(&self, id: i64) -> AppResult<()> {
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
         let existing = user::Entity::find_by_id(id)
             .one(&tx)
             .await?
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
         if existing.is_admin != 0 && existing.status == 1 {
-            let active_admins = user::Entity::find()
-                .filter(user::Column::IsAdmin.ne(0))
-                .filter(user::Column::Status.eq(1))
-                .count(&tx)
-                .await?;
-            if active_admins <= 1 {
-                return Err(AppError::bad_request(
-                    "Cannot delete the last active administrator",
-                ));
-            }
+            require_other_admin(&tx, id).await?;
         }
 
         // Cascade-remove OIDC identity links so deleted SSO users can re-provision cleanly.
+        super::shares::revoke_creator_shares(&tx, id).await?;
+        super::two_fa::clear_pending_challenges(&tx, id).await?;
         crate::store::entities::oidc_user_link::Entity::delete_many()
             .filter(crate::store::entities::oidc_user_link::Column::UserId.eq(id))
             .exec(&tx)
@@ -488,6 +505,26 @@ impl Store {
         user_id: i64,
         old_password: &str,
         new_password: &str,
+    ) -> AppResult<()> {
+        self.change_password_inner(user_id, old_password, new_password, None)
+            .await
+    }
+    pub async fn change_password_and_revoke_sessions(
+        &self,
+        user_id: i64,
+        current_pw: &str,
+        new_pw: &str,
+        keep_token: &str,
+    ) -> AppResult<()> {
+        self.change_password_inner(user_id, current_pw, new_pw, Some(keep_token))
+            .await
+    }
+    async fn change_password_inner(
+        &self,
+        user_id: i64,
+        old_password: &str,
+        new_password: &str,
+        keep_token: Option<&str>,
     ) -> AppResult<()> {
         if new_password.len() < 4 {
             return Err(AppError::bad_request(
@@ -506,11 +543,23 @@ impl Store {
         }
 
         let new_hash = hash_password(new_password).await?;
-        let now = now_ts();
-        let mut active: user::ActiveModel = existing.into();
-        active.password_hash = Set(new_hash);
-        active.updated_at = Set(now);
-        active.update(self.db()).await?;
+        use sea_orm::sea_query::Expr;
+        let tx = self.db().begin().await?;
+        let result = user::Entity::update_many()
+            .col_expr(user::Column::PasswordHash, Expr::value(new_hash))
+            .col_expr(user::Column::UpdatedAt, Expr::value(now_ts()))
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::PasswordHash.eq(existing.password_hash))
+            .exec(&tx)
+            .await?;
+        if result.rows_affected != 1 {
+            return Err(AppError::conflict("Password changed during verification"));
+        }
+        super::two_fa::clear_pending_challenges(&tx, user_id).await?;
+        if let Some(keep) = keep_token {
+            super::sessions::revoke_others(&tx, user_id, keep).await?;
+        }
+        tx.commit().await?;
         Ok(())
     }
 }

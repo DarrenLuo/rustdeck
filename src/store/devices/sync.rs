@@ -3,7 +3,7 @@ use crate::error::{AppError, AppResult};
 use crate::store::entities::{ab_peer, device, device_group_access};
 use crate::store::{Store, clean_device_id, non_empty_or, normalize_platform, now_ts};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, Set,
+    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set,
     TransactionTrait,
 };
 use std::time::Duration;
@@ -32,13 +32,14 @@ impl Store {
         let tx = self.db().begin().await?;
         let existing = device::Entity::find()
             .filter(device::Column::DeviceId.eq(&clean_id))
+            .lock_exclusive()
             .one(&tx)
             .await?;
 
         let saved = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
             // Reject UUID spoofing attempts against already-bound devices.
-            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
+            if !ex_uuid.is_empty() && ex_uuid != in_uuid {
                 tracing::warn!(
                     device_id = %clean_id,
                     user_id = input.user_id,
@@ -49,6 +50,9 @@ impl Store {
 
             // Prevent non-admin users from hijacking a device already bound to another user
             // or assigned to a device group they do not have access to.
+            if ex.status != 1 {
+                return Ok(None);
+            }
             if !input.is_admin {
                 if let Some(owner_id) = ex.user_id
                     && owner_id != input.user_id
@@ -67,6 +71,9 @@ impl Store {
                     let has_group = device_group_access::Entity::find()
                         .filter(device_group_access::Column::UserId.eq(input.user_id))
                         .filter(device_group_access::Column::GroupId.eq(gid))
+                        .filter(
+                            device_group_access::Column::Role.eq(crate::store::GROUP_ROLE_MANAGE),
+                        )
                         .one(&tx)
                         .await?
                         .is_some();
@@ -91,7 +98,10 @@ impl Store {
 
             let mut active: device::ActiveModel = ex.into();
             active.uuid = Set(uuid);
-            active.user_id = Set(Some(input.user_id));
+            if active.user_id.as_ref() != &Some(input.user_id) {
+                crate::store::shares::revoke_device_shares(&tx, &clean_id).await?;
+                active.user_id = Set(Some(input.user_id));
+            }
             active.hostname = Set(hostname);
             active.os = Set(os);
             active.platform = Set(platform);
@@ -171,6 +181,7 @@ impl Store {
         let tx = self.db().begin().await?;
         let existing = device::Entity::find()
             .filter(device::Column::DeviceId.eq(&clean_id))
+            .lock_exclusive()
             .one(&tx)
             .await?;
 
@@ -301,12 +312,13 @@ impl Store {
         let tx = self.db().begin().await?;
         let existing = device::Entity::find()
             .filter(device::Column::DeviceId.eq(&clean_id))
+            .lock_exclusive()
             .one(&tx)
             .await?;
 
         let need_sysinfo = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
-            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
+            if !ex_uuid.is_empty() && ex_uuid != in_uuid {
                 tracing::warn!(
                     device_id = %clean_id,
                     "Rejected heartbeat due to UUID mismatch"
@@ -383,15 +395,16 @@ impl Store {
         let tx = self.db().begin().await?;
         let existing = device::Entity::find()
             .filter(device::Column::DeviceId.eq(&clean_id))
+            .lock_exclusive()
             .one(&tx)
             .await?;
 
         if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
-            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
+            if !ex_uuid.is_empty() && ex_uuid != in_uuid {
                 return Ok(());
             }
-            let can_claim_unbound = if ex.user_id.is_some() {
+            let can_claim_unbound = if ex.user_id.is_some() || ex.status != 1 {
                 false
             } else if is_admin || ex.device_group_id.is_none() {
                 true
@@ -399,6 +412,7 @@ impl Store {
                 device_group_access::Entity::find()
                     .filter(device_group_access::Column::UserId.eq(user_id))
                     .filter(device_group_access::Column::GroupId.eq(gid))
+                    .filter(device_group_access::Column::Role.eq(crate::store::GROUP_ROLE_MANAGE))
                     .one(&tx)
                     .await?
                     .is_some()
@@ -406,16 +420,14 @@ impl Store {
                 false
             };
 
-            let final_user_id = if can_claim_unbound {
-                Some(user_id)
-            } else {
-                ex.user_id
-            };
             let final_uuid = non_empty_or(in_uuid, &ex.uuid);
             let final_ip = non_empty_or(in_ip, &ex.ip);
 
             let mut active: device::ActiveModel = ex.into();
-            active.user_id = Set(final_user_id);
+            if can_claim_unbound {
+                crate::store::shares::revoke_device_shares(&tx, &clean_id).await?;
+                active.user_id = Set(Some(user_id));
+            }
             active.uuid = Set(final_uuid);
             active.ip = Set(final_ip);
             active.last_seen_at = Set(now);

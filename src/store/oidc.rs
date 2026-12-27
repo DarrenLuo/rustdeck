@@ -9,8 +9,8 @@ use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
-    TransactionTrait,
+    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, EntityTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -217,6 +217,11 @@ fn validate_provider_input(input: &UpsertOidcProviderInput) -> AppResult<(String
         ("token_url", input.token_url.trim()),
         ("userinfo_url", input.userinfo_url.trim()),
     ] {
+        if url.chars().count() > 512 {
+            return Err(AppError::bad_request(format!(
+                "OIDC {label} exceeds 512 characters"
+            )));
+        }
         if !url.is_empty() && !url.starts_with("https://") && !url.starts_with("http://") {
             return Err(AppError::bad_request(format!(
                 "OIDC {label} must start with http:// or https://"
@@ -224,6 +229,15 @@ fn validate_provider_input(input: &UpsertOidcProviderInput) -> AppResult<(String
         }
     }
     Ok((slug, display, client_id))
+}
+
+fn provider_links(id: i64, name: &str) -> Condition {
+    use oidc_user_link::Column as Link;
+    Condition::any().add(Link::ProviderId.eq(id)).add(
+        Condition::all()
+            .add(Link::ProviderId.is_null())
+            .add(Link::ProviderName.eq(name)),
+    )
 }
 
 impl Store {
@@ -346,14 +360,17 @@ impl Store {
         input: UpsertOidcProviderInput,
     ) -> AppResult<OidcProviderView> {
         let (slug, display, client_id) = validate_provider_input(&input)?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
         let existing = oidc_provider::Entity::find_by_id(id)
-            .one(self.db())
+            .one(&tx)
             .await?
             .ok_or_else(|| AppError::not_found("OIDC provider not found"))?;
         if existing.name != slug
             && oidc_provider::Entity::find()
                 .filter(oidc_provider::Column::Name.eq(&slug))
-                .one(self.db())
+                .one(&tx)
                 .await?
                 .is_some()
         {
@@ -388,6 +405,37 @@ impl Store {
             }
         };
 
+        let issuer = input.issuer.trim().trim_end_matches('/');
+        let links = provider_links(id, &existing.name);
+        let changed = existing.issuer.trim().trim_end_matches('/') != issuer
+            || (issuer.is_empty()
+                && (existing.auth_url != input.auth_url.trim()
+                    || existing.token_url != input.token_url.trim()));
+        if changed
+            && oidc_user_link::Entity::find()
+                .filter(links.clone())
+                .one(&tx)
+                .await?
+                .is_some()
+        {
+            return Err(AppError::conflict(
+                "Delete and relink existing OIDC users before changing the issuer",
+            ));
+        }
+        if existing.name != slug {
+            oidc_user_link::Entity::update_many()
+                .filter(links)
+                .col_expr(
+                    oidc_user_link::Column::ProviderName,
+                    sea_orm::sea_query::Expr::value(slug.clone()),
+                )
+                .col_expr(
+                    oidc_user_link::Column::ProviderId,
+                    sea_orm::sea_query::Expr::value(id),
+                )
+                .exec(&tx)
+                .await?;
+        }
         let mut active: oidc_provider::ActiveModel = existing.into();
         active.name = Set(slug);
         active.display_name = Set(display);
@@ -412,18 +460,21 @@ impl Store {
         active.enabled = Set(i32::from(input.enabled));
         active.updated_at = Set(now);
 
-        let updated = active.update(self.db()).await?;
+        let updated = active.update(&tx).await?;
+        tx.commit().await?;
         Ok(model_to_view(updated))
     }
 
     pub async fn delete_oidc_provider(&self, id: i64) -> AppResult<()> {
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
         let existing = oidc_provider::Entity::find_by_id(id)
-            .one(self.db())
+            .one(&tx)
             .await?
             .ok_or_else(|| AppError::not_found("OIDC provider not found"))?;
-        let tx = self.db().begin().await?;
         oidc_user_link::Entity::delete_many()
-            .filter(oidc_user_link::Column::ProviderName.eq(&existing.name))
+            .filter(provider_links(id, &existing.name))
             .exec(&tx)
             .await?;
         oidc_provider::Entity::delete_by_id(id).exec(&tx).await?;
@@ -445,8 +496,11 @@ impl Store {
         email: &str,
         groups: &[String],
     ) -> AppResult<User> {
-        let sub = subject.trim();
-        if sub.is_empty() {
+        let sub = subject;
+        if sub.chars().count() > 191 {
+            return Err(AppError::unauthorized("OIDC subject exceeds storage limit"));
+        }
+        if sub.trim().is_empty() {
             return Err(AppError::unauthorized(
                 "OIDC response missing subject (sub)",
             ));
@@ -457,47 +511,70 @@ impl Store {
                 .iter()
                 .any(|g| g.trim().eq_ignore_ascii_case(provider.admin_group.trim()));
 
-        // 1. Existing stable (provider_name, subject) link
+        // Resolve by immutable provider ID, normalized issuer, and exact subject.
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Accounts)
+            .await?;
+        let issuer = provider.issuer.trim().trim_end_matches('/');
+        let current = oidc_provider::Entity::find_by_id(provider.id)
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::forbidden("OIDC provider no longer exists"))?;
+        if current.enabled == 0
+            || current.issuer.trim().trim_end_matches('/') != issuer
+            || current.client_id != provider.client_id
+            || current.admin_group != provider.admin_group
+            || current.token_url != provider.token_url
+            || current.auth_url != provider.auth_url
+        {
+            return Err(AppError::forbidden("OIDC provider changed during sign-in"));
+        }
         if let Some(link) = oidc_user_link::Entity::find()
-            .filter(oidc_user_link::Column::ProviderName.eq(&provider.name))
+            .filter(provider_links(provider.id, &current.name))
             .filter(oidc_user_link::Column::Subject.eq(sub))
-            .one(self.db())
+            .one(&tx)
             .await?
         {
-            match self.get_user_by_id(link.user_id).await {
-                Ok(mut u) => {
-                    if u.status != 1 {
-                        return Err(AppError::forbidden("User account is disabled"));
-                    }
-                    if !provider.admin_group.trim().is_empty()
-                        && u.is_admin != admin_by_group
-                        && let Some(model) = user::Entity::find_by_id(u.id).one(self.db()).await?
-                    {
-                        let mut active: user::ActiveModel = model.into();
-                        active.is_admin = Set(i32::from(admin_by_group));
-                        active.updated_at = Set(now_ts());
-                        active.update(self.db()).await?;
-                        u.is_admin = admin_by_group;
-                    }
-                    return Ok(u);
-                }
-                Err(AppError::NotFound(_)) => {
-                    // Self-heal stale link left by an older deleted user before JIT reprovisioning
-                    let _ = oidc_user_link::Entity::delete_by_id(link.id)
-                        .exec(self.db())
-                        .await;
-                }
-                Err(err) => return Err(err),
+            // MySQL string comparisons may be case- and accent-insensitive.
+            if link.subject != sub
+                || link.issuer != issuer
+                || (link.provider_id.is_none() && link.provider_name != current.name)
+            {
+                return Err(AppError::forbidden("OIDC account binding mismatch"));
             }
+            if link.provider_id.is_none() {
+                let mut active: oidc_user_link::ActiveModel = link.clone().into();
+                active.provider_id = Set(Some(current.id));
+                active.update(&tx).await?;
+            }
+            let model = user::Entity::find_by_id(link.user_id)
+                .one(&tx)
+                .await?
+                .ok_or_else(|| AppError::forbidden("Linked OIDC user no longer exists"))?;
+            if model.status != 1 {
+                return Err(AppError::forbidden("User account is disabled"));
+            }
+            let mut u = super::users::model_to_user(model.clone());
+            if !current.admin_group.trim().is_empty() && u.is_admin != admin_by_group {
+                if u.is_admin {
+                    super::users::require_other_admin(&tx, u.id).await?;
+                }
+                let mut active: user::ActiveModel = model.into();
+                active.is_admin = Set(i32::from(admin_by_group));
+                active.updated_at = Set(now_ts());
+                active.update(&tx).await?;
+                u.is_admin = admin_by_group;
+            }
+            tx.commit().await?;
+            return Ok(u);
         }
-
-        if !provider.auto_create_users {
+        if current.auto_create_users == 0 {
             return Err(AppError::forbidden(
                 "Account is not provisioned for SSO; please contact your administrator",
             ));
         }
 
-        // 2. JIT provision a new local user bound to (provider.name, sub)
+        // Provision a new local user only after verifying the current provider.
         let base_name = sanitize_oidc_username(if !preferred_username.trim().is_empty() {
             preferred_username
         } else if let Some((local_part, _)) = email.trim().split_once('@') {
@@ -509,11 +586,11 @@ impl Store {
         let mut rand_pw = [0u8; 32];
         rand::rng().fill_bytes(&mut rand_pw);
         let unguessable_pw = URL_SAFE_NO_PAD.encode(rand_pw);
-        let password_hash = bcrypt::hash(&unguessable_pw, 10)
-            .map_err(|e| AppError::internal(format!("Failed to hash JIT password: {e}")))?;
-
+        let password_hash = tokio::task::spawn_blocking(move || bcrypt::hash(unguessable_pw, 10))
+            .await
+            .map_err(|_| AppError::internal("JIT password worker failed"))?
+            .map_err(|_| AppError::internal("Failed to hash JIT password"))?;
         let now = now_ts();
-        let tx = self.db().begin().await?;
 
         let mut candidate = base_name.clone();
         for suffix in 2..=99 {
@@ -557,7 +634,9 @@ impl Store {
 
         oidc_user_link::ActiveModel {
             id: NotSet,
-            provider_name: Set(provider.name.clone()),
+            provider_id: Set(Some(current.id)),
+            issuer: Set(issuer.to_owned()),
+            provider_name: Set(current.name),
             subject: Set(sub.to_string()),
             user_id: Set(created_user.id),
             email: Set(clean_email),

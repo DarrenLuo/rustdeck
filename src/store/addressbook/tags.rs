@@ -89,31 +89,30 @@ impl Store {
             .one(&tx)
             .await?
             .ok_or_else(|| AppError::not_found("Tag not found"))?;
-        let color = old_tag.color;
-
-        let new_exists = ab_tag::Entity::find()
+        let old_name = old_tag.name.as_str();
+        let target = ab_tag::Entity::find()
             .filter(ab_tag::Column::AbGuid.eq(ab_guid))
             .filter(ab_tag::Column::Name.eq(new_name))
             .one(&tx)
-            .await?
-            .is_some();
-
-        ab_tag::Entity::delete_many()
-            .filter(ab_tag::Column::AbGuid.eq(ab_guid))
-            .filter(ab_tag::Column::Name.eq(old_name))
-            .exec(&tx)
             .await?;
-
-        if !new_exists {
-            ab_tag::ActiveModel {
-                ab_guid: Set(ab_guid.to_string()),
-                name: Set(new_name.to_string()),
-                color: Set(color),
-            }
-            .insert(&tx)
-            .await?;
+        if target.is_some_and(|tag| tag.name != old_name) {
+            ab_tag::Entity::delete_many()
+                .filter(ab_tag::Column::AbGuid.eq(ab_guid))
+                .filter(ab_tag::Column::Name.eq(old_name))
+                .exec(&tx)
+                .await?;
+        } else {
+            // A case-insensitive collation may return the original row as the target.
+            ab_tag::Entity::update_many()
+                .col_expr(
+                    ab_tag::Column::Name,
+                    sea_orm::sea_query::Expr::value(new_name),
+                )
+                .filter(ab_tag::Column::AbGuid.eq(ab_guid))
+                .filter(ab_tag::Column::Name.eq(old_name))
+                .exec(&tx)
+                .await?;
         }
-
         let peers = ab_peer::Entity::find()
             .filter(ab_peer::Column::AbGuid.eq(ab_guid))
             .all(&tx)
@@ -203,6 +202,11 @@ impl Store {
         peers: &[AddABPeerInput],
         tags: &[AbTag],
     ) -> AppResult<()> {
+        if peers.iter().any(|p| clean_device_id(&p.id).is_empty()) {
+            return Err(AppError::bad_request(
+                "Invalid peer ID in legacy address book",
+            ));
+        }
         let tx = self.db().begin().await?;
 
         let ab = ensure_personal_ab_conn(&tx, user_id, self.cipher()).await?;
@@ -239,9 +243,7 @@ impl Store {
         }
 
         for peer in peers {
-            if !clean_device_id(&peer.id).is_empty() {
-                upsert_ab_peer_conn(&tx, &ab.guid, peer, self.cipher()).await?;
-            }
+            upsert_ab_peer_conn(&tx, &ab.guid, peer, self.cipher()).await?;
         }
 
         tx.commit().await?;

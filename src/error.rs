@@ -74,19 +74,7 @@ impl From<sea_orm::DbErr> for AppError {
         ) {
             return Self::Conflict("Resource already exists".to_string());
         }
-        let msg = err.to_string();
-        let lower = msg.to_lowercase();
-        if lower.contains("unique constraint")
-            || lower.contains("constraint failed")
-            || lower.contains("duplicate key")
-            || lower.contains("23505")
-            || lower.contains("duplicate entry")
-            || lower.contains("1062")
-        {
-            Self::Conflict("Resource already exists".to_string())
-        } else {
-            Self::Internal(format!("Database error: {msg}"))
-        }
+        Self::Internal(format!("Database error: {err}"))
     }
 }
 

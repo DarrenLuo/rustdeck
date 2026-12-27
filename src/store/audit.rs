@@ -83,20 +83,37 @@ fn model_to_audit(m: audit_log::Model) -> AuditLog {
 impl Store {
     /// Inserts an audit log entry (deduplicating by non-empty `nonce`) and returns its `guid`.
     pub async fn record_audit(&self, input: CreateAuditInput) -> AppResult<String> {
+        Ok(self.record_audit_with_status(input).await?.0)
+    }
+
+    pub async fn record_audit_with_status(
+        &self,
+        input: CreateAuditInput,
+    ) -> AppResult<(String, bool)> {
         let nonce = input.nonce.trim().to_string();
-        if !nonce.is_empty()
+        // Existing nonce indexes are non-unique since empty nonces are valid.
+        let tx = if nonce.is_empty() {
+            None
+        } else {
+            Some(self.guarded_transaction(super::WriteGuard::Audits).await?)
+        };
+        if let Some(tx) = &tx
             && let Some(existing) = audit_log::Entity::find()
                 .filter(audit_log::Column::Nonce.eq(&nonce))
-                .one(self.db())
+                .one(tx)
                 .await?
         {
-            return Ok(existing.guid);
+            return Ok((existing.guid, false));
         }
 
         let guid = Uuid::new_v4().to_string();
         let now = now_ts();
         let device_id = clean_device_id(&input.device_id);
-        let peer_id = clean_device_id(&input.peer_id);
+        let peer_id = if input.audit_type.trim() == "login" {
+            input.peer_id
+        } else {
+            clean_device_id(&input.peer_id)
+        };
         let info_json = serde_json::to_string(&input.info).unwrap_or_else(|_| "{}".to_string());
 
         let active = audit_log::ActiveModel {
@@ -114,8 +131,13 @@ impl Store {
             nonce: Set(nonce),
             created_at: Set(now),
         };
-        active.insert(self.db()).await?;
-        Ok(guid)
+        if let Some(tx) = tx {
+            active.insert(&tx).await?;
+            tx.commit().await?;
+        } else {
+            active.insert(self.db()).await?;
+        }
+        Ok((guid, true))
     }
 
     /// Updates the note on an existing audit log identified by `guid`.
@@ -186,14 +208,38 @@ impl Store {
                 if !clean_ids.is_empty() {
                     // Device-scoped audit access covers connection/file/alarm events on
                     // accessible devices, never other users' account login records.
+                    let ids = if clean_ids.len() <= 400 {
+                        Condition::any()
+                            .add(audit_log::Column::DeviceId.is_in(clean_ids.clone()))
+                            .add(audit_log::Column::PeerId.is_in(clean_ids))
+                    } else {
+                        // Bind the scope as JSON so COUNT, ORDER BY and LIMIT remain
+                        // global even for inventories above the driver's bind limit.
+                        let json = serde_json::to_string(&clean_ids)
+                            .map_err(|_| AppError::internal("Invalid device scope"))?;
+                        let select_ids = match self.db().get_database_backend() {
+                            sea_orm::DatabaseBackend::Postgres => {
+                                "SELECT json_array_elements_text($1::json)"
+                            }
+                            sea_orm::DatabaseBackend::MySql => {
+                                "SELECT item FROM JSON_TABLE(?, '$[*]' COLUMNS(item VARCHAR(191) PATH '$')) AS ids"
+                            }
+                            _ => "SELECT value FROM json_each(?)",
+                        };
+                        Condition::any()
+                            .add(Expr::cust_with_values(
+                                format!("device_id IN ({select_ids})"),
+                                [json.clone()],
+                            ))
+                            .add(Expr::cust_with_values(
+                                format!("peer_id IN ({select_ids})"),
+                                [json],
+                            ))
+                    };
                     scope = scope.add(
                         Condition::all()
                             .add(audit_log::Column::AuditType.ne("login"))
-                            .add(
-                                Condition::any()
-                                    .add(audit_log::Column::DeviceId.is_in(clean_ids.clone()))
-                                    .add(audit_log::Column::PeerId.is_in(clean_ids)),
-                            ),
+                            .add(ids),
                     );
                     has_clause = true;
                 }

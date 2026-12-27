@@ -388,3 +388,14 @@ impl Store {
         Ok(())
     }
 }
+
+pub(super) async fn clear_pending_challenges<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    user_id: i64,
+) -> AppResult<()> {
+    tfa_challenge::Entity::delete_many()
+        .filter(tfa_challenge::Column::UserId.eq(user_id))
+        .exec(db)
+        .await?;
+    Ok(())
+}

@@ -331,6 +331,15 @@ impl Store {
         viewer: &User,
         device_id: &str,
     ) -> AppResult<Option<WebRemoteAccess>> {
+        self.resolve_web_remote_access_conn(self.db(), viewer, device_id)
+            .await
+    }
+    pub(super) async fn resolve_web_remote_access_conn<C: ConnectionTrait>(
+        &self,
+        db: &C,
+        viewer: &User,
+        device_id: &str,
+    ) -> AppResult<Option<WebRemoteAccess>> {
         let clean_id = clean_device_id(device_id);
         if clean_id.is_empty() {
             return Ok(None);
@@ -338,7 +347,7 @@ impl Store {
 
         let dev_opt = device::Entity::find()
             .filter(device::Column::DeviceId.eq(&clean_id))
-            .one(self.db())
+            .one(db)
             .await?;
 
         // Disabled managed devices are always blocked from Web Remote Control.
@@ -362,7 +371,7 @@ impl Store {
                 can_manage = true;
             }
             if let Some(gid) = dev.device_group_id {
-                if let Some(grp) = device_group::Entity::find_by_id(gid).one(self.db()).await?
+                if let Some(grp) = device_group::Entity::find_by_id(gid).one(db).await?
                     && grp.watermark_enabled != 0
                 {
                     watermark_enabled = true;
@@ -371,7 +380,7 @@ impl Store {
                     && let Some(access_row) = device_group_access::Entity::find()
                         .filter(device_group_access::Column::UserId.eq(viewer.id))
                         .filter(device_group_access::Column::GroupId.eq(gid))
-                        .one(self.db())
+                        .one(db)
                         .await?
                 {
                     allowed = true;
@@ -397,11 +406,11 @@ impl Store {
         // Gather address books owned by or shared with the viewer
         let owned_abs = address_book::Entity::find()
             .filter(address_book::Column::OwnerUserId.eq(viewer.id))
-            .all(self.db())
+            .all(db)
             .await?;
         let share_rows = address_book_share::Entity::find()
             .filter(address_book_share::Column::UserId.eq(viewer.id))
-            .all(self.db())
+            .all(db)
             .await?;
         let shared_guids: HashSet<String> = share_rows.iter().map(|s| s.ab_guid.clone()).collect();
         let shared_abs = if shared_guids.is_empty() {
@@ -409,7 +418,7 @@ impl Store {
         } else {
             address_book::Entity::find()
                 .filter(address_book::Column::Guid.is_in(shared_guids.iter().cloned()))
-                .all(self.db())
+                .all(db)
                 .await?
         };
 
@@ -425,7 +434,7 @@ impl Store {
         } else {
             user::Entity::find()
                 .filter(user::Column::Id.is_in(shared_owner_ids))
-                .all(self.db())
+                .all(db)
                 .await?
                 .into_iter()
                 .filter(|u| u.is_admin != 0 && u.status == 1)
@@ -449,7 +458,7 @@ impl Store {
                 .filter(ab_peer::Column::AbGuid.is_in(guids))
                 .filter(ab_peer::Column::PeerId.eq(&clean_id))
                 .order_by_asc(ab_peer::Column::AbGuid)
-                .all(self.db())
+                .all(db)
                 .await?;
 
             for peer in peers {
@@ -633,6 +642,56 @@ impl Store {
         Ok(dev)
     }
 
+    pub async fn claim_device_atomic(
+        &self,
+        viewer: &User,
+        device_id: &str,
+        online_timeout: Duration,
+    ) -> AppResult<Device> {
+        use sea_orm::{QueryTrait, sea_query::Expr};
+        let id = clean_device_id(device_id);
+        let now = now_ts();
+        let tx = self.db().begin().await?;
+        let existing = device::Entity::find()
+            .filter(device::Column::DeviceId.eq(&id))
+            .lock_exclusive()
+            .one(&tx)
+            .await?
+            .ok_or_else(|| AppError::not_found("Device not found"))?;
+        let mut update = device::Entity::update_many()
+            .col_expr(device::Column::UserId, Expr::value(viewer.id))
+            .col_expr(device::Column::UpdatedAt, Expr::value(now))
+            .filter(device::Column::Id.eq(existing.id));
+        if !viewer.is_admin {
+            let managed = device_group_access::Entity::find()
+                .select_only()
+                .column(device_group_access::Column::GroupId)
+                .filter(device_group_access::Column::UserId.eq(viewer.id))
+                .filter(device_group_access::Column::Role.eq(super::GROUP_ROLE_MANAGE))
+                .into_query();
+            update = update
+                .filter(device::Column::Status.eq(1))
+                .filter(
+                    Condition::any()
+                        .add(device::Column::UserId.is_null())
+                        .add(device::Column::UserId.eq(viewer.id)),
+                )
+                .filter(
+                    Condition::any()
+                        .add(device::Column::DeviceGroupId.is_null())
+                        .add(device::Column::DeviceGroupId.in_subquery(managed)),
+                );
+        }
+        if update.exec(&tx).await?.rows_affected != 1 {
+            return Err(AppError::forbidden("Device cannot be claimed"));
+        }
+        if existing.user_id != Some(viewer.id) {
+            super::shares::revoke_device_shares(&tx, &id).await?;
+        }
+        tx.commit().await?;
+        self.get_device_by_device_id(&id, online_timeout).await
+    }
+
     pub async fn update_device(
         &self,
         device_id: &str,
@@ -645,20 +704,17 @@ impl Store {
         let tx = self.db().begin().await?;
         let existing = device::Entity::find()
             .filter(device::Column::DeviceId.eq(&clean_id))
+            .lock_exclusive()
             .one(&tx)
             .await?
             .ok_or_else(|| AppError::not_found("Device not found"))?;
 
-        let new_user_id = input.user_id.unwrap_or(existing.user_id);
-        let new_group_id = input.device_group_id.unwrap_or(existing.device_group_id);
-        let new_strategy_id = input.strategy_id.unwrap_or(existing.strategy_id);
-
-        if let Some(uid) = new_user_id
+        if let Some(Some(uid)) = input.user_id
             && user::Entity::find_by_id(uid).one(&tx).await?.is_none()
         {
             return Err(AppError::bad_request("Assigned user does not exist"));
         }
-        if let Some(gid) = new_group_id
+        if let Some(Some(gid)) = input.device_group_id
             && device_group::Entity::find_by_id(gid)
                 .one(&tx)
                 .await?
@@ -668,53 +724,46 @@ impl Store {
                 "Assigned device group does not exist",
             ));
         }
-        if let Some(sid) = new_strategy_id
+        if let Some(Some(sid)) = input.strategy_id
             && strategy::Entity::find_by_id(sid).one(&tx).await?.is_none()
         {
             return Err(AppError::bad_request("Assigned strategy does not exist"));
         }
 
-        let new_hostname = input
-            .hostname
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| existing.hostname.clone());
-        let new_note = input
-            .note
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| existing.note.clone());
-        let new_status = match input.status {
-            Some(0) => 0,
-            Some(1) => 1,
-            Some(_) => {
-                return Err(AppError::bad_request(
-                    "Invalid device status: must be 0 (disabled) or 1 (enabled)",
-                ));
-            }
-            None => existing.status,
-        };
-        let new_mac_address = input
-            .mac_address
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| existing.mac_address.clone());
-        let new_wol_broadcast = input
-            .wol_broadcast
-            .map(|s| s.trim().to_string())
-            .unwrap_or_else(|| existing.wol_broadcast.clone());
-        let new_watch_offline = input
-            .watch_offline
-            .map(|b| if b { 1 } else { 0 })
-            .unwrap_or(existing.watch_offline);
-
+        if input.status.is_some_and(|v| !matches!(v, 0 | 1)) {
+            return Err(AppError::bad_request("Invalid device status"));
+        }
+        if input.status == Some(0) || input.user_id.is_some_and(|id| id != existing.user_id) {
+            super::shares::revoke_device_shares(&tx, &clean_id).await?;
+        }
         let mut active: device::ActiveModel = existing.into();
-        active.user_id = Set(new_user_id);
-        active.device_group_id = Set(new_group_id);
-        active.strategy_id = Set(new_strategy_id);
-        active.hostname = Set(new_hostname);
-        active.note = Set(new_note);
-        active.status = Set(new_status);
-        active.mac_address = Set(new_mac_address);
-        active.wol_broadcast = Set(new_wol_broadcast);
-        active.watch_offline = Set(new_watch_offline);
+        if let Some(v) = input.user_id {
+            active.user_id = Set(v);
+        }
+        if let Some(v) = input.device_group_id {
+            active.device_group_id = Set(v);
+        }
+        if let Some(v) = input.strategy_id {
+            active.strategy_id = Set(v);
+        }
+        if let Some(v) = input.status {
+            active.status = Set(v);
+        }
+        if let Some(v) = input.hostname {
+            active.hostname = Set(v.trim().to_owned());
+        }
+        if let Some(v) = input.note {
+            active.note = Set(v.trim().to_owned());
+        }
+        if let Some(v) = input.mac_address {
+            active.mac_address = Set(v.trim().to_owned());
+        }
+        if let Some(v) = input.wol_broadcast {
+            active.wol_broadcast = Set(v.trim().to_owned());
+        }
+        if let Some(v) = input.watch_offline {
+            active.watch_offline = Set(i32::from(v));
+        }
         active.updated_at = Set(now);
 
         let updated_model = active.update(&tx).await?;
@@ -728,13 +777,16 @@ impl Store {
 
     pub async fn delete_device(&self, device_id: &str) -> AppResult<()> {
         let clean_id = clean_device_id(device_id);
+        let tx = self.db().begin().await?;
         let res = device::Entity::delete_many()
             .filter(device::Column::DeviceId.eq(&clean_id))
-            .exec(self.db())
+            .exec(&tx)
             .await?;
         if res.rows_affected == 0 {
             return Err(AppError::not_found("Device not found"));
         }
+        super::shares::revoke_device_shares(&tx, &clean_id).await?;
+        tx.commit().await?;
         self.clear_live_device_state(&clean_id);
         Ok(())
     }

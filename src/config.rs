@@ -41,7 +41,7 @@ impl RendezvousAclMode {
     }
 }
 
-#[derive(Debug, Clone, Parser)]
+#[derive(Clone, Parser)]
 #[command(
     name = "rustdeck",
     version,
@@ -60,13 +60,19 @@ pub struct Config {
     #[arg(
         long,
         env = "RUSTDESK_API_DB",
+        hide_env_values = true,
         default_value = "./data/rustdesk.db",
         global = true
     )]
     pub db: String,
 
     /// Database connection URL (supports SQLite, PostgreSQL, and MySQL / MariaDB)
-    #[arg(long = "database-url", env = "RUSTDESK_DATABASE_URL", global = true)]
+    #[arg(
+        long = "database-url",
+        env = "RUSTDESK_DATABASE_URL",
+        hide_env_values = true,
+        global = true
+    )]
     pub database_url: Option<String>,
 
     /// Maximum database connection pool size
@@ -108,7 +114,7 @@ pub struct Config {
     pub relay_server: String,
 
     /// Optional RustDesk public key displayed in Web Console setup guide
-    #[arg(long, env = "RUSTDESK_KEY", default_value = "")]
+    #[arg(long, env = "RUSTDESK_KEY", hide_env_values = true, default_value = "")]
     pub key: String,
 
     /// Trust X-Forwarded-For / X-Real-IP headers from a reverse proxy
@@ -133,8 +139,14 @@ pub struct Config {
     #[arg(long, env = "RUSTDESK_AUDIT_RETENTION_DAYS", default_value_t = 90)]
     pub audit_retention_days: i64,
 
-    /// Allowed CORS origins ("*" or comma-separated origins)
-    #[arg(long, env = "RUSTDESK_CORS_ORIGIN", default_value = "*")]
+    /// Public base URL for callbacks and generated links
+    #[arg(long = "public-url", env = "RUSTDESK_PUBLIC_URL", default_value = "")]
+    pub public_url: String,
+    /// Allow outbound requests to private network destinations
+    #[arg(long = "allow-private-outbound", env = "RUSTDESK_ALLOW_PRIVATE_OUTBOUND", default_value_t = false, action = clap::ArgAction::Set)]
+    pub allow_private_outbound: bool,
+    /// Allowed CORS origins (empty for same-origin only)
+    #[arg(long, env = "RUSTDESK_CORS_ORIGIN", default_value = "")]
     pub cors_origin: String,
 
     /// Maximum HTTP request body size in bytes
@@ -163,6 +175,7 @@ pub struct Config {
     #[arg(
         long = "hbbs-key-file",
         env = "RUSTDESK_HBBS_KEY_FILE",
+        hide_env_values = true,
         default_value = ""
     )]
     pub hbbs_key_file: String,
@@ -217,6 +230,7 @@ pub struct Config {
     #[arg(
         long = "master-key",
         env = "RUSTDESK_MASTER_KEY",
+        hide_env_values = true,
         default_value = "",
         global = true
     )]
@@ -226,6 +240,7 @@ pub struct Config {
     #[arg(
         long = "metrics-token",
         env = "RUSTDESK_METRICS_TOKEN",
+        hide_env_values = true,
         default_value = ""
     )]
     pub metrics_token: String,
@@ -269,6 +284,7 @@ pub struct Config {
     #[arg(
         long = "rendezvous-key-file",
         env = "RUSTDESK_RENDEZVOUS_KEY_FILE",
+        hide_env_values = true,
         default_value = "./data/id_ed25519"
     )]
     pub rendezvous_key_file: String,
@@ -356,6 +372,17 @@ pub struct Config {
         action = clap::ArgAction::Set
     )]
     pub update_check: bool,
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Config")
+            .field("addr", &self.addr)
+            .field("database_url", &"[REDACTED]")
+            .field("master_key", &"[REDACTED]")
+            .field("metrics_token", &"[REDACTED]")
+            .finish_non_exhaustive()
+    }
 }
 
 impl Config {
@@ -474,38 +501,62 @@ impl Config {
         None
     }
 
-    /// Resolves the effective SeaORM database connection URL from `--database-url` /
-    /// `RUSTDESK_DATABASE_URL` (if non-empty) or legacy `--db` / `RUSTDESK_API_DB`.
     pub fn effective_database_url(&self) -> String {
-        let raw = self
-            .database_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| self.db.trim());
-        normalize_database_url(raw)
+        self.effective_database_url_with_args(std::env::args_os())
     }
 
-    /// Masks any password in a database connection URL (`scheme://user:pass@host/...` ->
-    /// `scheme://user:***@host/...`) so secrets never appear in logs.
+    pub fn effective_database_url_with_args(
+        &self,
+        args: impl IntoIterator<Item = std::ffi::OsString>,
+    ) -> String {
+        let (mut explicit_db, mut explicit_url) = (false, false);
+        for arg in args {
+            let arg = arg.to_string_lossy();
+            explicit_db |= arg == "--db" || arg.starts_with("--db=");
+            explicit_url |= arg == "--database-url" || arg.starts_with("--database-url=");
+        }
+        let url = self.database_url.as_deref().unwrap_or("").trim();
+        normalize_database_url(if url.is_empty() || (explicit_db && !explicit_url) {
+            &self.db
+        } else {
+            url
+        })
+    }
+
     pub fn redact_database_url(url: &str) -> String {
-        let Some(scheme_idx) = url.find("://") else {
-            return url.to_string();
-        };
-        let after_scheme_idx = scheme_idx + 3;
-        let after_scheme = &url[after_scheme_idx..];
-        let authority_end = after_scheme.find(['/', '?']).unwrap_or(after_scheme.len());
-        let authority = &after_scheme[..authority_end];
-        let Some(at_rel) = authority.rfind('@') else {
-            return url.to_string();
-        };
-        let userinfo = &authority[..at_rel];
-        let Some(colon_rel) = userinfo.find(':') else {
-            return url.to_string();
-        };
-        let user = &userinfo[..colon_rel];
-        let rest_from_at = &after_scheme[at_rel..];
-        format!("{}{user}:***{rest_from_at}", &url[..after_scheme_idx])
+        let (base, query) = url
+            .split_once('?')
+            .map_or((url, None), |(a, b)| (a, Some(b)));
+        let mut masked = base.to_string();
+        if let Some((_, rest)) = base.split_once("://") {
+            let authority = rest.split('/').next().unwrap_or("");
+            if let Some((user_info, _)) = authority.rsplit_once('@')
+                && let Some((user, _)) = user_info.split_once(':')
+            {
+                let start = base.len() - rest.len();
+                masked.replace_range(start + user.len() + 1..start + user_info.len(), "***");
+            }
+        }
+        if let Some(q) = query {
+            masked.push('?');
+            for (i, pair) in q.split('&').enumerate() {
+                if i > 0 {
+                    masked.push('&');
+                }
+                if let Some((name, _)) = pair.split_once('=')
+                    && matches!(
+                        name.to_ascii_lowercase().as_str(),
+                        "password" | "pass" | "pwd" | "secret" | "token"
+                    )
+                {
+                    masked.push_str(name);
+                    masked.push_str("=***");
+                } else {
+                    masked.push_str(pair);
+                }
+            }
+        }
+        masked
     }
 }
 
@@ -517,8 +568,10 @@ impl Config {
 /// - Plain file path (e.g. `./data/rustdesk.db`, `C:\data\rd.db`) -> `sqlite://<slash-path>?mode=rwc`
 pub fn normalize_database_url(raw: &str) -> String {
     let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed == ":memory:"
+    if trimmed.is_empty() {
+        return "sqlite://./data/rustdesk.db?mode=rwc".into();
+    }
+    if trimmed == ":memory:"
         || trimmed.eq_ignore_ascii_case("sqlite::memory:")
         || trimmed.eq_ignore_ascii_case("sqlite://:memory:")
     {

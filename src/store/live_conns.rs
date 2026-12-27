@@ -3,7 +3,10 @@ use crate::store::devices::Device;
 use crate::store::entities::{audit_log, device, device_group_access, user};
 use crate::store::users::User;
 use crate::store::{Store, clean_device_id, now_ts};
-use sea_orm::{ColumnTrait, Condition, EntityTrait, QueryFilter, QueryOrder};
+use sea_orm::{
+    ColumnTrait, Condition, DatabaseBackend, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
+    Statement,
+};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -70,6 +73,22 @@ pub struct ActiveConnection {
 }
 
 impl Store {
+    async fn live_usernames(&self, ids: &[i64]) -> AppResult<HashMap<i64, String>> {
+        let mut names = HashMap::new();
+        for batch in ids.chunks(500) {
+            names.extend(
+                user::Entity::find()
+                    .select_only()
+                    .column(user::Column::Id)
+                    .column(user::Column::Username)
+                    .filter(user::Column::Id.is_in(batch.iter().copied()))
+                    .into_tuple::<(i64, String)>()
+                    .all(self.db())
+                    .await?,
+            );
+        }
+        Ok(names)
+    }
     pub(super) fn populate_active_conn_counts(
         &self,
         devices: &mut [Device],
@@ -371,35 +390,24 @@ impl Store {
             .map(|(dev_id, _, _)| dev_id.clone())
             .collect();
 
-        let devices = if viewer.is_admin {
-            device::Entity::find()
-                .filter(device::Column::DeviceId.is_in(snapshot_device_ids))
-                .all(self.db())
-                .await?
-        } else {
-            let group_ids: Vec<i64> = device_group_access::Entity::find()
-                .filter(device_group_access::Column::UserId.eq(viewer.id))
-                .all(self.db())
-                .await?
-                .into_iter()
-                .map(|r| r.group_id)
-                .collect();
-
-            let mut query =
-                device::Entity::find().filter(device::Column::DeviceId.is_in(snapshot_device_ids));
-
-            if group_ids.is_empty() {
-                query = query.filter(device::Column::UserId.eq(viewer.id));
-            } else {
-                query = query.filter(
+        let mut devices = Vec::new();
+        for ids in snapshot_device_ids.chunks(500) {
+            let mut q =
+                device::Entity::find().filter(device::Column::DeviceId.is_in(ids.iter().cloned()));
+            if !viewer.is_admin {
+                let groups = device_group_access::Entity::find()
+                    .select_only()
+                    .column(device_group_access::Column::GroupId)
+                    .filter(device_group_access::Column::UserId.eq(viewer.id))
+                    .into_query();
+                q = q.filter(
                     Condition::any()
                         .add(device::Column::UserId.eq(viewer.id))
-                        .add(device::Column::DeviceGroupId.is_in(group_ids)),
+                        .add(device::Column::DeviceGroupId.in_subquery(groups)),
                 );
             }
-
-            query.all(self.db()).await?
-        };
+            devices.extend(q.all(self.db()).await?);
+        }
 
         let user_ids: Vec<i64> = devices
             .iter()
@@ -408,17 +416,7 @@ impl Store {
             .into_iter()
             .collect();
 
-        let users_map: HashMap<i64, String> = if user_ids.is_empty() {
-            HashMap::new()
-        } else {
-            user::Entity::find()
-                .filter(user::Column::Id.is_in(user_ids))
-                .all(self.db())
-                .await?
-                .into_iter()
-                .map(|u| (u.id, u.username))
-                .collect()
-        };
+        let users_map = self.live_usernames(&user_ids).await?;
 
         let mut device_meta: HashMap<String, (String, String)> =
             HashMap::with_capacity(devices.len());
@@ -431,29 +429,38 @@ impl Store {
             device_meta.insert(d.device_id, (d.hostname, username));
         }
 
-        // Batch-fetch matching connection audit logs in ONE query to recover metadata across
-        // restarts or merge 2-packet native audits ("new" + auth "peer") per (device_id, conn_id).
-        let visible_device_ids: Vec<String> = snapshot
+        // Fetch only actual device/connection pairs, with a bounded history per
+        // pair. Matching independent sets would form a large Cartesian product.
+        let pairs: Vec<_> = snapshot
             .iter()
-            .filter(|(dev_id, _, _)| viewer.is_admin || device_meta.contains_key(dev_id))
-            .map(|(dev_id, _, _)| dev_id.clone())
+            .filter(|(id, _, _)| viewer.is_admin || device_meta.contains_key(id))
+            .flat_map(|(id, conns, _)| conns.iter().map(move |&(conn, _)| (id, i64::from(conn))))
             .collect();
-        let all_conn_ids: Vec<i64> = snapshot
-            .iter()
-            .filter(|(dev_id, _, _)| viewer.is_admin || device_meta.contains_key(dev_id))
-            .flat_map(|(_, cids, _)| cids.iter().map(|&(c, _)| i64::from(c)))
-            .collect::<HashSet<_>>()
-            .into_iter()
-            .collect();
-
         let mut audit_lookup: HashMap<(String, i64), LiveConnMeta> = HashMap::new();
         let mut audit_closed_boundary: HashSet<(String, i64)> = HashSet::new();
-        if !visible_device_ids.is_empty() && !all_conn_ids.is_empty() {
+        let backend = self.db().get_database_backend();
+        for batch in pairs.chunks(200) {
+            let mut args = Vec::with_capacity(batch.len() * 2);
+            let predicates = batch
+                .iter()
+                .enumerate()
+                .map(|(i, (device, conn))| {
+                    args.push((*device).clone().into());
+                    args.push((*conn).into());
+                    if backend == DatabaseBackend::Postgres {
+                        format!("(${},${})", 2 * i + 1, 2 * i + 2)
+                    } else {
+                        "(?,?)".to_owned()
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql=format!("SELECT * FROM (
+                SELECT audit_logs.*, ROW_NUMBER() OVER (PARTITION BY device_id,conn_id ORDER BY id DESC) AS rn
+                FROM audit_logs WHERE audit_type='conn' AND (device_id,conn_id) IN ({predicates})
+            ) ranked WHERE rn<=16 ORDER BY id DESC");
             let audit_rows = audit_log::Entity::find()
-                .filter(audit_log::Column::AuditType.eq("conn"))
-                .filter(audit_log::Column::DeviceId.is_in(visible_device_ids))
-                .filter(audit_log::Column::ConnId.is_in(all_conn_ids))
-                .order_by_desc(audit_log::Column::Id)
+                .from_raw_sql(Statement::from_sql_and_values(backend, sql, args))
                 .all(self.db())
                 .await?;
             for row in audit_rows {
@@ -618,27 +625,22 @@ impl Store {
             .into_iter()
             .collect();
         if !peer_ids.is_empty() {
-            let peer_devices = device::Entity::find()
-                .filter(device::Column::DeviceId.is_in(peer_ids))
-                .all(self.db())
-                .await?;
+            let mut peer_devices = Vec::new();
+            for ids in peer_ids.chunks(500) {
+                peer_devices.extend(
+                    device::Entity::find()
+                        .filter(device::Column::DeviceId.is_in(ids.iter().cloned()))
+                        .all(self.db())
+                        .await?,
+                );
+            }
             let peer_user_ids: Vec<i64> = peer_devices
                 .iter()
                 .filter_map(|d| d.user_id)
                 .collect::<HashSet<_>>()
                 .into_iter()
                 .collect();
-            let peer_users_map: HashMap<i64, String> = if peer_user_ids.is_empty() {
-                HashMap::new()
-            } else {
-                user::Entity::find()
-                    .filter(user::Column::Id.is_in(peer_user_ids))
-                    .all(self.db())
-                    .await?
-                    .into_iter()
-                    .map(|u| (u.id, u.username))
-                    .collect()
-            };
+            let peer_users_map = self.live_usernames(&peer_user_ids).await?;
             let peer_lookup: HashMap<String, (String, String)> = peer_devices
                 .into_iter()
                 .map(|d| {

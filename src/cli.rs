@@ -29,7 +29,98 @@ pub struct Cli {
     pub command: Option<CliCommand>,
 }
 
-#[derive(Debug, Subcommand)]
+// Keep the command dispatch shape stable while passing the explicit opt-ins
+// through to the helpers. Plain string callers always get safe defaults.
+#[derive(Default, Clone, clap::Args)]
+pub struct PasswordArgs {
+    #[arg(
+        long,
+        hide_env_values = true,
+        required_unless_present = "password_stdin",
+        conflicts_with = "password_stdin"
+    )]
+    password: Option<String>,
+    /// Read the password from one line of standard input.
+    #[arg(long)]
+    password_stdin: bool,
+}
+
+#[derive(Default, Clone, clap::Args)]
+pub struct RotationArgs {
+    #[arg(long, hide_env_values = true, conflicts_with = "old_key_stdin")]
+    old_key: Option<String>,
+    /// Read the previous master key from one line of standard input.
+    #[arg(long)]
+    old_key_stdin: bool,
+    /// Explicitly permit writing plaintext when no new master key is supplied.
+    #[arg(long)]
+    allow_plaintext_decrypt: bool,
+}
+
+#[derive(Default, Clone, clap::Args)]
+pub struct SourceArgs {
+    #[arg(long, hide_env_values = true)]
+    from: String,
+    /// Allow clearing a populated target when the source contains no users.
+    #[arg(long)]
+    allow_empty_source: bool,
+}
+
+impl std::ops::Deref for SourceArgs {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.from
+    }
+}
+
+macro_rules! string_input {
+    ($kind:ident,$field:ident) => {
+        impl From<&$kind> for $kind {
+            fn from(value: &$kind) -> Self {
+                value.clone()
+            }
+        }
+        impl From<&str> for $kind {
+            fn from(value: &str) -> Self {
+                Self {
+                    $field: value.to_owned().into(),
+                    ..Default::default()
+                }
+            }
+        }
+        impl From<&String> for $kind {
+            fn from(value: &String) -> Self {
+                Self::from(value.as_str())
+            }
+        }
+    };
+}
+string_input!(PasswordArgs, password);
+string_input!(RotationArgs, old_key);
+string_input!(SourceArgs, from);
+
+fn read_secret(value: Option<String>, stdin: bool) -> AppResult<String> {
+    if !stdin {
+        return Ok(value.unwrap_or_default());
+    }
+    let mut line = String::new();
+    std::io::stdin()
+        .read_line(&mut line)
+        .map_err(|_| AppError::bad_request("Failed to read secret from stdin"))?;
+    let line = line.trim_end_matches(['\r', '\n']);
+    if line.is_empty() {
+        return Err(AppError::bad_request("Empty secret on stdin"));
+    }
+    Ok(line.to_owned())
+}
+
+impl fmt::Debug for CliCommand {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("CliCommand { arguments: [REDACTED] }")
+    }
+}
+
+#[derive(Subcommand)]
 pub enum CliCommand {
     /// Create the initial administrator account (only allowed when the database has no users)
     #[command(name = "init-admin")]
@@ -38,8 +129,8 @@ pub enum CliCommand {
         #[arg(long)]
         user: String,
         /// Administrator password (minimum 8 characters)
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
         /// Optional display name (defaults to username)
         #[arg(long = "display-name", default_value = "")]
         display_name: String,
@@ -50,8 +141,8 @@ pub enum CliCommand {
         #[arg(long)]
         user: String,
         /// New password (minimum 4 characters)
-        #[arg(long)]
-        password: String,
+        #[command(flatten)]
+        password: PasswordArgs,
     },
     /// Disable two-factor authentication (TOTP) for a user
     #[command(name = "reset-2fa")]
@@ -63,10 +154,10 @@ pub enum CliCommand {
     /// Copy all 20 database tables between SQLite, PostgreSQL, and MySQL/MariaDB
     MigrateData {
         /// Source database URL or SQLite path
-        #[arg(long)]
-        from: String,
+        #[command(flatten)]
+        from: SourceArgs,
         /// Target database URL or SQLite path
-        #[arg(long)]
+        #[arg(long, hide_env_values = true)]
         to: String,
         /// Clear existing rows in the target database before migrating
         #[arg(long, default_value_t = false)]
@@ -85,8 +176,8 @@ pub enum CliCommand {
     #[command(name = "encrypt-secrets")]
     EncryptSecrets {
         /// Previous master key when rotating keys (omit when encrypting legacy plaintext rows for the first time)
-        #[arg(long = "old-key", default_value = "")]
-        old_key: String,
+        #[command(flatten)]
+        old_key: RotationArgs,
     },
 }
 
@@ -241,28 +332,43 @@ pub async fn run_healthcheck(
 /// Encrypts all legacy plaintext secrets or rotates ciphertext from `old_key` to `new_key`.
 pub async fn run_encrypt_secrets(
     store: &Store,
-    old_key: &str,
+    old_key: impl Into<RotationArgs>,
     new_key: &str,
 ) -> AppResult<crate::store::ReencryptReport> {
-    let old_cipher = SecretCipher::from_master_key_str(old_key).map_err(AppError::bad_request)?;
+    let args = old_key.into();
+    let old_key = read_secret(args.old_key, args.old_key_stdin)?;
+    let old_cipher = SecretCipher::from_master_key_str(&old_key).map_err(AppError::bad_request)?;
     let new_cipher = SecretCipher::from_master_key_str(new_key).map_err(AppError::bad_request)?;
     if !new_cipher.is_enabled() && !old_cipher.is_enabled() {
         return Err(AppError::bad_request(
-            "Set RUSTDESK_MASTER_KEY (--master-key) to encrypt secrets, or pass --old-key to decrypt back to plaintext",
+            "Set RUSTDESK_MASTER_KEY (--master-key) to encrypt secrets, or pass --old-key with --allow-plaintext-decrypt to decrypt to plaintext",
         ));
     }
-    store.reencrypt_all_secrets(&old_cipher, &new_cipher).await
+    let report = store
+        .reencrypt_all_secrets_with_options(&old_cipher, &new_cipher, args.allow_plaintext_decrypt)
+        .await?;
+    let action = if !new_cipher.is_enabled() {
+        "Decrypted to plaintext"
+    } else if old_cipher.is_enabled() {
+        "Rotated"
+    } else {
+        "Encrypted"
+    };
+    println!("{action} {} secret record(s)", report.total());
+    Ok(report)
 }
 
 /// Creates the initial administrator account when the database has no users yet.
 pub async fn run_init_admin(
     store: &Store,
     username: &str,
-    password: &str,
+    password: impl Into<PasswordArgs>,
     display_name: &str,
 ) -> AppResult<User> {
+    let args = password.into();
+    let password = read_secret(args.password, args.password_stdin)?;
     store
-        .init_initial_admin(username, password, display_name)
+        .init_initial_admin(username, &password, display_name)
         .await
 }
 
@@ -270,8 +376,10 @@ pub async fn run_init_admin(
 pub async fn run_reset_password(
     store: &Store,
     username: &str,
-    new_password: &str,
+    new_password: impl Into<PasswordArgs>,
 ) -> AppResult<()> {
+    let args = new_password.into();
+    let new_password = read_secret(args.password, args.password_stdin)?;
     let trimmed = username.trim();
     let target = store
         .get_user_by_username(trimmed)
@@ -282,13 +390,12 @@ pub async fn run_reset_password(
         .update_user(
             target.id,
             UpdateUserInput {
-                new_password: Some(new_password.to_string()),
+                new_password: Some(new_password),
                 ..Default::default()
             },
         )
         .await?;
 
-    store.revoke_all_user_sessions(target.id).await?;
     Ok(())
 }
 
@@ -304,10 +411,7 @@ pub async fn run_reset_2fa(store: &Store, username: &str) -> AppResult<()> {
     Ok(())
 }
 
-async fn insert_batches<E, C>(
-    db: &C,
-    mut models: Vec<E::ActiveModel>,
-) -> Result<usize, sea_orm::DbErr>
+async fn insert_batches<E, C>(db: &C, models: Vec<E::ActiveModel>) -> Result<usize, sea_orm::DbErr>
 where
     E: EntityTrait,
     E::ActiveModel: ActiveModelBehavior + Send,
@@ -316,9 +420,9 @@ where
 {
     const BATCH_SIZE: usize = 32;
     let total = models.len();
-    while !models.is_empty() {
-        let split_idx = models.len().min(BATCH_SIZE);
-        let batch: Vec<_> = models.drain(..split_idx).collect();
+    let mut iter = models.into_iter();
+    while iter.len() > 0 {
+        let batch: Vec<_> = iter.by_ref().take(BATCH_SIZE).collect();
         E::insert_many(batch).exec_without_returning(db).await?;
     }
     Ok(total)
@@ -331,6 +435,12 @@ async fn target_has_existing_data<C: ConnectionTrait>(db: &C) -> Result<bool, se
         || device_group::Entity::find().count(db).await? > 0
         || device::Entity::find().count(db).await? > 0
         || address_book::Entity::find().count(db).await? > 0
+        || address_book_share::Entity::find().count(db).await? > 0
+        || device_group_access::Entity::find().count(db).await? > 0
+        || ab_peer::Entity::find().count(db).await? > 0
+        || ab_tag::Entity::find().count(db).await? > 0
+        || token::Entity::find().count(db).await? > 0
+        || tfa_challenge::Entity::find().count(db).await? > 0
         || audit_log::Entity::find().count(db).await? > 0
         || webhook_config::Entity::find().count(db).await? > 0
         || remote_share::Entity::find().count(db).await? > 0
@@ -359,25 +469,86 @@ async fn reset_postgres_sequences<C: ConnectionTrait>(db: &C) -> Result<(), sea_
     ];
 
     for table in SERIAL_TABLES {
+        // PostgreSQL returns the schema-qualified sequence name with identifiers
+        // quoted as necessary, even with custom schemas and renamed sequences.
         let sql = format!(
-            "SELECT setval(\
-                pg_get_serial_sequence('{table}', 'id'), \
-                COALESCE((SELECT MAX(id) FROM {table}), 1), \
-                (SELECT COUNT(*) > 0 FROM {table})\
-             )"
+            "SELECT pg_get_serial_sequence('{table}', 'id') AS seq, COALESCE(MAX(id),0)+1 AS next_id FROM \"{table}\""
         );
-        db.execute_unprepared(&sql).await?;
+        let row = db
+            .query_one_raw(sea_orm::Statement::from_string(
+                DatabaseBackend::Postgres,
+                sql,
+            ))
+            .await?
+            .ok_or_else(|| sea_orm::DbErr::Custom("Missing sequence".into()))?;
+        let seq: String = row.try_get("", "seq")?;
+        let next: i64 = row.try_get("", "next_id")?;
+        db.execute_unprepared(&format!("ALTER SEQUENCE {seq} RESTART WITH {next}"))
+            .await?;
     }
     Ok(())
+}
+
+fn sqlite_path(url: &str) -> AppResult<std::path::PathBuf> {
+    let raw = url
+        .strip_prefix("sqlite://")
+        .or_else(|| url.strip_prefix("sqlite:"))
+        .unwrap_or_default()
+        .split('?')
+        .next()
+        .unwrap_or_default();
+    if raw.is_empty() || raw.starts_with("file:") || raw == ":memory:" {
+        return Err(AppError::bad_request(
+            "Use a SQLite database file path for migration",
+        ));
+    }
+    // Decode the path exactly once, preserving literal '+' and '&'.
+    let query = raw
+        .replace('+', "%2B")
+        .replace('&', "%26")
+        .replace('#', "%23");
+    let parsed = reqwest::Url::parse(&format!("file:///?path={query}"))
+        .map_err(|_| AppError::bad_request("Invalid SQLite path"))?;
+    let path = parsed
+        .query_pairs()
+        .next()
+        .ok_or_else(|| AppError::bad_request("Empty SQLite path"))?
+        .1
+        .into_owned();
+    Ok(path.into())
+}
+
+fn database_identity(url: &str) -> AppResult<(String, String, u16, String)> {
+    let u = reqwest::Url::parse(url).map_err(|_| AppError::bad_request("Invalid database URL"))?;
+    let mut host = u.host_str().unwrap_or("").to_ascii_lowercase();
+    if matches!(host.as_str(), "localhost" | "[::1]") {
+        host = "127.0.0.1".into();
+    }
+    let port = u
+        .port()
+        .unwrap_or(if u.scheme() == "postgres" { 5432 } else { 3306 });
+    let database = u.path().trim_matches('/');
+    Ok((
+        u.scheme().into(),
+        host,
+        port,
+        if database.is_empty() {
+            u.username()
+        } else {
+            database
+        }
+        .into(),
+    ))
 }
 
 /// Copies all 20 tables from `from_url` into `to_url` preserving primary keys and
 /// foreign-key relationships, resetting all PostgreSQL sequences when targeting Postgres.
 pub async fn run_migrate_data(
-    from_url: &str,
+    from_url: impl Into<SourceArgs>,
     to_url: &str,
     clear_target: bool,
 ) -> AppResult<MigrationCounts> {
+    let from_url = from_url.into();
     let from_trimmed = from_url.trim();
     let to_trimmed = to_url.trim();
     if from_trimmed.is_empty() || to_trimmed.is_empty() {
@@ -388,17 +559,43 @@ pub async fn run_migrate_data(
 
     let norm_from = normalize_database_url(from_trimmed);
     let norm_to = normalize_database_url(to_trimmed);
+    let identical = || AppError::bad_request("Source and target databases must be different");
     if norm_from == norm_to {
-        return Err(AppError::bad_request(
-            "Source and target database URLs must be different",
-        ));
+        return Err(identical());
     }
-
-    let source = Store::open(from_trimmed).await?;
-    let target = Store::open(to_trimmed).await?;
-
-    // Read all 20 tables from a single source transaction snapshot
-    let src_tx = source.db().begin().await?;
+    let source_url = if norm_from.starts_with("sqlite:") {
+        let path = sqlite_path(&norm_from)?;
+        if !path.is_file() {
+            return Err(AppError::bad_request("SQLite source file does not exist"));
+        }
+        let src = path
+            .canonicalize()
+            .map_err(|_| AppError::bad_request("Cannot resolve SQLite source path"))?;
+        if norm_to.starts_with("sqlite:") && norm_to != "sqlite::memory:" {
+            let dest = sqlite_path(&norm_to)?;
+            if dest.exists()
+                && dest
+                    .canonicalize()
+                    .map_err(|_| AppError::bad_request("Cannot resolve SQLite target path"))?
+                    == src
+            {
+                return Err(identical());
+            }
+        }
+        let base = norm_from.split('?').next().unwrap_or_default();
+        format!("{base}?mode=ro")
+    } else {
+        if !norm_to.starts_with("sqlite:")
+            && database_identity(&norm_from)? == database_identity(&norm_to)?
+        {
+            return Err(identical());
+        }
+        norm_from
+    };
+    let mut options = sea_orm::ConnectOptions::new(source_url);
+    options.sqlx_logging(false).max_connections(1);
+    let source = sea_orm::Database::connect(options).await?;
+    let src_tx = crate::store::snapshot_transaction(&source).await?;
     let users = user::Entity::find()
         .order_by_asc(user::Column::Id)
         .all(&src_tx)
@@ -485,9 +682,31 @@ pub async fn run_migrate_data(
         .await?;
     src_tx.commit().await?;
 
+    let target = Store::open(to_trimmed).await?;
     let target_backend = target.db().get_database_backend();
+    if target_backend == DatabaseBackend::MySql
+        && ab_peers
+            .iter()
+            .map(|p| &p.password)
+            .chain(webhook_configs.iter().map(|w| &w.secret))
+            .chain(oidc_providers.iter().map(|p| &p.client_secret))
+            .any(|v| v.len() > u16::MAX as usize)
+    {
+        return Err(AppError::bad_request(
+            "Source secret exceeds the MySQL TEXT storage limit",
+        ));
+    }
     let tx = target.db().begin().await?;
 
+    if clear_target
+        && users.is_empty()
+        && !from_url.allow_empty_source
+        && target_has_existing_data(&tx).await?
+    {
+        return Err(AppError::bad_request(
+            "Cannot clear a non-empty target from a source with no users without --allow-empty-source",
+        ));
+    }
     if clear_target {
         // Delete all 20 tables in strict reverse FK topological order.
         rendezvous_peer::Entity::delete_many().exec(&tx).await?;
@@ -548,6 +767,7 @@ pub async fn run_migrate_data(
             strategies
                 .into_iter()
                 .map(|m| strategy::ActiveModel {
+                    revision: Set(m.revision),
                     id: Set(m.id),
                     name: Set(m.name),
                     note: Set(m.note),
@@ -841,6 +1061,8 @@ pub async fn run_migrate_data(
             oidc_user_links
                 .into_iter()
                 .map(|m| oidc_user_link::ActiveModel {
+                    provider_id: Set(m.provider_id),
+                    issuer: Set(m.issuer),
                     id: Set(m.id),
                     provider_name: Set(m.provider_name),
                     subject: Set(m.subject),
@@ -890,6 +1112,7 @@ pub async fn run_migrate_data(
             rendezvous_peers
                 .into_iter()
                 .map(|m| rendezvous_peer::ActiveModel {
+                    last_seen_at: Set(m.last_seen_at),
                     peer_id: Set(m.peer_id),
                     uuid_b64: Set(m.uuid_b64),
                     pk_b64: Set(m.pk_b64),
@@ -957,7 +1180,7 @@ mod tests {
                 display_name,
             }) => {
                 assert_eq!(user, "rootadmin");
-                assert_eq!(password, "StrongPass#2026");
+                assert_eq!(password.password.as_deref(), Some("StrongPass#2026"));
                 assert_eq!(display_name, "Root Admin");
             }
             other => panic!("unexpected command: {other:?}"),
@@ -978,7 +1201,7 @@ mod tests {
         match reset_pw.command {
             Some(CliCommand::ResetPassword { user, password }) => {
                 assert_eq!(user, "admin");
-                assert_eq!(password, "NewPass123");
+                assert_eq!(password.password.as_deref(), Some("NewPass123"));
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1014,7 +1237,7 @@ mod tests {
                 to,
                 clear_target,
             }) => {
-                assert_eq!(from, "sqlite://a.db");
+                assert_eq!(from.from, "sqlite://a.db");
                 assert_eq!(to, "sqlite://b.db");
                 assert!(clear_target);
             }

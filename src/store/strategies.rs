@@ -4,7 +4,7 @@ use crate::store::{Store, clean_device_id, now_ts};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, TransactionTrait, Value,
+    PaginatorTrait, QueryFilter, QueryOrder, Set, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -52,6 +52,7 @@ pub struct Strategy {
     pub device_count: i64,
     pub group_count: i64,
     pub created_at: i64,
+    pub revision: i64,
     pub updated_at: i64,
 }
 
@@ -86,6 +87,7 @@ fn model_to_strategy(m: strategy::Model, device_count: i64, group_count: i64) ->
         device_count,
         group_count,
         created_at: m.created_at,
+        revision: m.revision,
         updated_at: m.updated_at,
     }
 }
@@ -100,6 +102,24 @@ async fn hydrate_strategy<C: ConnectionTrait>(db: &C, m: strategy::Model) -> App
         .count(db)
         .await? as i64;
     Ok(model_to_strategy(m, device_count, group_count))
+}
+
+pub(super) async fn next_revision(tx: &sea_orm::DatabaseTransaction) -> AppResult<i64> {
+    // The guard also preserves the high water mark after deleting a strategy.
+    let row=tx.query_one_raw(sea_orm::Statement::from_string(tx.get_database_backend(),
+        "SELECT revision, (SELECT MAX(revision) FROM strategies) AS latest FROM store_guards WHERE id=2")).await?
+        .ok_or_else(||AppError::internal("Missing strategy guard"))?;
+    let latest = row.try_get::<Option<i64>>("", "latest")?.unwrap_or(0);
+    let revision = now_ts().max(row.try_get::<i64>("", "revision")?).max(
+        latest
+            .checked_add(1)
+            .ok_or_else(|| AppError::internal("Strategy revision overflow"))?,
+    );
+    tx.execute_unprepared(&format!(
+        "UPDATE store_guards SET revision={revision} WHERE id=2"
+    ))
+    .await?;
+    Ok(revision)
 }
 
 impl Store {
@@ -118,7 +138,9 @@ impl Store {
         let options_json = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
         let now = now_ts();
 
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Strategies)
+            .await?;
         let dup = strategy::Entity::find()
             .filter(strategy::Column::Name.eq(&name))
             .one(&tx)
@@ -132,6 +154,7 @@ impl Store {
             name: Set(name),
             note: Set(note),
             config_options_json: Set(options_json),
+            revision: Set(next_revision(&tx).await?),
             created_at: Set(now),
             updated_at: Set(now),
         };
@@ -156,7 +179,9 @@ impl Store {
         let sanitized = sanitize_strategy_options(config_options);
         let options_json = serde_json::to_string(&sanitized).unwrap_or_else(|_| "{}".to_string());
 
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Strategies)
+            .await?;
         let existing = strategy::Entity::find_by_id(id)
             .one(&tx)
             .await?
@@ -179,6 +204,7 @@ impl Store {
         active.name = Set(name);
         active.note = Set(note);
         active.config_options_json = Set(options_json);
+        active.revision = Set(next_revision(&tx).await?);
         active.updated_at = Set(new_updated_at);
         let updated = active.update(&tx).await?;
 
@@ -188,7 +214,9 @@ impl Store {
     }
 
     pub async fn delete_strategy(&self, id: i64) -> AppResult<()> {
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Strategies)
+            .await?;
 
         device::Entity::update_many()
             .col_expr(device::Column::StrategyId, Expr::value(Value::BigInt(None)))

@@ -4,9 +4,9 @@ use crate::crypto::{
 };
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
-    ab_peer, ab_tag, address_book, address_book_share, audit_log, device, device_group,
-    device_group_access, device_status_event, oidc_provider, relay_node, remote_share,
-    rendezvous_peer, strategy, tfa_challenge, token, user, webhook_config,
+    ab_peer, ab_tag, address_book, address_book_share, api_token, audit_log, device, device_group,
+    device_group_access, oidc_provider, relay_node, remote_share, rendezvous_peer, strategy,
+    tfa_challenge, token, user, webhook_config,
 };
 use crate::store::relays::{normalize_relay_host, parse_cidr_list};
 use crate::store::strategies::sanitize_strategy_options;
@@ -15,8 +15,8 @@ use crate::store::{
     SHARE_RULE_FULL_CONTROL, SHARE_RULE_READ, Store, clean_device_id, normalize_platform, now_ts,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
-    TransactionTrait,
+    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -26,10 +26,6 @@ pub const BACKUP_VERSION: u32 = 1;
 
 fn default_backup_version() -> u32 {
     BACKUP_VERSION
-}
-
-fn default_status_active() -> i64 {
-    1
 }
 
 fn default_true() -> bool {
@@ -60,6 +56,8 @@ impl ReencryptReport {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupSnapshot {
+    #[serde(default)]
+    pub secrets_redacted: bool,
     #[serde(default = "default_backup_version")]
     pub version: u32,
     #[serde(default)]
@@ -160,8 +158,8 @@ pub struct BackupDevice {
     pub ip: String,
     #[serde(default)]
     pub note: String,
-    #[serde(default = "default_status_active")]
-    pub status: i64,
+    #[serde(default)]
+    pub status: Option<i64>,
     #[serde(default)]
     pub owner_username: Option<String>,
     #[serde(default)]
@@ -218,6 +216,8 @@ pub struct BackupAbPeer {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupAddressBook {
+    #[serde(default)]
+    pub guid: String,
     pub name: String,
     #[serde(default)]
     pub owner_username: String,
@@ -237,6 +237,8 @@ pub struct BackupAddressBook {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupWebhook {
+    #[serde(default)]
+    pub id: Option<i64>,
     pub name: String,
     pub provider: String,
     pub url: String,
@@ -298,10 +300,14 @@ impl Store {
                 .filter(audit_log::Column::CreatedAt.lt(cutoff))
                 .exec(self.db())
                 .await?;
-            let _ = device_status_event::Entity::delete_many()
-                .filter(device_status_event::Column::RecordedAt.lt(cutoff))
-                .exec(self.db())
-                .await;
+            // Keep the state in effect at the start of the retained interval.
+            // The derived table also avoids MySQL's target-table restriction.
+            let sql=format!("DELETE FROM device_status_events WHERE id IN (
+                SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY recorded_at DESC,id DESC) AS rn
+                FROM device_status_events WHERE recorded_at < {cutoff}) ranked WHERE rn>1)");
+            if let Err(err) = self.db().execute_unprepared(&sql).await {
+                tracing::warn!(%err,"Failed to prune old device status events");
+            }
             aud_res.rows_affected
         } else {
             0
@@ -309,12 +315,36 @@ impl Store {
 
         // Prune stale rendezvous_peers (>180 days inactive) & expired/revoked remote_shares (>30 days)
         let stale_peer_cutoff = now.saturating_sub(180 * 86_400);
-        let _ = rendezvous_peer::Entity::delete_many()
-            .filter(rendezvous_peer::Column::UpdatedAt.lt(stale_peer_cutoff))
+        if let Err(err) = rendezvous_peer::Entity::delete_many()
+            .filter(rendezvous_peer::Column::LastSeenAt.lt(stale_peer_cutoff))
             .exec(self.db())
-            .await;
+            .await
+        {
+            tracing::warn!(%err,"Failed to prune stale rendezvous peers");
+        }
         let stale_share_cutoff = now.saturating_sub(30 * 86_400);
-        let _ = remote_share::Entity::delete_many()
+        use api_token::Column as Pat;
+        use sea_orm::Condition;
+        if let Err(err) = api_token::Entity::delete_many()
+            .filter(
+                Condition::any()
+                    .add(
+                        Condition::all()
+                            .add(Pat::ExpiresAt.gt(0))
+                            .add(Pat::ExpiresAt.lt(stale_share_cutoff)),
+                    )
+                    .add(
+                        Condition::all()
+                            .add(Pat::Revoked.ne(0))
+                            .add(Pat::CreatedAt.lt(stale_share_cutoff)),
+                    ),
+            )
+            .exec(self.db())
+            .await
+        {
+            tracing::warn!(%err,"Failed to prune expired API tokens");
+        }
+        if let Err(err) = remote_share::Entity::delete_many()
             .filter(
                 sea_orm::Condition::any()
                     .add(remote_share::Column::ExpiresAt.lt(stale_share_cutoff))
@@ -325,7 +355,10 @@ impl Store {
                     ),
             )
             .exec(self.db())
-            .await;
+            .await
+        {
+            tracing::warn!(%err,"Failed to prune old shares");
+        }
 
         Ok(CleanupReport {
             expired_tokens: tok_res.rows_affected,
@@ -353,8 +386,14 @@ impl Store {
     /// note that saved address-book device passwords and webhook secrets are decrypted
     /// for portability and must be stored securely).
     pub async fn export_backup(&self) -> AppResult<BackupSnapshot> {
+        self.export_backup_with_options(true).await
+    }
+    pub async fn export_backup_with_options(
+        &self,
+        include_secrets: bool,
+    ) -> AppResult<BackupSnapshot> {
         let now = now_ts();
-        let tx = self.db().begin().await?;
+        let tx = super::snapshot_transaction(self.db()).await?;
 
         let users = user::Entity::find().all(&tx).await?;
         let user_id_to_name: HashMap<i64, String> =
@@ -464,7 +503,7 @@ impl Store {
                 version: d.version,
                 ip: d.ip,
                 note: d.note,
-                status: d.status,
+                status: Some(d.status),
                 owner_username: d.user_id.and_then(|uid| user_id_to_name.get(&uid).cloned()),
                 device_group_name: d
                     .device_group_id
@@ -518,13 +557,21 @@ impl Store {
         let mut peers_by_ab: HashMap<String, Vec<BackupAbPeer>> = HashMap::new();
         for p in peer_rows {
             let tags: Vec<String> = serde_json::from_str(&p.tags_json).unwrap_or_default();
-            let plain_pw = self.cipher().decrypt(PURPOSE_AB_PASSWORD, &p.password)?;
+            let plain_pw = if include_secrets {
+                self.cipher().decrypt(PURPOSE_AB_PASSWORD, &p.password)?
+            } else {
+                String::new()
+            };
             peers_by_ab
                 .entry(p.ab_guid)
                 .or_default()
                 .push(BackupAbPeer {
                     id: p.peer_id,
-                    hash: p.hash,
+                    hash: if include_secrets {
+                        p.hash
+                    } else {
+                        String::new()
+                    },
                     password: plain_pw,
                     username: p.username,
                     hostname: p.hostname,
@@ -544,7 +591,9 @@ impl Store {
             shares.sort_by(|a, b| a.username.cmp(&b.username));
             let mut info: serde_json::Value =
                 serde_json::from_str(&ab.info).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(pw) = info.get("password").and_then(|v| v.as_str())
+            if !include_secrets && info.get("password").is_some() {
+                info["password"] = serde_json::json!("");
+            } else if let Some(pw) = info.get("password").and_then(|v| v.as_str())
                 && !pw.is_empty()
             {
                 let dec = self.cipher().decrypt(PURPOSE_AB_PASSWORD, pw)?;
@@ -552,7 +601,20 @@ impl Store {
                     obj.insert("password".to_string(), serde_json::Value::String(dec));
                 }
             }
+            // Untouched personal books are created automatically with each account.
+            // They contain no portable data and users are not part of the snapshot.
+            if ab.is_personal != 0
+                && ab.name == "My address book"
+                && ab.note.is_empty()
+                && info == serde_json::json!({})
+                && shares.is_empty()
+                && !tags_by_ab.contains_key(&ab.guid)
+                && !peers_by_ab.contains_key(&ab.guid)
+            {
+                continue;
+            }
             address_books.push(BackupAddressBook {
+                guid: ab.guid.clone(),
                 name: ab.name,
                 owner_username: user_id_to_name
                     .get(&ab.owner_user_id)
@@ -574,8 +636,13 @@ impl Store {
         tx.commit().await?;
         let mut webhooks = Vec::with_capacity(webhook_rows.len());
         for w in webhook_rows {
-            let plain_secret = self.cipher().decrypt(PURPOSE_WEBHOOK_SECRET, &w.secret)?;
+            let plain_secret = if include_secrets {
+                self.cipher().decrypt(PURPOSE_WEBHOOK_SECRET, &w.secret)?
+            } else {
+                String::new()
+            };
             webhooks.push(BackupWebhook {
+                id: Some(w.id),
                 name: w.name,
                 provider: w.provider,
                 url: w.url,
@@ -586,6 +653,7 @@ impl Store {
         }
 
         Ok(BackupSnapshot {
+            secrets_redacted: !include_secrets,
             version: BACKUP_VERSION,
             exported_at: now,
             strategies,
@@ -613,7 +681,11 @@ impl Store {
         }
 
         let now = now_ts();
-        let tx = self.db().begin().await?;
+        let tx = self
+            .guarded_transaction(super::WriteGuard::Strategies)
+            .await?;
+        super::lock_writers(&tx, super::WriteGuard::Relays).await?;
+        super::lock_writers(&tx, super::WriteGuard::Books).await?;
         let mut report = ImportReport::default();
 
         let all_users = user::Entity::find().all(&tx).await?;
@@ -627,6 +699,67 @@ impl Store {
 
         // Pre-seed strategy name -> id map with existing strategies so devices/groups
         // can reference pre-existing strategies as well as imported ones.
+        let lookup = |username: &str| {
+            user_name_to_id
+                .get(username.trim())
+                .copied()
+                .ok_or_else(|| {
+                    AppError::bad_request(format!("Unresolved backup user '{username}'"))
+                })
+        };
+        for g in &snapshot.device_groups {
+            for name in &g.member_usernames {
+                lookup(name)?;
+            }
+            for member in &g.members {
+                lookup(&member.username)?;
+                if !matches!(
+                    member.role.trim().to_ascii_lowercase().as_str(),
+                    "view_only"
+                        | "view"
+                        | "readonly"
+                        | "read_only"
+                        | "control"
+                        | "manage"
+                        | "manager"
+                        | "admin"
+                ) {
+                    return Err(AppError::bad_request("Unrecognized group member role"));
+                }
+            }
+        }
+        for device in &snapshot.devices {
+            if let Some(name) = &device.owner_username {
+                lookup(name)?;
+            }
+            if device.status.is_some_and(|s| !matches!(s, 0 | 1)) {
+                return Err(AppError::bad_request("Invalid device status"));
+            }
+        }
+        let mut guids = HashSet::new();
+        let mut legacy_keys = HashSet::new();
+        let mut personal_owners = HashSet::new();
+        for book in &snapshot.address_books {
+            let owner = lookup(&book.owner_username)?;
+            for share in &book.shares {
+                lookup(&share.username)?;
+            }
+            if book.is_personal && !personal_owners.insert(owner) {
+                return Err(AppError::bad_request("Duplicate personal address book"));
+            }
+            let guid = book.guid.trim();
+            if !guid.is_empty() && (guid.len() > 64 || !guids.insert(guid)) {
+                return Err(AppError::bad_request(
+                    "Duplicate or invalid address book GUID",
+                ));
+            }
+            if !book.is_personal
+                && guid.is_empty()
+                && !legacy_keys.insert((owner, book.name.trim()))
+            {
+                return Err(AppError::bad_request("Ambiguous legacy address book"));
+            }
+        }
         let mut strategy_name_to_id: HashMap<String, i64> = strategy::Entity::find()
             .all(&tx)
             .await?
@@ -652,12 +785,14 @@ impl Store {
             {
                 let new_updated = now.max(existing.updated_at.saturating_add(1));
                 let mut active: strategy::ActiveModel = existing.into();
+                active.revision = Set(super::strategies::next_revision(&tx).await?);
                 active.note = Set(note);
                 active.config_options_json = Set(options_json);
                 active.updated_at = Set(new_updated);
                 active.update(&tx).await?
             } else {
                 strategy::ActiveModel {
+                    revision: Set(super::strategies::next_revision(&tx).await?),
                     id: NotSet,
                     name: Set(name.clone()),
                     note: Set(note),
@@ -913,6 +1048,9 @@ impl Store {
                     existing.uuid.clone()
                 };
                 let final_user_id = owner_id.or(existing.user_id);
+                if d.status == Some(0) || final_user_id != existing.user_id {
+                    super::shares::revoke_device_shares(&tx, &clean_id).await?;
+                }
                 let final_group_id = group_id.or(existing.device_group_id);
                 let final_strategy_id = strategy_id.or(existing.strategy_id);
 
@@ -930,7 +1068,9 @@ impl Store {
                 active.version = Set(d.version.trim().to_string());
                 active.ip = Set(d.ip.trim().to_string());
                 active.note = Set(d.note.trim().to_string());
-                active.status = Set(d.status);
+                if let Some(status) = d.status {
+                    active.status = Set(status);
+                }
                 active.mac_address = Set(mac_address);
                 active.wol_broadcast = Set(wol_broadcast);
                 active.watch_offline = Set(watch_offline);
@@ -953,7 +1093,7 @@ impl Store {
                     version: Set(d.version.trim().to_string()),
                     ip: Set(d.ip.trim().to_string()),
                     note: Set(d.note.trim().to_string()),
-                    status: Set(d.status),
+                    status: Set(d.status.unwrap_or(1)),
                     last_seen_at: Set(0),
                     created_at: Set(now),
                     updated_at: Set(now),
@@ -969,17 +1109,91 @@ impl Store {
 
         // 4. Address books (personal + shared), shares, tags, peers
         for ab in snapshot.address_books {
-            let owner_id = user_name_to_id
-                .get(ab.owner_username.trim())
-                .copied()
-                .unwrap_or(actor_user_id);
+            let owner_id = lookup(&ab.owner_username)?;
+            let mut name = ab.name.trim().to_owned();
+            if name.is_empty() {
+                if !ab.is_personal {
+                    return Err(AppError::bad_request("Shared address book requires a name"));
+                }
+                name = "My address book".to_owned();
+            }
+            let guid = ab.guid.trim();
+            let mut existing = if guid.is_empty() {
+                None
+            } else {
+                address_book::Entity::find_by_id(guid.to_owned())
+                    .one(&tx)
+                    .await?
+            };
+            if let Some(row) = &existing {
+                if row.guid != guid
+                    || row.owner_user_id != owner_id
+                    || (row.is_personal != 0) != ab.is_personal
+                {
+                    return Err(AppError::conflict(
+                        "Address book GUID belongs to a different owner or type",
+                    ));
+                }
+            } else if guid.is_empty() || ab.is_personal {
+                let mut query = address_book::Entity::find()
+                    .filter(address_book::Column::OwnerUserId.eq(owner_id))
+                    .filter(address_book::Column::IsPersonal.eq(i32::from(ab.is_personal)));
+                if !ab.is_personal {
+                    query = query.filter(address_book::Column::Name.eq(&name));
+                }
+                let mut rows = query.limit(2).all(&tx).await?;
+                if rows.len() > 1 {
+                    return Err(AppError::conflict("Ambiguous address book owner and name"));
+                }
+                existing = rows.pop();
+                if !guid.is_empty()
+                    && let Some(row) = &existing
+                {
+                    // A new target already has a blank book for this account. Only
+                    // replace that empty placeholder; never merge different GUIDs.
+                    if !row.note.is_empty()
+                        || row.info != "{}"
+                        || row.name != "My address book"
+                        || ab_peer::Entity::find()
+                            .filter(ab_peer::Column::AbGuid.eq(&row.guid))
+                            .one(&tx)
+                            .await?
+                            .is_some()
+                        || ab_tag::Entity::find()
+                            .filter(ab_tag::Column::AbGuid.eq(&row.guid))
+                            .one(&tx)
+                            .await?
+                            .is_some()
+                        || address_book_share::Entity::find()
+                            .filter(address_book_share::Column::AbGuid.eq(&row.guid))
+                            .one(&tx)
+                            .await?
+                            .is_some()
+                    {
+                        return Err(AppError::conflict("Personal address book GUID mismatch"));
+                    }
+                    address_book::Entity::delete_by_id(row.guid.clone())
+                        .exec(&tx)
+                        .await?;
+                    existing = None;
+                }
+            }
             let note = ab.note.trim().to_string();
             let mut info_val = if ab.info.is_object() {
                 ab.info
             } else {
                 serde_json::json!({})
             };
-            if let Some(pw) = info_val.get("password").and_then(|v| v.as_str())
+            if snapshot.secrets_redacted {
+                info_val.as_object_mut().unwrap().remove("password");
+                if let Some(original) = &existing {
+                    let old: serde_json::Value = serde_json::from_str(&original.info)
+                        .map_err(|_| AppError::internal("Invalid address book JSON"))?;
+                    if let Some(secret) = old.get("password") {
+                        info_val["password"] = secret.clone();
+                    }
+                }
+            } else if let Some(pw) = info_val.get("password").and_then(|v| v.as_str())
                 && !pw.trim().is_empty()
             {
                 let enc = self.cipher().encrypt(PURPOSE_AB_PASSWORD, pw.trim())?;
@@ -989,79 +1203,32 @@ impl Store {
             }
             let info_str = serde_json::to_string(&info_val).unwrap_or_else(|_| "{}".to_string());
 
-            let ab_guid = if ab.is_personal {
-                if let Some(existing) = address_book::Entity::find()
-                    .filter(address_book::Column::OwnerUserId.eq(owner_id))
-                    .filter(address_book::Column::IsPersonal.eq(1))
-                    .one(&tx)
-                    .await?
-                {
-                    let guid = existing.guid.clone();
-                    let mut active: address_book::ActiveModel = existing.into();
-                    if !note.is_empty() {
-                        active.note = Set(note);
-                    }
-                    if info_str != "{}" {
-                        active.info = Set(info_str);
-                    }
-                    active.updated_at = Set(now);
-                    active.update(&tx).await?;
-                    guid
-                } else {
-                    let guid = Uuid::new_v4().to_string();
-                    let name = if ab.name.trim().is_empty() {
-                        "My address book".to_string()
-                    } else {
-                        ab.name.trim().to_string()
-                    };
-                    address_book::ActiveModel {
-                        guid: Set(guid.clone()),
-                        name: Set(name),
-                        owner_user_id: Set(owner_id),
-                        is_personal: Set(1),
-                        note: Set(note),
-                        info: Set(info_str),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(&tx)
-                    .await?;
-                    guid
-                }
+            let ab_guid = if let Some(row) = existing {
+                let mut active: address_book::ActiveModel = row.into();
+                active.name = Set(name);
+                active.note = Set(note);
+                active.info = Set(info_str);
+                active.updated_at = Set(now);
+                active.update(&tx).await?.guid
             } else {
-                let name = ab.name.trim().to_string();
-                if name.is_empty() {
-                    continue;
-                }
-                if let Some(existing) = address_book::Entity::find()
-                    .filter(address_book::Column::IsPersonal.eq(0))
-                    .filter(address_book::Column::Name.eq(&name))
-                    .one(&tx)
-                    .await?
-                {
-                    let guid = existing.guid.clone();
-                    let mut active: address_book::ActiveModel = existing.into();
-                    active.note = Set(note);
-                    active.info = Set(info_str);
-                    active.updated_at = Set(now);
-                    active.update(&tx).await?;
-                    guid
+                let new_guid = if guid.is_empty() {
+                    Uuid::new_v4().to_string()
                 } else {
-                    let guid = Uuid::new_v4().to_string();
-                    address_book::ActiveModel {
-                        guid: Set(guid.clone()),
-                        name: Set(name),
-                        owner_user_id: Set(owner_id),
-                        is_personal: Set(0),
-                        note: Set(note),
-                        info: Set(info_str),
-                        created_at: Set(now),
-                        updated_at: Set(now),
-                    }
-                    .insert(&tx)
-                    .await?;
-                    guid
+                    guid.to_owned()
+                };
+                address_book::ActiveModel {
+                    guid: Set(new_guid),
+                    name: Set(name),
+                    owner_user_id: Set(owner_id),
+                    is_personal: Set(i32::from(ab.is_personal)),
+                    note: Set(note),
+                    info: Set(info_str),
+                    created_at: Set(now),
+                    updated_at: Set(now),
                 }
+                .insert(&tx)
+                .await?
+                .guid
             };
             report.address_books += 1;
 
@@ -1148,8 +1315,10 @@ impl Store {
                     .await?
                 {
                     let mut active: ab_peer::ActiveModel = existing_peer.into();
-                    active.hash = Set(peer.hash.trim().to_string());
-                    active.password = Set(stored_pw);
+                    if !snapshot.secrets_redacted {
+                        active.hash = Set(peer.hash.trim().to_string());
+                        active.password = Set(stored_pw);
+                    }
                     active.username = Set(peer.username.trim().to_string());
                     active.hostname = Set(peer.hostname.trim().to_string());
                     active.platform = Set(norm_platform);
@@ -1187,6 +1356,8 @@ impl Store {
         }
 
         // 5. Webhooks (idempotent upsert by name)
+        let mut hook_ids = HashSet::new();
+        let mut hook_keys = HashSet::new();
         for wh in snapshot.webhooks {
             let norm = validate_and_normalize_webhook(
                 &wh.name,
@@ -1199,15 +1370,33 @@ impl Store {
             let stored_wh_secret = self
                 .cipher()
                 .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?;
-            if let Some(existing) = webhook_config::Entity::find()
-                .filter(webhook_config::Column::Name.eq(&norm.name))
-                .one(&tx)
-                .await?
+            if wh.id.is_some_and(|id| !hook_ids.insert(id))
+                || !hook_keys.insert((norm.name.clone(), norm.url.clone()))
             {
+                return Err(AppError::conflict("Ambiguous duplicate webhook in backup"));
+            }
+            let mut matches = webhook_config::Entity::find()
+                .filter(webhook_config::Column::Name.eq(&norm.name))
+                .filter(webhook_config::Column::Url.eq(&norm.url))
+                .all(&tx)
+                .await?;
+            let existing = if matches.len() > 1 {
+                Some(
+                    matches
+                        .into_iter()
+                        .find(|m| Some(m.id) == wh.id)
+                        .ok_or_else(|| AppError::conflict("Ambiguous webhook name and URL"))?,
+                )
+            } else {
+                matches.pop()
+            };
+            if let Some(existing) = existing {
                 let mut active: webhook_config::ActiveModel = existing.into();
                 active.provider = Set(norm.provider);
                 active.url = Set(norm.url);
-                active.secret = Set(stored_wh_secret);
+                if !snapshot.secrets_redacted {
+                    active.secret = Set(stored_wh_secret);
+                }
                 active.events_json = Set(norm.events_json);
                 active.enabled = Set(norm.enabled);
                 active.updated_at = Set(now);
@@ -1242,6 +1431,20 @@ impl Store {
         old_cipher: &SecretCipher,
         new_cipher: &SecretCipher,
     ) -> AppResult<ReencryptReport> {
+        self.reencrypt_all_secrets_with_options(old_cipher, new_cipher, false)
+            .await
+    }
+    pub async fn reencrypt_all_secrets_with_options(
+        &self,
+        old_cipher: &SecretCipher,
+        new_cipher: &SecretCipher,
+        allow_plaintext_decrypt: bool,
+    ) -> AppResult<ReencryptReport> {
+        if old_cipher.is_enabled() && !new_cipher.is_enabled() && !allow_plaintext_decrypt {
+            return Err(AppError::bad_request(
+                "Refusing to decrypt secrets to plaintext without --allow-plaintext-decrypt",
+            ));
+        }
         let mut report = ReencryptReport::default();
         let tx = self.db().begin().await?;
 

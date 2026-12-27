@@ -106,6 +106,10 @@ impl SecretCipher {
     /// Empty strings and already-encrypted (`enc:v1:...`) strings are returned unchanged.
     /// When encryption is disabled, returns `plaintext` as-is.
     pub fn encrypt(&self, purpose: &str, plaintext: &str) -> AppResult<String> {
+        // MySQL TEXT is limited to 65,535 bytes, including encoding overhead.
+        if plaintext.len() > u16::MAX as usize {
+            return Err(AppError::bad_request("Secret exceeds TEXT storage limit"));
+        }
         if plaintext.is_empty() || Self::is_encrypted(plaintext) {
             return Ok(plaintext.to_string());
         }
@@ -125,7 +129,13 @@ impl SecretCipher {
         let mut blob = Vec::with_capacity(24 + ct.len());
         blob.extend_from_slice(&nonce);
         blob.extend_from_slice(&ct);
-        Ok(format!("{ENC_V1_PREFIX}{}", URL_SAFE_NO_PAD.encode(&blob)))
+        let encoded = format!("{ENC_V1_PREFIX}{}", URL_SAFE_NO_PAD.encode(&blob));
+        if encoded.len() > u16::MAX as usize {
+            return Err(AppError::bad_request(
+                "Encrypted secret exceeds TEXT storage limit",
+            ));
+        }
+        Ok(encoded)
     }
 
     /// Decrypts a stored column value. Legacy plaintext strings (without `enc:v1:` prefix)

@@ -185,6 +185,31 @@ async fn test_envelope_encryption_at_rest_and_cli_key_rotation() {
         "oidc_secret_plain_456"
     );
 
+    use clap::Parser;
+    use rustdeck::cli::{Cli, CliCommand};
+    let cli = Cli::try_parse_from([
+        "rustdeck",
+        "encrypt-secrets",
+        "--old-key",
+        key2,
+        "--allow-plaintext-decrypt",
+    ])
+    .unwrap();
+    let Some(CliCommand::EncryptSecrets { old_key }) = cli.command else {
+        panic!("expected key rotation")
+    };
+    assert_eq!(
+        run_encrypt_secrets(&store_plain, &old_key, "")
+            .await
+            .unwrap()
+            .total(),
+        5
+    );
+    assert_eq!(
+        store_plain.get_webhook(wh.id).await.unwrap().secret,
+        "wh_secret_plain_123"
+    );
+
     // Verify full app started with master_key reports encryption_at_rest = true
     let mut cfg_enc = test_config();
     cfg_enc.master_key = key1.to_string();
@@ -735,4 +760,524 @@ async fn test_fleet_batch_operations_and_device_availability_timeline() {
     assert_eq!(b_del["succeeded"], json!(["600003"]));
     assert_eq!(b_del["failed"].as_array().unwrap().len(), 1);
     assert_eq!(b_del["failed"][0]["device_id"], "600001");
+}
+
+#[test]
+fn help_and_database_urls_hide_credentials() {
+    use rustdeck::config::Config;
+    let url =
+        "postgres://u:leak@host/db?password=leak&PASS=leak&pwd=leak&secret=leak&token=leak&ssl=1";
+    let masked = Config::redact_database_url(url);
+    assert!(!masked.contains("leak"));
+    assert!(masked.ends_with("&ssl=1"));
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustdeck"))
+        .env("RUSTDESK_MASTER_KEY", "leak")
+        .env("RUSTDESK_DATABASE_URL", url)
+        .env("RUSTDESK_METRICS_TOKEN", "leak")
+        .arg("--help")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("leak"));
+    let mut cfg = test_config();
+    cfg.database_url = Some(url.into());
+    cfg.master_key = "leak".into();
+    assert!(!format!("{cfg:?}").contains("leak"));
+}
+#[tokio::test]
+async fn reject_implicit_plaintext_decrypt() {
+    let store = Store::open(":memory:").await.unwrap();
+    assert!(
+        run_encrypt_secrets(&store, &"11".repeat(32), "")
+            .await
+            .is_err()
+    );
+}
+#[tokio::test]
+async fn migration_guards_source_and_nonempty_target() {
+    use rustdeck::cli::run_migrate_data;
+    let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+    let src = dir.join("source.db");
+    let dst = dir.join("target.db");
+    let (s, t) = (src.to_str().unwrap(), dst.to_str().unwrap());
+    assert!(run_migrate_data(s, t, true).await.is_err());
+    assert!(!src.exists());
+    let _source = Store::open(s).await.unwrap();
+    let target = Store::open(t).await.unwrap();
+    target
+        .init_initial_admin("root", "password1", "")
+        .await
+        .unwrap();
+    assert!(run_migrate_data(s, t, true).await.is_err());
+    assert!(
+        run_migrate_data(t, &format!("sqlite://{}?mode=rw", t), true)
+            .await
+            .is_err()
+    );
+    assert!(target.has_any_user().await.unwrap());
+    use clap::Parser;
+    use rustdeck::cli::{Cli, CliCommand};
+    let cli = Cli::try_parse_from([
+        "rustdeck",
+        "migrate-data",
+        "--from",
+        s,
+        "--to",
+        t,
+        "--clear-target",
+        "--allow-empty-source",
+    ])
+    .unwrap();
+    let Some(CliCommand::MigrateData {
+        from,
+        to,
+        clear_target,
+    }) = cli.command
+    else {
+        panic!("expected migration")
+    };
+    run_migrate_data(&from, &to, clear_target).await.unwrap();
+    assert!(!target.has_any_user().await.unwrap());
+    drop((_source, target));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test]
+async fn session_storage_upgrade_and_revocation() {
+    use rustdeck::store::entities::token;
+    use sea_orm::{ActiveModelTrait, Database, EntityTrait, Set};
+    let path = std::env::temp_dir().join(format!("{}.db", uuid::Uuid::new_v4()));
+    let url = rustdeck::config::normalize_database_url(path.to_str().unwrap());
+    let store = Store::open(&url).await.unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    let u = store
+        .init_initial_admin("first", "password1", "")
+        .await
+        .unwrap();
+    let raw = store.create_token(u.id, "", "", 1).await.unwrap();
+    let row = token::Entity::find().one(&db).await.unwrap().unwrap();
+    assert!(row.token.starts_with("sha256:"));
+    assert!(store.validate_token(&row.token).await.is_err());
+    let mut legacy: token::ActiveModel = row.into();
+    legacy.token = Set(raw.clone());
+    legacy.update(&db).await.unwrap();
+    assert_eq!(store.validate_token(&raw).await.unwrap().token, raw);
+    assert!(
+        token::Entity::find()
+            .one(&db)
+            .await
+            .unwrap()
+            .unwrap()
+            .token
+            .starts_with("sha256:")
+    );
+    let other = store.create_token(u.id, "", "", 1).await.unwrap();
+    let challenge = store
+        .create_tfa_challenge(u.id, "", "", "", "", "", 60)
+        .await
+        .unwrap();
+    store
+        .change_password_and_revoke_sessions(u.id, "password1", "new-password", &raw)
+        .await
+        .unwrap();
+    assert!(store.validate_token(&other).await.is_err());
+    assert!(store.get_tfa_challenge(&challenge).await.is_err());
+    assert!(store.list_sessions(Some(u.id), &raw).await.unwrap()[0].is_current);
+    store.delete_token(&raw).await.unwrap();
+    assert!(store.validate_token(&raw).await.is_err());
+    drop((store, db));
+    let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn oidc_binding_and_last_admin() {
+    let s = Store::open(":memory:").await.unwrap();
+    let mut input = UpsertOidcProviderInput {
+        name: "first".into(),
+        display_name: "Test".into(),
+        issuer: "https://idp.test/".into(),
+        client_id: "test".into(),
+        client_secret: Some("secret".into()),
+        enabled: true,
+        auto_create_users: true,
+        admin_group: "root".into(),
+        ..Default::default()
+    };
+    let p = s.create_oidc_provider(input.clone()).await.unwrap();
+    let rec = s.get_oidc_provider_by_name("first").await.unwrap().unwrap();
+    let user = s
+        .resolve_or_provision_oidc_user(&rec, "Original", "one", "", "", &["root".into()])
+        .await
+        .unwrap();
+    assert!(user.is_admin);
+    assert!(
+        s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", &[])
+            .await
+            .is_err()
+    );
+    assert!(s.delete_user(user.id).await.is_err());
+    input.name = "second".into();
+    s.update_oidc_provider(p.id, input.clone()).await.unwrap();
+    let rec = s
+        .get_oidc_provider_by_name("second")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", &["root".into()])
+            .await
+            .unwrap()
+            .id,
+        user.id
+    );
+    input.issuer = "https://changed.test".into();
+    assert!(s.update_oidc_provider(p.id, input).await.is_err());
+    let mut forged = rec.clone();
+    forged.issuer = "https://changed.test".into();
+    assert!(
+        s.resolve_or_provision_oidc_user(&forged, "Original", "two", "", "", &["root".into()])
+            .await
+            .is_err()
+    );
+    let other = s
+        .create_user("other", "password1", "", "", "", true)
+        .await
+        .unwrap();
+    let (a, b) = tokio::join!(s.delete_user(user.id), s.delete_user(other.id));
+    assert_ne!(a.is_ok(), b.is_ok());
+}
+
+#[tokio::test]
+async fn claims_and_shares_are_conditional() {
+    use rustdeck::store::{CreateRemoteShareInput, HeartbeatOutcome, UpdateDeviceInput};
+    let s = Store::open(":memory:").await.unwrap();
+    let root = s.init_initial_admin("root", "password1", "").await.unwrap();
+    let a = s
+        .create_user("alice", "password1", "", "", "", false)
+        .await
+        .unwrap();
+    let b = s
+        .create_user("bob", "password1", "", "", "", false)
+        .await
+        .unwrap();
+    let timeout = std::time::Duration::from_secs(90);
+    s.record_heartbeat("123", "bound", "", true).await.unwrap();
+    assert_eq!(
+        s.record_heartbeat("123", "", "", true).await.unwrap(),
+        HeartbeatOutcome::Rejected
+    );
+    let (one, two) = tokio::join!(
+        s.claim_device_atomic(&a, "123", timeout),
+        s.claim_device_atomic(&b, "123", timeout)
+    );
+    assert_ne!(one.is_ok(), two.is_ok());
+    let owner = if one.is_ok() { a } else { b };
+    let input = CreateRemoteShareInput {
+        device_id: "123".into(),
+        max_uses: 1,
+        ..Default::default()
+    };
+    let link = s.create_remote_share(&owner, input.clone()).await.unwrap();
+    let (r1, r2) = tokio::join!(
+        s.consume_remote_share(&link.token, None),
+        s.consume_remote_share(&link.token, None)
+    );
+    assert_ne!(r1.is_ok(), r2.is_ok());
+    s.release_remote_share_use(link.share.id).await.unwrap();
+    s.consume_remote_share(&link.token, None).await.unwrap();
+    s.update_device(
+        "123",
+        UpdateDeviceInput {
+            user_id: Some(Some(root.id)),
+            ..Default::default()
+        },
+        timeout,
+    )
+    .await
+    .unwrap();
+    s.create_remote_share(&root, input).await.unwrap();
+    let owned = s.list_remote_shares(&owner, None).await.unwrap();
+    assert_eq!(owned.len(), 1);
+    assert!(owned[0].revoked);
+    let before = s.list_remote_shares(&root, None).await.unwrap();
+    assert!(before.iter().any(|link| !link.revoked));
+    s.update_device(
+        "123",
+        UpdateDeviceInput {
+            status: Some(0),
+            ..Default::default()
+        },
+        timeout,
+    )
+    .await
+    .unwrap();
+    assert!(
+        s.list_remote_shares(&root, None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|link| link.revoked)
+    );
+    assert!(s.claim_device_atomic(&owner, "123", timeout).await.is_err());
+}
+
+#[tokio::test]
+async fn backup_identity_redaction_and_legacy_validation() {
+    use rustdeck::store::AddABPeerInput;
+    let s = Store::open(":memory:").await.unwrap();
+    let root = s.init_initial_admin("root", "password1", "").await.unwrap();
+    let other = s
+        .create_user("other", "password1", "", "", "", false)
+        .await
+        .unwrap();
+    for u in [&root, &other] {
+        s.create_shared_address_book(u.id, "Same", "", "secret", &[])
+            .await
+            .unwrap();
+    }
+    let personal = s.ensure_personal_ab(root.id).await.unwrap();
+    for id in ["1", "2"] {
+        s.upsert_ab_peer(
+            &personal.guid,
+            AddABPeerInput {
+                id: id.into(),
+                password: "secret".into(),
+                hash: "secret".into(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    }
+    assert!(
+        s.replace_personal_ab_from_legacy(root.id, &[Default::default()], &[])
+            .await
+            .is_err()
+    );
+    let (page, total) = s
+        .list_ab_peers_paginated(&personal.guid, 2, 1)
+        .await
+        .unwrap();
+    assert_eq!((page[0].id.as_str(), total), ("2", 2));
+    let redacted = s.export_backup_with_options(false).await.unwrap();
+    assert!(redacted.secrets_redacted);
+    assert!(
+        !serde_json::to_string(&redacted.address_books)
+            .unwrap()
+            .contains("secret")
+    );
+    s.import_backup(redacted, root.id).await.unwrap();
+    assert_eq!(
+        s.list_ab_peers(&personal.guid).await.unwrap()[0].password,
+        "secret"
+    );
+    let mut snap = s.export_backup().await.unwrap();
+    for ab in &mut snap.address_books {
+        ab.guid.clear();
+    }
+    s.import_backup(snap.clone(), root.id).await.unwrap();
+    let shared = s.list_shared_address_books(&root).await.unwrap();
+    assert_eq!(shared.len(), 2);
+    assert_ne!(shared[0].owner_id, shared[1].owner_id);
+    let mut wrong_owner = s.export_backup().await.unwrap();
+    wrong_owner.address_books[0].owner_username = "other".into();
+    assert!(s.import_backup(wrong_owner, root.id).await.is_err());
+    snap.address_books[0].owner_username = "missing".into();
+    assert!(s.import_backup(snap, root.id).await.is_err());
+}
+
+#[tokio::test]
+async fn audit_dedup_and_large_scope() {
+    use rustdeck::store::{AuditQuery, CreateAuditInput};
+    let store = Store::open(":memory:").await.unwrap();
+    let login = CreateAuditInput {
+        audit_type: "login".into(),
+        nonce: "login-1".into(),
+        peer_id: "Two Names".into(),
+        ..Default::default()
+    };
+    let (a, b) = tokio::join!(
+        store.record_audit_with_status(login.clone()),
+        store.record_audit_with_status(login)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a.0, b.0);
+    assert_ne!(a.1, b.1);
+    store
+        .record_audit(CreateAuditInput {
+            audit_type: "conn".into(),
+            device_id: "35000".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (rows, total) = store
+        .list_audit_logs_paginated(AuditQuery {
+            allowed_device_ids: Some((1..=35000).map(|i| i.to_string()).collect()),
+            allowed_username: Some("Two Names".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, 2);
+    assert!(rows.iter().any(|row| row.peer_id == "Two Names"));
+}
+
+#[tokio::test]
+async fn guarded_writers_and_webhook_secrets() {
+    use rustdeck::store::RelayNodeInput;
+    let s = Store::open(":memory:").await.unwrap();
+    let (a, b) = tokio::join!(
+        s.init_initial_admin("admin1", "password1", ""),
+        s.init_initial_admin("admin2", "password1", "")
+    );
+    assert_ne!(a.is_ok(), b.is_ok());
+    let user = a.or(b).unwrap();
+    let (a, b) = tokio::join!(s.ensure_personal_ab(user.id), s.ensure_personal_ab(user.id));
+    let book = a.unwrap();
+    assert_eq!(book.guid, b.unwrap().guid);
+    s.upsert_ab_tag(&book.guid, "Ops", 42).await.unwrap();
+    s.rename_ab_tag(&book.guid, "Ops", "OPS").await.unwrap();
+    assert_eq!(s.list_ab_tags(&book.guid).await.unwrap()[0].name, "OPS");
+    let options = Default::default();
+    let (a, b) = tokio::join!(
+        s.create_strategy("one", "", &options),
+        s.create_strategy("two", "", &options)
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_ne!(a.revision, b.revision);
+    assert!(
+        s.update_strategy(a.id, "one", "", &options)
+            .await
+            .unwrap()
+            .revision
+            > a.revision.max(b.revision)
+    );
+    let relay = |name: &str| RelayNodeInput {
+        name: name.into(),
+        host: format!("{name}.example.org"),
+        is_default: true,
+        enabled: true,
+        weight: 100,
+        ..Default::default()
+    };
+    tokio::try_join!(
+        s.create_relay_node(relay("a")),
+        s.create_relay_node(relay("b"))
+    )
+    .unwrap();
+    assert_eq!(
+        s.list_relay_nodes()
+            .await
+            .unwrap()
+            .iter()
+            .filter(|r| r.is_default)
+            .count(),
+        1
+    );
+    let mut input = UpsertWebhookInput {
+        name: "a".into(),
+        provider: "generic".into(),
+        url: "https://example.org/a".into(),
+        secret: "confidential".into(),
+        events: vec![],
+        enabled: true,
+    };
+    let wh = s.create_webhook(input.clone()).await.unwrap();
+    input.secret.clear();
+    let saved = s.update_webhook(wh.id, input.clone()).await.unwrap();
+    assert_eq!(saved.secret, "confidential");
+    assert!(
+        !serde_json::to_string(&saved.public_view())
+            .unwrap()
+            .contains("confidential")
+    );
+    assert!(
+        s.update_webhook_with_options(wh.id, input, true)
+            .await
+            .unwrap()
+            .secret
+            .is_empty()
+    );
+}
+
+#[test]
+fn config_cli_precedence_and_stdin_flags() {
+    use clap::Parser;
+    use rustdeck::cli::Cli;
+    let mut cfg = test_config();
+    cfg.db = "explicit.db".into();
+    cfg.database_url = Some("postgres://localhost/env".into());
+    assert_eq!(
+        cfg.effective_database_url_with_args(["--db".into(), "explicit.db".into()]),
+        "sqlite://explicit.db?mode=rwc"
+    );
+    cfg.db.clear();
+    cfg.database_url = None;
+    assert_eq!(
+        cfg.effective_database_url_with_args([]),
+        "sqlite://./data/rustdesk.db?mode=rwc"
+    );
+    for sub in ["init-admin", "reset-password"] {
+        Cli::try_parse_from(["rustdeck", sub, "--user", "test", "--password-stdin"]).unwrap();
+        assert!(
+            Cli::try_parse_from([
+                "rustdeck",
+                sub,
+                "--user",
+                "test",
+                "--password-stdin",
+                "--password",
+                "invalid"
+            ])
+            .is_err()
+        );
+    }
+    Cli::try_parse_from([
+        "rustdeck",
+        "encrypt-secrets",
+        "--old-key-stdin",
+        "--allow-plaintext-decrypt",
+    ])
+    .unwrap();
+    Cli::try_parse_from([
+        "rustdeck",
+        "migrate-data",
+        "--from",
+        "a.db",
+        "--to",
+        "b.db",
+        "--clear-target",
+        "--allow-empty-source",
+    ])
+    .unwrap();
+}
+
+#[tokio::test]
+async fn retention_keeps_latest_baseline_and_active_peers() {
+    use rustdeck::store::entities::{device_status_event, rendezvous_peer};
+    use sea_orm::{ConnectionTrait, Database, EntityTrait};
+    let path = std::env::temp_dir().join(format!("{}.db", uuid::Uuid::new_v4()));
+    let url = rustdeck::config::normalize_database_url(path.to_str().unwrap());
+    let s = Store::open(&url).await.unwrap();
+    let db = Database::connect(&url).await.unwrap();
+    db.execute_unprepared("INSERT INTO device_status_events(device_id,status,ip,recorded_at) VALUES ('a','online','',1),('a','offline','',2),('b','online','',3)").await.unwrap();
+    for id in ["stale", "recent"] {
+        s.upsert_rendezvous_peer(id, b"uuid", b"key", "")
+            .await
+            .unwrap();
+    }
+    db.execute_unprepared("UPDATE rendezvous_peers SET last_seen_at=1")
+        .await
+        .unwrap();
+    s.touch_rendezvous_peer_last_seen("recent").await.unwrap();
+    s.cleanup_expired_records(1).await.unwrap();
+    let rows = device_status_event::Entity::find().all(&db).await.unwrap();
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r.recorded_at > 1));
+    let peers = rendezvous_peer::Entity::find().all(&db).await.unwrap();
+    assert_eq!(peers.len(), 1);
+    assert_eq!(peers[0].peer_id, "recent");
+    drop((db, s));
+    let _ = std::fs::remove_file(path);
 }

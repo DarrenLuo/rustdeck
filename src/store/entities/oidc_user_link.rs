@@ -5,6 +5,8 @@ use sea_orm::entity::prelude::*;
 pub struct Model {
     #[sea_orm(primary_key)]
     pub id: i64,
+    pub provider_id: Option<i64>,
+    pub issuer: String,
     pub provider_name: String,
     pub subject: String,
     pub user_id: i64,

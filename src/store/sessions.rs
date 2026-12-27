@@ -3,6 +3,26 @@ use crate::store::entities::{token, user};
 use crate::store::users::{User, model_to_user};
 use crate::store::{Store, clean_device_id, now_ts};
 use rand::RngCore;
+use sha2::{Digest, Sha256};
+
+fn session_hash(token: &str) -> String {
+    format!("sha256:{}", hex::encode(Sha256::digest(token.as_bytes())))
+}
+
+pub(super) async fn revoke_others<C: sea_orm::ConnectionTrait>(
+    db: &C,
+    user_id: i64,
+    current: &str,
+) -> AppResult<usize> {
+    let current = current.trim();
+    let result = token::Entity::delete_many()
+        .filter(token::Column::UserId.eq(user_id))
+        .filter(token::Column::Token.ne(session_hash(current)))
+        .filter(token::Column::Token.ne(current))
+        .exec(db)
+        .await?;
+    Ok(result.rows_affected as usize)
+}
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QueryOrder, Set,
 };
@@ -98,7 +118,7 @@ impl Store {
 
         let active = token::ActiveModel {
             id: NotSet,
-            token: Set(token.clone()),
+            token: Set(session_hash(&token)),
             user_id: Set(user_id),
             device_id: Set(clean_id),
             device_uuid: Set(device_uuid.trim().to_string()),
@@ -115,18 +135,44 @@ impl Store {
 
     pub async fn validate_token(&self, token_str: &str) -> AppResult<TokenSession> {
         let token_str = token_str.trim();
-        if token_str.is_empty() {
+        // A leaked database digest must never be accepted as a legacy bearer.
+        if token_str.is_empty() || token_str.to_ascii_lowercase().starts_with("sha256:") {
             return Err(AppError::unauthorized("Unauthorized"));
         }
-
-        let Some(tok_model) = token::Entity::find()
-            .filter(token::Column::Token.eq(token_str))
+        let hash = session_hash(token_str);
+        let tok_model = if let Some(row) = token::Entity::find()
+            .filter(token::Column::Token.eq(&hash))
             .one(self.db())
             .await?
-        else {
-            return Err(AppError::unauthorized("Unauthorized"));
+        {
+            row
+        } else {
+            let row = token::Entity::find()
+                .filter(token::Column::Token.eq(token_str))
+                .one(self.db())
+                .await?
+                .filter(|row| row.token == token_str)
+                .ok_or_else(|| AppError::unauthorized("Unauthorized"))?;
+            let result = token::Entity::update_many()
+                .col_expr(
+                    token::Column::Token,
+                    sea_orm::sea_query::Expr::value(hash.clone()),
+                )
+                .filter(token::Column::Id.eq(row.id))
+                .filter(token::Column::Token.eq(token_str))
+                .exec(self.db())
+                .await?;
+            if result.rows_affected == 0
+                && token::Entity::find_by_id(row.id)
+                    .filter(token::Column::Token.eq(hash))
+                    .one(self.db())
+                    .await?
+                    .is_none()
+            {
+                return Err(AppError::unauthorized("Unauthorized"));
+            }
+            row
         };
-
         let now = now_ts();
         if tok_model.expires_at <= now {
             let _ = token::Entity::delete_by_id(tok_model.id)
@@ -153,7 +199,7 @@ impl Store {
             return Err(AppError::unauthorized("User account is disabled"));
         }
 
-        let raw_token = tok_model.token.clone();
+        let raw_token = token_str.to_owned();
         let device_id = tok_model.device_id.clone();
         let device_uuid = tok_model.device_uuid.clone();
         let expires_at = tok_model.expires_at;
@@ -176,13 +222,23 @@ impl Store {
         })
     }
 
+    pub async fn revoke_token(&self, token_str: &str) -> AppResult<()> {
+        self.delete_token(token_str).await
+    }
+    pub async fn list_user_sessions(
+        &self,
+        user_id: i64,
+        current_token: &str,
+    ) -> AppResult<Vec<SessionInfo>> {
+        self.list_sessions(Some(user_id), current_token).await
+    }
     pub async fn delete_token(&self, token_str: &str) -> AppResult<()> {
         let token_str = token_str.trim();
         if token_str.is_empty() {
             return Ok(());
         }
         token::Entity::delete_many()
-            .filter(token::Column::Token.eq(token_str))
+            .filter(token::Column::Token.is_in([session_hash(token_str), token_str.to_owned()]))
             .exec(self.db())
             .await?;
         Ok(())
@@ -196,6 +252,7 @@ impl Store {
         let now = now_ts();
         let current_token = current_token.trim();
 
+        let current_hash = session_hash(current_token);
         let mut query = token::Entity::find().filter(token::Column::ExpiresAt.gt(now));
         if let Some(uid) = user_id {
             query = query.filter(token::Column::UserId.eq(uid));
@@ -224,7 +281,8 @@ impl Store {
             let Some(username) = username_map.get(&m.user_id) else {
                 continue;
             };
-            let is_current = !current_token.is_empty() && m.token == current_token;
+            let is_current =
+                !current_token.is_empty() && (m.token == current_hash || m.token == current_token);
             sessions.push(SessionInfo {
                 id: m.id,
                 user_id: m.user_id,
@@ -273,12 +331,6 @@ impl Store {
         user_id: i64,
         current_token: &str,
     ) -> AppResult<usize> {
-        let current_token = current_token.trim();
-        let res = token::Entity::delete_many()
-            .filter(token::Column::UserId.eq(user_id))
-            .filter(token::Column::Token.ne(current_token))
-            .exec(self.db())
-            .await?;
-        Ok(res.rows_affected as usize)
+        revoke_others(self.db(), user_id, current_token).await
     }
 }

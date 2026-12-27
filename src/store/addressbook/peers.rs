@@ -8,8 +8,8 @@ use crate::store::devices::Device;
 use crate::store::entities::{ab_peer, device};
 use crate::store::{Store, clean_device_id, non_empty_or, normalize_platform, now_ts};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, QueryOrder, Set,
-    TransactionTrait,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, PaginatorTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -140,6 +140,32 @@ impl Store {
             .all(self.db())
             .await?;
 
+        self.hydrate_peers(peer_rows).await
+    }
+
+    pub async fn list_ab_peers_paginated(
+        &self,
+        guid: &str,
+        page: usize,
+        page_size: usize,
+    ) -> AppResult<(Vec<AbPeer>, u64)> {
+        let q = ab_peer::Entity::find().filter(ab_peer::Column::AbGuid.eq(guid.trim()));
+        let total = q.clone().count(self.db()).await?;
+        let size = page_size.max(1) as u64;
+        let offset = (page.saturating_sub(1) as u64).saturating_mul(size);
+        if offset >= total {
+            return Ok((Vec::new(), total));
+        }
+        let rows = q
+            .order_by_asc(ab_peer::Column::CreatedAt)
+            .order_by_asc(ab_peer::Column::PeerId)
+            .offset(offset)
+            .limit(size.min(total))
+            .all(self.db())
+            .await?;
+        Ok((self.hydrate_peers(rows).await?, total))
+    }
+    async fn hydrate_peers(&self, peer_rows: Vec<ab_peer::Model>) -> AppResult<Vec<AbPeer>> {
         if peer_rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -151,13 +177,17 @@ impl Store {
             .into_iter()
             .collect();
 
-        let device_map: HashMap<String, device::Model> = device::Entity::find()
-            .filter(device::Column::DeviceId.is_in(peer_ids))
-            .all(self.db())
-            .await?
-            .into_iter()
-            .map(|d| (d.device_id.clone(), d))
-            .collect();
+        let mut device_map = HashMap::new();
+        for ids in peer_ids.chunks(500) {
+            device_map.extend(
+                device::Entity::find()
+                    .filter(device::Column::DeviceId.is_in(ids.iter().cloned()))
+                    .all(self.db())
+                    .await?
+                    .into_iter()
+                    .map(|d| (d.device_id.clone(), d)),
+            );
+        }
 
         let mut peers = Vec::with_capacity(peer_rows.len());
         for p in peer_rows {

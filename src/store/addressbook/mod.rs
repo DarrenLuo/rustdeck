@@ -7,8 +7,8 @@ use crate::store::entities::{ab_peer, address_book, address_book_share, user};
 use crate::store::users::User;
 use crate::store::{Store, now_ts};
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, Set, TransactionTrait,
+    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter,
+    QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -226,43 +226,96 @@ async fn list_ab_shares_conn<C: ConnectionTrait>(
     Ok(shares)
 }
 
+async fn hydrate_address_books<C: ConnectionTrait>(
+    db: &C,
+    models: Vec<(address_book::Model, i64)>,
+    cipher: &SecretCipher,
+) -> AppResult<Vec<AddressBook>> {
+    let mut books = Vec::with_capacity(models.len());
+    for batch in models.chunks(500) {
+        let ids: Vec<_> = batch.iter().map(|(m, _)| m.guid.clone()).collect();
+        let rows = address_book_share::Entity::find()
+            .filter(address_book_share::Column::AbGuid.is_in(ids.clone()))
+            .all(db)
+            .await?;
+        let users: Vec<_> = batch
+            .iter()
+            .map(|(m, _)| m.owner_user_id)
+            .chain(rows.iter().map(|r| r.user_id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        let mut names = HashMap::new();
+        for chunk in users.chunks(500) {
+            names.extend(
+                user::Entity::find()
+                    .select_only()
+                    .column(user::Column::Id)
+                    .column(user::Column::Username)
+                    .filter(user::Column::Id.is_in(chunk.iter().copied()))
+                    .into_tuple::<(i64, String)>()
+                    .all(db)
+                    .await?,
+            );
+        }
+        let mut by_book: HashMap<String, Vec<AddressBookShare>> = HashMap::new();
+        for row in rows {
+            if let Some(username) = names.get(&row.user_id) {
+                by_book
+                    .entry(row.ab_guid)
+                    .or_default()
+                    .push(AddressBookShare {
+                        user_id: row.user_id,
+                        username: username.clone(),
+                        rule: row.rule,
+                    });
+            }
+        }
+        let counts: HashMap<_, _> = ab_peer::Entity::find()
+            .select_only()
+            .column(ab_peer::Column::AbGuid)
+            .column_as(ab_peer::Column::PeerId.count(), "n")
+            .filter(ab_peer::Column::AbGuid.is_in(ids))
+            .group_by(ab_peer::Column::AbGuid)
+            .into_tuple::<(String, i64)>()
+            .all(db)
+            .await?
+            .into_iter()
+            .collect();
+        for (m, rule) in batch {
+            let mut shares = by_book.remove(&m.guid).unwrap_or_default();
+            shares.sort_by(|a, b| a.username.cmp(&b.username).then(a.user_id.cmp(&b.user_id)));
+            let raw = serde_json::from_str(&m.info).unwrap_or_else(|_| serde_json::json!({}));
+            let (info, default_password) = decrypt_ab_info(raw, cipher)?;
+            books.push(AddressBook {
+                guid: m.guid.clone(),
+                name: m.name.clone(),
+                owner_id: m.owner_user_id,
+                owner: names.get(&m.owner_user_id).cloned().unwrap_or_default(),
+                is_personal: m.is_personal != 0,
+                note: m.note.clone(),
+                default_password,
+                info,
+                rule: *rule,
+                peer_count: counts.get(&m.guid).copied().unwrap_or(0),
+                shares,
+                created_at: m.created_at,
+                updated_at: m.updated_at,
+            });
+        }
+    }
+    Ok(books)
+}
+
 async fn hydrate_address_book<C: ConnectionTrait>(
     db: &C,
     model: address_book::Model,
     rule: i64,
     cipher: &SecretCipher,
 ) -> AppResult<AddressBook> {
-    let owner = user::Entity::find_by_id(model.owner_user_id)
-        .one(db)
+    Ok(hydrate_address_books(db, vec![(model, rule)], cipher)
         .await?
-        .map(|u| u.username)
-        .unwrap_or_default();
-
-    let peer_count = ab_peer::Entity::find()
-        .filter(ab_peer::Column::AbGuid.eq(&model.guid))
-        .count(db)
-        .await? as i64;
-
-    let shares = list_ab_shares_conn(db, &model.guid).await?;
-    let raw_info: serde_json::Value =
-        serde_json::from_str(&model.info).unwrap_or_else(|_| serde_json::json!({}));
-    let (info, default_password) = decrypt_ab_info(raw_info, cipher)?;
-
-    Ok(AddressBook {
-        guid: model.guid,
-        name: model.name,
-        owner_id: model.owner_user_id,
-        owner,
-        is_personal: model.is_personal != 0,
-        note: model.note,
-        default_password,
-        info,
-        rule,
-        peer_count,
-        shares,
-        created_at: model.created_at,
-        updated_at: model.updated_at,
-    })
+        .remove(0))
 }
 
 async fn get_address_book_conn<C: ConnectionTrait>(
@@ -278,11 +331,12 @@ async fn get_address_book_conn<C: ConnectionTrait>(
     hydrate_address_book(db, model, rule, cipher).await
 }
 
-pub(crate) async fn ensure_personal_ab_conn<C: ConnectionTrait>(
-    db: &C,
+pub(crate) async fn ensure_personal_ab_conn(
+    db: &sea_orm::DatabaseTransaction,
     user_id: i64,
     cipher: &SecretCipher,
 ) -> AppResult<AddressBook> {
+    super::lock_writers(db, super::WriteGuard::Books).await?;
     let existing = address_book::Entity::find()
         .filter(address_book::Column::OwnerUserId.eq(user_id))
         .filter(address_book::Column::IsPersonal.eq(1))
@@ -325,11 +379,15 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
             .all(db)
             .await?;
 
-        let mut books = Vec::with_capacity(models.len());
-        for model in models {
-            books.push(hydrate_address_book(db, model, SHARE_RULE_FULL_CONTROL, cipher).await?);
-        }
-        return Ok(books);
+        return hydrate_address_books(
+            db,
+            models
+                .into_iter()
+                .map(|m| (m, SHARE_RULE_FULL_CONTROL))
+                .collect(),
+            cipher,
+        )
+        .await;
     }
 
     let share_rows = address_book_share::Entity::find()
@@ -360,16 +418,18 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
         .all(db)
         .await?;
 
-    let mut books = Vec::with_capacity(models.len());
-    for model in models {
-        let rule = if model.owner_user_id == user.id {
-            SHARE_RULE_FULL_CONTROL
-        } else {
-            share_rule_map.get(&model.guid).copied().unwrap_or(0)
-        };
-        books.push(hydrate_address_book(db, model, rule, cipher).await?);
-    }
-    Ok(books)
+    let entries = models
+        .into_iter()
+        .map(|m| {
+            let rule = if m.owner_user_id == user.id {
+                SHARE_RULE_FULL_CONTROL
+            } else {
+                share_rule_map.get(&m.guid).copied().unwrap_or(0)
+            };
+            (m, rule)
+        })
+        .collect();
+    hydrate_address_books(db, entries, cipher).await
 }
 
 async fn insert_ab_shares<C: ConnectionTrait>(
@@ -424,7 +484,10 @@ async fn insert_ab_shares<C: ConnectionTrait>(
 
 impl Store {
     pub async fn ensure_personal_ab(&self, user_id: i64) -> AppResult<AddressBook> {
-        ensure_personal_ab_conn(self.db(), user_id, self.cipher()).await
+        let tx = self.db().begin().await?;
+        let book = ensure_personal_ab_conn(&tx, user_id, self.cipher()).await?;
+        tx.commit().await?;
+        Ok(book)
     }
 
     pub async fn get_address_book_by_guid(&self, guid: &str) -> AppResult<AddressBook> {
@@ -481,7 +544,7 @@ impl Store {
         &self,
         user: &User,
     ) -> AppResult<Vec<AddressBook>> {
-        let personal = ensure_personal_ab_conn(self.db(), user.id, self.cipher()).await?;
+        let personal = self.ensure_personal_ab(user.id).await?;
         let mut books = Vec::new();
         books.push(personal);
         books.extend(list_shared_address_books_conn(self.db(), user, self.cipher()).await?);
