@@ -1,9 +1,11 @@
 import type { ops as zhOps } from "../zh-CN/ops";
 
 export const ops: Record<keyof typeof zhOps, string> = {
+  "setup.provision.plaintextTitle": "Export Plaintext Password?",
+  "setup.provision.plaintextConfirm": "Continue",
   "setup.provision.plaintextWarning": "This script will contain the permanent password in plaintext. Anyone with the file or clipboard contents can use it. Continue?",
   "setup.provision.passwordHidden": "Password hidden in preview. Copying or downloading includes it in plaintext.",
-  "setup.provision.linuxRequirements": "Linux auto-install requires curl, Python 3 and sha256sum. Installation stops if the release checksum is missing or mismatched.",
+  "setup.provision.linuxRequirements": "Linux auto-install requires curl. When Python 3 and release SHA-256 metadata are available, the package checksum is verified automatically (set RUSTDESK_REQUIRE_SHA256=1 to require verification).",
   "system.webhook.configured": "Secret configured",
   "system.webhook.preserve": "Leave blank to keep the existing secret",
   "system.webhook.clear": "Clear secret",
@@ -115,6 +117,7 @@ export const ops: Record<keyof typeof zhOps, string> = {
   "system.backup.confirmWebhooks": "• Webhook channels: {count}",
   "system.backup.confirmBtn": "Import Backup",
   "system.backup.imported": "Imported: {strategies} policies, {relays} relays, {groups} groups, {devices} devices, {addressBooks} address books ({peers} peers / {tags} tags), {webhooks} webhooks",
+  "system.backup.importedSkipped": " (missing users skipped: {users})",
   "system.backup.importFailed": "Failed to import backup",
 
   "system.cli.title": "Operations CLI Reference",

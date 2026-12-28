@@ -261,6 +261,14 @@ pub struct ImportReport {
     pub webhooks: usize,
     #[serde(default)]
     pub relay_nodes: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_users: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub skipped_address_books: usize,
+}
+
+fn is_zero(v: &usize) -> bool {
+    *v == 0
 }
 
 fn normalize_backup_tags(tags: &[String]) -> Vec<String> {
@@ -699,20 +707,20 @@ impl Store {
 
         // Pre-seed strategy name -> id map with existing strategies so devices/groups
         // can reference pre-existing strategies as well as imported ones.
-        let lookup = |username: &str| {
-            user_name_to_id
-                .get(username.trim())
-                .copied()
-                .ok_or_else(|| {
-                    AppError::bad_request(format!("Unresolved backup user '{username}'"))
-                })
-        };
+        let mut skipped_user_set: std::collections::BTreeSet<String> =
+            std::collections::BTreeSet::new();
         for g in &snapshot.device_groups {
             for name in &g.member_usernames {
-                lookup(name)?;
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !user_name_to_id.contains_key(trimmed) {
+                    skipped_user_set.insert(trimmed.to_owned());
+                }
             }
             for member in &g.members {
-                lookup(&member.username)?;
+                let trimmed = member.username.trim();
+                if !trimmed.is_empty() && !user_name_to_id.contains_key(trimmed) {
+                    skipped_user_set.insert(trimmed.to_owned());
+                }
                 if !matches!(
                     member.role.trim().to_ascii_lowercase().as_str(),
                     "view_only"
@@ -730,7 +738,10 @@ impl Store {
         }
         for device in &snapshot.devices {
             if let Some(name) = &device.owner_username {
-                lookup(name)?;
+                let trimmed = name.trim();
+                if !trimmed.is_empty() && !user_name_to_id.contains_key(trimmed) {
+                    skipped_user_set.insert(trimmed.to_owned());
+                }
             }
             if device.status.is_some_and(|s| !matches!(s, 0 | 1)) {
                 return Err(AppError::bad_request("Invalid device status"));
@@ -740,9 +751,18 @@ impl Store {
         let mut legacy_keys = HashSet::new();
         let mut personal_owners = HashSet::new();
         for book in &snapshot.address_books {
-            let owner = lookup(&book.owner_username)?;
+            let owner_name = book.owner_username.trim();
+            let Some(&owner) = user_name_to_id.get(owner_name) else {
+                if !owner_name.is_empty() {
+                    skipped_user_set.insert(owner_name.to_owned());
+                }
+                continue;
+            };
             for share in &book.shares {
-                lookup(&share.username)?;
+                let sname = share.username.trim();
+                if !sname.is_empty() && !user_name_to_id.contains_key(sname) {
+                    skipped_user_set.insert(sname.to_owned());
+                }
             }
             if book.is_personal && !personal_owners.insert(owner) {
                 return Err(AppError::bad_request("Duplicate personal address book"));
@@ -1109,7 +1129,12 @@ impl Store {
 
         // 4. Address books (personal + shared), shares, tags, peers
         for ab in snapshot.address_books {
-            let owner_id = lookup(&ab.owner_username)?;
+            let Some(&owner_id) = user_name_to_id.get(ab.owner_username.trim()) else {
+                // Disaster recovery safety: never merge an unknown user's private or shared
+                // address book into the importing admin; skip it cleanly and report it.
+                report.skipped_address_books += 1;
+                continue;
+            };
             let mut name = ab.name.trim().to_owned();
             if name.is_empty() {
                 if !ab.is_personal {
@@ -1419,6 +1444,7 @@ impl Store {
             report.webhooks += 1;
         }
 
+        report.skipped_users = skipped_user_set.into_iter().collect();
         tx.commit().await?;
         Ok(report)
     }

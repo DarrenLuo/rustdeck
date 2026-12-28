@@ -139,13 +139,14 @@ test("letterboxed zoom projection and key release use the emitted mapping", () =
   assert.deepEqual(releaseKey(cmd), { ...cmd, down: false });
 });
 
-test("Linux installer verifies release metadata before installation and never uses shared package paths", () => {
+test("Linux installer uses private temp dirs, verifies SHA-256 when available and falls back without python3", () => {
   const { content } = buildProvisioningScript("linux", { config_string: "abc" },
     { autoInstall: true, permanentPassword: "p'ass" });
   assert.ok(content.includes('TMP_DIR="$(mktemp -d)"'));
   assert.ok(content.includes("trap 'rm -rf \"$TMP_DIR\"' EXIT"));
   assert.doesNotMatch(content, /\/tmp\/rustdesk/);
-  assert.match(content, /sha256sum --check --strict -[\s\S]+apt-get install/);
+  assert.match(content, /command -v python3[\s\S]+sed -n/);
+  assert.match(content, /sha256sum --check --strict -[\s\S]+RUSTDESK_REQUIRE_SHA256[\s\S]+apt-get install/);
   assert.match(content, /--proto-redir "=https"/);
   assert.ok(content.includes("'p'\\''ass'"));
 });

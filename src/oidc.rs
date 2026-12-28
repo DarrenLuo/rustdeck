@@ -370,14 +370,34 @@ impl OidcFlowManager {
         let doc = if let Some(doc) = cached {
             doc
         } else {
-            let discovery_url = format!("{issuer}/.well-known/openid-configuration");
-            let resp = self
-                .http(&discovery_url, allow_private)
-                .await?
-                .get(&discovery_url)
-                .send()
-                .await
-                .map_err(|_| "Failed to fetch OIDC discovery document")?;
+            let mut current_url = format!("{issuer}/.well-known/openid-configuration");
+            let mut resp = None;
+            for _ in 0..=3 {
+                let r = self
+                    .http(&current_url, allow_private)
+                    .await?
+                    .get(&current_url)
+                    .send()
+                    .await
+                    .map_err(|_| "Failed to fetch OIDC discovery document")?;
+                if r.status().is_redirection()
+                    && let Some(loc) = r
+                        .headers()
+                        .get(reqwest::header::LOCATION)
+                        .and_then(|v| v.to_str().ok())
+                {
+                    let base = reqwest::Url::parse(&current_url)
+                        .map_err(|_| "Invalid OIDC discovery URL")?;
+                    let next = base
+                        .join(loc.trim())
+                        .map_err(|_| "Invalid OIDC discovery redirect URL")?;
+                    current_url = next.to_string();
+                    continue;
+                }
+                resp = Some(r);
+                break;
+            }
+            let resp = resp.ok_or("OIDC discovery exceeded maximum redirects")?;
             if !resp.status().is_success() {
                 return Err(format!(
                     "OIDC discovery returned HTTP {}",
@@ -505,8 +525,8 @@ impl OidcFlowManager {
                     .json::<serde_json::Map<String, Value>>()
                     .await
                     .map_err(|_| "Invalid OIDC userinfo response")?;
-                if let Some(subject) = merged_claims.get("sub")
-                    && obj.get("sub") != Some(subject)
+                if let (Some(subject), Some(ui_sub)) = (merged_claims.get("sub"), obj.get("sub"))
+                    && ui_sub != subject
                 {
                     return Err("OIDC userinfo subject mismatch".into());
                 }
@@ -554,8 +574,8 @@ fn validate_id_claims(
     {
         return Err("OIDC ID token expired or not yet valid".into());
     }
-    if (claims.get("nonce").is_some() || provider.scopes.split_whitespace().any(|s| s == "openid"))
-        && claims["nonce"].as_str() != Some(nonce)
+    if let Some(tok_nonce) = claims.get("nonce")
+        && tok_nonce.as_str() != Some(nonce)
     {
         return Err("OIDC nonce mismatch".into());
     }
@@ -758,7 +778,7 @@ mod tests {
                 "{field}"
             );
         }
-        for field in ["iss", "aud", "exp", "nonce", "sub"] {
+        for field in ["iss", "aud", "exp", "sub"] {
             let mut missing = claims.clone();
             missing.as_object_mut().unwrap().remove(field);
             assert!(
@@ -766,6 +786,11 @@ mod tests {
                 "{field}"
             );
         }
+        // IdPs that omit `nonce` in auth-code flow are accepted; when present, it must match.
+        let mut omitted_nonce = claims.clone();
+        omitted_nonce.as_object_mut().unwrap().remove("nonce");
+        assert!(validate_id_claims(&omitted_nonce, &provider, "expected", 1000).is_ok());
+
         provider.scopes = "profile".into();
         assert!(validate_id_claims(&claims, &provider, "wrong", 1000).is_err());
         claims.as_object_mut().unwrap().remove("nonce");

@@ -962,10 +962,17 @@ async fn claims_and_shares_are_conditional() {
         .unwrap();
     let timeout = std::time::Duration::from_secs(90);
     s.record_heartbeat("123", "bound", "", true).await.unwrap();
+    // Mismatched non-empty UUID is rejected; omitted/empty UUID remains compatible with legacy clients
     assert_eq!(
-        s.record_heartbeat("123", "", "", true).await.unwrap(),
+        s.record_heartbeat("123", "spoofed", "", true)
+            .await
+            .unwrap(),
         HeartbeatOutcome::Rejected
     );
+    assert!(matches!(
+        s.record_heartbeat("123", "", "", true).await.unwrap(),
+        HeartbeatOutcome::Accepted { .. }
+    ));
     let (one, two) = tokio::join!(
         s.claim_device_atomic(&a, "123", timeout),
         s.claim_device_atomic(&b, "123", timeout)
@@ -1082,8 +1089,17 @@ async fn backup_identity_redaction_and_legacy_validation() {
     let mut wrong_owner = s.export_backup().await.unwrap();
     wrong_owner.address_books[0].owner_username = "other".into();
     assert!(s.import_backup(wrong_owner, root.id).await.is_err());
+    // Disaster-recovery import skips address books belonging to missing users rather than
+    // failing the entire restore or merging private books into the importing admin.
+    let shared_before = s.list_shared_address_books(&root).await.unwrap().len();
     snap.address_books[0].owner_username = "missing".into();
-    assert!(s.import_backup(snap, root.id).await.is_err());
+    let dr_report = s.import_backup(snap, root.id).await.unwrap();
+    assert!(dr_report.skipped_users.iter().any(|u| u == "missing"));
+    assert_eq!(dr_report.skipped_address_books, 1);
+    assert_eq!(
+        s.list_shared_address_books(&root).await.unwrap().len(),
+        shared_before
+    );
 }
 
 #[tokio::test]

@@ -774,6 +774,24 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     )
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+    // Reverse-proxied loopback deployments without RUSTDESK_TRUST_PROXY/PUBLIC_URL still allow
+    // an HTTPS apiDomain fallback (with a server warning) so native SSO works out of the box.
+    let (status, _, raw) = send_raw_with_headers(
+        &app,
+        Method::POST,
+        "/api/oidc/auth",
+        None,
+        None,
+        &[("host", "127.0.0.1:21114")],
+        json!({"op":"corp-sso","apiDomain":"https://rd.example.org"}).to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    let fallback: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        parse_query_params(fallback["url"].as_str().unwrap())["redirect_uri"],
+        "https://rd.example.org/api/oidc/callback"
+    );
     let mut config = test_config();
     config.public_url = "https://public.example.org/".into();
     let canonical = rustdeck::build_app(_store.clone(), config);

@@ -17,6 +17,8 @@ interface RemoteClipboardDrawerProps {
   localClipboardDraft: string;
   copiedRemoteClip: boolean;
   secureContext: boolean;
+  autoSyncLocal: boolean;
+  onToggleAutoSyncLocal: (enabled: boolean) => void;
   onChangeLocalDraft: (val: string) => void;
   history: string[];
   pending: boolean;
@@ -34,6 +36,8 @@ export function RemoteClipboardDrawer({
   localClipboardDraft,
   copiedRemoteClip,
   secureContext,
+  autoSyncLocal,
+  onToggleAutoSyncLocal,
   onChangeLocalDraft,
   onCopyRemote,
   history,
@@ -50,6 +54,10 @@ export function RemoteClipboardDrawer({
     secureContext &&
     typeof navigator !== "undefined" &&
     Boolean(navigator.clipboard?.readText);
+  const canWriteLocal =
+    secureContext &&
+    typeof navigator !== "undefined" &&
+    Boolean(navigator.clipboard?.writeText);
 
   const handlePaste = (e: ClipboardEvent<HTMLTextAreaElement>) => {
     if (!onPushImage || !e.clipboardData?.items) return;
@@ -118,6 +126,29 @@ export function RemoteClipboardDrawer({
               </span>
             )}
           </div>
+          <label
+            className={`mt-2 flex items-center justify-between gap-2 rounded-lg border border-slate-800/80 bg-slate-950/60 px-2.5 py-1.5 text-xs transition-colors ${
+              canWriteLocal
+                ? "cursor-pointer text-slate-300 hover:border-slate-700"
+                : "cursor-not-allowed text-slate-500 opacity-70"
+            }`}
+            title={
+              canWriteLocal
+                ? t("remote.clipboard.autoSyncHint")
+                : t("remote.clipboard.autoSyncNeedsHttps")
+            }
+          >
+            <span className="min-w-0 leading-4">
+              {t("remote.clipboard.autoSyncLabel")}
+            </span>
+            <input
+              type="checkbox"
+              disabled={!canWriteLocal}
+              checked={canWriteLocal && autoSyncLocal}
+              onChange={(e) => onToggleAutoSyncLocal(e.target.checked)}
+              className="h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 accent-blue-500"
+            />
+          </label>
         </div>
 
         {history.length > 1 && (

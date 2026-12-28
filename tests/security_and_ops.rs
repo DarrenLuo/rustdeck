@@ -597,6 +597,14 @@ async fn audit_note_authorization_and_first_write_window() {
         put_json(&app, "/api/audit", None, body(&other)).await.0,
         StatusCode::FORBIDDEN
     );
+    let long_session = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/audit/file",
+        None,
+        Some(make_note("500001")),
+    )
+    .await;
     let old = expect_ok_json(
         &app,
         Method::POST,
@@ -606,12 +614,34 @@ async fn audit_note_authorization_and_first_write_window() {
     )
     .await;
     let db = Database::connect(sqlite_url_for(&path)).await.unwrap();
-    db.execute_unprepared(
-        "UPDATE audit_logs SET created_at = created_at - 601 WHERE audit_type = 'file'",
-    )
+    db.execute_unprepared(&format!(
+        "UPDATE audit_logs SET created_at = created_at - 3600 WHERE guid = '{}'",
+        long_session["guid"].as_str().unwrap()
+    ))
+    .await
+    .unwrap();
+    db.execute_unprepared(&format!(
+        "UPDATE audit_logs SET created_at = created_at - 86401 WHERE guid = '{}'",
+        old["guid"].as_str().unwrap()
+    ))
     .await
     .unwrap();
     db.close().await.unwrap();
+    // Long remote sessions (>10m, <=24h) can still submit their initial close note
+    assert_eq!(
+        put_json(&app, "/api/audit", None, body(&long_session))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // Once written, unauthenticated overwrite is still rejected
+    assert_eq!(
+        put_json(&app, "/api/audit", None, body(&long_session))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    // Records older than 24h reject unauthenticated writes, while admins can still annotate
     assert_eq!(
         put_json(&app, "/api/audit", None, body(&old)).await.0,
         StatusCode::FORBIDDEN

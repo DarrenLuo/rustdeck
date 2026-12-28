@@ -1,7 +1,9 @@
 export const ops = {
+  "setup.provision.plaintextTitle": "导出含明文密码的脚本",
+  "setup.provision.plaintextConfirm": "继续导出",
   "setup.provision.plaintextWarning": "脚本将包含明文永久密码，任何获得该文件或剪贴板内容的人都能使用此密码。是否继续？",
   "setup.provision.passwordHidden": "预览中已隐藏密码，复制或下载脚本时将包含明文密码。",
-  "setup.provision.linuxRequirements": "Linux 自动安装需要 curl、Python 3 和 sha256sum。缺少发布校验值或校验失败时将停止安装。",
+  "setup.provision.linuxRequirements": "Linux 自动安装需要 curl；当环境具备 Python 3 且发布页包含 SHA-256 摘要时将自动严格校验（如需强制校验可设置 RUSTDESK_REQUIRE_SHA256=1）。",
   "system.webhook.configured": "已配置密钥",
   "system.webhook.preserve": "留空以保留现有密钥",
   "system.webhook.clear": "清除密钥",
@@ -113,6 +115,7 @@ export const ops = {
   "system.backup.confirmWebhooks": "• Webhook 渠道：{count} 个",
   "system.backup.confirmBtn": "开始导入",
   "system.backup.imported": "导入完成：策略 {strategies}、中继 {relays}、群组 {groups}、设备 {devices}、地址簿 {addressBooks}（主机 {peers} / 标签 {tags}）、Webhook {webhooks}",
+  "system.backup.importedSkipped": "（已跳过不存在的用户关联：{users}）",
   "system.backup.importFailed": "导入备份失败",
 
   "system.cli.title": "运维 CLI 速查",

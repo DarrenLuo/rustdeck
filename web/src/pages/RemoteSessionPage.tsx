@@ -224,6 +224,9 @@ export default function RemoteSessionPage({
   const [canvasDragging, setCanvasDragging] = useState(false);
   const [localClipboardDraft, setLocalClipboardDraft] = useState("");
   const [copiedRemoteClip, setCopiedRemoteClip] = useState(false);
+  const [autoSyncLocalClip, setAutoSyncLocalClip] = useState<boolean>(
+    () => readStorage<string>("rustdeck_clip_autosync", "0") === "1",
+  );
   const [activeCursorCss, setActiveCursorCss] = useState<string>("default");
 
   // Mutable refs for hot paths (zero React re-renders per frame/mouse move)
@@ -274,6 +277,7 @@ export default function RemoteSessionPage({
   const readOnlyRef = useRef(readOnly);
   const filesOpenRef = useRef(filesOpen);
   const clipboardOpenRef = useRef(clipboardOpen);
+  const autoSyncLocalClipRef = useRef(autoSyncLocalClip);
   const fileEntriesRef = useRef(fileEntries);
   const hasActiveFileTransferRef = useRef(false);
   const lastProgressPaintRef = useRef<Map<number, number>>(new Map());
@@ -291,6 +295,7 @@ export default function RemoteSessionPage({
   readOnlyRef.current = readOnly;
   filesOpenRef.current = filesOpen;
   clipboardOpenRef.current = clipboardOpen;
+  autoSyncLocalClipRef.current = autoSyncLocalClip;
   fileEntriesRef.current = fileEntries;
   fileCurrentPathRef.current = fileCurrentPath;
   fileIncludeHiddenRef.current = fileIncludeHidden;
@@ -981,6 +986,15 @@ export default function RemoteSessionPage({
             setCopiedRemoteClip(false);
             setClipboardHistory((prev) => [msg.text, ...prev.filter((item) => item !== msg.text)].slice(0, 5));
             if (!clipboardOpenRef.current) setClipboardUnread(true);
+            if (
+              autoSyncLocalClipRef.current &&
+              typeof window !== "undefined" &&
+              window.isSecureContext &&
+              typeof navigator !== "undefined" &&
+              navigator.clipboard?.writeText
+            ) {
+              void navigator.clipboard.writeText(msg.text).catch(() => {});
+            }
             break;
           case "clipboard_image":
             if (readOnlyRef.current) break;
@@ -2490,6 +2504,11 @@ export default function RemoteSessionPage({
           localClipboardDraft={localClipboardDraft}
           copiedRemoteClip={copiedRemoteClip}
           secureContext={secureContext}
+          autoSyncLocal={autoSyncLocalClip}
+          onToggleAutoSyncLocal={(enabled) => {
+            setAutoSyncLocalClip(enabled);
+            writeStorage("rustdeck_clip_autosync", enabled ? "1" : "0");
+          }}
           onChangeLocalDraft={setLocalClipboardDraft}
           history={clipboardHistory}
           pending={clipboardPending}

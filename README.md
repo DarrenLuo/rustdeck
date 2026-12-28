@@ -599,7 +599,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 
 1. **零默认凭据安全初始化**：RustDeck 不再内置默认管理员账号密码。首次部署后请通过启动日志中的一次性 `Setup Token`（或在容器内执行 `rustdeck init-admin --password-stdin`）创建强密码管理员账号。
 2. **开启 TOTP 2FA 并离线保管恢复码**：通过控制台左侧 **「安全与 2FA」** 或顶栏状态胶囊绑定身份验证器，妥善保存 8 组一次性恢复码。
-3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`）与 `RUSTDESK_PUBLIC_URL=https://rd.example.com`（固定 OIDC 规范回调地址），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备；`RUSTDESK_CORS_ORIGIN` 默认已收紧为仅同源，Webhook/OIDC 出站默认拦截回环/私网/云元数据地址（内网自建 IdP 或机器人可显式设置 `RUSTDESK_ALLOW_PRIVATE_OUTBOUND=true`）。
+3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`）与 `RUSTDESK_PUBLIC_URL=https://rd.example.com`（固定 OIDC 规范回调地址），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备；`RUSTDESK_CORS_ORIGIN` 默认已收紧为仅同源，Webhook/OIDC 出站默认拦截回环与云元数据地址并允许局域网 RFC1918 服务（同机 `localhost` IdP/机器人可显式设置 `RUSTDESK_ALLOW_PRIVATE_OUTBOUND=true`）。
 4. **定期备份配置与密钥**：在控制台 **「系统与集成」** 定期导出逻辑快照 JSON（默认已脱敏密码与 Webhook 密钥；若勾选导出明文凭据请务必加密保存），同时备份数据库文件（或 `pg_dump`/`mysqldump`）与 Ed25519 信令密钥（内置模式为 `rustdeck_data` 卷内的 `/data/id_ed25519*`，外挂 `hbbs` 模式为 `./data/hbbs/id_ed25519*`）。
 5. **非 root 最小权限运行**：容器默认以非 root UID `10001:10001` 运行；在 TrueNAS SCALE 上可通过 `RUSTDESK_UID=568` / `RUSTDESK_GID=568` 直接对齐系统 `apps` 用户，避免以 root 权限挂载宿主机数据集。
 
@@ -629,7 +629,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | 审计日志自动保留天数（每小时后台清理过期 Token、2FA 挑战与超期审计；设 `0` 永久保留审计） |
 | `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `""` | 允许的 CORS Origin（默认留空仅允许同源访问；如需跨源可显式设为逗号分隔域名列表或 `*`） |
 | `RUSTDESK_PUBLIC_URL` | `--public-url` | `""` | 可选，规范公网访问地址（如 `https://rd.example.com`）；设置后 OIDC `redirect_uri` 强制使用此域名，防止 `Host` / `apiDomain` 篡改 |
-| `RUSTDESK_ALLOW_PRIVATE_OUTBOUND` | `--allow-private-outbound` | `false` | 是否允许 Webhook 与 OIDC 出站访问私网/回环/链路本地 IP（默认 `false` 防 SSRF；内网自建 IdP 或推送服务可显式设为 `true`） |
+| `RUSTDESK_ALLOW_PRIVATE_OUTBOUND` | `--allow-private-outbound` | `false` | 是否放行 Webhook 与 OIDC 出站访问本机回环/链路本地 IP（默认 `false` 拦截回环与云元数据防 SSRF，同时允许局域网 RFC1918 服务并尊重代理；仅同机 `localhost` 集成需设为 `true`） |
 | `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | 单个 HTTP 请求体最大字节数（默认 `2 MiB`，最小 `65536`） |
 | `RUSTDESK_RENDEZVOUS_ENABLED` | `--rendezvous-enabled` | `false` | 是否启用内置净室 Rendezvous 信令引擎（完全替代外部 `hbbs`，与 `RUSTDESK_HBBS_PROXY_ADDR` 互斥） |
 | `RUSTDESK_RENDEZVOUS_ADDR` | `--rendezvous-addr` | `0.0.0.0:21116` | 内置信令 TCP + UDP 监听地址（标准端口 `21116`） |

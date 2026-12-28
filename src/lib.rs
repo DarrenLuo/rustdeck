@@ -93,6 +93,7 @@ fn build_app_with_events(
     builtin_relay: Option<relay::BuiltinRelayHandle>,
     events: events::ConsoleEventHub,
 ) -> Router {
+    notify::configure_allow_private_outbound(config.allow_private_outbound);
     let state = api::AppState {
         store,
         config,

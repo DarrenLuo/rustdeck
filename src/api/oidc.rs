@@ -130,8 +130,13 @@ fn resolve_public_base_url(
             reqwest::Url::parse(hint).map_err(|_| AppError::bad_request("Invalid apiDomain"))?;
         let expected = reqwest::Url::parse(&format!("{}://{host}", url.scheme()))
             .map_err(|_| AppError::bad_request("Invalid request Host"))?;
+        let host_is_loopback = expected
+            .host_str()
+            .is_some_and(|h| matches!(h, "localhost" | "127.0.0.1" | "::1" | "[::1]"));
+        let origin_matches = url.origin() == expected.origin();
+        let allowed_proxied_https = host_is_loopback && url.scheme() == "https";
         if !matches!(url.scheme(), "http" | "https")
-            || url.origin() != expected.origin()
+            || (!origin_matches && !allowed_proxied_https)
             || (proto == "https" && url.scheme() != "https")
             || url.path() != "/"
             || url.query().is_some()
@@ -142,6 +147,14 @@ fn resolve_public_base_url(
             return Err(AppError::bad_request(
                 "apiDomain must match the request host",
             ));
+        }
+        if !origin_matches {
+            warn!(
+                api_domain = %url.origin().ascii_serialization(),
+                host = %host,
+                "Accepting HTTPS apiDomain behind loopback reverse proxy; set RUSTDESK_PUBLIC_URL or RUSTDESK_TRUST_PROXY=true to pin the canonical origin"
+            );
+            return Ok(url.origin().ascii_serialization());
         }
         return Ok(expected.origin().ascii_serialization());
     }

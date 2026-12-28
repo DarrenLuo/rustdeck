@@ -137,18 +137,22 @@ export function BackupAndCliSection({
     try {
       const res = await importBackup(parsed);
       const c = res.imported;
+      const baseMsg = t("system.backup.imported", {
+        strategies: c.strategies,
+        relays: c.relay_nodes ?? 0,
+        groups: c.device_groups,
+        devices: c.devices,
+        addressBooks: c.address_books,
+        peers: c.peers,
+        tags: c.tags,
+        webhooks: c.webhooks,
+      });
+      const skippedUsers = c.skipped_users ?? [];
       showToast(
-        t("system.backup.imported", {
-          strategies: c.strategies,
-          relays: c.relay_nodes ?? 0,
-          groups: c.device_groups,
-          devices: c.devices,
-          addressBooks: c.address_books,
-          peers: c.peers,
-          tags: c.tags,
-          webhooks: c.webhooks,
-        }),
-        "success",
+        skippedUsers.length > 0
+          ? `${baseMsg}${t("system.backup.importedSkipped", { users: skippedUsers.join(", ") })}`
+          : baseMsg,
+        skippedUsers.length > 0 ? "warning" : "success",
       );
       await onBackupImported();
     } catch (err) {

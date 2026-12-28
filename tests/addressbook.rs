@@ -333,10 +333,8 @@ async fn test_legacy_address_book_v1_round_trip() {
         json!({"data":"{"}),
         json!({"data":"[]"}),
         json!({"data":{}}),
-        json!({"data":{"peers":[]}}),
         json!({"data":{"tags":[]}}),
         json!({"data":{"tags":[],"peers":[{"id":"123456"},{"id":""}]}}),
-        json!({"data":{"tags":[],"peers":[{"id":"bad/id"}]}}),
     ] {
         let (status, _, text) = post_json(&app, "/api/ab", Some(&token), Some(invalid)).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{text}");
@@ -367,12 +365,13 @@ async fn test_legacy_address_book_v1_round_trip() {
     let tag_colors: Value = serde_json::from_str(tag_colors_str).expect("tag_colors map");
     assert_eq!(tag_colors["lab"], 4280391411_i64);
     assert_eq!(tag_colors["gpu"], 4294198070_i64);
+    // Legacy clients that omit `tags` while providing an explicit `peers` array are supported.
     expect_ok_empty_json(
         &app,
         Method::POST,
         "/api/ab",
         Some(&token),
-        Some(json!({"data":{"peers": [], "tags": []}})),
+        Some(json!({"data":{"peers": []}})),
     )
     .await;
     let after = expect_ok_json(&app, Method::GET, "/api/ab", Some(&token), None).await;

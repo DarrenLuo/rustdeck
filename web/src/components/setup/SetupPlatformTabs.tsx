@@ -4,6 +4,7 @@ import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
 import type { DesktopOs } from "../../utils/format";
 import { buildProvisioningScript } from "../../utils/provisioning";
+import { useConfirm } from "../ConfirmDialog";
 import { PasswordInput } from "../PasswordInput";
 
 interface SetupPlatformTabsProps {
@@ -60,6 +61,7 @@ export function SetupPlatformTabs({
   onCopy,
 }: SetupPlatformTabsProps) {
   const { t } = useI18n();
+  const confirm = useConfirm();
   const ready = Boolean(config?.config_string);
   const [autoInstall, setAutoInstall] = useState(true);
   const [permanentPassword, setPermanentPassword] = useState("");
@@ -72,14 +74,22 @@ export function SetupPlatformTabs({
     });
   }, [platform, config, autoInstall, permanentPassword]);
 
-  const scriptForExport = () => {
+  const scriptForExport = async () => {
     if (!config || !provisioning) return null;
-    if (permanentPassword && !window.confirm(t("setup.provision.plaintextWarning"))) return null;
+    if (permanentPassword) {
+      const ok = await confirm({
+        title: t("setup.provision.plaintextTitle"),
+        message: t("setup.provision.plaintextWarning"),
+        confirmText: t("setup.provision.plaintextConfirm"),
+        danger: true,
+      });
+      if (!ok) return null;
+    }
     return buildProvisioningScript(platform, config, { autoInstall, permanentPassword });
   };
 
-  const handleDownloadScript = () => {
-    const script = scriptForExport();
+  const handleDownloadScript = async () => {
+    const script = await scriptForExport();
     if (!script) return;
     const blob = new Blob([`${script.content}\n`], {
       type: "text/plain;charset=utf-8",
@@ -333,7 +343,7 @@ export function SetupPlatformTabs({
             <button
               type="button"
               disabled={!provisioning}
-              onClick={handleDownloadScript}
+              onClick={() => void handleDownloadScript()}
               className="inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/35 bg-cyan-500/12 px-3 py-1.5 text-[13px] font-medium text-cyan-200 transition-colors hover:bg-cyan-500/20 disabled:opacity-40"
             >
               <Download className="h-3.5 w-3.5" aria-hidden="true" />
@@ -386,8 +396,10 @@ export function SetupPlatformTabs({
             value={provisioning?.content ?? ""}
             ready={Boolean(provisioning)}
             onCopy={() => {
-              const script = scriptForExport();
-              if (script) onCopy(script.content, t("setup.provision.copyLabel"));
+              void (async () => {
+                const script = await scriptForExport();
+                if (script) onCopy(script.content, t("setup.provision.copyLabel"));
+              })();
             }}
           />
         </div>

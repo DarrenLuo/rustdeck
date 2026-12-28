@@ -207,6 +207,25 @@ impl RemoteSessionManager {
             .map(|t| t.payload)
     }
 
+    /// Returns whether pending ticket queues currently have capacity for `user_id`
+    /// without allocating or mutating ticket state.
+    pub fn has_pending_ticket_capacity_for(&self, user_id: i64) -> bool {
+        let now = Instant::now();
+        let mut map = self
+            .tickets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        map.retain(|_, v| v.expires_at > now);
+        if map.len() >= MAX_PENDING_TICKETS {
+            return false;
+        }
+        let user_pending = map
+            .values()
+            .filter(|v| v.payload.user_id == user_id)
+            .count();
+        user_pending < MAX_PENDING_TICKETS_PER_USER
+    }
+
     /// Returns whether both global capacity and per-user concurrency cap currently permit
     /// starting a new session for `user_id`.
     pub fn has_available_slot_for(&self, user_id: i64, is_admin: bool) -> bool {

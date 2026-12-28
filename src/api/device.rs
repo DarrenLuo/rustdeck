@@ -290,7 +290,7 @@ pub async fn update_audit(
         let now = crate::store::now_ts();
         update = update
             .filter(Column::Note.eq(""))
-            .filter(Column::CreatedAt.between(now - 600, now));
+            .filter(Column::CreatedAt.between(now - 86_400, now));
     }
     if update.exec(state.store.db()).await?.rows_affected == 0 {
         return Err(AppError::forbidden("Audit note cannot be updated"));

@@ -403,6 +403,8 @@ export interface BackupImportCounts {
   tags: number;
   webhooks: number;
   relay_nodes?: number;
+  skipped_users?: string[];
+  skipped_address_books?: number;
 }
 
 export interface BackupImportResponse {

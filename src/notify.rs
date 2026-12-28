@@ -2,6 +2,7 @@ use crate::error::{AppError, AppResult};
 use crate::store::{Store, WebhookConfig};
 use serde_json::{Value, json};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::Semaphore;
@@ -24,26 +25,38 @@ fn restricted_address(ip: IpAddr) -> bool {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_link_local()
-                || ip.is_private()
                 || ip.is_multicast()
                 || ip.is_documentation()
                 || a == 0
                 || a >= 240
-                || (a == 100 && (64..=127).contains(&b))
                 || (a == 198 && (18..=19).contains(&b))
         }
         IpAddr::V6(ip) => {
             let [a, b, ..] = ip.segments();
+            let is_aws_imds_v6 = ip.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_multicast()
                 || ip.is_unicast_link_local()
-                || ip.is_unique_local()
+                || is_aws_imds_v6
                 || (a == 0x2001 && b == 0xdb8)
                 || (a & 0xfff0 == 0x3ff0)
                 || ip.to_ipv4().is_some()
         }
     }
+}
+
+fn has_configured_outbound_proxy() -> bool {
+    [
+        "HTTP_PROXY",
+        "http_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "ALL_PROXY",
+        "all_proxy",
+    ]
+    .iter()
+    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
 }
 
 pub(crate) struct OutboundTarget {
@@ -52,15 +65,15 @@ pub(crate) struct OutboundTarget {
 }
 
 impl OutboundTarget {
-    /// Pin checked DNS answers for this request, preserving the original Host and TLS name.
+    /// Pin checked DNS answers for direct connections while still honoring operator-configured
+    /// system proxies (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`).
     pub(crate) fn client(
         &self,
         builder: reqwest::ClientBuilder,
     ) -> Result<reqwest::Client, String> {
-        let mut builder = builder
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-        if let Some(domain) = self.url.domain()
+        let mut builder = builder.redirect(reqwest::redirect::Policy::none());
+        if !has_configured_outbound_proxy()
+            && let Some(domain) = self.url.domain()
             && !self.addresses.is_empty()
         {
             builder = builder.resolve_to_addrs(domain, &self.addresses);
@@ -246,8 +259,16 @@ pub async fn send_single_webhook(
     Ok(code)
 }
 
-/// Background and remote session callers only have a Store. Use the same
-/// process settings as the server, failing closed outside the server CLI.
+static DEFAULT_ALLOW_PRIVATE_OUTBOUND: AtomicBool = AtomicBool::new(false);
+
+/// Configures the process-level default outbound SSRF policy for background
+/// webhook dispatchers that only hold a [`Store`].
+pub fn configure_allow_private_outbound(allow: bool) {
+    DEFAULT_ALLOW_PRIVATE_OUTBOUND.store(allow, Ordering::Relaxed);
+}
+
+/// Background and remote session callers only have a Store. Uses the policy configured
+/// by `build_app_with_events` (defaulting fail-closed to `false`).
 pub fn dispatch_event(
     store: Store,
     event: &'static str,
@@ -255,11 +276,7 @@ pub fn dispatch_event(
     message: String,
     data: Value,
 ) {
-    use clap::Parser;
-    static ALLOW_PRIVATE: OnceLock<bool> = OnceLock::new();
-    let allow_private = *ALLOW_PRIVATE.get_or_init(|| {
-        crate::cli::Cli::try_parse().is_ok_and(|cli| cli.config.allow_private_outbound)
-    });
+    let allow_private = DEFAULT_ALLOW_PRIVATE_OUTBOUND.load(Ordering::Relaxed);
     dispatch_event_with_options(store, event, title, message, data, allow_private);
 }
 
@@ -325,15 +342,11 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn outbound_policy_blocks_special_addresses_and_invalid_schemes() {
+    async fn outbound_policy_blocks_loopback_metadata_and_allows_lan_by_default() {
         for host in [
             "127.1.2.3",
             "127.1",
             "0.0.0.0",
-            "10.1.2.3",
-            "172.31.1.1",
-            "192.168.1.2",
-            "100.64.0.1",
             "169.254.169.254",
             "192.0.2.1",
             "224.1.1.1",
@@ -350,11 +363,18 @@ mod tests {
             assert!(validate_outbound_url(&url, false).await.is_err(), "{host}");
             assert!(validate_outbound_url(&url, true).await.is_ok(), "{host}");
         }
-        assert!(
-            validate_outbound_url("https://1.1.1.1", false)
-                .await
-                .is_ok()
-        );
+        // Self-hosted LAN RFC1918 / CGNAT targets are allowed by default while
+        // loopback and cloud metadata remain blocked.
+        for host in [
+            "10.1.2.3",
+            "172.31.1.1",
+            "192.168.1.2",
+            "100.64.0.1",
+            "1.1.1.1",
+        ] {
+            let url = format!("http://{host}/");
+            assert!(validate_outbound_url(&url, false).await.is_ok(), "{host}");
+        }
         assert!(
             validate_outbound_url("ftp://example.org", true)
                 .await

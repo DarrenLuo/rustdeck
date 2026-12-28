@@ -277,36 +277,13 @@ async fn issue_guest_ticket(
             .into_response());
     }
 
-    if !state.remote_manager.has_available_slot_for(0, false) {
+    if !state.remote_manager.has_available_slot_for(0, false)
+        || !state.remote_manager.has_pending_ticket_capacity_for(0)
+    {
         return Err(AppError::too_many_requests(
             "Maximum concurrent Web Remote Control sessions reached",
         ));
     }
-
-    // The remote manager checks its global and per-user pending limits only
-    // when issuing a ticket. Probe with an expired, targetless guest ticket
-    // and immediately discard it before spending a use. Concurrent issuance
-    // can still race the probe, so refund any failure below.
-    let probe = state
-        .remote_manager
-        .issue_ticket(RemoteTicketPayload {
-            user_id: 0,
-            username: String::new(),
-            display_name: String::new(),
-            is_admin: false,
-            device_id: String::new(),
-            device_hostname: String::new(),
-            saved_password: None,
-            client_ip: String::new(),
-            read_only: true,
-            allow_file_transfer: false,
-            watermark_text: None,
-            expires_at: Some(0),
-            share_id: None,
-            session_mode: crate::remote::RemoteSessionMode::Desktop,
-        })
-        .map_err(AppError::too_many_requests)?;
-    state.remote_manager.consume_ticket(&probe);
 
     let grant = match state
         .store

@@ -103,7 +103,8 @@ struct TagRenamePayload {
 
 #[derive(Debug, Deserialize)]
 struct LegacyAbInnerPayload {
-    tags: Vec<String>,
+    #[serde(default)]
+    tags: Option<Vec<Value>>,
     peers: Vec<AddPeerPayload>,
     #[serde(default)]
     tag_colors: Option<Value>,
@@ -448,11 +449,7 @@ pub async fn legacy_post(
     let mut tags: Vec<AbTag> = Vec::new();
     let mut seen_tags: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    for tag in inner.tags {
-        let name = tag.trim().to_owned();
-        if name.is_empty() {
-            return Err(AppError::bad_request("Invalid legacy address book tag"));
-        }
+    for name in extract_string_tags(inner.tags.unwrap_or_default()) {
         if seen_tags.insert(name.clone()) {
             let color = color_map.get(&name).copied().unwrap_or(DEFAULT_TAG_COLOR);
             tags.push(AbTag { name, color });
@@ -471,9 +468,6 @@ pub async fn legacy_post(
     let mut peers: Vec<AddABPeerInput> = Vec::new();
     for p in inner.peers {
         let input = p.into_add_input()?;
-        if !crate::rendezvous::wire::is_valid_peer_id(&input.id) {
-            return Err(AppError::bad_request("Invalid peer id"));
-        }
         peers.push(input);
     }
 

@@ -38,8 +38,14 @@ impl Store {
 
         let saved = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
-            // Reject UUID spoofing attempts against already-bound devices.
-            if !ex_uuid.is_empty() && ex_uuid != in_uuid {
+            // Reject explicit UUID mismatches unconditionally; for older/minimal clients that
+            // omit `uuid`, allow re-login only when the device is already owned by the same user,
+            // while still requiring a matching UUID before binding or changing ownership.
+            let is_same_owner = ex.user_id == Some(input.user_id);
+            if !ex_uuid.is_empty()
+                && ((!in_uuid.is_empty() && ex_uuid != in_uuid)
+                    || (in_uuid.is_empty() && !is_same_owner))
+            {
                 tracing::warn!(
                     device_id = %clean_id,
                     user_id = input.user_id,
@@ -318,7 +324,9 @@ impl Store {
 
         let need_sysinfo = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
-            if !ex_uuid.is_empty() && ex_uuid != in_uuid {
+            // Reject explicit UUID spoofing, while still allowing legacy clients that omit
+            // `uuid` on heartbeat to maintain online presence without changing the stored UUID.
+            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
                 tracing::warn!(
                     device_id = %clean_id,
                     "Rejected heartbeat due to UUID mismatch"
