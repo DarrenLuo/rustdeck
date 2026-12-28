@@ -193,20 +193,20 @@ cp .env.example .env
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
 
-# 查看自动生成的 Ed25519 公钥（填入客户端 Key）
-cat ./data/id_ed25519.pub
+# 查看自动生成的 Ed25519 公钥（填入客户端 Key；默认存放在命名卷 rustdeck_data 的 /data 中）
+docker exec rustdeck cat /data/id_ed25519.pub
 
 # 如需叠加内置 PostgreSQL 或 MySQL：
 # docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres up -d
 ```
 
 > [!TIP]
-> **从原有 `hbbs` 零重配平滑迁移**：只需在启动前将旧 `hbbs` 的 `id_ed25519` 与 `id_ed25519.pub` 复制到 `./data/` 目录下（或设置 `RUSTDESK_RENDEZVOUS_KEY_FILE` 指向原密钥），所有现有桌面/移动端客户端**无需修改 Key 或任何配置**，同时立即获得跨公网真源 IP 打洞、新版 1.4.x/1.5.x+ 原生 `KeyExchange` 加密通信与信令层零信任 ACL。
+> **从原有 `hbbs` 零重配平滑迁移**：只需在启动前将旧 `hbbs` 的 `id_ed25519` 与 `id_ed25519.pub` 复制进 `rustdeck_data` 卷的 `/data/` 目录（或改用宿主机目录挂载并设置 `RUSTDESK_RENDEZVOUS_KEY_FILE` 指向原密钥），所有现有桌面/移动端客户端**无需修改 Key 或任何配置**，同时立即获得跨公网真源 IP 打洞、新版 1.4.x/1.5.x+ 原生 `KeyExchange` 加密通信与信令层零信任 ACL。
 >
 > [!NOTE]
-> **非 root 安全运行与 TrueNAS SCALE 零权限折腾**：官方镜像默认以非 root 用户 **`10001:10001`** 运行（并开启 `no-new-privileges:true`）。
+> **非 root 安全运行与数据卷迁移**：官方镜像默认以非 root 用户 **`10001:10001`** 运行（并开启 `no-new-privileges:true`），`docker-compose.yml` 默认使用命名卷 **`rustdeck_data:/data`**，避免全新 Linux 宿主机自动创建 root 属主绑定目录导致启动无写权限。
+> - **从早期 `./data:/data` 绑定挂载升级**：升级前先将旧 `./data` 里的 `rustdesk.db*` 与 `id_ed25519*` 迁入 `rustdeck_data` 卷，或在 `docker-compose.yml` 中显式改回 `./data:/data`（请确保 `./data` 不包含 Postgres/MySQL 子目录，并执行一次 `chown -R 10001:10001 ./data`）。
 > - **TrueNAS SCALE 用户**：直接在 `.env` 中设置 `RUSTDESK_UID=568`、`RUSTDESK_GID=568`（对应 TrueNAS 内置 `apps` 用户），并确保挂载数据集归属 `apps:apps`（如从早期 root 容器升级，执行一次 `chown -R 568:568 /mnt/<pool>/<dataset>` 即可）。
-> - **普通 Linux 宿主机升级**：如 `./data` 曾由旧版 root 容器创建，升级前执行一次 `chown -R 10001:10001 ./data`（或在 `.env` 中指定你自己的 `RUSTDESK_UID` / `RUSTDESK_GID`）。
 
 #### 2. 仅运行 RustDeck 控制平面（Standalone，默认 SQLite）
 
@@ -265,8 +265,9 @@ cat ./data/hbbs/id_ed25519.pub
 #### 4. RustDeck + 内置 PostgreSQL 16
 
 ```bash
-# 先在 .env 中设置（如修改了 RUSTDESK_PG_PASS，请同步替换密码）：
-# RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+# 先在 .env 中设置独立强密码（无默认弱密码，可用 `openssl rand -hex 32` 生成）：
+# POSTGRES_PASSWORD=<强密码>
+# RUSTDESK_DATABASE_URL=postgres://rustdesk:<强密码>@postgres:5432/rustdesk
 
 docker compose --profile postgres up -d
 
@@ -280,8 +281,10 @@ docker compose --profile postgres --profile full up -d
 #### 5. RustDeck + 内置 MySQL 8.4
 
 ```bash
-# 先在 .env 中设置（如修改了 RUSTDESK_MYSQL_PASS，请同步替换密码）：
-# RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+# 先在 .env 中设置独立强密码（无默认弱密码，请分别生成两个密码）：
+# MYSQL_ROOT_PASSWORD=<root强密码>
+# MYSQL_PASSWORD=<应用强密码>
+# RUSTDESK_DATABASE_URL=mysql://rustdesk:<应用强密码>@mysql:3306/rustdesk
 
 docker compose --profile mysql up -d
 
@@ -564,40 +567,40 @@ RustDeck 基于 **SeaORM** 异步存储层，开箱默认零配置嵌入式 **SQ
 所有 CLI 子命令均遵循 `.env` 自动探测规则，也可显式通过 `--db` 或 `--database-url` 指定目标数据库：
 
 ```bash
-# 0. 空库首次创建管理员账号（仅在数据库无任何用户时允许执行）
-./rustdeck init-admin --user admin --password "YourStrongPassword123" --display-name "Administrator"
+# 0. 空库首次创建管理员账号（推荐通过 --password-stdin 避免密码出现在进程参数列表中）
+printf '%s\n' '<你的强密码>' | ./rustdeck init-admin --user admin --password-stdin --display-name "Administrator"
 
-# 1. 紧急重置指定用户密码，并立即吊销该用户所有已登录终端的 Token
-./rustdeck reset-password --user admin --password "NewStrongPassword123"
+# 1. 紧急重置指定用户密码，并立即吊销该用户所有已登录终端的 Token 与待完成 2FA 挑战
+printf '%s\n' '<新强密码>' | ./rustdeck reset-password --user admin --password-stdin
 
 # 2. 紧急解除指定用户的 TOTP 2FA（手机丢失且 8 组恢复码均遗失时使用）
 ./rustdeck reset-2fa --user admin
 
-# 3. 跨数据库引擎全量无损迁移（SQLite <-> PostgreSQL <-> MySQL）
+# 3. 跨数据库引擎全量无损迁移（源 SQLite 以只读校验打开，--clear-target 默认拒绝空源覆盖非空库）
 ./rustdeck migrate-data \
   --from sqlite://./data/rustdesk.db \
   --to mysql://rustdesk:password@127.0.0.1:3306/rustdesk \
   --clear-target
 
-# 4. 首次加密历史明文敏感字段，或将主密钥从旧密钥轮换至当前 RUSTDESK_MASTER_KEY
+# 4. 首次加密历史明文敏感字段，或在短暂停写维护窗口内轮换主密钥（缺少新密钥默认拒绝静默解密，需显式 --allow-plaintext-decrypt）
 ./rustdeck encrypt-secrets --master-key <新64位Hex或Base64密钥>
-./rustdeck encrypt-secrets --old-key <旧密钥> --master-key <新密钥>
+printf '%s\n' '<旧密钥>' | ./rustdeck encrypt-secrets --old-key-stdin --master-key <新密钥>
 ```
 
 Docker Compose 部署环境下可直接通过容器执行：
 
 ```bash
-docker exec -it rustdeck rustdeck init-admin --user admin --password "YourStrongPassword123"
-docker exec -it rustdeck rustdeck reset-password --user admin --password "NewStrongPassword123"
+printf '%s\n' '<你的强密码>' | docker exec -i rustdeck rustdeck init-admin --user admin --password-stdin
+printf '%s\n' '<新强密码>' | docker exec -i rustdeck rustdeck reset-password --user admin --password-stdin
 docker exec -it rustdeck rustdeck reset-2fa --user admin
 ```
 
 ### 公网部署安全建议
 
-1. **零默认凭据安全初始化**：RustDeck 不再内置默认管理员账号密码。首次部署后请通过启动日志中的一次性 `Setup Token`（或在容器内执行 `rustdeck init-admin`）创建强密码管理员账号。
+1. **零默认凭据安全初始化**：RustDeck 不再内置默认管理员账号密码。首次部署后请通过启动日志中的一次性 `Setup Token`（或在容器内执行 `rustdeck init-admin --password-stdin`）创建强密码管理员账号。
 2. **开启 TOTP 2FA 并离线保管恢复码**：通过控制台左侧 **「安全与 2FA」** 或顶栏状态胶囊绑定身份验证器，妥善保存 8 组一次性恢复码。
-3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备，并收紧 `RUSTDESK_CORS_ORIGIN`。
-4. **定期备份配置与密钥**：在控制台 **「系统与集成」** 定期导出逻辑快照 JSON（妥善加密保存），同时备份数据库文件（或 `pg_dump`/`mysqldump`）与 Ed25519 信令密钥（内置模式为 `./data/id_ed25519*`，外挂 `hbbs` 模式为 `./data/hbbs/id_ed25519*`）。
+3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`）与 `RUSTDESK_PUBLIC_URL=https://rd.example.com`（固定 OIDC 规范回调地址），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备；`RUSTDESK_CORS_ORIGIN` 默认已收紧为仅同源，Webhook/OIDC 出站默认拦截回环/私网/云元数据地址（内网自建 IdP 或机器人可显式设置 `RUSTDESK_ALLOW_PRIVATE_OUTBOUND=true`）。
+4. **定期备份配置与密钥**：在控制台 **「系统与集成」** 定期导出逻辑快照 JSON（默认已脱敏密码与 Webhook 密钥；若勾选导出明文凭据请务必加密保存），同时备份数据库文件（或 `pg_dump`/`mysqldump`）与 Ed25519 信令密钥（内置模式为 `rustdeck_data` 卷内的 `/data/id_ed25519*`，外挂 `hbbs` 模式为 `./data/hbbs/id_ed25519*`）。
 5. **非 root 最小权限运行**：容器默认以非 root UID `10001:10001` 运行；在 TrueNAS SCALE 上可通过 `RUSTDESK_UID=568` / `RUSTDESK_GID=568` 直接对齐系统 `apps` 用户，避免以 root 权限挂载宿主机数据集。
 
 ---
@@ -605,7 +608,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ 完整环境变量参考表
 
-所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **42 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密）：
+所有核心配置项均同时支持 **CLI 参数**、**系统环境变量** 与 **`.env` 文件**（详见 [`.env.example`](./.env.example)），以下与 `src/config.rs` 中的 **44 个核心配置项**一一对应（不再通过环境变量预设默认管理员账密，且敏感项均启用 `hide_env_values` 避免 `--help` 泄漏）：
 
 | 环境变量 | CLI 参数 | 默认值 | 说明 |
 | --- | --- | --- | --- |
@@ -624,7 +627,9 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_TRUST_PROXY` | `--trust-proxy` | `false` | 是否信任反代透传的 `X-Forwarded-For` / `X-Real-IP`（仅位于受信任 Caddy/Nginx 后设为 `true`） |
 | `RUSTDESK_ALLOW_UNBOUND_REGISTER` | `--allow-unbound-register` | `true` | 是否允许未绑定陌生设备通过 `/api/sysinfo` / `/api/heartbeat` 自动入库（公网私有部署建议 `false`） |
 | `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | 审计日志自动保留天数（每小时后台清理过期 Token、2FA 挑战与超期审计；设 `0` 永久保留审计） |
-| `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `*` | 允许的 CORS Origin（公网可限制为控制台域名，多个域名用英文逗号分隔） |
+| `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `""` | 允许的 CORS Origin（默认留空仅允许同源访问；如需跨源可显式设为逗号分隔域名列表或 `*`） |
+| `RUSTDESK_PUBLIC_URL` | `--public-url` | `""` | 可选，规范公网访问地址（如 `https://rd.example.com`）；设置后 OIDC `redirect_uri` 强制使用此域名，防止 `Host` / `apiDomain` 篡改 |
+| `RUSTDESK_ALLOW_PRIVATE_OUTBOUND` | `--allow-private-outbound` | `false` | 是否允许 Webhook 与 OIDC 出站访问私网/回环/链路本地 IP（默认 `false` 防 SSRF；内网自建 IdP 或推送服务可显式设为 `true`） |
 | `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | 单个 HTTP 请求体最大字节数（默认 `2 MiB`，最小 `65536`） |
 | `RUSTDESK_RENDEZVOUS_ENABLED` | `--rendezvous-enabled` | `false` | 是否启用内置净室 Rendezvous 信令引擎（完全替代外部 `hbbs`，与 `RUSTDESK_HBBS_PROXY_ADDR` 互斥） |
 | `RUSTDESK_RENDEZVOUS_ADDR` | `--rendezvous-addr` | `0.0.0.0:21116` | 内置信令 TCP + UDP 监听地址（标准端口 `21116`） |
@@ -662,9 +667,9 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | `RUSTDESK_NAT_HOST_PORT` | Docker Compose (`builtin`) | `21115` | 内置全栈模式宿主机 NAT 测试与在线绿点端口 |
 | `RUSTDESK_RENDEZVOUS_HOST_PORT` | Docker Compose (`builtin`) | `21116` | 内置全栈模式宿主机信令 TCP + UDP 端口 |
 | `RUSTDESK_RELAY_HOST_PORT` | Docker Compose (`builtin`) | `21117` | 内置全栈模式宿主机中继 TCP 端口 |
-| `RUSTDESK_PG_PASS` | Docker Compose (`--profile postgres`) | `rustdesk123456` | 内置 PostgreSQL 容器的 `rustdesk` 用户密码 |
-| `RUSTDESK_MYSQL_PASS` | Docker Compose (`--profile mysql`) | `rustdesk123456` | 内置 MySQL 容器的 `rustdesk` 用户密码 |
-| `RUSTDESK_MYSQL_ROOT_PASS` | Docker Compose (`--profile mysql`) | `root123456` | 内置 MySQL 容器的 `root` 用户密码 |
+| `POSTGRES_PASSWORD` | Docker Compose (`--profile postgres`) | *(无默认值)* | 内置 PostgreSQL 容器的 `rustdesk` 用户密码（必须显式配置强密码，兼容旧变量 `RUSTDESK_PG_PASS`） |
+| `MYSQL_PASSWORD` | Docker Compose (`--profile mysql`) | *(无默认值)* | 内置 MySQL 容器的 `rustdesk` 用户密码（必须显式配置强密码，兼容旧变量 `RUSTDESK_MYSQL_PASS`） |
+| `MYSQL_ROOT_PASSWORD` | Docker Compose (`--profile mysql`) | *(无默认值)* | 内置 MySQL 容器的 `root` 用户密码（必须显式配置强密码，兼容旧变量 `RUSTDESK_MYSQL_ROOT_PASS`） |
 
 ---
 

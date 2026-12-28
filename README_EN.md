@@ -193,20 +193,20 @@ Runs everything inside a single `rustdeck` container: `21114` (API / Web Console
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
 
-# View the auto-generated Ed25519 public key (enter into clients)
-cat ./data/id_ed25519.pub
+# View the auto-generated Ed25519 public key (stored in the named `rustdeck_data` volume at /data)
+docker exec rustdeck cat /data/id_ed25519.pub
 
 # Combine with bundled PostgreSQL or MySQL if needed:
 # docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres up -d
 ```
 
 > [!TIP]
-> **Zero-Reconfiguration Migration from Existing `hbbs`**: Copy your existing `hbbs` `id_ed25519` and `id_ed25519.pub` into `./data/` (or point `RUSTDESK_RENDEZVOUS_KEY_FILE` to them) before starting. Every existing desktop and mobile client continues working with **zero client-side changes**, while immediately gaining true-source-IP P2P hole-punching, native v0/v1 `KeyExchange` for 1.4.x/1.5.x+ signed-in clients, and signaling-level zero-trust ACLs.
+> **Zero-Reconfiguration Migration from Existing `hbbs`**: Copy your existing `hbbs` `id_ed25519` and `id_ed25519.pub` into `/data/` inside the `rustdeck_data` volume (or switch to a dedicated host directory and point `RUSTDESK_RENDEZVOUS_KEY_FILE` to them) before starting. Every existing desktop and mobile client continues working with **zero client-side changes**, while immediately gaining true-source-IP P2P hole-punching, native v0/v1 `KeyExchange` for 1.4.x/1.5.x+ signed-in clients, and signaling-level zero-trust ACLs.
 >
 > [!NOTE]
-> **Non-Root Security & TrueNAS SCALE Convenience**: The container runs as non-root **`10001:10001`** by default (with `no-new-privileges:true`).
+> **Non-Root Security & Named Volume Migration**: The container runs as non-root **`10001:10001`** by default (with `no-new-privileges:true`), and `docker-compose.yml` uses the named volume **`rustdeck_data:/data`** by default so fresh Linux installs never fail on root-owned bind-mount directories.
+> - **Upgrading from an older `./data:/data` bind mount**: Migrate your existing `rustdesk.db*` and `id_ed25519*` into the `rustdeck_data` volume before upgrading, or switch back to `./data:/data` in `docker-compose.yml` (keep Postgres/MySQL data outside that directory and run `chown -R 10001:10001 ./data` once).
 > - **TrueNAS SCALE users**: Simply set `RUSTDESK_UID=568` and `RUSTDESK_GID=568` in `.env` (matching TrueNAS's built-in `apps` user) and ensure your host dataset is owned by `apps:apps` (if upgrading from an older root container, run `chown -R 568:568 /mnt/<pool>/<dataset>` once).
-> - **Standard Linux hosts upgrading from older releases**: If `./data` was created by an older root container, run `chown -R 10001:10001 ./data` once (or set `RUSTDESK_UID`/`RUSTDESK_GID` to match your host user).
 
 #### 2. Standalone Control Plane (Default SQLite)
 
@@ -265,8 +265,9 @@ cat ./data/hbbs/id_ed25519.pub
 #### 4. RustDeck + Built-in PostgreSQL 16
 
 ```bash
-# Set in .env first (replace password if you changed RUSTDESK_PG_PASS):
-# RUSTDESK_DATABASE_URL=postgres://rustdesk:rustdesk123456@postgres:5432/rustdesk
+# Set a unique strong password in .env first (no default password; e.g. `openssl rand -hex 32`):
+# POSTGRES_PASSWORD=<strong-password>
+# RUSTDESK_DATABASE_URL=postgres://rustdesk:<strong-password>@postgres:5432/rustdesk
 
 docker compose --profile postgres up -d
 
@@ -280,8 +281,10 @@ docker compose --profile postgres --profile full up -d
 #### 5. RustDeck + Built-in MySQL 8.4
 
 ```bash
-# Set in .env first (replace password if you changed RUSTDESK_MYSQL_PASS):
-# RUSTDESK_DATABASE_URL=mysql://rustdesk:rustdesk123456@mysql:3306/rustdesk
+# Set unique strong passwords in .env first (no default passwords):
+# MYSQL_ROOT_PASSWORD=<strong-root-password>
+# MYSQL_PASSWORD=<strong-app-password>
+# RUSTDESK_DATABASE_URL=mysql://rustdesk:<strong-app-password>@mysql:3306/rustdesk
 
 docker compose --profile mysql up -d
 
@@ -564,40 +567,41 @@ Upgrading from SQLite to PostgreSQL/MySQL—or moving between database engines�
 All CLI subcommands follow `.env` auto-discovery and also accept explicit `--db` or `--database-url` overrides:
 
 ```bash
-# 0. Initialize the first administrator account on an empty database
-./rustdeck init-admin --user admin --password "YourStrongPassword123" --display-name "Administrator"
+# 0. Initialize the first administrator account (prefer --password-stdin to keep secrets out of process argv)
+printf '%s\n' '<your-strong-password>' | ./rustdeck init-admin --user admin --password-stdin --display-name "Administrator"
 
-# 1. Emergency password reset (immediately revokes all active tokens for that user)
-./rustdeck reset-password --user admin --password "NewStrongPassword123"
+# 1. Emergency password reset (revokes all active tokens and pending 2FA challenges for that user)
+printf '%s\n' '<new-strong-password>' | ./rustdeck reset-password --user admin --password-stdin
 
 # 2. Emergency TOTP 2FA reset (if both authenticator device and all 8 recovery codes are lost)
 ./rustdeck reset-2fa --user admin
 
-# 3. Full lossless cross-database migration (SQLite <-> PostgreSQL <-> MySQL)
+# 3. Full lossless cross-database migration (validates SQLite source read-only; --clear-target refuses empty sources by default)
 ./rustdeck migrate-data \
   --from sqlite://./data/rustdesk.db \
   --to mysql://rustdesk:password@127.0.0.1:3306/rustdesk \
   --clear-target
 
-# 4. Encrypt legacy plaintext secrets in-place or rotate RUSTDESK_MASTER_KEY
+# 4. Encrypt legacy plaintext secrets or rotate RUSTDESK_MASTER_KEY during a brief stop-write window
+#    (omitting a new master key refuses silent plaintext decryption unless --allow-plaintext-decrypt is passed)
 ./rustdeck encrypt-secrets --master-key <new-64-hex-or-base64-key>
-./rustdeck encrypt-secrets --old-key <old-key> --master-key <new-key>
+printf '%s\n' '<old-key>' | ./rustdeck encrypt-secrets --old-key-stdin --master-key <new-key>
 ```
 
 In Docker Compose deployments, invoke directly inside the container:
 
 ```bash
-docker exec -it rustdeck rustdeck init-admin --user admin --password "YourStrongPassword123"
-docker exec -it rustdeck rustdeck reset-password --user admin --password "NewStrongPassword123"
+printf '%s\n' '<your-strong-password>' | docker exec -i rustdeck rustdeck init-admin --user admin --password-stdin
+printf '%s\n' '<new-strong-password>' | docker exec -i rustdeck rustdeck reset-password --user admin --password-stdin
 docker exec -it rustdeck rustdeck reset-2fa --user admin
 ```
 
 ### Public Deployment Security Checklist
 
-1. **Zero-Default First-Run Setup**: RustDeck ships with no default admin credentials. Create your initial administrator using the one-time `Setup Token` printed in startup logs (or via `rustdeck init-admin`) with a strong password.
+1. **Zero-Default First-Run Setup**: RustDeck ships with no default admin credentials. Create your initial administrator using the one-time `Setup Token` printed in startup logs (or via `rustdeck init-admin --password-stdin`) with a strong password.
 2. **Enable TOTP 2FA & Store Recovery Codes Offline**: Bind an authenticator app via **Security & 2FA** or the top-bar status pill, and keep the 8 single-use recovery codes in a safe offline location.
-3. **Terminate TLS on Port 443 & Harden Exposure**: Always place Caddy/Nginx in front on port `443`, set `RUSTDESK_TRUST_PROXY=true` (keep `false` if exposed directly), consider `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` to block internet scanners from inserting unknown devices, and restrict `RUSTDESK_CORS_ORIGIN` to your console domain.
-4. **Back Up Configurations, Databases & Signaling Keys Regularly**: Export logical JSON snapshots from **System & Integrations** (store encrypted!), and back up your database file (or `pg_dump`/`mysqldump`) along with Ed25519 signaling keys (`./data/id_ed25519*` for built-in mode, or `./data/hbbs/id_ed25519*` for external `hbbs`).
+3. **Terminate TLS on Port 443 & Harden Exposure**: Always place Caddy/Nginx in front on port `443`, set `RUSTDESK_TRUST_PROXY=true` (keep `false` if exposed directly) and `RUSTDESK_PUBLIC_URL=https://rd.example.com` (pins the canonical OIDC `redirect_uri`), and consider `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` to block internet scanners from inserting unknown devices. `RUSTDESK_CORS_ORIGIN` defaults to same-origin only, and outbound Webhook/OIDC requests block loopback, link-local, metadata, and private IPs by default (set `RUSTDESK_ALLOW_PRIVATE_OUTBOUND=true` only when integrating with LAN self-hosted IdPs/webhooks).
+4. **Back Up Configurations, Databases & Signaling Keys Regularly**: Export logical JSON snapshots from **System & Integrations** (secrets are redacted by default; encrypt any export where plaintext credentials are explicitly included), and back up your database file (or `pg_dump`/`mysqldump`) along with Ed25519 signaling keys (`/data/id_ed25519*` inside the `rustdeck_data` volume for built-in mode, or `./data/hbbs/id_ed25519*` for external `hbbs`).
 5. **Run Non-Root**: Containers default to UID/GID `10001:10001`. On TrueNAS SCALE, set `RUSTDESK_UID=568` and `RUSTDESK_GID=568` to align cleanly with the built-in `apps` user without running as root.
 
 ---
@@ -605,7 +609,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 <a id="env-vars"></a>
 ## ⚙️ Complete Environment Variables Reference
 
-All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **42 core options** in `src/config.rs` (no default admin credentials exist in configuration):
+All core settings support **CLI flags**, **OS environment variables**, and **`.env` files** (see [`.env.example`](./.env.example)), mapping 1-to-1 to the **44 core options** in `src/config.rs` (no default admin credentials exist, and secret-bearing flags set `hide_env_values` so `--help` never leaks live secrets):
 
 | Environment Variable | CLI Flag | Default | Description |
 | --- | --- | --- | --- |
@@ -624,7 +628,9 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_TRUST_PROXY` | `--trust-proxy` | `false` | Trust `X-Forwarded-For` / `X-Real-IP` headers (enable **only** behind a trusted Caddy/Nginx proxy) |
 | `RUSTDESK_ALLOW_UNBOUND_REGISTER` | `--allow-unbound-register` | `true` | Allow unknown unbound devices to register via `/api/sysinfo` & `/api/heartbeat` (set `false` on private public deployments) |
 | `RUSTDESK_AUDIT_RETENTION_DAYS` | `--audit-retention-days` | `90` | Days to retain audit logs (hourly cleanup purges expired tokens, 2FA challenges, and old audits; `0` keeps audits forever) |
-| `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `*` | Allowed CORS origins (restrict to your console origin in production; comma-separated for multiple origins) |
+| `RUSTDESK_CORS_ORIGIN` | `--cors-origin` | `""` | Allowed CORS origins (empty = same-origin only by default; set explicitly to comma-separated origins or `*` if needed) |
+| `RUSTDESK_PUBLIC_URL` | `--public-url` | `""` | Optional canonical public origin (e.g. `https://rd.example.com`); pins OIDC `redirect_uri` against untrusted `Host` / `apiDomain` values |
+| `RUSTDESK_ALLOW_PRIVATE_OUTBOUND` | `--allow-private-outbound` | `false` | Allow outbound Webhook and OIDC HTTP requests to private/loopback/link-local IPs (`false` blocks SSRF by default; set `true` only for LAN self-hosted services) |
 | `RUSTDESK_MAX_BODY_BYTES` | `--max-body-bytes` | `2097152` | Maximum HTTP request body size in bytes (default `2 MiB`, minimum `65536`) |
 | `RUSTDESK_RENDEZVOUS_ENABLED` | `--rendezvous-enabled` | `false` | Enable the built-in clean-room Rendezvous signaling engine (replaces external `hbbs`; mutually exclusive with `RUSTDESK_HBBS_PROXY_ADDR`) |
 | `RUSTDESK_RENDEZVOUS_ADDR` | `--rendezvous-addr` | `0.0.0.0:21116` | Listen address for built-in Rendezvous TCP + UDP signaling (standard port `21116`) |
@@ -662,9 +668,9 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | `RUSTDESK_NAT_HOST_PORT` | Docker Compose (`builtin`) | `21115` | Published host port for built-in NAT test & online green dots |
 | `RUSTDESK_RENDEZVOUS_HOST_PORT` | Docker Compose (`builtin`) | `21116` | Published host port (TCP + UDP) for built-in signaling |
 | `RUSTDESK_RELAY_HOST_PORT` | Docker Compose (`builtin`) | `21117` | Published host port for built-in relay |
-| `RUSTDESK_PG_PASS` | Docker Compose (`--profile postgres`) | `rustdesk123456` | Password for the `rustdesk` user in the bundled PostgreSQL container |
-| `RUSTDESK_MYSQL_PASS` | Docker Compose (`--profile mysql`) | `rustdesk123456` | Password for the `rustdesk` user in the bundled MySQL container |
-| `RUSTDESK_MYSQL_ROOT_PASS` | Docker Compose (`--profile mysql`) | `root123456` | Password for the `root` user in the bundled MySQL container |
+| `POSTGRES_PASSWORD` | Docker Compose (`--profile postgres`) | *(empty / required)* | Password for the `rustdesk` user in the bundled PostgreSQL container (no weak default; falls back to legacy `RUSTDESK_PG_PASS` if set) |
+| `MYSQL_PASSWORD` | Docker Compose (`--profile mysql`) | *(empty / required)* | Password for the `rustdesk` user in the bundled MySQL container (no weak default; falls back to legacy `RUSTDESK_MYSQL_PASS` if set) |
+| `MYSQL_ROOT_PASSWORD` | Docker Compose (`--profile mysql`) | *(empty / required)* | Password for the `root` user in the bundled MySQL container (no weak default; falls back to legacy `RUSTDESK_MYSQL_ROOT_PASS` if set) |
 
 ---
 
