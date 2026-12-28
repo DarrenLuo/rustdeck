@@ -1,7 +1,7 @@
 export const remote = {
   "remote.files.saveFailed": "浏览器无法保存已下载的文件。",
   "remote.clipboard.pushFailed": "远程剪贴板更新失败",
-  "remote.clipboard.timeout": "未收到剪贴板更新确认。请等待响应或重新连接后再次发送。",
+  "remote.clipboard.timeout": "剪贴板推送超时未收到确认，可直接重试发送。",
   "remote.clipboard.pending": "等待确认",
   "remote.clipboard.tooLarge": "剪贴板文本的 UTF-8 大小不能超过 1 MiB，消息不能超过 6 MiB。",
   "remote.clipboard.history": "剪贴板历史文本",

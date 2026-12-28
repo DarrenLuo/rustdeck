@@ -157,6 +157,26 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
       setFormError(t("system.oidc.errEndpointRequired"));
       return;
     }
+    let migrateLinksOnIssuerChange = false;
+    if (editing) {
+      const prevIssuer = (editing.issuer || "").trim().replace(/\/+$/, "");
+      const nextIssuer = issuer.trim().replace(/\/+$/, "");
+      const authorityChanged =
+        prevIssuer !== nextIssuer ||
+        (!nextIssuer &&
+          (editing.auth_url.trim() !== authUrl.trim() ||
+            editing.token_url.trim() !== tokenUrl.trim()));
+      if (authorityChanged) {
+        const ok = await confirm({
+          title: t("system.oidc.issuerChangeTitle"),
+          message: t("system.oidc.issuerChangeConfirm"),
+          confirmText: t("system.oidc.issuerChangeBtn"),
+          danger: true,
+        });
+        if (!ok) return;
+        migrateLinksOnIssuerChange = true;
+      }
+    }
     setFormError("");
     setSaving(true);
     try {
@@ -175,6 +195,9 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
         admin_group: adminGroup.trim(),
         auto_create_users: autoCreateUsers,
         enabled,
+        ...(migrateLinksOnIssuerChange
+          ? { migrate_links_on_issuer_change: true }
+          : {}),
       };
       if (editing) {
         await updateOidcProvider(editing.id, payload);

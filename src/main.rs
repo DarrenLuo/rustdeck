@@ -3,8 +3,9 @@ use rustdeck::{
     api::console::setup::SetupTokenGuard,
     background, build_app_with_services_and_shutdown,
     cli::{
-        Cli, CliCommand, run_encrypt_secrets, run_healthcheck, run_init_admin, run_migrate_data,
-        run_reset_2fa, run_reset_password,
+        Cli, CliCommand, MigrateOptions, read_secret_from_cli, run_encrypt_secrets_with_options,
+        run_healthcheck, run_init_admin, run_migrate_data_with_options, run_reset_2fa,
+        run_reset_password,
     },
     config::Config,
     crypto::SecretCipher,
@@ -511,8 +512,10 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
         CliCommand::InitAdmin {
             user,
             password,
+            password_stdin,
             display_name,
         } => {
+            let password = read_secret_from_cli(password, password_stdin)?;
             let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
@@ -523,7 +526,12 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
                 created.username
             );
         }
-        CliCommand::ResetPassword { user, password } => {
+        CliCommand::ResetPassword {
+            user,
+            password,
+            password_stdin,
+        } => {
+            let password = read_secret_from_cli(password, password_stdin)?;
             let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
@@ -549,6 +557,8 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
             from,
             to,
             clear_target,
+            allow_empty_source,
+            upgrade_source,
         } => {
             let redacted_from = Config::redact_database_url(&from);
             let redacted_to = Config::redact_database_url(&to);
@@ -556,20 +566,42 @@ async fn run_cli_command(cfg: Config, cmd: CliCommand) -> Result<(), Box<dyn std
                 from = %redacted_from,
                 to = %redacted_to,
                 clear_target,
+                allow_empty_source,
+                upgrade_source,
                 "Starting database migration"
             );
-            let counts = run_migrate_data(&from, &to, clear_target).await?;
+            let counts = run_migrate_data_with_options(
+                &from,
+                &to,
+                MigrateOptions {
+                    clear_target,
+                    allow_empty_source,
+                    upgrade_source,
+                },
+            )
+            .await?;
             println!("Database migration completed: {counts}");
         }
         CliCommand::Healthcheck { url, timeout_secs } => {
             run_healthcheck(&cfg.addr, url.as_deref(), timeout_secs).await?;
         }
-        CliCommand::EncryptSecrets { old_key } => {
+        CliCommand::EncryptSecrets {
+            old_key,
+            old_key_stdin,
+            allow_plaintext_decrypt,
+        } => {
+            let old_key = read_secret_from_cli(old_key, old_key_stdin)?;
             let db_url = cfg.effective_database_url_with_args(std::env::args_os());
             let store =
                 Store::open_with_options(&db_url, cfg.db_max_connections, cfg.db_min_connections)
                     .await?;
-            run_encrypt_secrets(&store, &old_key, &cfg.master_key).await?;
+            run_encrypt_secrets_with_options(
+                &store,
+                &old_key,
+                &cfg.master_key,
+                allow_plaintext_decrypt,
+            )
+            .await?;
         }
     }
     Ok(())

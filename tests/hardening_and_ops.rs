@@ -186,7 +186,7 @@ async fn test_envelope_encryption_at_rest_and_cli_key_rotation() {
     );
 
     use clap::Parser;
-    use rustdeck::cli::{Cli, CliCommand};
+    use rustdeck::cli::{Cli, CliCommand, run_encrypt_secrets_with_options};
     let cli = Cli::try_parse_from([
         "rustdeck",
         "encrypt-secrets",
@@ -195,14 +195,24 @@ async fn test_envelope_encryption_at_rest_and_cli_key_rotation() {
         "--allow-plaintext-decrypt",
     ])
     .unwrap();
-    let Some(CliCommand::EncryptSecrets { old_key }) = cli.command else {
+    let Some(CliCommand::EncryptSecrets {
+        old_key,
+        allow_plaintext_decrypt,
+        ..
+    }) = cli.command
+    else {
         panic!("expected key rotation")
     };
     assert_eq!(
-        run_encrypt_secrets(&store_plain, &old_key, "")
-            .await
-            .unwrap()
-            .total(),
+        run_encrypt_secrets_with_options(
+            &store_plain,
+            old_key.as_deref().unwrap_or(""),
+            "",
+            allow_plaintext_decrypt
+        )
+        .await
+        .unwrap()
+        .total(),
         5
     );
     assert_eq!(
@@ -816,7 +826,7 @@ async fn migration_guards_source_and_nonempty_target() {
     );
     assert!(target.has_any_user().await.unwrap());
     use clap::Parser;
-    use rustdeck::cli::{Cli, CliCommand};
+    use rustdeck::cli::{Cli, CliCommand, MigrateOptions, run_migrate_data_with_options};
     let cli = Cli::try_parse_from([
         "rustdeck",
         "migrate-data",
@@ -832,12 +842,63 @@ async fn migration_guards_source_and_nonempty_target() {
         from,
         to,
         clear_target,
+        allow_empty_source,
+        upgrade_source,
     }) = cli.command
     else {
         panic!("expected migration")
     };
-    run_migrate_data(&from, &to, clear_target).await.unwrap();
+    run_migrate_data_with_options(
+        &from,
+        &to,
+        MigrateOptions {
+            clear_target,
+            allow_empty_source,
+            upgrade_source,
+        },
+    )
+    .await
+    .unwrap();
     assert!(!target.has_any_user().await.unwrap());
+
+    // Older SQLite source missing v6 columns reports an actionable error by default,
+    // and migrates cleanly when --upgrade-source is explicitly passed.
+    let legacy_src = dir.join("legacy_source.db");
+    let legacy_dst = dir.join("legacy_target.db");
+    let (ls, lt) = (legacy_src.to_str().unwrap(), legacy_dst.to_str().unwrap());
+    {
+        let old_store = Store::open(ls).await.unwrap();
+        old_store
+            .init_initial_admin("legacyroot", "password1", "")
+            .await
+            .unwrap();
+        let db = sea_orm::Database::connect(rustdeck::config::normalize_database_url(ls))
+            .await
+            .unwrap();
+        use sea_orm_migration::MigratorTrait;
+        rustdeck::store::migration::Migrator::down(&db, Some(1))
+            .await
+            .unwrap();
+        db.close().await.unwrap();
+    }
+    let err = run_migrate_data(ls, lt, false).await.unwrap_err();
+    assert!(
+        err.to_string().contains("--upgrade-source"),
+        "expected upgrade guidance error, got: {err}"
+    );
+    let counts = run_migrate_data_with_options(
+        ls,
+        lt,
+        MigrateOptions {
+            clear_target: false,
+            allow_empty_source: false,
+            upgrade_source: true,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts.users, 1);
+
     drop((_source, target));
     let _ = std::fs::remove_dir_all(dir);
 }
@@ -931,13 +992,29 @@ async fn oidc_binding_and_last_admin() {
         user.id
     );
     input.issuer = "https://changed.test".into();
-    assert!(s.update_oidc_provider(p.id, input).await.is_err());
+    // Changing issuer without explicit confirmation still fails closed
+    assert!(s.update_oidc_provider(p.id, input.clone()).await.is_err());
     let mut forged = rec.clone();
     forged.issuer = "https://changed.test".into();
     assert!(
         s.resolve_or_provision_oidc_user(&forged, "Original", "two", "", "", &["root".into()])
             .await
             .is_err()
+    );
+    // Explicit issuer migration updates existing links cleanly so admins can migrate domains/HTTPS
+    input.migrate_links_on_issuer_change = true;
+    s.update_oidc_provider(p.id, input).await.unwrap();
+    let migrated = s
+        .get_oidc_provider_by_name("second")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        s.resolve_or_provision_oidc_user(&migrated, "Original", "two", "", "", &["root".into()])
+            .await
+            .unwrap()
+            .id,
+        user.id
     );
     let other = s
         .create_user("other", "password1", "", "", "", true)
@@ -1089,6 +1166,40 @@ async fn backup_identity_redaction_and_legacy_validation() {
     let mut wrong_owner = s.export_backup().await.unwrap();
     wrong_owner.address_books[0].owner_username = "other".into();
     assert!(s.import_backup(wrong_owner, root.id).await.is_err());
+    // Disaster-recovery import into a fresh admin who already has a non-empty personal AB
+    // with a different GUID merges peers cleanly instead of failing with 409.
+    let mut different_personal_guid = s.export_backup().await.unwrap();
+    let personal_snap = different_personal_guid
+        .address_books
+        .iter_mut()
+        .find(|ab| ab.is_personal && ab.owner_username == "root")
+        .unwrap();
+    personal_snap.guid = "00000000-0000-4000-8000-000000000099".into();
+    personal_snap.peers.push(rustdeck::store::BackupAbPeer {
+        id: "3".into(),
+        hash: String::new(),
+        password: String::new(),
+        username: String::new(),
+        hostname: "Restored-Box".into(),
+        platform: "Linux".into(),
+        alias: String::new(),
+        tags: vec![],
+        note: String::new(),
+        force_always_relay: false,
+        rdp_port: String::new(),
+        rdp_username: String::new(),
+    });
+    s.import_backup(different_personal_guid, root.id)
+        .await
+        .unwrap();
+    assert!(
+        s.list_ab_peers(&personal.guid)
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.id == "3")
+    );
+
     // Disaster-recovery import skips address books belonging to missing users rather than
     // failing the entire restore or merging private books into the importing admin.
     let shared_before = s.list_shared_address_books(&root).await.unwrap().len();
@@ -1119,24 +1230,66 @@ async fn audit_dedup_and_large_scope() {
     let (a, b) = (a.unwrap(), b.unwrap());
     assert_eq!(a.0, b.0);
     assert_ne!(a.1, b.1);
-    store
-        .record_audit(CreateAuditInput {
-            audit_type: "conn".into(),
-            device_id: "35000".into(),
-            ..Default::default()
-        })
+    let user = store
+        .create_user("Two Names", "password1", "", "", "", false)
         .await
         .unwrap();
+    let group = store
+        .create_device_group("OpsGroup", "", &[user.id], None)
+        .await
+        .unwrap();
+    let timeout = std::time::Duration::from_secs(90);
+    store
+        .create_manual_device(
+            "35000",
+            "owned-pc",
+            "Linux",
+            "",
+            Some(user.id),
+            None,
+            timeout,
+        )
+        .await
+        .unwrap();
+    store
+        .create_manual_device(
+            "35001",
+            "group-pc",
+            "Linux",
+            "",
+            None,
+            Some(group.id),
+            timeout,
+        )
+        .await
+        .unwrap();
+    store
+        .create_manual_device("99999", "other-pc", "Linux", "", None, None, timeout)
+        .await
+        .unwrap();
+    for dev_id in ["35000", "35001", "99999"] {
+        store
+            .record_audit(CreateAuditInput {
+                audit_type: "conn".into(),
+                device_id: dev_id.into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
     let (rows, total) = store
         .list_audit_logs_paginated(AuditQuery {
-            allowed_device_ids: Some((1..=35000).map(|i| i.to_string()).collect()),
+            allowed_user_id: Some(user.id),
             allowed_username: Some("Two Names".into()),
             ..Default::default()
         })
         .await
         .unwrap();
-    assert_eq!(total, 2);
+    assert_eq!(total, 3);
     assert!(rows.iter().any(|row| row.peer_id == "Two Names"));
+    assert!(rows.iter().any(|row| row.device_id == "35000"));
+    assert!(rows.iter().any(|row| row.device_id == "35001"));
+    assert!(rows.iter().all(|row| row.device_id != "99999"));
 }
 
 #[tokio::test]

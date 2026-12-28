@@ -73,19 +73,11 @@ fn clean_device_id_opt(raw: Option<String>) -> Option<String> {
     raw.map(|s| clean_device_id(&s)).filter(|s| !s.is_empty())
 }
 
-async fn resolve_audit_scope(
-    state: &AppState,
-    user: &User,
-) -> AppResult<(Option<Vec<String>>, Option<String>)> {
+fn resolve_audit_scope(user: &User) -> (Option<i64>, Option<String>) {
     if user.is_admin {
-        return Ok((None, None));
+        return (None, None);
     }
-    let accessible_devices = state
-        .store
-        .list_accessible_devices(user, None, state.config.online_timeout())
-        .await?;
-    let accessible_ids: Vec<String> = accessible_devices.into_iter().map(|d| d.id).collect();
-    Ok((Some(accessible_ids), Some(user.username.clone())))
+    (Some(user.id), Some(user.username.clone()))
 }
 
 pub async fn list_audits(
@@ -99,7 +91,7 @@ pub async fn list_audits(
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
 
-    let (allowed_device_ids, allowed_username) = resolve_audit_scope(&state, &session.user).await?;
+    let (allowed_user_id, allowed_username) = resolve_audit_scope(&session.user);
 
     let (data, total) = state
         .store
@@ -112,7 +104,8 @@ pub async fn list_audits(
             from_ts: parse_i64_opt(query.from_ts.as_deref()),
             to_ts: parse_i64_opt(query.to_ts.as_deref()),
             before_id: parse_i64_opt(query.before_id.as_deref()),
-            allowed_device_ids,
+            allowed_user_id,
+            allowed_device_ids: None,
             allowed_username,
         })
         .await?;
@@ -130,7 +123,7 @@ pub async fn export_audits(
     AuthSession(session): AuthSession,
     Query(query): Query<AuditExportQuery>,
 ) -> AppResult<impl IntoResponse> {
-    let (allowed_device_ids, allowed_username) = resolve_audit_scope(&state, &session.user).await?;
+    let (allowed_user_id, allowed_username) = resolve_audit_scope(&session.user);
     let audit_type = clean_opt(query.audit_type);
     let device_id = clean_device_id_opt(query.device_id);
     let keyword = clean_opt(query.keyword);
@@ -150,7 +143,8 @@ pub async fn export_audits(
             from_ts,
             to_ts,
             before_id: None,
-            allowed_device_ids,
+            allowed_user_id,
+            allowed_device_ids: None,
             allowed_username,
         })
         .await?;

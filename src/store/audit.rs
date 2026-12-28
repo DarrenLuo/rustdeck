@@ -1,10 +1,10 @@
 use crate::error::{AppError, AppResult};
-use crate::store::entities::audit_log;
+use crate::store::entities::{audit_log, device, device_group_access};
 use crate::store::{Store, clean_device_id, now_ts};
 use sea_orm::sea_query::{BinOper, Expr, Func, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
 };
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
@@ -49,6 +49,9 @@ pub struct AuditQuery {
     pub from_ts: Option<i64>,
     pub to_ts: Option<i64>,
     pub before_id: Option<i64>,
+    /// When set, restricts non-login audit logs via a standard SQL subquery against
+    /// devices owned by or group-shared with this user (avoids loading all device IDs).
+    pub allowed_user_id: Option<i64>,
     pub allowed_device_ids: Option<Vec<String>>,
     pub allowed_username: Option<String>,
 }
@@ -91,16 +94,17 @@ impl Store {
         input: CreateAuditInput,
     ) -> AppResult<(String, bool)> {
         let nonce = input.nonce.trim().to_string();
-        // Existing nonce indexes are non-unique since empty nonces are valid.
-        let tx = if nonce.is_empty() {
+        // Serialize only nonced deduplication in-process rather than hammering a global
+        // SQL lock table on every audit insert.
+        let _nonce_guard = if nonce.is_empty() {
             None
         } else {
-            Some(self.guarded_transaction(super::WriteGuard::Audits).await?)
+            Some(self.audit_nonce_lock.lock().await)
         };
-        if let Some(tx) = &tx
+        if !nonce.is_empty()
             && let Some(existing) = audit_log::Entity::find()
                 .filter(audit_log::Column::Nonce.eq(&nonce))
-                .one(tx)
+                .one(self.db())
                 .await?
         {
             return Ok((existing.guid, false));
@@ -131,12 +135,7 @@ impl Store {
             nonce: Set(nonce),
             created_at: Set(now),
         };
-        if let Some(tx) = tx {
-            active.insert(&tx).await?;
-            tx.commit().await?;
-        } else {
-            active.insert(self.db()).await?;
-        }
+        active.insert(self.db()).await?;
         Ok((guid, true))
     }
 
@@ -195,51 +194,57 @@ impl Store {
             select = select.filter(audit_log::Column::DeviceId.eq(device_id));
         }
 
-        if query.allowed_device_ids.is_some() || query.allowed_username.is_some() {
+        if query.allowed_user_id.is_some()
+            || query.allowed_device_ids.is_some()
+            || query.allowed_username.is_some()
+        {
             let mut scope = Condition::any();
             let mut has_clause = false;
 
-            if let Some(ids) = query.allowed_device_ids {
+            if let Some(uid) = query.allowed_user_id {
+                let user_groups = device_group_access::Entity::find()
+                    .select_only()
+                    .column(device_group_access::Column::GroupId)
+                    .filter(device_group_access::Column::UserId.eq(uid))
+                    .into_query();
+                let accessible_devices =
+                    || {
+                        device::Entity::find()
+                            .select_only()
+                            .column(device::Column::DeviceId)
+                            .filter(Condition::any().add(device::Column::UserId.eq(uid)).add(
+                                device::Column::DeviceGroupId.in_subquery(user_groups.clone()),
+                            ))
+                            .into_query()
+                    };
+                scope = scope.add(
+                    Condition::all()
+                        .add(audit_log::Column::AuditType.ne("login"))
+                        .add(
+                            Condition::any()
+                                .add(audit_log::Column::DeviceId.in_subquery(accessible_devices()))
+                                .add(audit_log::Column::PeerId.in_subquery(accessible_devices())),
+                        ),
+                );
+                has_clause = true;
+            } else if let Some(ids) = query.allowed_device_ids {
                 let clean_ids: Vec<String> = ids
                     .into_iter()
                     .map(|s| clean_device_id(&s))
                     .filter(|s| !s.is_empty())
                     .collect();
                 if !clean_ids.is_empty() {
-                    // Device-scoped audit access covers connection/file/alarm events on
-                    // accessible devices, never other users' account login records.
-                    let ids = if clean_ids.len() <= 400 {
-                        Condition::any()
-                            .add(audit_log::Column::DeviceId.is_in(clean_ids.clone()))
-                            .add(audit_log::Column::PeerId.is_in(clean_ids))
-                    } else {
-                        // Bind the scope as JSON so COUNT, ORDER BY and LIMIT remain
-                        // global even for inventories above the driver's bind limit.
-                        let json = serde_json::to_string(&clean_ids)
-                            .map_err(|_| AppError::internal("Invalid device scope"))?;
-                        let select_ids = match self.db().get_database_backend() {
-                            sea_orm::DatabaseBackend::Postgres => {
-                                "SELECT json_array_elements_text($1::json)"
-                            }
-                            sea_orm::DatabaseBackend::MySql => {
-                                "SELECT item FROM JSON_TABLE(?, '$[*]' COLUMNS(item VARCHAR(191) PATH '$')) AS ids"
-                            }
-                            _ => "SELECT value FROM json_each(?)",
-                        };
-                        Condition::any()
-                            .add(Expr::cust_with_values(
-                                format!("device_id IN ({select_ids})"),
-                                [json.clone()],
-                            ))
-                            .add(Expr::cust_with_values(
-                                format!("peer_id IN ({select_ids})"),
-                                [json],
-                            ))
-                    };
+                    let mut id_cond = Condition::any();
+                    for chunk in clean_ids.chunks(400) {
+                        let list: Vec<String> = chunk.to_vec();
+                        id_cond = id_cond
+                            .add(audit_log::Column::DeviceId.is_in(list.clone()))
+                            .add(audit_log::Column::PeerId.is_in(list));
+                    }
                     scope = scope.add(
                         Condition::all()
                             .add(audit_log::Column::AuditType.ne("login"))
-                            .add(ids),
+                            .add(id_cond),
                     );
                     has_clause = true;
                 }

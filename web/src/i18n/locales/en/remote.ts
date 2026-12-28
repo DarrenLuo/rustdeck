@@ -3,7 +3,7 @@ import type { remote as zhRemote } from "../zh-CN/remote";
 export const remote: Record<keyof typeof zhRemote, string> = {
   "remote.files.saveFailed": "The browser could not save the downloaded file.",
   "remote.clipboard.pushFailed": "Remote clipboard update failed",
-  "remote.clipboard.timeout": "Clipboard update unconfirmed. Wait for a response or reconnect before sending again.",
+  "remote.clipboard.timeout": "Clipboard update timed out without confirmation. You can try sending again.",
   "remote.clipboard.pending": "Waiting for confirmation",
   "remote.clipboard.tooLarge": "Clipboard text must fit in 1 MiB of UTF-8 and the message in 6 MiB.",
   "remote.clipboard.history": "Earlier clipboard text",

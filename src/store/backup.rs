@@ -1170,38 +1170,10 @@ impl Store {
                 if rows.len() > 1 {
                     return Err(AppError::conflict("Ambiguous address book owner and name"));
                 }
+                // Personal address books are strictly 1:1 per user. Merging by owner keeps
+                // disaster recovery working even if the freshly installed instance already
+                // auto-enrolled a device into that user's personal book under a new GUID.
                 existing = rows.pop();
-                if !guid.is_empty()
-                    && let Some(row) = &existing
-                {
-                    // A new target already has a blank book for this account. Only
-                    // replace that empty placeholder; never merge different GUIDs.
-                    if !row.note.is_empty()
-                        || row.info != "{}"
-                        || row.name != "My address book"
-                        || ab_peer::Entity::find()
-                            .filter(ab_peer::Column::AbGuid.eq(&row.guid))
-                            .one(&tx)
-                            .await?
-                            .is_some()
-                        || ab_tag::Entity::find()
-                            .filter(ab_tag::Column::AbGuid.eq(&row.guid))
-                            .one(&tx)
-                            .await?
-                            .is_some()
-                        || address_book_share::Entity::find()
-                            .filter(address_book_share::Column::AbGuid.eq(&row.guid))
-                            .one(&tx)
-                            .await?
-                            .is_some()
-                    {
-                        return Err(AppError::conflict("Personal address book GUID mismatch"));
-                    }
-                    address_book::Entity::delete_by_id(row.guid.clone())
-                        .exec(&tx)
-                        .await?;
-                    existing = None;
-                }
             }
             let note = ab.note.trim().to_string();
             let mut info_val = if ab.info.is_object() {

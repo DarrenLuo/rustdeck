@@ -336,6 +336,9 @@ export const ops = {
   "system.oidc.saveFailed": "保存 OIDC 身份源失败",
   "system.oidc.deleteTitle": "删除 OIDC 身份源",
   "system.oidc.deleteConfirm": "确定删除身份源「{name}」？已创建的本地用户不会被删除，但无法再通过该身份源登录。",
+  "system.oidc.issuerChangeTitle": "确认修改 OIDC Issuer 地址",
+  "system.oidc.issuerChangeConfirm": "修改 Issuer 或 OAuth 端点地址后，该身份源下已有 SSO 用户的账号绑定将同步迁移至新地址。仅在确认仍属于同一身份源（如域名变更或升级 HTTPS）时继续。",
+  "system.oidc.issuerChangeBtn": "迁移并保存",
   "system.oidc.deleted": "OIDC 身份源已删除",
   "system.oidc.deleteFailed": "删除 OIDC 身份源失败",
 

@@ -48,15 +48,14 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Take a database row lock before the first consistent read, including when
-/// no user, strategy, personal address book or default relay exists yet.
+/// Take a database row lock before the first consistent read for low-frequency
+/// invariant-critical mutations, including when the protected table is still empty.
 #[derive(Clone, Copy)]
 pub(crate) enum WriteGuard {
     Accounts = 1,
     Strategies = 2,
     Relays = 3,
     Books = 4,
-    Audits = 5,
 }
 pub(crate) async fn lock_writers(tx: &DatabaseTransaction, guard: WriteGuard) -> AppResult<()> {
     let result = tx
@@ -91,6 +90,7 @@ pub struct Store {
     db: DatabaseConnection,
     runtime: Arc<Mutex<LiveRuntime>>,
     cipher: Arc<SecretCipher>,
+    audit_nonce_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl Store {
@@ -163,6 +163,7 @@ impl Store {
             db,
             runtime: Arc::new(Mutex::new(LiveRuntime::default())),
             cipher: Arc::new(SecretCipher::disabled()),
+            audit_nonce_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 

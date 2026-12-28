@@ -32,17 +32,43 @@ function resolveTerminalDeviceId(pathname: string): string | null {
   }
 }
 
+const SHARE_TOKEN_STORAGE_KEY = "rd_guest_share_token";
+
+function clearStoredShareToken(): void {
+  try {
+    sessionStorage.removeItem(SHARE_TOKEN_STORAGE_KEY);
+  } catch {
+    // Ignore storage errors in restricted contexts
+  }
+}
+
 function takeShareToken(): string | null {
   const { pathname, hash } = window.location;
   const legacy = pathname.match(/^\/share\/([^/]+)\/?$/);
-  if (!legacy && !/^\/share\/?$/.test(pathname)) return null;
+  if (!legacy && !/^\/share\/?$/.test(pathname)) {
+    clearStoredShareToken();
+    return null;
+  }
   const raw = legacy?.[1] ?? hash.slice(1);
-  if (!raw) return null;
-  window.history.replaceState(null, "", "/share");
+  if (raw) {
+    window.history.replaceState(null, "", "/share");
+    let token = raw;
+    try {
+      token = decodeURIComponent(raw);
+    } catch {
+      token = raw;
+    }
+    try {
+      sessionStorage.setItem(SHARE_TOKEN_STORAGE_KEY, token);
+    } catch {
+      // Ignore storage errors in restricted contexts
+    }
+    return token;
+  }
   try {
-    return decodeURIComponent(raw);
+    return sessionStorage.getItem(SHARE_TOKEN_STORAGE_KEY) || null;
   } catch {
-    return raw;
+    return null;
   }
 }
 
@@ -69,6 +95,7 @@ function RootRouter() {
   }, []);
 
   const exitRemoteToConsole = useCallback(() => {
+    clearStoredShareToken();
     window.history.pushState(null, "", "/devices");
     setRemoteDeviceId(null);
     setTerminalDeviceId(null);

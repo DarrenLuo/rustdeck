@@ -217,7 +217,8 @@ export default function RemoteSessionPage({
   );
   const [clipboardHistory, setClipboardHistory] = useState<string[]>([]);
   const remoteClipboard = clipboardHistory[0] ?? "";
-  const pendingClipboardRef = useRef<{ image: boolean; timer: number; expired: boolean } | null>(null);
+  const pendingClipboardRef = useRef<{ image: boolean; timer: number } | null>(null);
+  const staleClipboardAcksRef = useRef(0);
   const [clipboardPending, setClipboardPending] = useState(false);
   const [remoteClipboardImage, setRemoteClipboardImage] = useState<string | null>(null);
   const [routeReason, setRouteReason] = useState("");
@@ -529,6 +530,7 @@ export default function RemoteSessionPage({
       cancelTransfers();
       if (pendingClipboardRef.current) window.clearTimeout(pendingClipboardRef.current.timer);
       pendingClipboardRef.current = null;
+      staleClipboardAcksRef.current = 0;
       setClipboardPending(false);
       setClipboardUnread(false);
       setCopiedRemoteClip(false);
@@ -968,11 +970,13 @@ export default function RemoteSessionPage({
             break;
           case "clipboard_ack": {
             const pending = pendingClipboardRef.current;
-            if (!pending) break;
+            if (!pending) {
+              if (staleClipboardAcksRef.current > 0) staleClipboardAcksRef.current--;
+              break;
+            }
             window.clearTimeout(pending.timer);
             pendingClipboardRef.current = null;
             setClipboardPending(false);
-            if (pending.expired) break;
             if (msg.ok === true) {
               showToastRef.current(tRef.current(pending.image
                 ? "remote.clipboard.imageSentToast" : "remote.clipboard.sentToast"), "success");
@@ -1059,8 +1063,26 @@ export default function RemoteSessionPage({
             break;
           case "file_download_meta": {
             const dl = downloadBuffersRef.current.get(msg.job_id);
-            if (dl && (msg.file_num !== 0 || msg.file_size !== dl.totalBytes)) {
+            if (!dl) break;
+            if (msg.file_num !== 0) {
               failTransfer(msg.job_id, tRef.current("remote.files.invalidDownload"));
+              break;
+            }
+            let otherReserved = 0;
+            for (const [id, item] of downloadBuffersRef.current.entries()) {
+              if (id !== msg.job_id) otherReserved += item.totalBytes;
+            }
+            if (!validDownloadSize(msg.file_size, otherReserved) || msg.file_size < dl.receivedBytes) {
+              failTransfer(msg.job_id, tRef.current("remote.files.tooLarge"));
+              break;
+            }
+            if (msg.file_size !== dl.totalBytes) {
+              dl.totalBytes = msg.file_size;
+              setFileTransfers((prev) =>
+                prev.map((tr) =>
+                  tr.jobId === msg.job_id ? { ...tr, totalBytes: msg.file_size } : tr,
+                ),
+              );
             }
             break;
           }
@@ -2051,11 +2073,14 @@ export default function RemoteSessionPage({
       if (ws?.readyState !== WebSocket.OPEN) throw new Error();
       ws.send(frame);
       const timer = window.setTimeout(() => {
-        if (!pendingClipboardRef.current) return;
-        pendingClipboardRef.current.expired = true;
+        if (pendingClipboardRef.current?.timer !== timer) return;
+        pendingClipboardRef.current = null;
+        staleClipboardAcksRef.current++;
+        setClipboardPending(false);
         showToastRef.current(tRef.current("remote.clipboard.timeout"), "error");
       }, 15_000);
-      pendingClipboardRef.current = { image: payload.type === "clipboard_image", timer, expired: false };
+      staleClipboardAcksRef.current = 0;
+      pendingClipboardRef.current = { image: payload.type === "clipboard_image", timer };
       setClipboardPending(true);
     } catch {
       showToastRef.current(tRef.current("remote.clipboard.pushFailed"), "error");

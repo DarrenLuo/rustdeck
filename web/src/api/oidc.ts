@@ -16,6 +16,7 @@ export interface OidcProviderUpsertPayload {
   admin_group?: string;
   auto_create_users?: boolean;
   enabled?: boolean;
+  migrate_links_on_issuer_change?: boolean;
 }
 
 export async function listPublicOidcProviders(): Promise<OidcProviderPublic[]> {

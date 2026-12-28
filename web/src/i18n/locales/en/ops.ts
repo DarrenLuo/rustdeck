@@ -338,6 +338,9 @@ export const ops: Record<keyof typeof zhOps, string> = {
   "system.oidc.saveFailed": "Failed to save OIDC provider",
   "system.oidc.deleteTitle": "Delete OIDC Provider",
   "system.oidc.deleteConfirm": "Delete provider \"{name}\"? Existing user accounts are preserved, but sign-in via this IdP will stop working.",
+  "system.oidc.issuerChangeTitle": "Change OIDC Issuer URL?",
+  "system.oidc.issuerChangeConfirm": "Changing the issuer or OAuth endpoints will migrate existing SSO user bindings for this provider to the new authority. Only proceed if this is the same identity provider (for example, after a domain or HTTPS migration).",
+  "system.oidc.issuerChangeBtn": "Migrate & Save",
   "system.oidc.deleted": "OIDC provider deleted",
   "system.oidc.deleteFailed": "Failed to delete OIDC provider",
 

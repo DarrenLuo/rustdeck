@@ -2404,6 +2404,7 @@ async fn test_cli_migrate_data_copies_all_20_tables() {
             admin_group: "admins".to_string(),
             auto_create_users: true,
             enabled: true,
+            ..Default::default()
         })
         .await
         .unwrap();

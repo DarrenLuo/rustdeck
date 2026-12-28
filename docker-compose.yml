@@ -121,7 +121,6 @@ services:
       start_period: 5s
     networks:
       - rustdeck-net
-      - db_internal
 
   # ---------------------------------------------------------------------------
   # 可选数据库组件：PostgreSQL 16
@@ -150,7 +149,7 @@ services:
       retries: 5
       start_period: 10s
     networks:
-      - db_internal
+      - rustdeck-net
 
   # ---------------------------------------------------------------------------
   # 可选数据库组件：MySQL 8.4
@@ -180,7 +179,7 @@ services:
       retries: 5
       start_period: 20s
     networks:
-      - db_internal
+      - rustdeck-net
 
   # ---------------------------------------------------------------------------
   # 可选全栈组件：官方开源 RustDesk ID/注册服务器 (hbbs)
@@ -228,8 +227,6 @@ services:
 networks:
   rustdeck-net:
     driver: bridge
-  db_internal:
-    internal: true
 
 volumes:
   rustdeck_data:

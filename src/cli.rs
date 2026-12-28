@@ -29,78 +29,10 @@ pub struct Cli {
     pub command: Option<CliCommand>,
 }
 
-// Keep the command dispatch shape stable while passing the explicit opt-ins
-// through to the helpers. Plain string callers always get safe defaults.
-#[derive(Default, Clone, clap::Args)]
-pub struct PasswordArgs {
-    #[arg(
-        long,
-        hide_env_values = true,
-        required_unless_present = "password_stdin",
-        conflicts_with = "password_stdin"
-    )]
-    password: Option<String>,
-    /// Read the password from one line of standard input.
-    #[arg(long)]
-    password_stdin: bool,
-}
-
-#[derive(Default, Clone, clap::Args)]
-pub struct RotationArgs {
-    #[arg(long, hide_env_values = true, conflicts_with = "old_key_stdin")]
-    old_key: Option<String>,
-    /// Read the previous master key from one line of standard input.
-    #[arg(long)]
-    old_key_stdin: bool,
-    /// Explicitly permit writing plaintext when no new master key is supplied.
-    #[arg(long)]
-    allow_plaintext_decrypt: bool,
-}
-
-#[derive(Default, Clone, clap::Args)]
-pub struct SourceArgs {
-    #[arg(long, hide_env_values = true)]
-    from: String,
-    /// Allow clearing a populated target when the source contains no users.
-    #[arg(long)]
-    allow_empty_source: bool,
-}
-
-impl std::ops::Deref for SourceArgs {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.from
-    }
-}
-
-macro_rules! string_input {
-    ($kind:ident,$field:ident) => {
-        impl From<&$kind> for $kind {
-            fn from(value: &$kind) -> Self {
-                value.clone()
-            }
-        }
-        impl From<&str> for $kind {
-            fn from(value: &str) -> Self {
-                Self {
-                    $field: value.to_owned().into(),
-                    ..Default::default()
-                }
-            }
-        }
-        impl From<&String> for $kind {
-            fn from(value: &String) -> Self {
-                Self::from(value.as_str())
-            }
-        }
-    };
-}
-string_input!(PasswordArgs, password);
-string_input!(RotationArgs, old_key);
-string_input!(SourceArgs, from);
-
-fn read_secret(value: Option<String>, stdin: bool) -> AppResult<String> {
-    if !stdin {
+/// Reads a secret argument either directly from the CLI flag or from one line of stdin
+/// (stripping any leading UTF-8 BOM and trailing CR/LF).
+pub fn read_secret_from_cli(value: Option<String>, from_stdin: bool) -> AppResult<String> {
+    if !from_stdin {
         return Ok(value.unwrap_or_default());
     }
     let mut line = String::new();
@@ -131,8 +63,16 @@ pub enum CliCommand {
         #[arg(long)]
         user: String,
         /// Administrator password (minimum 8 characters)
-        #[command(flatten)]
-        password: PasswordArgs,
+        #[arg(
+            long,
+            hide_env_values = true,
+            required_unless_present = "password_stdin",
+            conflicts_with = "password_stdin"
+        )]
+        password: Option<String>,
+        /// Read the password from one line of standard input
+        #[arg(long)]
+        password_stdin: bool,
         /// Optional display name (defaults to username)
         #[arg(long = "display-name", default_value = "")]
         display_name: String,
@@ -143,8 +83,16 @@ pub enum CliCommand {
         #[arg(long)]
         user: String,
         /// New password (minimum 4 characters)
-        #[command(flatten)]
-        password: PasswordArgs,
+        #[arg(
+            long,
+            hide_env_values = true,
+            required_unless_present = "password_stdin",
+            conflicts_with = "password_stdin"
+        )]
+        password: Option<String>,
+        /// Read the password from one line of standard input
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Disable two-factor authentication (TOTP) for a user
     #[command(name = "reset-2fa")]
@@ -156,14 +104,20 @@ pub enum CliCommand {
     /// Copy all 20 database tables between SQLite, PostgreSQL, and MySQL/MariaDB
     MigrateData {
         /// Source database URL or SQLite path
-        #[command(flatten)]
-        from: SourceArgs,
+        #[arg(long, hide_env_values = true)]
+        from: String,
         /// Target database URL or SQLite path
         #[arg(long, hide_env_values = true)]
         to: String,
         /// Clear existing rows in the target database before migrating
         #[arg(long, default_value_t = false)]
         clear_target: bool,
+        /// Allow clearing a populated target when the source contains no users
+        #[arg(long, default_value_t = false)]
+        allow_empty_source: bool,
+        /// Upgrade an older existing SQLite source schema in place before reading
+        #[arg(long, default_value_t = false)]
+        upgrade_source: bool,
     },
     /// Probe the running RustDeck HTTP server's /healthz endpoint (used by Docker HEALTHCHECK)
     Healthcheck {
@@ -178,8 +132,14 @@ pub enum CliCommand {
     #[command(name = "encrypt-secrets")]
     EncryptSecrets {
         /// Previous master key when rotating keys (omit when encrypting legacy plaintext rows for the first time)
-        #[command(flatten)]
-        old_key: RotationArgs,
+        #[arg(long, hide_env_values = true, conflicts_with = "old_key_stdin")]
+        old_key: Option<String>,
+        /// Read the previous master key from one line of standard input
+        #[arg(long)]
+        old_key_stdin: bool,
+        /// Explicitly permit writing plaintext when no new master key is supplied
+        #[arg(long)]
+        allow_plaintext_decrypt: bool,
     },
 }
 
@@ -334,12 +294,19 @@ pub async fn run_healthcheck(
 /// Encrypts all legacy plaintext secrets or rotates ciphertext from `old_key` to `new_key`.
 pub async fn run_encrypt_secrets(
     store: &Store,
-    old_key: impl Into<RotationArgs>,
+    old_key: &str,
     new_key: &str,
 ) -> AppResult<crate::store::ReencryptReport> {
-    let args = old_key.into();
-    let old_key = read_secret(args.old_key, args.old_key_stdin)?;
-    let old_cipher = SecretCipher::from_master_key_str(&old_key).map_err(AppError::bad_request)?;
+    run_encrypt_secrets_with_options(store, old_key, new_key, false).await
+}
+
+pub async fn run_encrypt_secrets_with_options(
+    store: &Store,
+    old_key: &str,
+    new_key: &str,
+    allow_plaintext_decrypt: bool,
+) -> AppResult<crate::store::ReencryptReport> {
+    let old_cipher = SecretCipher::from_master_key_str(old_key).map_err(AppError::bad_request)?;
     let new_cipher = SecretCipher::from_master_key_str(new_key).map_err(AppError::bad_request)?;
     if !new_cipher.is_enabled() && !old_cipher.is_enabled() {
         return Err(AppError::bad_request(
@@ -347,7 +314,7 @@ pub async fn run_encrypt_secrets(
         ));
     }
     let report = store
-        .reencrypt_all_secrets_with_options(&old_cipher, &new_cipher, args.allow_plaintext_decrypt)
+        .reencrypt_all_secrets_with_options(&old_cipher, &new_cipher, allow_plaintext_decrypt)
         .await?;
     let action = if !new_cipher.is_enabled() {
         "Decrypted to plaintext"
@@ -364,13 +331,11 @@ pub async fn run_encrypt_secrets(
 pub async fn run_init_admin(
     store: &Store,
     username: &str,
-    password: impl Into<PasswordArgs>,
+    password: &str,
     display_name: &str,
 ) -> AppResult<User> {
-    let args = password.into();
-    let password = read_secret(args.password, args.password_stdin)?;
     store
-        .init_initial_admin(username, &password, display_name)
+        .init_initial_admin(username, password, display_name)
         .await
 }
 
@@ -378,10 +343,8 @@ pub async fn run_init_admin(
 pub async fn run_reset_password(
     store: &Store,
     username: &str,
-    new_password: impl Into<PasswordArgs>,
+    new_password: &str,
 ) -> AppResult<()> {
-    let args = new_password.into();
-    let new_password = read_secret(args.password, args.password_stdin)?;
     let trimmed = username.trim();
     let target = store
         .get_user_by_username(trimmed)
@@ -392,7 +355,7 @@ pub async fn run_reset_password(
         .update_user(
             target.id,
             UpdateUserInput {
-                new_password: Some(new_password),
+                new_password: Some(new_password.to_owned()),
                 ..Default::default()
             },
         )
@@ -543,14 +506,45 @@ fn database_identity(url: &str) -> AppResult<(String, String, u16, String)> {
     ))
 }
 
+#[derive(Debug, Default, Clone, Copy)]
+pub struct MigrateOptions {
+    pub clear_target: bool,
+    pub allow_empty_source: bool,
+    pub upgrade_source: bool,
+}
+
+fn is_missing_schema_error(err: &AppError) -> bool {
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("no such column")
+        || lower.contains("no such table")
+        || lower.contains("unknown column")
+        || lower.contains("does not exist")
+}
+
 /// Copies all 20 tables from `from_url` into `to_url` preserving primary keys and
 /// foreign-key relationships, resetting all PostgreSQL sequences when targeting Postgres.
 pub async fn run_migrate_data(
-    from_url: impl Into<SourceArgs>,
+    from_url: &str,
     to_url: &str,
     clear_target: bool,
 ) -> AppResult<MigrationCounts> {
-    let from_url = from_url.into();
+    run_migrate_data_with_options(
+        from_url,
+        to_url,
+        MigrateOptions {
+            clear_target,
+            ..Default::default()
+        },
+    )
+    .await
+}
+
+pub async fn run_migrate_data_with_options(
+    from_url: &str,
+    to_url: &str,
+    opts: MigrateOptions,
+) -> AppResult<MigrationCounts> {
+    let clear_target = opts.clear_target;
     let from_trimmed = from_url.trim();
     let to_trimmed = to_url.trim();
     if from_trimmed.is_empty() || to_trimmed.is_empty() {
@@ -565,7 +559,8 @@ pub async fn run_migrate_data(
     if norm_from == norm_to {
         return Err(identical());
     }
-    let source_url = if norm_from.starts_with("sqlite:") {
+    let is_sqlite_source = norm_from.starts_with("sqlite:");
+    let source_url = if is_sqlite_source {
         let path = sqlite_path(&norm_from)?;
         if !path.is_file() {
             return Err(AppError::bad_request("SQLite source file does not exist"));
@@ -585,7 +580,11 @@ pub async fn run_migrate_data(
             }
         }
         let base = norm_from.split('?').next().unwrap_or_default();
-        format!("{base}?mode=ro")
+        if opts.upgrade_source {
+            format!("{base}?mode=rw")
+        } else {
+            format!("{base}?mode=ro")
+        }
     } else {
         if !norm_to.starts_with("sqlite:")
             && database_identity(&norm_from)? == database_identity(&norm_to)?
@@ -594,95 +593,164 @@ pub async fn run_migrate_data(
         }
         norm_from
     };
-    let mut options = sea_orm::ConnectOptions::new(source_url);
-    options.sqlx_logging(false).max_connections(1);
-    let source = sea_orm::Database::connect(options).await?;
-    let src_tx = crate::store::snapshot_transaction(&source).await?;
-    let users = user::Entity::find()
-        .order_by_asc(user::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let strategies = strategy::Entity::find()
-        .order_by_asc(strategy::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let relay_nodes = relay_node::Entity::find()
-        .order_by_asc(relay_node::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let device_groups = device_group::Entity::find()
-        .order_by_asc(device_group::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let device_group_accesses = device_group_access::Entity::find()
-        .order_by_asc(device_group_access::Column::GroupId)
-        .order_by_asc(device_group_access::Column::UserId)
-        .all(&src_tx)
-        .await?;
-    let devices = device::Entity::find()
-        .order_by_asc(device::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let address_books = address_book::Entity::find()
-        .order_by_asc(address_book::Column::Guid)
-        .all(&src_tx)
-        .await?;
-    let address_book_shares = address_book_share::Entity::find()
-        .order_by_asc(address_book_share::Column::AbGuid)
-        .order_by_asc(address_book_share::Column::UserId)
-        .all(&src_tx)
-        .await?;
-    let ab_peers = ab_peer::Entity::find()
-        .order_by_asc(ab_peer::Column::AbGuid)
-        .order_by_asc(ab_peer::Column::PeerId)
-        .all(&src_tx)
-        .await?;
-    let ab_tags = ab_tag::Entity::find()
-        .order_by_asc(ab_tag::Column::AbGuid)
-        .order_by_asc(ab_tag::Column::Name)
-        .all(&src_tx)
-        .await?;
-    let tokens = token::Entity::find()
-        .order_by_asc(token::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let tfa_challenges = tfa_challenge::Entity::find()
-        .order_by_asc(tfa_challenge::Column::Secret)
-        .all(&src_tx)
-        .await?;
-    let audit_logs = audit_log::Entity::find()
-        .order_by_asc(audit_log::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let webhook_configs = webhook_config::Entity::find()
-        .order_by_asc(webhook_config::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let remote_shares = remote_share::Entity::find()
-        .order_by_asc(remote_share::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let oidc_providers = oidc_provider::Entity::find()
-        .order_by_asc(oidc_provider::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let oidc_user_links = oidc_user_link::Entity::find()
-        .order_by_asc(oidc_user_link::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let api_tokens = api_token::Entity::find()
-        .order_by_asc(api_token::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let device_status_events = device_status_event::Entity::find()
-        .order_by_asc(device_status_event::Column::Id)
-        .all(&src_tx)
-        .await?;
-    let rendezvous_peers = rendezvous_peer::Entity::find()
-        .order_by_asc(rendezvous_peer::Column::PeerId)
-        .all(&src_tx)
-        .await?;
-    src_tx.commit().await?;
+    let upgraded_source = if is_sqlite_source && opts.upgrade_source {
+        Some(Store::open(&source_url).await?)
+    } else {
+        None
+    };
+    let ro_source = if upgraded_source.is_none() {
+        let mut options = sea_orm::ConnectOptions::new(source_url);
+        options.sqlx_logging(false).max_connections(1);
+        Some(sea_orm::Database::connect(options).await?)
+    } else {
+        None
+    };
+    let source_db = upgraded_source
+        .as_ref()
+        .map(|s| s.db())
+        .or(ro_source.as_ref())
+        .expect("source database connection");
+    let read_result: AppResult<_> = async {
+        let src_tx = crate::store::snapshot_transaction(source_db).await?;
+        let users = user::Entity::find()
+            .order_by_asc(user::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let strategies = strategy::Entity::find()
+            .order_by_asc(strategy::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let relay_nodes = relay_node::Entity::find()
+            .order_by_asc(relay_node::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let device_groups = device_group::Entity::find()
+            .order_by_asc(device_group::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let device_group_accesses = device_group_access::Entity::find()
+            .order_by_asc(device_group_access::Column::GroupId)
+            .order_by_asc(device_group_access::Column::UserId)
+            .all(&src_tx)
+            .await?;
+        let devices = device::Entity::find()
+            .order_by_asc(device::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let address_books = address_book::Entity::find()
+            .order_by_asc(address_book::Column::Guid)
+            .all(&src_tx)
+            .await?;
+        let address_book_shares = address_book_share::Entity::find()
+            .order_by_asc(address_book_share::Column::AbGuid)
+            .order_by_asc(address_book_share::Column::UserId)
+            .all(&src_tx)
+            .await?;
+        let ab_peers = ab_peer::Entity::find()
+            .order_by_asc(ab_peer::Column::AbGuid)
+            .order_by_asc(ab_peer::Column::PeerId)
+            .all(&src_tx)
+            .await?;
+        let ab_tags = ab_tag::Entity::find()
+            .order_by_asc(ab_tag::Column::AbGuid)
+            .order_by_asc(ab_tag::Column::Name)
+            .all(&src_tx)
+            .await?;
+        let tokens = token::Entity::find()
+            .order_by_asc(token::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let tfa_challenges = tfa_challenge::Entity::find()
+            .order_by_asc(tfa_challenge::Column::Secret)
+            .all(&src_tx)
+            .await?;
+        let audit_logs = audit_log::Entity::find()
+            .order_by_asc(audit_log::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let webhook_configs = webhook_config::Entity::find()
+            .order_by_asc(webhook_config::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let remote_shares = remote_share::Entity::find()
+            .order_by_asc(remote_share::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let oidc_providers = oidc_provider::Entity::find()
+            .order_by_asc(oidc_provider::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let oidc_user_links = oidc_user_link::Entity::find()
+            .order_by_asc(oidc_user_link::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let api_tokens = api_token::Entity::find()
+            .order_by_asc(api_token::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let device_status_events = device_status_event::Entity::find()
+            .order_by_asc(device_status_event::Column::Id)
+            .all(&src_tx)
+            .await?;
+        let rendezvous_peers = rendezvous_peer::Entity::find()
+            .order_by_asc(rendezvous_peer::Column::PeerId)
+            .all(&src_tx)
+            .await?;
+        src_tx.commit().await?;
+        Ok((
+            users,
+            strategies,
+            relay_nodes,
+            device_groups,
+            device_group_accesses,
+            devices,
+            address_books,
+            address_book_shares,
+            ab_peers,
+            ab_tags,
+            tokens,
+            tfa_challenges,
+            audit_logs,
+            webhook_configs,
+            remote_shares,
+            oidc_providers,
+            oidc_user_links,
+            api_tokens,
+            device_status_events,
+            rendezvous_peers,
+        ))
+    }
+    .await;
+    let (
+        users,
+        strategies,
+        relay_nodes,
+        device_groups,
+        device_group_accesses,
+        devices,
+        address_books,
+        address_book_shares,
+        ab_peers,
+        ab_tags,
+        tokens,
+        tfa_challenges,
+        audit_logs,
+        webhook_configs,
+        remote_shares,
+        oidc_providers,
+        oidc_user_links,
+        api_tokens,
+        device_status_events,
+        rendezvous_peers,
+    ) = match read_result {
+        Ok(data) => data,
+        Err(err) if !opts.upgrade_source && is_missing_schema_error(&err) => {
+            return Err(AppError::bad_request(
+                "Source database schema is older than this RustDeck version. Start RustDeck once against the source database (or re-run migrate-data with --upgrade-source on a backup copy) to upgrade its schema before migrating.",
+            ));
+        }
+        Err(err) => return Err(err),
+    };
 
     let target = Store::open(to_trimmed).await?;
     let target_backend = target.db().get_database_backend();
@@ -702,7 +770,7 @@ pub async fn run_migrate_data(
 
     if clear_target
         && users.is_empty()
-        && !from_url.allow_empty_source
+        && !opts.allow_empty_source
         && target_has_existing_data(&tx).await?
     {
         return Err(AppError::bad_request(
@@ -1179,10 +1247,12 @@ mod tests {
             Some(CliCommand::InitAdmin {
                 user,
                 password,
+                password_stdin,
                 display_name,
             }) => {
                 assert_eq!(user, "rootadmin");
-                assert_eq!(password.password.as_deref(), Some("StrongPass#2026"));
+                assert_eq!(password.as_deref(), Some("StrongPass#2026"));
+                assert!(!password_stdin);
                 assert_eq!(display_name, "Root Admin");
             }
             other => panic!("unexpected command: {other:?}"),
@@ -1201,9 +1271,14 @@ mod tests {
         .unwrap();
         assert_eq!(reset_pw.config.db, "temp.db");
         match reset_pw.command {
-            Some(CliCommand::ResetPassword { user, password }) => {
+            Some(CliCommand::ResetPassword {
+                user,
+                password,
+                password_stdin,
+            }) => {
                 assert_eq!(user, "admin");
-                assert_eq!(password.password.as_deref(), Some("NewPass123"));
+                assert_eq!(password.as_deref(), Some("NewPass123"));
+                assert!(!password_stdin);
             }
             other => panic!("unexpected command: {other:?}"),
         }
@@ -1238,10 +1313,14 @@ mod tests {
                 from,
                 to,
                 clear_target,
+                allow_empty_source,
+                upgrade_source,
             }) => {
-                assert_eq!(from.from, "sqlite://a.db");
+                assert_eq!(from, "sqlite://a.db");
                 assert_eq!(to, "sqlite://b.db");
                 assert!(clear_target);
+                assert!(!allow_empty_source);
+                assert!(!upgrade_source);
             }
             other => panic!("unexpected command: {other:?}"),
         }

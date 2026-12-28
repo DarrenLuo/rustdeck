@@ -105,6 +105,11 @@ pub struct UpsertOidcProviderInput {
     pub auto_create_users: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    /// Explicitly migrate existing `oidc_user_links` bindings when updating the provider's
+    /// `issuer` (or manual auth/token endpoints). Defaults to `false` to prevent accidental
+    /// cross-authority takeovers.
+    #[serde(default)]
+    pub migrate_links_on_issuer_change: bool,
 }
 
 fn default_true() -> bool {
@@ -418,11 +423,28 @@ impl Store {
                 .await?
                 .is_some()
         {
-            return Err(AppError::conflict(
-                "Delete and relink existing OIDC users before changing the issuer",
-            ));
-        }
-        if existing.name != slug {
+            if !input.migrate_links_on_issuer_change {
+                return Err(AppError::conflict(
+                    "Existing OIDC users are linked to the previous issuer; confirm issuer migration to update their bindings",
+                ));
+            }
+            oidc_user_link::Entity::update_many()
+                .filter(links.clone())
+                .col_expr(
+                    oidc_user_link::Column::Issuer,
+                    sea_orm::sea_query::Expr::value(issuer.to_owned()),
+                )
+                .col_expr(
+                    oidc_user_link::Column::ProviderName,
+                    sea_orm::sea_query::Expr::value(slug.clone()),
+                )
+                .col_expr(
+                    oidc_user_link::Column::ProviderId,
+                    sea_orm::sea_query::Expr::value(id),
+                )
+                .exec(&tx)
+                .await?;
+        } else if existing.name != slug {
             oidc_user_link::Entity::update_many()
                 .filter(links)
                 .col_expr(

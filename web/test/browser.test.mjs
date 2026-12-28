@@ -112,7 +112,7 @@ test("stale JSON and blob 401s cannot clear a newer login, even with token reuse
   expect(results).toEqual([[401, "original"], [401, "original"]]);
 });
 
-test("guest links scrub both URL formats and post credentials in request bodies", async (t) => {
+test("guest links scrub both URL formats, survive page reload and post credentials in request bodies", async (t) => {
   const page = await setup(t);
   for (const url of ["/share#ticket-a", "/share/ticket-a"]) {
     const info = page.waitForRequest("**/api/public/share/info");
@@ -123,6 +123,11 @@ test("guest links scrub both URL formats and post credentials in request bodies"
     expect(request.headers().authorization).toBeUndefined();
     await expect(page).toHaveURL(new URL("/share", baseURL).href);
   }
+  const reloadInfo = page.waitForRequest("**/api/public/share/info");
+  await page.reload();
+  const reloadedReq = await reloadInfo;
+  expect(reloadedReq.postDataJSON()).toEqual({ token: "ticket-a" });
+  await expect(page).toHaveURL(new URL("/share", baseURL).href);
 });
 
 test("setup disables old artifacts on edit and requires consent before exporting a password", async (t) => {
@@ -232,6 +237,9 @@ test("desktop 2FA, clipboard ACKs and exact file targets work on a mocked peer",
   await page.getByTitle("/dir / a\\b ").click();
   await expect.poll(() => messages.find((m) => m.type === "file_download")?.path).toBe("/dir / a\\b ");
   const job = messages.find((m) => m.type === "file_download");
+  // Growing/changing remote file updates totalBytes from authoritative metadata without aborting
+  send({ type: "file_download_meta", job_id: job.job_id, file_num: 0, file_size: 16, last_modified: 0 });
+  await expect(page.getByText(/Incomplete download/)).toHaveCount(0);
   send({ type: "file_done", job_id: job.job_id, file_num: 0 });
   await expect(page.getByText(/Incomplete download/).first()).toBeVisible();
   await page.getByRole("button", { name: /^Delete:/ }).click();
