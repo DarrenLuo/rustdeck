@@ -766,7 +766,7 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
     // 1. Mock hbbr + encrypted v1 RustDesk peer
     let hbbr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let hbbr_addr = hbbr_listener.local_addr().unwrap();
-    let (peer_events_tx, peer_events_rx) = oneshot::channel::<(bool, String)>();
+    let (peer_events_tx, peer_events_rx) = oneshot::channel();
 
     let peer_sign_sk_clone = peer_sign_sk.clone();
     let hbbr_task = tokio::spawn(async move {
@@ -865,12 +865,17 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         let ct = peer_send.encrypt(&vf_msg);
         write_hbb_frame(&mut stream, &ct).await;
 
-        // Wait for encrypted MouseEvent + Clipboard from browser through RustDeck
+        // A live codec change must arrive before the subsequent ordered inputs.
+        let mut codec_option = None;
         let mut saw_mouse = false;
         let mut saw_clip = String::new();
         while !(saw_mouse && !saw_clip.is_empty()) {
             let ct = read_hbb_frame(&mut stream).await;
             let pt = peer_recv.decrypt(&ct);
+            if pt.starts_with(&[0x9a, 0x01]) {
+                codec_option = Some(pt);
+                continue;
+            }
             match decode_peer_message(&pt).unwrap() {
                 PeerMessage::Clipboard(cb) => {
                     saw_clip = String::from_utf8_lossy(&cb.content).into_owned();
@@ -881,7 +886,7 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
                 _ => {}
             }
         }
-        let _ = peer_events_tx.send((saw_mouse, saw_clip));
+        let _ = peer_events_tx.send((codec_option, saw_mouse, saw_clip));
         // Stay open until test finishes kicking
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
@@ -1019,7 +1024,10 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
     assert_eq!(i64::from_le_bytes(bin[4..12].try_into().unwrap()), 42);
     assert_eq!(&bin[12..], &[0xDE, 0xAD, 0xBE, 0xEF]);
 
-    // Forward mouse + clipboard from browser and verify mock peer received them decrypted
+    ws.send_text(
+        &json!({"type": "set_codec", "decoding": {"vp9": 1, "h264": 1, "prefer": 2}}).to_string(),
+    )
+    .await;
     ws.send_text(&json!({ "type": "mouse", "mask": 9, "x": 120, "y": 340 }).to_string())
         .await;
     ws.send_text(&json!({ "type": "clipboard", "text": "hello from browser" }).to_string())
@@ -1028,10 +1036,22 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         ws.recv_json().await,
         json!({"type":"clipboard_ack", "ok":true})
     );
-    let (saw_mouse, saw_clip) = tokio::time::timeout(Duration::from_secs(5), peer_events_rx)
-        .await
-        .expect("peer should receive browser events")
-        .unwrap();
+    let (codec_option, saw_mouse, saw_clip) =
+        tokio::time::timeout(Duration::from_secs(5), peer_events_rx)
+            .await
+            .expect("peer should receive browser events")
+            .unwrap();
+    let mut decoding = Vec::new();
+    pb_u64(1, 1, &mut decoding); // VP9
+    pb_u64(2, 1, &mut decoding); // H264
+    pb_u64(4, 2, &mut decoding); // prefer H264
+    let mut option = Vec::new();
+    pb_bytes(10, &decoding, &mut option);
+    let mut misc = Vec::new();
+    pb_bytes(7, &option, &mut misc);
+    let mut expected = Vec::new();
+    pb_bytes(19, &misc, &mut expected);
+    assert_eq!(codec_option, Some(expected));
     assert!(saw_mouse, "peer must receive encrypted MouseEvent");
     assert_eq!(saw_clip, "hello from browser");
 

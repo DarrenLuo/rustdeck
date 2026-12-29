@@ -497,7 +497,7 @@ async fn handle_connection(
     signing_key: &SigningKey,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let _ = client.set_nodelay(true);
+    crate::net_tune::configure_tcp_stream(&client, true, false);
 
     match accept_key_exchange_or_plaintext(&mut client, signing_key, MAX_FRAME_LEN).await? {
         NegotiatedStream::Closed => Ok(()),
@@ -560,7 +560,7 @@ async fn copy_active(
     mut writer: impl AsyncWrite + Unpin,
     activity: &watch::Sender<tokio::time::Instant>,
 ) -> io::Result<()> {
-    let mut buf = vec![0; 32 * 1024];
+    let mut buf = vec![0; 64 * 1024];
     loop {
         let n = reader.read(&mut buf).await?;
         if n == 0 {
@@ -595,7 +595,7 @@ async fn connect_upstream(upstream_addr: &str) -> Result<TcpStream, String> {
         .await
         .map_err(|_| format!("timed out connecting to upstream hbbs '{upstream_addr}'"))?
         .map_err(|e| format!("failed to connect to upstream hbbs '{upstream_addr}': {e}"))?;
-    let _ = stream.set_nodelay(true);
+    crate::net_tune::configure_tcp_stream(&stream, true, false);
     Ok(stream)
 }
 

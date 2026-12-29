@@ -1,3 +1,4 @@
+use axum::serve::ListenerExt;
 use clap::Parser;
 use rustdeck::{
     api::console::setup::SetupTokenGuard,
@@ -10,6 +11,7 @@ use rustdeck::{
     config::Config,
     crypto::SecretCipher,
     env_loader, hbbs_proxy,
+    net_tune::{UDP_SIGNALING_BUF, bind_tuned_udp_socket, configure_tcp_stream},
     remote::RemoteSessionManager,
     rendezvous::{
         SignalingPolicy, generate_internal_web_token, load_or_generate_signing_key,
@@ -20,7 +22,7 @@ use rustdeck::{
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::net::{TcpListener, UdpSocket};
+use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, timeout_at};
@@ -159,7 +161,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let proxy_plan = if proxy_enabled {
-        let proxy_addr_str = cfg.hbbs_proxy_addr.trim().to_string();
+        let proxy_addr_str = cfg.hbbs_proxy_addr.trim();
         let proxy_addr: SocketAddr = proxy_addr_str
             .parse()
             .map_err(|e| format!("Invalid RUSTDESK_HBBS_PROXY_ADDR '{proxy_addr_str}': {e}"))?;
@@ -178,7 +180,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
                     .into(),
             );
         }
-        Some((proxy_addr_str, upstream, key_file))
+        Some((proxy_addr, upstream, key_file))
     } else {
         None
     };
@@ -252,7 +254,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     let local_addr = listener.local_addr()?;
 
     let rz_sockets = if let Some((rz_addr, nat_addr, acl_mode, lan_cidrs)) = rz_plan {
-        let udp_socket = UdpSocket::bind(rz_addr).await?;
+        let udp_socket = bind_tuned_udp_socket(rz_addr, UDP_SIGNALING_BUF)?;
         let tcp_listener = TcpListener::bind(rz_addr).await?;
         let nat_listener = TcpListener::bind(nat_addr).await?;
         Some((udp_socket, tcp_listener, nat_listener, acl_mode, lan_cidrs))
@@ -267,9 +269,9 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let proxy_sockets = if let Some((proxy_addr, upstream, _)) = proxy_plan {
-        let proxy_listener = TcpListener::bind(&proxy_addr).await?;
+        let proxy_listener = TcpListener::bind(proxy_addr).await?;
         let udp_socket = if cfg.hbbs_proxy_udp {
-            Some(UdpSocket::bind(&proxy_addr).await?)
+            Some(bind_tuned_udp_socket(proxy_addr, UDP_SIGNALING_BUF)?)
         } else {
             None
         };
@@ -427,7 +429,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut server_shutdown_rx = shutdown_tx.subscribe();
     let server = axum::serve(
-        listener,
+        listener.tap_io(|stream| configure_tcp_stream(stream, true, false)),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {

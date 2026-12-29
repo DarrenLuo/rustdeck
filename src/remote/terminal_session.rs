@@ -6,9 +6,9 @@
 
 use crate::remote::RemoteSessionManager;
 use crate::remote::peer_session::{
-    RemoteNetworkTarget, SessionOutcome, SessionTasks, VerifiedCredential,
+    RemoteNetworkTarget, SessionOutcome, SessionTasks, VerifiedCredential, WsHeartbeat,
     establish_and_handshake_peer, is_two_factor_challenge, send_ws_json, send_ws_message,
-    wait_for_kick,
+    wait_for_kick, write_ws_batch,
 };
 use crate::remote::wire::{
     OptionConfig, PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc, PeerTerminalResponse,
@@ -32,7 +32,6 @@ use tracing::{info, warn};
 const TERM_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
-const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const RTT_PING_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_TERMINAL_DATA_BYTES: usize = 4 * 1024 * 1024;
 const WS_OUT_QUEUE: usize = 128;
@@ -553,10 +552,7 @@ pub async fn run_web_terminal_bridge(
     let mut tasks = SessionTasks::default();
     tasks.writers.spawn(async move {
         while let Some(msg) = ws_out_rx.recv().await {
-            tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg))
-                .await
-                .map_err(|_| "Terminal WebSocket write timed out".to_owned())?
-                .map_err(|err| format!("Terminal WebSocket write failed: {err}"))?;
+            write_ws_batch(&mut ws_sink, msg, || ws_out_rx.try_recv().ok()).await?;
         }
         ws_sink
             .close()
@@ -726,6 +722,7 @@ pub async fn run_web_terminal_bridge(
     rtt_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     rtt_ticker.tick().await;
 
+    let mut heartbeat = WsHeartbeat::new();
     let mut final_reason = "Browser disconnected".to_string();
 
     loop {
@@ -751,7 +748,14 @@ pub async fn run_web_terminal_bridge(
                 final_reason = reason;
                 break;
             }
+            result = heartbeat.tick(&ws_out_tx) => {
+                if let Err(reason) = result {
+                    final_reason = reason.to_owned();
+                    break;
+                }
+            }
             ws_item = ws_stream.next() => {
+                heartbeat.received();
                 // Don't park the cancellation and RTT loop behind a full peer queue.
                 // Ordered terminal input cannot be dropped, so fail the session on overload.
                 let frame = match ws_item {

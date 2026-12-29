@@ -15,6 +15,37 @@ use tracing::{debug, info, warn};
 
 const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_CONCURRENT_RELAY_PROBES: usize = 8;
+const RELAY_UNHEALTHY_THRESHOLD: u8 = 3;
+
+#[derive(Default)]
+struct RelayProbeState {
+    host: String,
+    consecutive_failures: u8,
+    ewma_ms: Option<i32>,
+}
+
+impl RelayProbeState {
+    fn apply_probe_sample(
+        &mut self,
+        previously_healthy: bool,
+        ok: bool,
+        latency_ms: Option<i32>,
+    ) -> (bool, Option<i32>) {
+        if !ok {
+            self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+            let healthy =
+                previously_healthy && self.consecutive_failures < RELAY_UNHEALTHY_THRESHOLD;
+            return (healthy, if healthy { self.ewma_ms } else { None });
+        }
+
+        self.consecutive_failures = 0;
+        let sample = latency_ms.expect("successful probes measure connect latency");
+        self.ewma_ms = Some(self.ewma_ms.map_or(sample, |prev| {
+            (0.3 * f64::from(sample) + 0.7 * f64::from(prev)).round() as i32
+        }));
+        (true, self.ewma_ms)
+    }
+}
 
 fn relay_probe_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
@@ -188,6 +219,7 @@ pub fn spawn_background_tasks_with_rendezvous(
     let probe_rz = rendezvous;
     let mut probe_shutdown = shutdown.clone();
     let prober_handle = tokio::spawn(async move {
+        let mut states = HashMap::<i64, RelayProbeState>::new();
         let mut ticker = interval_at(
             Instant::now() + Duration::from_secs(2),
             Duration::from_secs(30),
@@ -197,46 +229,51 @@ pub fn spawn_background_tasks_with_rendezvous(
         loop {
             tokio::select! {
                 _ = ticker.tick() => {
-                    if let Ok(nodes) = probe_store.list_relay_nodes().await {
-                        let enabled: Vec<_> = nodes.into_iter().filter(|n| n.enabled).collect();
-                        if !enabled.is_empty() {
-                            let mut probe_tasks = tokio::task::JoinSet::new();
-                            for node in enabled {
-                                let store_clone = probe_store.clone();
-                                probe_tasks.spawn(async move {
-                                    let (healthy, latency_ms) = probe_relay_host(&node.host).await;
-                                    let _ = store_clone
-                                        .record_relay_probe_result(
-                                            node.id,
-                                            &node.host,
-                                            healthy,
-                                            latency_ms,
-                                        )
-                                        .await;
-                                });
+                    let nodes = match probe_store.list_relay_nodes().await {
+                        Ok(nodes) => nodes,
+                        Err(err) => {
+                            warn!(%err, "Failed to list relay nodes for probing");
+                            continue;
+                        }
+                    };
+                    // Rebuild from enabled nodes only. An edited host starts a new history.
+                    let mut previous = std::mem::take(&mut states);
+                    let mut probe_tasks = tokio::task::JoinSet::new();
+                    for node in nodes.into_iter().filter(|node| node.enabled) {
+                        let mut state = previous.remove(&node.id)
+                            .filter(|state| state.host == node.host)
+                            .unwrap_or_else(|| RelayProbeState {
+                                host: node.host,
+                                ewma_ms: node.last_latency_ms,
+                                ..Default::default()
+                            });
+                        let store = probe_store.clone();
+                        probe_tasks.spawn(async move {
+                            let (ok, sample) = probe_relay_host(&state.host).await;
+                            let (healthy, latency) = state.apply_probe_sample(node.healthy, ok, sample);
+                            if let Err(err) = store.record_relay_probe_result(node.id, &state.host, healthy, latency).await {
+                                warn!(%err, relay_id = node.id, "Failed to record relay probe result");
                             }
-                            let mut cancelled = false;
-                            while !probe_tasks.is_empty() {
-                                tokio::select! {
-                                    _ = probe_tasks.join_next() => {}
-                                    changed = probe_shutdown.changed() => {
-                                        if changed.is_err() || *probe_shutdown.borrow() {
-                                            probe_tasks.abort_all();
-                                            cancelled = true;
-                                            break;
-                                        }
-                                    }
+                            (node.id, state)
+                        });
+                    }
+                    while !probe_tasks.is_empty() {
+                        tokio::select! {
+                            Some(result) = probe_tasks.join_next() => {
+                                let (id, state) = result.expect("relay probe task failed");
+                                states.insert(id, state);
+                            }
+                            changed = probe_shutdown.changed() => {
+                                if changed.is_err() || *probe_shutdown.borrow() {
+                                    return;
                                 }
                             }
-                            if cancelled {
-                                break;
-                            }
                         }
-                        if let Some(ref rz) = probe_rz
-                            && let Err(err) = rz.try_refresh_relay_table().await
-                        {
-                            warn!(%err, "Background relay refresh failed, retaining previous routing table");
-                        }
+                    }
+                    if let Some(ref rz) = probe_rz
+                        && let Err(err) = rz.try_refresh_relay_table().await
+                    {
+                        warn!(%err, "Background relay refresh failed, retaining previous routing table");
                     }
                 }
                 changed = probe_shutdown.changed() => {
@@ -352,6 +389,36 @@ mod tests {
     use super::*;
     use crate::store::entities::device_status_event;
     use sea_orm::{ConnectionTrait, EntityTrait, QueryOrder};
+
+    #[test]
+    fn relay_probe_retains_latency_until_three_failures_and_recovers_immediately() {
+        let mut state = RelayProbeState::default();
+        assert_eq!(
+            state.apply_probe_sample(true, true, Some(10)),
+            (true, Some(10))
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                state.apply_probe_sample(true, false, None),
+                (true, Some(10))
+            );
+        }
+        assert_eq!(state.apply_probe_sample(true, false, None), (false, None));
+        assert_eq!(
+            state.apply_probe_sample(false, true, Some(29)),
+            (true, Some(16))
+        );
+        assert_eq!(
+            state.apply_probe_sample(true, false, None),
+            (true, Some(16))
+        );
+    }
+
+    #[test]
+    fn relay_probe_failure_does_not_revive_an_unhealthy_node_after_restart() {
+        let mut state = RelayProbeState::default();
+        assert_eq!(state.apply_probe_sample(false, false, None), (false, None));
+    }
 
     #[tokio::test]
     async fn offline_write_is_retried_before_recording_recovery() {

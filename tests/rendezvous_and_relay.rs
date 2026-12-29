@@ -12,6 +12,7 @@ use rand::RngCore;
 use rustdeck::build_app_with_services;
 use rustdeck::config::RendezvousAclMode;
 use rustdeck::hbbs_proxy::public_key_base64;
+use rustdeck::net_tune::{UDP_SIGNALING_BUF, bind_tuned_udp_socket, configure_tcp_stream};
 use rustdeck::relay::{
     BuiltinRelayPolicy, spawn_builtin_relay_server, spawn_builtin_relay_server_with_policy,
 };
@@ -41,6 +42,35 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
 use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
+
+#[tokio::test]
+async fn tuned_tcp_stream_disables_nagle() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stream = TcpStream::connect(listener.local_addr().unwrap())
+        .await
+        .unwrap();
+    configure_tcp_stream(&stream, true, true);
+    assert!(stream.nodelay().unwrap());
+}
+
+#[tokio::test]
+async fn tuned_udp_binds_loopback_and_receives_datagrams() {
+    for addr in ["127.0.0.1:0", "[::1]:0"] {
+        let addr: SocketAddr = addr.parse().unwrap();
+        let socket = bind_tuned_udp_socket(addr, UDP_SIGNALING_BUF).unwrap();
+        let bound = socket.local_addr().unwrap();
+        assert_eq!(bound.ip(), addr.ip());
+        assert_ne!(bound.port(), 0);
+        socket.send_to(b"ping", bound).await.unwrap();
+        let mut buf = [0; 4];
+        let (len, from) = tokio::time::timeout(Duration::from_secs(1), socket.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!((len, from), (4, bound));
+        assert_eq!(&buf, b"ping");
+    }
+}
 
 // =============================================================================
 // Local wire-framing & client v1 KeyExchange helpers for E2E tests

@@ -669,7 +669,7 @@ async fn run_nat_online_loop(
         let core_clone = core.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            let _ = stream.set_nodelay(true);
+            crate::net_tune::configure_tcp_stream(&stream, true, false);
             handle_nat_online_conn(&core_clone, stream, addr).await;
         });
     }
@@ -822,7 +822,7 @@ async fn handle_tcp_connection(
     addr: SocketAddr,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    let _ = stream.set_nodelay(true);
+    crate::net_tune::configure_tcp_stream(&stream, true, false);
     if !core.policy.is_ip_permitted(addr.ip()) {
         return Ok(());
     }

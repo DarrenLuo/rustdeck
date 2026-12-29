@@ -8,6 +8,7 @@ pub mod error;
 pub mod events;
 pub mod hbbs_proxy;
 pub mod metrics;
+pub mod net_tune;
 pub mod notify;
 pub mod oidc;
 pub mod relay;

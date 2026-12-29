@@ -38,7 +38,7 @@ const MAX_WAITING_PER_IP: usize = 16;
 const MAX_ACTIVE_CONNS_PER_IP: usize = 64;
 const MAX_AUTHORIZED_UUIDS: usize = 8192;
 const AUTHORIZED_UUID_TTL: Duration = Duration::from_secs(90);
-const COPY_BUF_SIZE: usize = 32 * 1024;
+const COPY_BUF_SIZE: usize = 64 * 1024;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ActiveRelayStreamInfo {
@@ -408,7 +408,7 @@ async fn handle_relay_leg(
     permit: OwnedSemaphorePermit,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let _ = stream.set_nodelay(true);
+    crate::net_tune::configure_tcp_stream(&stream, true, true);
 
     let frame = match tokio::time::timeout(
         HANDSHAKE_READ_TIMEOUT,

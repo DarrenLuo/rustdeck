@@ -30,6 +30,7 @@ use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use crypto_box::aead::Aead;
 use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use ed25519_dalek::VerifyingKey;
+use futures_util::stream::SplitSink;
 use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::Deserialize;
@@ -44,6 +45,7 @@ use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
+use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
@@ -55,16 +57,19 @@ const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
 const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_WRITE_BATCH: usize = 16;
+const WS_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
+const WS_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(45);
 const MAX_PEER_FRAME_LEN: usize = 16 * 1024 * 1024;
 const MAX_CURSOR_DECOMPRESSED: usize = 1024 * 1024;
 const MAX_CLIPBOARD_DECOMPRESSED: usize = 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 const WS_CTRL_QUEUE: usize = 64;
+const WS_AUDIO_QUEUE: usize = 16;
 const WS_FILE_QUEUE: usize = 16;
-const WS_VIDEO_QUEUE: usize = 48;
+const WS_VIDEO_QUEUE: usize = 16;
 const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
 const PEER_CTRL_QUEUE: usize = 128;
-const PEER_MOUSE_QUEUE: usize = 64;
 const DROP_KEYFRAME_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
 const RTT_PING_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -235,6 +240,9 @@ enum BrowserCmd {
     SetQuality {
         quality: String,
     },
+    SetCodec {
+        decoding: SupportedDecoding,
+    },
     SetAudio {
         enabled: bool,
     },
@@ -352,6 +360,10 @@ impl fmt::Debug for BrowserCmd {
             Self::SetQuality { quality } => f
                 .debug_struct("SetQuality")
                 .field("quality", quality)
+                .finish(),
+            Self::SetCodec { decoding } => f
+                .debug_struct("SetCodec")
+                .field("decoding", decoding)
                 .finish(),
             Self::SetAudio { enabled } => f
                 .debug_struct("SetAudio")
@@ -599,7 +611,7 @@ async fn connect_via_hbbr_once(
         .await
         .map_err(|_| format!("Timed out connecting to hbbs ({hbbs_addr})"))?
         .map_err(|e| format!("Failed to connect to hbbs ({hbbs_addr}): {e}"))?;
-    let _ = hbbs.set_nodelay(true);
+    crate::net_tune::configure_tcp_stream(&hbbs, true, false);
 
     let uuid = Uuid::new_v4().to_string();
     let secure = !network.server_pub_key.trim().is_empty();
@@ -783,7 +795,7 @@ async fn dial_hbbr(
     .await
     .map_err(|_| format!("Timed out connecting to relay server ({relay_addr})"))?
     .map_err(|e| format!("Failed to connect to relay server ({relay_addr}): {e}"))?;
-    let _ = conn.set_nodelay(true);
+    crate::net_tune::configure_tcp_stream(&conn, true, true);
 
     let req = encode_request_relay(peer_id, uuid, "", licence_key, false);
     write_frame_with_timeout(&mut conn, &req, FRAME_WRITE_TIMEOUT)
@@ -826,7 +838,7 @@ async fn query_hbbs_punch_hole(
                     .await
                     .map_err(|_| format!("Timed out connecting to ID server ({hbbs_addr})"))?
                     .map_err(|e| format!("Failed to connect to ID server ({hbbs_addr}): {e}"))?;
-            let _ = hbbs.set_nodelay(true);
+            crate::net_tune::configure_tcp_stream(&hbbs, true, false);
 
             let internal_tok = internal_token_for_peer(&hbbs, network);
             let punch_req = encode_punch_hole_request_with_token(
@@ -907,7 +919,7 @@ async fn establish_and_handshake_peer_inner(
                 if let Ok(Ok(stream)) =
                     tokio::time::timeout(LAN_DIRECT_TIMEOUT, TcpStream::connect(lan_addr)).await
                 {
-                    let _ = stream.set_nodelay(true);
+                    crate::net_tune::configure_tcp_stream(&stream, true, true);
                     if let Some(ref mut sock) = ws {
                         send_ws_json(
                             sock,
@@ -1173,6 +1185,103 @@ pub(super) async fn send_ws_message(ws: &mut WebSocket, msg: WsMessage) -> Resul
 pub(crate) async fn send_ws_json(ws: &mut WebSocket, val: serde_json::Value) {
     if let Err(err) = send_ws_message(ws, WsMessage::Text(val.to_string().into())).await {
         debug!(%err, "Could not deliver browser status");
+    }
+}
+
+pub(super) struct WsHeartbeat {
+    ticker: Interval,
+    last_ws_rx: Instant,
+}
+
+impl WsHeartbeat {
+    pub(super) fn new() -> Self {
+        let last_ws_rx = Instant::now();
+        let mut ticker =
+            tokio::time::interval_at(last_ws_rx + WS_KEEPALIVE_INTERVAL, WS_KEEPALIVE_INTERVAL);
+        ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        Self { ticker, last_ws_rx }
+    }
+
+    pub(super) fn received(&mut self) {
+        self.last_ws_rx = Instant::now();
+    }
+
+    pub(super) async fn tick(&mut self, tx: &mpsc::Sender<WsMessage>) -> Result<(), &'static str> {
+        self.ticker.tick().await;
+        if self.last_ws_rx.elapsed() >= WS_HEARTBEAT_TIMEOUT {
+            return Err("WebSocket heartbeat timed out");
+        }
+        // A full queue can skip a ping without blocking the session supervisor.
+        match tx.try_send(WsMessage::Ping(Vec::new().into())) {
+            Ok(()) | Err(TrySendError::Full(_)) => Ok(()),
+            Err(TrySendError::Closed(_)) => Err("Browser disconnected"),
+        }
+    }
+}
+
+pub(super) async fn write_ws_batch(
+    sink: &mut SplitSink<WebSocket, WsMessage>,
+    first: WsMessage,
+    mut try_next: impl FnMut() -> Option<WsMessage>,
+) -> Result<(), String> {
+    tokio::time::timeout(WS_WRITE_TIMEOUT, async {
+        sink.feed(first).await?;
+        for _ in 1..WS_WRITE_BATCH {
+            let Some(msg) = try_next() else { break };
+            sink.feed(msg).await?;
+        }
+        sink.flush().await
+    })
+    .await
+    .map_err(|_| "WebSocket write timed out".to_owned())?
+    .map_err(|err| format!("WebSocket write failed: {err}"))
+}
+
+struct DesktopWsQueues {
+    ctrl: mpsc::Receiver<WsMessage>,
+    audio: mpsc::Receiver<WsMessage>,
+    // File and video swap priority after the preferred one supplies a frame.
+    next_bulk: mpsc::Receiver<WsMessage>,
+    other_bulk: mpsc::Receiver<WsMessage>,
+}
+
+impl DesktopWsQueues {
+    async fn recv(&mut self) -> Option<WsMessage> {
+        tokio::select! {
+            biased;
+            Some(msg) = self.ctrl.recv() => Some(msg),
+            Some(msg) = self.audio.recv() => Some(msg),
+            Some(msg) = self.next_bulk.recv() => {
+                std::mem::swap(&mut self.next_bulk, &mut self.other_bulk);
+                Some(msg)
+            }
+            Some(msg) = self.other_bulk.recv() => Some(msg),
+            else => None,
+        }
+    }
+
+    fn try_recv(&mut self) -> Option<WsMessage> {
+        if let Ok(msg) = self.ctrl.try_recv().or_else(|_| self.audio.try_recv()) {
+            return Some(msg);
+        }
+        if let Ok(msg) = self.next_bulk.try_recv() {
+            std::mem::swap(&mut self.next_bulk, &mut self.other_bulk);
+            return Some(msg);
+        }
+        self.other_bulk.try_recv().ok()
+    }
+}
+
+async fn next_peer_frame(
+    ctrl: &mut mpsc::Receiver<Vec<u8>>,
+    mouse: &mut watch::Receiver<Option<Vec<u8>>>,
+    ping: &mut Interval,
+) -> Option<Vec<u8>> {
+    tokio::select! {
+        biased;
+        frame = ctrl.recv() => frame,
+        Ok(()) = mouse.changed() => mouse.borrow_and_update().clone(),
+        _ = ping.tick() => Some(encode_test_delay(now_millis(), true)),
     }
 }
 
@@ -1710,141 +1819,41 @@ pub async fn run_web_remote_bridge(
     )
     .await;
 
-    // 6. Full-duplex streaming phase with 3-lane outbound WebSocket scheduling:
-    // - Control events (cursors, clipboard, display/audio/file metadata, pong, close) strictly highest priority.
-    // - Reliable file download chunks (0x04, bounded 16 blocks) never dropped, share bandwidth fairly with video.
-    // - Video (0x01) & Opus audio (0x03) frames droppable under congestion so latency never drifts.
+    // 6. Control first, then Opus, with file chunks and video sharing the remaining bandwidth.
     let (mut ws_sink, mut ws_stream) = ws.split();
-    let (ws_ctrl_tx, mut ws_ctrl_rx) = mpsc::channel::<WsMessage>(WS_CTRL_QUEUE);
-    let (ws_file_tx, mut ws_file_rx) = mpsc::channel::<WsMessage>(WS_FILE_QUEUE);
-    let (ws_video_tx, mut ws_video_rx) = mpsc::channel::<WsMessage>(WS_VIDEO_QUEUE);
-    let (peer_ctrl_tx, mut peer_ctrl_rx) = mpsc::channel::<Vec<u8>>(PEER_CTRL_QUEUE);
-    let (peer_mouse_tx, mut peer_mouse_rx) = mpsc::channel::<Vec<u8>>(PEER_MOUSE_QUEUE);
+    let (ws_ctrl_tx, ws_ctrl_rx) = mpsc::channel(WS_CTRL_QUEUE);
+    let (ws_audio_tx, ws_audio_rx) = mpsc::channel(WS_AUDIO_QUEUE);
+    let (ws_file_tx, ws_file_rx) = mpsc::channel(WS_FILE_QUEUE);
+    let (ws_video_tx, ws_video_rx) = mpsc::channel(WS_VIDEO_QUEUE);
+    let (peer_ctrl_tx, mut peer_ctrl_rx) = mpsc::channel(PEER_CTRL_QUEUE);
+    let (peer_mouse_tx, mut peer_mouse_rx) = watch::channel::<Option<Vec<u8>>>(None);
 
-    // Task 1: drain outbound WebSocket frames to browser.
-    // Control messages ALWAYS take strict priority (ensuring audio_format, display_changed,
-    // and file_download_meta arrive ahead of media/chunk packets), while file chunks and
-    // video/audio frames alternate fairly under load so neither starves the other.
+    // Task 1: flush ready frames together without waiting for a batch to fill.
     let mut tasks = SessionTasks::default();
     tasks.writers.spawn(async move {
-        let mut ctrl_open = true;
-        let mut file_open = true;
-        let mut video_open = true;
-        let mut prefer_file = true;
-        while ctrl_open || file_open || video_open {
-            let next_msg = if prefer_file {
-                tokio::select! {
-                    biased;
-                    res = ws_ctrl_rx.recv(), if ctrl_open => {
-                        match res {
-                            Some(msg) => Some(msg),
-                            None => {
-                                ctrl_open = false;
-                                None
-                            }
-                        }
-                    }
-                    res = ws_file_rx.recv(), if file_open => {
-                        prefer_file = false;
-                        match res {
-                            Some(msg) => Some(msg),
-                            None => {
-                                file_open = false;
-                                None
-                            }
-                        }
-                    }
-                    res = ws_video_rx.recv(), if video_open => {
-                        prefer_file = true;
-                        match res {
-                            Some(msg) => Some(msg),
-                            None => {
-                                video_open = false;
-                                None
-                            }
-                        }
-                    }
-                }
-            } else {
-                tokio::select! {
-                    biased;
-                    res = ws_ctrl_rx.recv(), if ctrl_open => {
-                        match res {
-                            Some(msg) => Some(msg),
-                            None => {
-                                ctrl_open = false;
-                                None
-                            }
-                        }
-                    }
-                    res = ws_video_rx.recv(), if video_open => {
-                        prefer_file = true;
-                        match res {
-                            Some(msg) => Some(msg),
-                            None => {
-                                video_open = false;
-                                None
-                            }
-                        }
-                    }
-                    res = ws_file_rx.recv(), if file_open => {
-                        prefer_file = false;
-                        match res {
-                            Some(msg) => Some(msg),
-                            None => {
-                                file_open = false;
-                                None
-                            }
-                        }
-                    }
-                }
-            };
-            if let Some(msg) = next_msg {
-                match tokio::time::timeout(WS_WRITE_TIMEOUT, ws_sink.send(msg)).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(err)) => return Err(format!("WebSocket write error: {err}")),
-                    Err(_) => return Err("WebSocket write timed out".to_owned()),
-                }
-            }
+        let mut queues = DesktopWsQueues {
+            ctrl: ws_ctrl_rx,
+            audio: ws_audio_rx,
+            next_bulk: ws_file_rx,
+            other_bulk: ws_video_rx,
+        };
+        while let Some(msg) = queues.recv().await {
+            write_ws_batch(&mut ws_sink, msg, || queues.try_recv()).await?;
         }
-        let _ = tokio::time::timeout(Duration::from_millis(200), ws_sink.close()).await;
-        Ok(())
+        ws_sink
+            .close()
+            .await
+            .map_err(|err| format!("WebSocket close failed: {err}"))
     });
 
-    // Task 2: drain outbound RustDesk messages to peer (keys/clicks/QoS strictly prioritized over mouse moves)
+    // Task 2: ordered control frames always precede the latest pointer position.
     let mut ping_interval = tokio::time::interval(RTT_PING_INTERVAL);
-    ping_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ping_interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let peer_writer_task = tasks.writers.spawn(async move {
-        let mut ctrl_open = true;
-        let mut mouse_open = true;
-        while ctrl_open || mouse_open {
-            tokio::select! {
-                biased;
-                maybe_ctrl = peer_ctrl_rx.recv(), if ctrl_open => {
-                    match maybe_ctrl {
-                        Some(msg) => {
-                            peer_writer.send_raw(&msg).await?;
-                        }
-                        None => {
-                            ctrl_open = false;
-                        }
-                    }
-                }
-                maybe_mouse = peer_mouse_rx.recv(), if mouse_open => {
-                    match maybe_mouse {
-                        Some(msg) => {
-                            peer_writer.send_raw(&msg).await?;
-                        }
-                        None => {
-                            mouse_open = false;
-                        }
-                    }
-                }
-                _ = ping_interval.tick() => {
-                    let ping = encode_test_delay(now_millis(), true);
-                    peer_writer.send_raw(&ping).await?;
-                }
-            }
+        while let Some(frame) =
+            next_peer_frame(&mut peer_ctrl_rx, &mut peer_mouse_rx, &mut ping_interval).await
+        {
+            peer_writer.send_raw(&frame).await?;
         }
         Ok(())
     });
@@ -1852,7 +1861,6 @@ pub async fn run_web_remote_bridge(
     // Task 3: peer -> browser reader with per-display keyframe latch on delta drops
     let peer_ctrl_for_reader = peer_ctrl_tx.clone();
     let ws_ctrl_for_reader = ws_ctrl_tx.clone();
-    let ws_video_for_reader = ws_video_tx.clone();
     tasks.reader.spawn(async move {
         let mut close_reason = "Peer closed connection".to_string();
         let mut drop_deltas_until_keyframe: HashMap<i32, bool> = HashMap::new();
@@ -1888,11 +1896,11 @@ pub async fn run_web_remote_bridge(
                         let ws_msg = WsMessage::Binary(bin.into());
 
                         if frame.key {
-                            if ws_video_for_reader.send(ws_msg).await.is_err() {
+                            if ws_video_tx.send(ws_msg).await.is_err() {
                                 return "Browser disconnected".to_string();
                             }
                         } else {
-                            match ws_video_for_reader.try_send(ws_msg) {
+                            match ws_video_tx.try_send(ws_msg) {
                                 Ok(()) => {}
                                 Err(TrySendError::Full(_)) => {
                                     drop_deltas_until_keyframe.insert(display, true);
@@ -1919,8 +1927,10 @@ pub async fn run_web_remote_bridge(
                         let mut bin = Vec::with_capacity(1 + data.len());
                         bin.push(0x03u8); // Opus AudioFrame packet type
                         bin.extend_from_slice(&data);
-                        // Droppable under congestion so audio never builds multi-second lag
-                        let _ = ws_video_for_reader.try_send(WsMessage::Binary(bin.into()));
+                        // Drop congested audio without consuming any video capacity.
+                        if let Err(TrySendError::Closed(_)) = ws_audio_tx.try_send(WsMessage::Binary(bin.into())) {
+                            return "Browser disconnected".to_owned();
+                        }
                     }
                 }
                 Ok(Some(PeerMessage::CursorData {
@@ -2083,6 +2093,7 @@ pub async fn run_web_remote_bridge(
 
     // Task 4: browser -> peer command loop (runs in current task alongside kick watch & expiry timer)
     let final_reason;
+    let mut heartbeat = WsHeartbeat::new();
     let mut file_channel: Option<FileChannelHandle> = None;
     let use_toggle_privacy_msg = peer_version_at_least(&peer_version, 1, 2, 4);
     let session_expiry_instant = params.expires_at.map(|exp_ts| {
@@ -2129,7 +2140,14 @@ pub async fn run_web_remote_bridge(
                 final_reason = reason;
                 break;
             }
+            result = heartbeat.tick(&ws_ctrl_tx) => {
+                if let Err(reason) = result {
+                    final_reason = reason.to_owned();
+                    break;
+                }
+            }
             ws_item = ws_stream.next() => {
+                heartbeat.received();
                 match ws_item {
                     Some(Ok(WsMessage::Text(txt))) => {
                         let mut control_frame = None;
@@ -2140,8 +2158,7 @@ pub async fn run_web_remote_bridge(
                                 }
                                 let payload = encode_mouse_event(mask, x, y, &modifiers);
                                 if mask == 0 {
-                                    // Pure pointer move goes on the droppable mouse lane
-                                    let _ = peer_mouse_tx.try_send(payload);
+                                    peer_mouse_tx.send_replace(Some(payload));
                                 } else {
                                     // Button down/up and wheel go on the high-priority control lane
                                     control_frame = Some(payload);
@@ -2194,6 +2211,12 @@ pub async fn run_web_remote_bridge(
                                     ..Default::default()
                                 };
                                 control_frame = Some(encode_misc_option(&opt));
+                            }
+                            Ok(BrowserCmd::SetCodec { decoding }) => {
+                                control_frame = Some(encode_misc_option(&OptionConfig {
+                                    supported_decoding: Some(decoding),
+                                    ..Default::default()
+                                }));
                             }
                             Ok(BrowserCmd::SetAudio { enabled }) => {
                                 let opt = OptionConfig {
@@ -2381,7 +2404,6 @@ pub async fn run_web_remote_bridge(
     drop(peer_mouse_tx);
     drop(ws_ctrl_tx);
     drop(ws_file_tx);
-    drop(ws_video_tx);
     tasks.drain_writers(Duration::from_millis(250)).await;
 
     Ok(SessionOutcome {
@@ -2484,6 +2506,79 @@ async fn recv_browser_cmd(ws: &mut WebSocket) -> Result<Option<BrowserCmd>, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn full_video_queue_does_not_block_audio_or_reorder_control() {
+        let (ctrl_tx, ctrl) = mpsc::channel(WS_CTRL_QUEUE);
+        let (audio_tx, audio) = mpsc::channel(WS_AUDIO_QUEUE);
+        let (file_tx, file) = mpsc::channel(WS_FILE_QUEUE);
+        let (video_tx, video) = mpsc::channel(WS_VIDEO_QUEUE);
+        let mut queues = DesktopWsQueues {
+            ctrl,
+            audio,
+            next_bulk: file,
+            other_bulk: video,
+        };
+        let packet = |tag| WsMessage::Binary(vec![tag].into());
+        for _ in 0..WS_VIDEO_QUEUE {
+            video_tx.try_send(packet(0x01)).unwrap();
+        }
+        assert_eq!(video_tx.capacity(), 0);
+        audio_tx.try_send(packet(0x03)).unwrap();
+        file_tx.try_send(packet(0x04)).unwrap();
+        file_tx.try_send(packet(0x04)).unwrap();
+        let format = WsMessage::Text("audio_format".into());
+        ctrl_tx.try_send(format.clone()).unwrap();
+        assert_eq!(queues.recv().await, Some(format));
+        assert_eq!(queues.try_recv(), Some(packet(0x03)));
+        assert_eq!(queues.try_recv(), Some(packet(0x04)));
+        audio_tx.try_send(packet(0x03)).unwrap();
+        assert_eq!(queues.recv().await, Some(packet(0x03)));
+        assert_eq!(queues.recv().await, Some(packet(0x01)));
+        assert_eq!(queues.try_recv(), Some(packet(0x04)));
+        assert_eq!(queues.try_recv(), Some(packet(0x01)));
+    }
+
+    #[tokio::test]
+    async fn ordered_inputs_precede_one_latest_mouse_move() {
+        let (ctrl_tx, mut ctrl) = mpsc::channel(PEER_CTRL_QUEUE);
+        let (mouse_tx, mut mouse) = watch::channel(None);
+        let mut ping = tokio::time::interval(RTT_PING_INTERVAL);
+        for x in 0..100 {
+            mouse_tx.send_replace(Some(encode_mouse_event(0, x, 0, &[])));
+        }
+        let down = encode_mouse_event(9, 0, 0, &[]);
+        let up = encode_mouse_event(10, 0, 0, &[]);
+        ctrl_tx.try_send(down.clone()).unwrap();
+        ctrl_tx.try_send(up.clone()).unwrap();
+        for frame in [down, up, encode_mouse_event(0, 99, 0, &[])] {
+            assert_eq!(
+                next_peer_frame(&mut ctrl, &mut mouse, &mut ping).await,
+                Some(frame)
+            );
+        }
+        assert!(!mouse.has_changed().unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn websocket_heartbeat_accepts_activity_then_expires_on_silence() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut heartbeat = WsHeartbeat::new();
+        let start = Instant::now();
+        for i in 1..=4 {
+            heartbeat.tick(&tx).await.unwrap();
+            assert_eq!(Instant::now() - start, WS_KEEPALIVE_INTERVAL * i);
+            assert_eq!(rx.try_recv().unwrap(), WsMessage::Ping(Vec::new().into()));
+            if i == 2 {
+                heartbeat.received(); // Pong at 40s extends the session through the 80s tick.
+            }
+        }
+        assert_eq!(
+            heartbeat.tick(&tx).await,
+            Err("WebSocket heartbeat timed out")
+        );
+        assert!(rx.is_empty());
+    }
 
     #[test]
     fn desktop_accepts_both_two_factor_command_names() {
