@@ -58,8 +58,13 @@ export type RemoteSessionStage =
 
 export type RemoteScaleMode = "fit" | "actual";
 
-const CODEC_LABELS = {
-  h264: "H.264", vp9: "VP9", h265: "H.265", vp8: "VP8", av1: "AV1",
+const CODEC_ORDER = ["h264", "vp9", "h265", "av1", "vp8"] as const;
+const CODEC_LABELS: Record<(typeof CODEC_ORDER)[number], string> = {
+  h264: "H.264",
+  vp9: "VP9",
+  h265: "H.265",
+  av1: "AV1",
+  vp8: "VP8",
 };
 
 interface RemoteHudProps {
@@ -263,25 +268,60 @@ export function RemoteHud({
         : t("remote.hud.decoderWebCodecs");
 
   const codecs = probeInfo?.supportedCodecs;
-  const codecSelector = (qualityMenuOpen || moreOpen) && decoderMode === "webcodecs" && codecs && codecs.length > 1 && (
-    <label className="mt-1 block border-t border-slate-700 px-1.5 pt-2 pb-1 text-xs text-slate-300">
-      {t("remote.hud.codecPreference")}
-      <select
-        aria-label={t("remote.hud.codecPreference")}
-        value={codecPreference === "auto" || codecs.includes(codecPreference) ? codecPreference : "auto"}
-        onChange={(event) => {
-          onCodecPreferenceChange(event.currentTarget.value as CodecPreference);
-          setMoreOpen(false);
-        }}
-        className="mt-1 w-full rounded-md border border-slate-700 bg-slate-800 px-1.5 py-1 text-slate-100 focus-visible:outline-blue-400"
-      >
-        <option value="auto">{t("remote.hud.codecAuto")}</option>
-        {codecs.map((codec) => (
-          <option key={codec} value={codec}>{CODEC_LABELS[codec]}</option>
-        ))}
-      </select>
-    </label>
-  );
+  const orderedCodecs = codecs
+    ? CODEC_ORDER.filter((codec) => codecs.includes(codec))
+    : [];
+  const activeCodec: CodecPreference =
+    codecPreference === "auto" || orderedCodecs.includes(codecPreference)
+      ? codecPreference
+      : "auto";
+  const codecOptions: CodecPreference[] = ["auto", ...orderedCodecs];
+  const codecSelector =
+    (qualityMenuOpen || moreOpen) &&
+    decoderMode === "webcodecs" &&
+    orderedCodecs.length > 1 && (
+      <div className="mt-1.5 border-t border-slate-800 pt-1.5">
+        <div className="px-1.5 pb-1 text-[11px] font-medium text-slate-400">
+          {t("remote.hud.codecPreference")}
+        </div>
+        <div
+          role="radiogroup"
+          aria-label={t("remote.hud.codecPreference")}
+          className="grid grid-cols-2 gap-0.5 rounded-lg bg-slate-950/70 p-0.5 ring-1 ring-slate-800/90"
+        >
+          {codecOptions.map((option) => {
+            const selected = activeCodec === option;
+            const spanFull = option === "auto" && codecOptions.length % 2 === 1;
+            const label =
+              option === "auto"
+                ? t("remote.hud.codecAuto")
+                : CODEC_LABELS[option];
+            return (
+              <button
+                key={option}
+                type="button"
+                role="radio"
+                aria-checked={selected}
+                onClick={() => {
+                  onCodecPreferenceChange(option);
+                  setMoreOpen(false);
+                }}
+                className={`flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-blue-400 ${
+                  spanFull ? "col-span-2" : ""
+                } ${
+                  selected
+                    ? "bg-blue-600/30 text-blue-100 ring-1 ring-blue-500/40"
+                    : "text-slate-300 hover:bg-slate-800/80 hover:text-slate-100"
+                }`}
+              >
+                <span>{label}</span>
+                {selected && <Check className="h-3 w-3 shrink-0 text-blue-300" />}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+    );
 
   const secureContext = probeInfo?.secureContext ?? Boolean(window.isSecureContext);
   const clipboardApiReady =
@@ -661,28 +701,39 @@ export function RemoteHud({
                 </span>
               </button>
               {qualityMenuOpen && (
-                <div className="absolute top-full left-0 mt-1.5 w-36 rounded-xl border border-slate-700 bg-slate-900 p-1 shadow-2xl">
-                  {(["low", "balanced", "best"] as const).map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => onQualityChange(q)}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
-                        quality === q
-                          ? "bg-blue-600/25 text-blue-200"
-                          : "text-slate-300 hover:bg-slate-800"
-                      }`}
-                    >
-                      <span>
-                        {q === "low"
-                          ? t("remote.hud.qualityLow")
-                          : q === "best"
-                            ? t("remote.hud.qualityBest")
-                            : t("remote.hud.qualityBalanced")}
-                      </span>
-                      {quality === q && <Check className="h-3.5 w-3.5" />}
-                    </button>
-                  ))}
+                <div className="absolute top-full left-0 mt-1.5 w-48 rounded-xl border border-slate-700/90 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur-md">
+                  <div className="px-1.5 pt-0.5 pb-1 text-[11px] font-medium text-slate-400">
+                    {t("remote.hud.quality")}
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label={t("remote.hud.quality")}
+                    className="space-y-0.5"
+                  >
+                    {(["low", "balanced", "best"] as const).map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        role="radio"
+                        aria-checked={quality === q}
+                        onClick={() => onQualityChange(q)}
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors duration-150 ${
+                          quality === q
+                            ? "bg-blue-600/25 text-blue-200"
+                            : "text-slate-300 hover:bg-slate-800"
+                        }`}
+                      >
+                        <span>
+                          {q === "low"
+                            ? t("remote.hud.qualityLow")
+                            : q === "best"
+                              ? t("remote.hud.qualityBest")
+                              : t("remote.hud.qualityBalanced")}
+                        </span>
+                        {quality === q && <Check className="h-3.5 w-3.5 text-blue-300" />}
+                      </button>
+                    ))}
+                  </div>
                   {codecSelector}
                 </div>
               )}
@@ -1031,7 +1082,7 @@ export function RemoteHud({
               <MoreHorizontal className="h-3.5 w-3.5" />
             </button>
             {moreOpen && (
-              <div className="absolute top-full right-0 mt-1.5 w-52 space-y-1 rounded-xl border border-slate-700 bg-slate-900 p-1.5 text-xs shadow-2xl">
+              <div className="absolute top-full right-0 mt-1.5 w-56 space-y-1 rounded-xl border border-slate-700 bg-slate-900 p-1.5 text-xs whitespace-normal shadow-2xl">
                 {!readOnly && (
                   <button
                     type="button"
@@ -1064,30 +1115,41 @@ export function RemoteHud({
                       : t("remote.hud.scaleFit")}
                   </span>
                 </button>
-                <div className="flex items-center gap-1 px-1 py-1">
-                  {(["low", "balanced", "best"] as const).map((q) => (
-                    <button
-                      key={q}
-                      type="button"
-                      onClick={() => {
-                        onQualityChange(q);
-                        setMoreOpen(false);
-                      }}
-                      className={`flex-1 rounded-md px-1.5 py-1 text-[11px] font-medium ${
-                        quality === q
-                          ? "bg-blue-600 text-white"
-                          : "bg-slate-800 text-slate-300"
-                      }`}
-                    >
-                      {q === "low"
-                        ? t("remote.hud.qualityLow")
-                        : q === "best"
-                          ? t("remote.hud.qualityBest")
-                          : t("remote.hud.qualityBalanced")}
-                    </button>
-                  ))}
+                <div className="px-0.5 pt-1">
+                  <div className="px-1.5 pb-1 text-[11px] font-medium text-slate-400">
+                    {t("remote.hud.quality")}
+                  </div>
+                  <div
+                    role="radiogroup"
+                    aria-label={t("remote.hud.quality")}
+                    className="grid grid-cols-3 gap-0.5 rounded-lg bg-slate-950/70 p-0.5 ring-1 ring-slate-800/90"
+                  >
+                    {(["low", "balanced", "best"] as const).map((q) => (
+                      <button
+                        key={q}
+                        type="button"
+                        role="radio"
+                        aria-checked={quality === q}
+                        onClick={() => {
+                          onQualityChange(q);
+                          setMoreOpen(false);
+                        }}
+                        className={`rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors duration-150 ${
+                          quality === q
+                            ? "bg-blue-600/30 text-blue-100 ring-1 ring-blue-500/40"
+                            : "text-slate-300 hover:bg-slate-800/80 hover:text-slate-100"
+                        }`}
+                      >
+                        {q === "low"
+                          ? t("remote.hud.qualityLow")
+                          : q === "best"
+                            ? t("remote.hud.qualityBest")
+                            : t("remote.hud.qualityBalanced")}
+                      </button>
+                    ))}
+                  </div>
+                  {codecSelector}
                 </div>
-                {codecSelector}
                 <button
                   type="button"
                   disabled={!audioSupported}
