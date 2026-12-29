@@ -32,6 +32,7 @@ import {
 import type { RemoteDisplayInfo, RemoteQuality } from "../../api/remote";
 import { useI18n, type TranslationKey } from "../../i18n";
 import type {
+  CodecPreference,
   DecodedVideoStats,
   DecoderMode,
   DecoderProbeResult,
@@ -57,6 +58,10 @@ export type RemoteSessionStage =
 
 export type RemoteScaleMode = "fit" | "actual";
 
+const CODEC_LABELS = {
+  h264: "H.264", vp9: "VP9", h265: "H.265", vp8: "VP8", av1: "AV1",
+};
+
 interface RemoteHudProps {
   stage: RemoteSessionStage;
   displayName: string;
@@ -72,6 +77,7 @@ interface RemoteHudProps {
   displays: RemoteDisplayInfo[];
   currentDisplay: number;
   quality: RemoteQuality;
+  codecPreference: CodecPreference;
   scaleMode: RemoteScaleMode;
   keyInputMode: KeyboardInputMode;
   swapCmdCtrl: boolean;
@@ -104,6 +110,7 @@ interface RemoteHudProps {
   onSwitchDisplay: (idx: number) => void;
   onToggleQualityMenu: () => void;
   onQualityChange: (q: RemoteQuality) => void;
+  onCodecPreferenceChange: (pref: CodecPreference) => void;
   onToggleKeyInputMode: () => void;
   onToggleSwapCmdCtrl: () => void;
   onToggleScaleMode: () => void;
@@ -139,6 +146,7 @@ export function RemoteHud({
   displays,
   currentDisplay,
   quality,
+  codecPreference,
   scaleMode,
   keyInputMode,
   swapCmdCtrl,
@@ -171,6 +179,7 @@ export function RemoteHud({
   onSwitchDisplay,
   onToggleQualityMenu,
   onQualityChange,
+  onCodecPreferenceChange,
   onToggleKeyInputMode,
   onToggleSwapCmdCtrl,
   onToggleScaleMode,
@@ -252,6 +261,27 @@ export function RemoteHud({
       : stats.hardwareAcceleration === "software"
         ? t("remote.hud.decoderWebCodecsSw")
         : t("remote.hud.decoderWebCodecs");
+
+  const codecs = probeInfo?.supportedCodecs;
+  const codecSelector = (qualityMenuOpen || moreOpen) && decoderMode === "webcodecs" && codecs && codecs.length > 1 && (
+    <label className="mt-1 block border-t border-slate-700 px-1.5 pt-2 pb-1 text-xs text-slate-300">
+      {t("remote.hud.codecPreference")}
+      <select
+        aria-label={t("remote.hud.codecPreference")}
+        value={codecPreference === "auto" || codecs.includes(codecPreference) ? codecPreference : "auto"}
+        onChange={(event) => {
+          onCodecPreferenceChange(event.currentTarget.value as CodecPreference);
+          setMoreOpen(false);
+        }}
+        className="mt-1 w-full rounded-md border border-slate-700 bg-slate-800 px-1.5 py-1 text-slate-100 focus-visible:outline-blue-400"
+      >
+        <option value="auto">{t("remote.hud.codecAuto")}</option>
+        {codecs.map((codec) => (
+          <option key={codec} value={codec}>{CODEC_LABELS[codec]}</option>
+        ))}
+      </select>
+    </label>
+  );
 
   const secureContext = probeInfo?.secureContext ?? Boolean(window.isSecureContext);
   const clipboardApiReady =
@@ -653,6 +683,7 @@ export function RemoteHud({
                       {quality === q && <Check className="h-3.5 w-3.5" />}
                     </button>
                   ))}
+                  {codecSelector}
                 </div>
               )}
             </div>
@@ -1056,6 +1087,7 @@ export function RemoteHud({
                     </button>
                   ))}
                 </div>
+                {codecSelector}
                 <button
                   type="button"
                   disabled={!audioSupported}

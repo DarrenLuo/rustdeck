@@ -43,9 +43,12 @@ import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import { isWebCodecsAudioSupported, RemoteAudioPlayer } from "../remote/audio";
 import {
+  applyCodecPreference,
+  isCodecPreference,
   parseCursorBinaryPacket,
   probeBrowserDecoder,
   RemoteVideoEngine,
+  type CodecPreference,
   type DecodedVideoStats,
   type DecoderMode,
   type DecoderProbeResult,
@@ -94,6 +97,7 @@ type KeyboardLockNav = Navigator & {
 };
 
 const RECONNECT_DELAYS_SEC = [1, 2, 4, 8] as const;
+const CODEC_STORAGE_KEY = "rustdeck_remote_codec";
 
 interface ActiveDownloadState {
   name: string;
@@ -167,6 +171,10 @@ export default function RemoteSessionPage({
 
   // Controls & HUD state
   const [quality, setQuality] = useState<RemoteQuality>("balanced");
+  const [codecPreference, setCodecPreference] = useState<CodecPreference>(() => {
+    const stored = readStorage<unknown>(CODEC_STORAGE_KEY, "auto");
+    return isCodecPreference(stored) ? stored : "auto";
+  });
   const [scaleMode, setScaleMode] = useState<RemoteScaleMode>("fit");
   const [keyInputMode, setKeyInputMode] = useState<KeyboardInputMode>("map");
   const [swapCmdCtrl, setSwapCmdCtrl] = useState<boolean>(
@@ -270,6 +278,7 @@ export default function RemoteSessionPage({
   const hudHideTimerRef = useRef<number | null>(null);
   const stageRef = useRef<RemoteSessionStage>(stage);
   const qualityRef = useRef<RemoteQuality>(quality);
+  const codecPrefRef = useRef(codecPreference);
   const currentDisplayRef = useRef<number>(currentDisplay);
   const preferredDisplayRef = useRef<number | null>(null);
   const peerInfoRef = useRef<RemotePeerInfo | null>(peerInfo);
@@ -289,6 +298,7 @@ export default function RemoteSessionPage({
 
   stageRef.current = stage;
   qualityRef.current = quality;
+  codecPrefRef.current = codecPreference;
   currentDisplayRef.current = currentDisplay;
   peerInfoRef.current = peerInfo;
   videoSizeRef.current = videoSize;
@@ -742,7 +752,7 @@ export default function RemoteSessionPage({
         ws.send(
           JSON.stringify({
             type: "hello",
-            decoding: probe.decoding,
+            decoding: applyCodecPreference(probe, codecPrefRef.current),
             quality: qualityRef.current,
             use_saved_password: ticket.has_saved_password && !cachedPw,
             ...(cachedPw ? { password: cachedPw } : {}),
@@ -1347,6 +1357,12 @@ export default function RemoteSessionPage({
 
       if (readOnlyRef.current) return;
       if (shouldSkipKeyCapture(e.target)) return;
+      // Keep native button activation and tab navigation inside the local HUD.
+      if (
+        e.target instanceof HTMLButtonElement && e.target.closest("header") &&
+        !e.altKey && !e.ctrlKey && !e.metaKey &&
+        (e.key === "Tab" || e.key === "Enter" || e.key === " ")
+      ) return;
       if (
         keyInputMode === "text" &&
         (isComposingRef.current || e.isComposing || e.key === "Process" || e.keyCode === 229)
@@ -1702,6 +1718,15 @@ export default function RemoteSessionPage({
     setQuality(next);
     setQualityMenuOpen(false);
     sendWsJson({ type: "set_quality", quality: next });
+  };
+
+  const handleCodecPreferenceChange = (nextPref: CodecPreference) => {
+    setCodecPreference(nextPref);
+    writeStorage(CODEC_STORAGE_KEY, nextPref);
+    setQualityMenuOpen(false);
+    if (stage === "ready" && probeInfo) {
+      sendWsJson({ type: "set_codec", decoding: applyCodecPreference(probeInfo, nextPref) });
+    }
   };
 
   const handleSwitchDisplay = (idx: number) => {
@@ -2367,6 +2392,7 @@ export default function RemoteSessionPage({
         displays={displays}
         currentDisplay={currentDisplay}
         quality={quality}
+        codecPreference={codecPreference}
         scaleMode={scaleMode}
         keyInputMode={keyInputMode}
         swapCmdCtrl={swapCmdCtrl}
@@ -2413,6 +2439,7 @@ export default function RemoteSessionPage({
           setShortcutMenuOpen(false);
         }}
         onQualityChange={handleQualityChange}
+        onCodecPreferenceChange={handleCodecPreferenceChange}
         onToggleKeyInputMode={handleToggleKeyInputMode}
         onToggleSwapCmdCtrl={handleToggleSwapCmdCtrl}
         onToggleScaleMode={() => {

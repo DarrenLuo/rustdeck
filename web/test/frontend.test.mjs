@@ -1,9 +1,12 @@
 // Run from the repository root with node --experimental-strip-types --test web/test/frontend.test.mjs
 import assert from "node:assert/strict";
 import { readdir } from "node:fs/promises";
+import { register } from "node:module";
 import test from "node:test";
+import { setImmediate } from "node:timers/promises";
 import { createSseParser } from "../src/api/sseParser.ts";
 import { clipboardFrame } from "../src/remote/clipboard.ts";
+import { applyCodecPreference, coalesceUint8Arrays, isCodecPreference } from "../src/remote/decoder.ts";
 import {
   FILE_UPLOAD_CHUNK_SIZE as chunkSize, MAX_DOWNLOAD_BYTES, UploadWindow,
   joinRemotePath, parentRemotePath, splitPathBreadcrumbs, validDownloadSize,
@@ -12,6 +15,47 @@ import { containedVideoRect, mapClientPointToRemote, releaseKey } from "../src/r
 import { terminalFrames } from "../src/remote/terminal.ts";
 import { runDeviceBatches } from "../src/utils/deviceBatch.ts";
 import { buildProvisioningScript } from "../src/utils/provisioning.ts";
+
+// Stub only the token provider so Node doesn't have to load the React i18n tree.
+register("data:text/javascript," + encodeURIComponent(`
+  export function resolve(name, context, next) {
+    if (name === "./client" && context.parentURL.endsWith("/api/events.ts")) {
+      return { url: "data:text/javascript,export const getStoredToken = () => 'token'", shortCircuit: true };
+    }
+    return next(name, context);
+  }
+`));
+const { SSE_READ_TIMEOUT_MS, subscribeConsoleEvents } = await import("../src/api/events.ts");
+
+test("WebCodecs preferences use negotiation IDs and fall back to auto without changing MSE", () => {
+  const decoding = Object.freeze({ vp9: 1, h264: 1, h265: 1, vp8: 1, av1: 1, prefer: 1 });
+  const probe = { mode: "webcodecs", decoding, supportedCodecs: ["vp9", "h264", "h265", "vp8", "av1"] };
+  for (const [pref, prefer] of Object.entries({ auto: 0, vp9: 1, h264: 2, h265: 3, vp8: 4, av1: 5 })) {
+    assert.equal(isCodecPreference(pref), true);
+    assert.deepEqual(applyCodecPreference(probe, pref), { ...decoding, prefer });
+  }
+  for (const stored of [null, ["vp9"], "toString", "H.264", "invalid"]) {
+    assert.equal(isCodecPreference(stored), false);
+  }
+  const limited = {
+    ...probe, supportedCodecs: ["vp9", "vp8"],
+    decoding: Object.freeze({ ...decoding, h264: 0, h265: 0, av1: 0 }),
+  };
+  assert.deepEqual(applyCodecPreference(limited, "h264"), { ...limited.decoding, prefer: 0 });
+  const mse = { ...limited, mode: "mse" };
+  for (const pref of ["auto", "vp8", "h264"]) {
+    assert.deepEqual(applyCodecPreference(mse, pref), limited.decoding);
+  }
+});
+
+test("MSE batches copy single chunks and preserve exact byte ranges in order", () => {
+  const init = Uint8Array.of(0, 26, 69, 223, 163, 0).subarray(1, 5);
+  const copy = coalesceUint8Arrays([init]);
+  assert.notEqual(copy.buffer, init.buffer);
+  assert.deepEqual([...copy], [26, 69, 223, 163]);
+  const batch = coalesceUint8Arrays([init, Uint8Array.of(31, 67), Uint8Array.of(0, 255, 1)]);
+  assert.deepEqual([...batch], [26, 69, 223, 163, 31, 67, 0, 255, 1]);
+});
 
 test("remote paths retain exact POSIX bytes and Windows drive and UNC prefixes", () => {
   const dir = "/home/ real \\dir\\ ";
@@ -42,6 +86,80 @@ test("SSE handles every CRLF/CR/LF split and bounds unclosed events", () => {
   }
   const parse = createSseParser(assert.fail);
   assert.throws(() => parse("x".repeat(65537)), RangeError);
+});
+
+function mockConsoleStream(t) {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.window = Object.assign(new EventTarget(), { setTimeout, clearTimeout });
+  t.after(() => { delete globalThis.window; });
+  const streams = [];
+  t.mock.method(globalThis, "fetch", async (_url, { signal }) => new Response(new ReadableStream({
+    start(stream) {
+      streams.push({ signal, stream });
+      signal.addEventListener("abort", () => stream.error(signal.reason));
+    },
+  })));
+  const statuses = [];
+  const unsubscribe = subscribeConsoleEvents({ onEvent: assert.fail, onStatusChange: (v) => statuses.push(v) });
+  return { streams, statuses, unsubscribe };
+}
+
+test("SSE keepalives renew the read timeout and a stalled stream aborts before a jittered retry", async (t) => {
+  t.mock.method(Math, "random", () => 0.75);
+  const { streams, statuses, unsubscribe } = mockConsoleStream(t);
+  await setImmediate();
+  assert.equal(SSE_READ_TIMEOUT_MS, 50_000);
+  t.mock.timers.tick(20_000);
+  streams[0].stream.enqueue(new TextEncoder().encode(":ping\n\n"));
+  await setImmediate();
+  t.mock.timers.tick(SSE_READ_TIMEOUT_MS - 1);
+  assert.equal(streams[0].signal.aborted, false);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(streams[0].signal.aborted, true);
+  assert.deepEqual(statuses, [true, false]);
+  t.mock.timers.tick(2249);
+  assert.equal(streams.length, 1);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.equal(streams.length, 2);
+  assert.deepEqual(statuses, [true, false, true]);
+  unsubscribe();
+  assert.equal(streams[1].signal.aborted, true);
+  t.mock.timers.tick(60_000);
+  await setImmediate();
+  assert.equal(streams.length, 2);
+});
+
+test("SSE online recovery cancels backoff, leaves a live stream alone and stops on cleanup", async (t) => {
+  const { streams, unsubscribe } = mockConsoleStream(t);
+  await setImmediate();
+  window.dispatchEvent(new Event("online"));
+  assert.equal(streams.length, 1);
+  streams[0].stream.close();
+  await setImmediate();
+  window.dispatchEvent(new Event("online"));
+  assert.equal(streams.length, 2);
+  await setImmediate();
+  t.mock.timers.tick(3000);
+  assert.equal(streams.length, 2);
+  streams[1].stream.close();
+  await setImmediate();
+  unsubscribe();
+  window.dispatchEvent(new Event("online"));
+  t.mock.timers.tick(3000);
+  await setImmediate();
+  assert.equal(streams.length, 2);
+});
+
+test("SSE ignores a stale response when online replaces an in-flight connection", async (t) => {
+  const { streams, statuses, unsubscribe } = mockConsoleStream(t);
+  window.dispatchEvent(new Event("online"));
+  assert.equal(streams[0].signal.aborted, true);
+  await setImmediate();
+  assert.equal(streams.length, 2);
+  assert.deepEqual(statuses, [true]);
+  unsubscribe();
 });
 
 test("uploads stay ordered under reentry, count exact lengths and finish only after all unique ACKs", async () => {

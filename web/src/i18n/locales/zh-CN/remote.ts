@@ -51,6 +51,8 @@ export const remote = {
   "remote.hud.qualityLow": "流畅",
   "remote.hud.qualityBalanced": "均衡",
   "remote.hud.qualityBest": "高清",
+  "remote.hud.codecPreference": "编码偏好",
+  "remote.hud.codecAuto": "自动",
   "remote.hud.scaleFit": "适应窗口",
   "remote.hud.scaleActual": "1:1 原尺寸",
   "remote.hud.keyModeMap": "物理键位",

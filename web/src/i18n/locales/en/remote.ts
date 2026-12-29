@@ -53,6 +53,8 @@ export const remote: Record<keyof typeof zhRemote, string> = {
   "remote.hud.qualityLow": "Low",
   "remote.hud.qualityBalanced": "Balanced",
   "remote.hud.qualityBest": "Best",
+  "remote.hud.codecPreference": "Codec preference",
+  "remote.hud.codecAuto": "Auto",
   "remote.hud.scaleFit": "Fit Window",
   "remote.hud.scaleActual": "1:1 Native",
   "remote.hud.keyModeMap": "Physical Keys",

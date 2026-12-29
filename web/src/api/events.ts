@@ -1,7 +1,10 @@
 import { getStoredToken } from "./client";
-import { createSseParser, type ConsoleSseKind } from "./sseParser";
+import { createSseParser, type ConsoleSseKind } from "./sseParser.ts";
 
-export type { ConsoleSseKind } from "./sseParser";
+export type { ConsoleSseKind } from "./sseParser.ts";
+
+export const SSE_READ_TIMEOUT_MS = 50_000;
+const INITIAL_BACKOFF_MS = 2000;
 
 export interface ConsoleSseHandlers {
   onEvent: (kind: ConsoleSseKind) => void;
@@ -14,24 +17,23 @@ export interface ConsoleSseHandlers {
  * Automatically reconnects with capped exponential backoff until the returned cleanup runs.
  */
 export function subscribeConsoleEvents(handlers: ConsoleSseHandlers): () => void {
-  let closed = false;
+  let connected = false;
   let controller: AbortController | null = null;
-  let retryTimer: number | null = null;
-  let backoffMs = 2000;
+  let readTimer: number | undefined;
+  let retryTimer: number | undefined;
+  let backoffMs = INITIAL_BACKOFF_MS;
 
   const scheduleReconnect = () => {
-    if (closed) return;
-    handlers.onStatusChange?.(false);
-    if (retryTimer !== null) window.clearTimeout(retryTimer);
-    retryTimer = window.setTimeout(() => {
-      retryTimer = null;
-      void connect();
-    }, backoffMs);
+    connected = false;
+    window.clearTimeout(readTimer);
+    controller?.abort();
+    const delay = Math.round(backoffMs * (0.75 + Math.random() * 0.5));
+    retryTimer = window.setTimeout(connect, delay);
     backoffMs = Math.min(backoffMs * 2, 15_000);
+    handlers.onStatusChange?.(false);
   };
 
   const connect = async () => {
-    if (closed) return;
     const token = getStoredToken();
     if (!token) {
       handlers.onStatusChange?.(false);
@@ -39,62 +41,75 @@ export function subscribeConsoleEvents(handlers: ConsoleSseHandlers): () => void
     }
 
     controller = new AbortController();
-    try {
-      const resp = await fetch("/api/console/events", {
-        method: "GET",
-        headers: {
-          Authorization: `Bearer ${token}`,
-          Accept: "text/event-stream",
-        },
-        cache: "no-store",
-        signal: controller.signal,
-      });
+    // A superseded fetch or read can settle after a new connection has started.
+    const { signal } = controller;
+    const onStreamError = (error: unknown) => {
+      if (signal.aborted) return;
+      console.warn("Console event stream interrupted", error);
+      scheduleReconnect();
+    };
+    const resp = await fetch("/api/console/events", {
+      method: "GET",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        Accept: "text/event-stream",
+      },
+      cache: "no-store",
+      signal,
+    }).catch(onStreamError);
 
-      if (closed) return;
-      if (!resp.ok || !resp.body) {
-        if (resp.status === 401 || resp.status === 403) {
-          handlers.onStatusChange?.(false);
-          return;
-        }
+    if (!resp || signal.aborted) return;
+    if (!resp.ok || !resp.body) {
+      if (resp.status === 401 || resp.status === 403) {
+        handlers.onStatusChange?.(false);
+      } else {
+        scheduleReconnect();
+      }
+      return;
+    }
+
+    connected = true;
+    backoffMs = INITIAL_BACKOFF_MS;
+    handlers.onStatusChange?.(true);
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    const parse = createSseParser(handlers.onEvent);
+    while (!signal.aborted) {
+      // Even a keepalive comment (every 20s) proves the connection is alive.
+      readTimer = window.setTimeout(scheduleReconnect, SSE_READ_TIMEOUT_MS);
+      const chunk = await reader.read().catch(onStreamError);
+      if (!chunk || signal.aborted) return;
+      window.clearTimeout(readTimer);
+      if (chunk.done) {
         scheduleReconnect();
         return;
       }
-
-      backoffMs = 2000;
-      handlers.onStatusChange?.(true);
-
-      const reader = resp.body.getReader();
-      const decoder = new TextDecoder();
-      const parse = createSseParser(handlers.onEvent);
-      while (!closed) {
-        const { done, value } = await reader.read();
-        if (closed || done) break;
-        parse(decoder.decode(value, { stream: true }));
-      }
-
-      if (!closed) {
-        scheduleReconnect();
-      }
-    } catch {
-      controller?.abort();
-      if (!closed) {
-        scheduleReconnect();
+      try {
+        parse(decoder.decode(chunk.value, { stream: true }));
+      } catch (error) {
+        if (!(error instanceof RangeError)) throw error;
+        onStreamError(error);
       }
     }
   };
 
+  const onOnline = () => {
+    if (connected) return;
+    window.clearTimeout(retryTimer);
+    controller?.abort();
+    backoffMs = INITIAL_BACKOFF_MS;
+    void connect();
+  };
+
+  window.addEventListener("online", onOnline);
   void connect();
 
   return () => {
-    closed = true;
-    if (retryTimer !== null) {
-      window.clearTimeout(retryTimer);
-      retryTimer = null;
-    }
-    if (controller) {
-      controller.abort();
-      controller = null;
-    }
+    window.removeEventListener("online", onOnline);
+    window.clearTimeout(retryTimer);
+    window.clearTimeout(readTimer);
+    controller?.abort();
     handlers.onStatusChange?.(false);
   };
 }
