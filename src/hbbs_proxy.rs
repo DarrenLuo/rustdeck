@@ -15,6 +15,7 @@
 //! seamlessly passes through plaintext traffic from anonymous clients that skip
 //! `KeyExchange`.
 
+use crate::rendezvous::wire::BoundedRepeated;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use blake2::Blake2bMac;
@@ -23,6 +24,7 @@ use blake2::digest::{Mac, Update};
 use crypto_box::aead::Aead;
 use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use ed25519_dalek::{Signer, SigningKey};
+use prost::Message;
 use rand::RngCore;
 use std::collections::HashMap;
 use std::io;
@@ -47,9 +49,6 @@ const KX_PARAMS_DOMAIN: &[u8] = b"rdkx-params";
 const KX_SPLIT_CONTEXT: &[u8] = b"rdkx-spl";
 pub(crate) const KX_SPLIT_INITIATOR: u8 = 1;
 pub(crate) const KX_SPLIT_RESPONDER: u8 = 2;
-
-/// Protobuf field number for `RendezvousMessage.key_exchange`.
-const FIELD_RENDEZVOUS_KEY_EXCHANGE: u32 = 25;
 
 /// Safety cap for a single framed rendezvous packet (128 KiB — fits 5,000-ID OnlineRequest & SDP).
 const MAX_FRAME_LEN: usize = 128 * 1024;
@@ -1017,90 +1016,45 @@ pub(crate) async fn write_frame_with_timeout<W: AsyncWrite + Unpin>(
     }
 }
 
-// =============================================================================
-// Minimal Protobuf wire encoder / decoder for RendezvousMessage::KeyExchange
-// =============================================================================
+// Only field 25 participates in negotiation. Other rendezvous bodies stay opaque
+// so plaintext clients can send any signaling message straight through the proxy.
+#[derive(Message)]
+struct KeyExchangeFrame {
+    #[prost(message, optional, tag = "25")]
+    key_exchange: Option<BoundedRepeated<KeyExchange, 1, 2>>,
+}
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ClientKeyExchange {
+#[derive(Message)]
+struct KeyExchange {
+    #[prost(bytes, repeated, tag = "1")]
     keys: Vec<Vec<u8>>,
+    // Decode the full varint so an out-of-range version cannot wrap to v0.
+    #[prost(uint64, tag = "2")]
+    version: u64,
+    #[prost(bytes, tag = "3")]
+    signed_params: Vec<u8>,
+}
+
+impl KeyExchange {
+    fn into_frame(self) -> Vec<u8> {
+        KeyExchangeFrame {
+            key_exchange: Some(self.into()),
+        }
+        .encode_to_vec()
+    }
+}
+
+#[derive(Message)]
+struct KxParams {
+    #[prost(bytes, tag = "1")]
+    public_key: Vec<u8>,
+    #[prost(uint32, tag = "2")]
     version: u32,
 }
 
-fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn decode_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
-    let mut value: u64 = 0;
-    let mut shift = 0u32;
-    while *pos < data.len() {
-        let byte = data[*pos];
-        *pos += 1;
-        value |= ((byte & 0x7F) as u64) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(value);
-        }
-        shift += 7;
-        if shift >= 64 {
-            return Err("protobuf varint overflow".to_string());
-        }
-    }
-    Err("unexpected EOF in protobuf varint".to_string())
-}
-
-fn encode_tag(field_number: u32, wire_type: u8, out: &mut Vec<u8>) {
-    encode_varint(((field_number as u64) << 3) | (wire_type as u64), out);
-}
-
-fn encode_bytes_field(field_number: u32, bytes: &[u8], out: &mut Vec<u8>) {
-    encode_tag(field_number, 2, out);
-    encode_varint(bytes.len() as u64, out);
-    out.extend_from_slice(bytes);
-}
-
-fn encode_uint32_field(field_number: u32, value: u32, out: &mut Vec<u8>) {
-    if value != 0 {
-        encode_tag(field_number, 0, out);
-        encode_varint(value as u64, out);
-    }
-}
-
-fn skip_wire_field(wire_type: u8, data: &[u8], pos: &mut usize) -> Result<(), String> {
-    match wire_type {
-        0 => {
-            decode_varint(data, pos)?;
-            Ok(())
-        }
-        1 => {
-            if data.len().saturating_sub(*pos) < 8 {
-                return Err("truncated 64-bit protobuf field".to_string());
-            }
-            *pos += 8;
-            Ok(())
-        }
-        2 => {
-            let len = usize::try_from(decode_varint(data, pos)?)
-                .map_err(|_| "protobuf length overflow".to_string())?;
-            if data.len().saturating_sub(*pos) < len {
-                return Err("truncated length-delimited protobuf field".to_string());
-            }
-            *pos += len;
-            Ok(())
-        }
-        5 => {
-            if data.len().saturating_sub(*pos) < 4 {
-                return Err("truncated 32-bit protobuf field".to_string());
-            }
-            *pos += 4;
-            Ok(())
-        }
-        other => Err(format!("unsupported protobuf wire type {other}")),
-    }
+struct ClientKeyExchange {
+    keys: Vec<Vec<u8>>,
+    version: u32,
 }
 
 /// Encodes `RendezvousMessage { union: KeyExchange { keys: [signed_pk], version, signed_params } }`.
@@ -1112,103 +1066,41 @@ fn build_server_key_exchange_frame(
     let signed_pk = ed25519_sign_attached(signing_key, advertised_pk);
 
     let signed_params = if version >= 1 {
-        let mut kx_params = Vec::with_capacity(40);
-        encode_bytes_field(1, advertised_pk, &mut kx_params);
-        encode_uint32_field(2, version, &mut kx_params);
-        let mut payload = Vec::with_capacity(KX_PARAMS_DOMAIN.len() + kx_params.len());
-        payload.extend_from_slice(KX_PARAMS_DOMAIN);
-        payload.extend_from_slice(&kx_params);
+        let params = KxParams {
+            public_key: advertised_pk.to_vec(),
+            version,
+        };
+        let payload = [KX_PARAMS_DOMAIN, &params.encode_to_vec()].concat();
         ed25519_sign_attached(signing_key, &payload)
     } else {
         Vec::new()
     };
 
-    let mut kx_body = Vec::with_capacity(signed_pk.len() + signed_params.len() + 16);
-    encode_bytes_field(1, &signed_pk, &mut kx_body);
-    encode_uint32_field(2, version, &mut kx_body);
-    if !signed_params.is_empty() {
-        encode_bytes_field(3, &signed_params, &mut kx_body);
+    KeyExchange {
+        keys: vec![signed_pk],
+        version: version.into(),
+        signed_params,
     }
-
-    let mut msg = Vec::with_capacity(kx_body.len() + 4);
-    encode_bytes_field(FIELD_RENDEZVOUS_KEY_EXCHANGE, &kx_body, &mut msg);
-    msg
+    .into_frame()
 }
 
-/// Returns `Some(Ok(kx))` when the top-level `RendezvousMessage` carries field 25 (`KeyExchange`),
-/// `Some(Err(..))` if field 25 is malformed, or `None` if it is any other `RendezvousMessage`.
+/// Only a well-formed frame without a KeyExchange may pass through as plaintext.
 fn parse_client_rendezvous_key_exchange(frame: &[u8]) -> Option<Result<ClientKeyExchange, String>> {
-    let mut pos = 0usize;
-    let mut kx_slice: Option<&[u8]> = None;
-
-    while pos < frame.len() {
-        let tag = decode_varint(frame, &mut pos).ok()?;
-        let field_num = u32::try_from(tag >> 3).ok()?;
-        if field_num == 0 {
-            return None;
-        }
-        let wire_type = (tag & 0x07) as u8;
-        if field_num == FIELD_RENDEZVOUS_KEY_EXCHANGE {
-            if wire_type != 2 {
-                return Some(Err("KeyExchange field has wrong wire type".to_string()));
-            }
-            let len = match decode_varint(frame, &mut pos)
-                .and_then(|n| usize::try_from(n).map_err(|_| "KeyExchange length overflow".into()))
-            {
-                Ok(n) => n,
-                Err(e) => return Some(Err(e)),
-            };
-            if frame.len().saturating_sub(pos) < len {
-                return Some(Err("truncated KeyExchange message".to_string()));
-            }
-            kx_slice = Some(&frame[pos..pos + len]);
-            pos += len;
-        } else {
-            skip_wire_field(wire_type, frame, &mut pos).ok()?;
-        }
+    let kx = match KeyExchangeFrame::decode(frame) {
+        Ok(message) => message.key_exchange?,
+        Err(err) => return Some(Err(err.to_string())),
+    };
+    if kx.exceeded_limit() {
+        return Some(Err("too many keys in client KeyExchange".to_string()));
     }
-
-    let kx_bytes = kx_slice?;
-    Some(parse_key_exchange_body(kx_bytes))
-}
-
-fn parse_key_exchange_body(data: &[u8]) -> Result<ClientKeyExchange, String> {
-    let mut pos = 0usize;
-    let mut keys = Vec::new();
-    let mut version = 0u32;
-
-    while pos < data.len() {
-        let tag = decode_varint(data, &mut pos)?;
-        let field_num =
-            u32::try_from(tag >> 3).map_err(|_| "KeyExchange field number overflow".to_string())?;
-        if field_num == 0 {
-            return Err("invalid protobuf field number 0 in KeyExchange".to_string());
-        }
-        let wire_type = (tag & 0x07) as u8;
-        match (field_num, wire_type) {
-            (1, 2) => {
-                if keys.len() >= 2 {
-                    return Err("too many keys in client KeyExchange".to_string());
-                }
-                let len = usize::try_from(decode_varint(data, &mut pos)?)
-                    .map_err(|_| "key length overflow in KeyExchange".to_string())?;
-                if data.len().saturating_sub(pos) < len {
-                    return Err("truncated key entry in KeyExchange".to_string());
-                }
-                keys.push(data[pos..pos + len].to_vec());
-                pos += len;
-            }
-            (2, 0) => {
-                let v = decode_varint(data, &mut pos)?;
-                version = u32::try_from(v).map_err(|_| "KeyExchange version overflow")?;
-            }
-            (_, wt) => {
-                skip_wire_field(wt, data, &mut pos)?;
-            }
-        }
-    }
-
-    Ok(ClientKeyExchange { keys, version })
+    let kx = kx.message;
+    let Ok(version) = u32::try_from(kx.version) else {
+        return Some(Err("KeyExchange version overflow".to_string()));
+    };
+    Some(Ok(ClientKeyExchange {
+        keys: kx.keys,
+        version,
+    }))
 }
 
 #[cfg(test)]
@@ -1218,40 +1110,12 @@ mod tests {
 
     /// Parse a server-sent `RendezvousMessage::KeyExchange` back out for protocol tests.
     fn decode_server_key_exchange(frame: &[u8]) -> (Vec<Vec<u8>>, u32, Vec<u8>) {
-        let mut pos = 0;
-        let tag = decode_varint(frame, &mut pos).unwrap();
-        assert_eq!((tag >> 3) as u32, FIELD_RENDEZVOUS_KEY_EXCHANGE);
-        assert_eq!((tag & 0x07) as u8, 2);
-        let len = decode_varint(frame, &mut pos).unwrap() as usize;
-        let body = &frame[pos..pos + len];
-        assert_eq!(pos + len, frame.len());
-
-        let mut bpos = 0;
-        let mut keys = Vec::new();
-        let mut version = 0u32;
-        let mut signed_params = Vec::new();
-        while bpos < body.len() {
-            let btag = decode_varint(body, &mut bpos).unwrap();
-            let f = (btag >> 3) as u32;
-            let wt = (btag & 0x07) as u8;
-            match (f, wt) {
-                (1, 2) => {
-                    let l = decode_varint(body, &mut bpos).unwrap() as usize;
-                    keys.push(body[bpos..bpos + l].to_vec());
-                    bpos += l;
-                }
-                (2, 0) => {
-                    version = decode_varint(body, &mut bpos).unwrap() as u32;
-                }
-                (3, 2) => {
-                    let l = decode_varint(body, &mut bpos).unwrap() as usize;
-                    signed_params = body[bpos..bpos + l].to_vec();
-                    bpos += l;
-                }
-                _ => skip_wire_field(wt, body, &mut bpos).unwrap(),
-            }
-        }
-        (keys, version, signed_params)
+        let kx = KeyExchangeFrame::decode(frame)
+            .unwrap()
+            .key_exchange
+            .unwrap()
+            .message;
+        (kx.keys, kx.version.try_into().unwrap(), kx.signed_params)
     }
 
     fn verify_attached_ed25519<'a>(vk: &ed25519_dalek::VerifyingKey, signed: &'a [u8]) -> &'a [u8] {
@@ -1263,13 +1127,38 @@ mod tests {
     }
 
     fn build_client_kx_frame(client_pk: &[u8; 32], sealed_key: &[u8], version: u32) -> Vec<u8> {
-        let mut body = Vec::new();
-        encode_bytes_field(1, client_pk, &mut body);
-        encode_bytes_field(1, sealed_key, &mut body);
-        encode_uint32_field(2, version, &mut body);
-        let mut msg = Vec::new();
-        encode_bytes_field(FIELD_RENDEZVOUS_KEY_EXCHANGE, &body, &mut msg);
-        msg
+        KeyExchange {
+            keys: vec![client_pk.to_vec(), sealed_key.to_vec()],
+            version: version.into(),
+            signed_params: Vec::new(),
+        }
+        .into_frame()
+    }
+
+    #[test]
+    fn key_exchange_uses_field_25_and_rejects_malformed_negotiation() {
+        let frame = build_client_kx_frame(&[0x42; 32], b"key", 1);
+        assert_eq!(
+            frame,
+            [
+                &[0xca, 0x01, 41, 0x0a, 32][..],
+                &[0x42; 32],
+                b"\x0a\x03key\x10\x01"
+            ]
+            .concat()
+        );
+        for malformed in [
+            &[0xc8, 0x01, 0][..],                               // Wrong wire type.
+            &[0xca, 0x01, 2, 0x0a],                             // Truncated payload.
+            &[0xca, 0x01, 6, 10, 0, 10, 0, 10, 0],              // Three keys.
+            &[0xca, 0x01, 6, 16, 0x80, 0x80, 0x80, 0x80, 0x10], // 2^32.
+        ] {
+            assert!(matches!(
+                parse_client_rendezvous_key_exchange(malformed),
+                Some(Err(_))
+            ));
+        }
+        assert!(parse_client_rendezvous_key_exchange(&[0x42, 0]).is_none());
     }
 
     /// Exact RustDesk / hbb_common wire test vectors for v0 encryption and v1 BLAKE2b subkeys.
@@ -1531,7 +1420,10 @@ mod tests {
                 .try_into()
                 .unwrap();
             let verified_params = verify_attached_ed25519(&verifying_key, &signed_params);
-            assert!(verified_params.starts_with(KX_PARAMS_DOMAIN));
+            assert_eq!(
+                verified_params,
+                [KX_PARAMS_DOMAIN, b"\x0a\x20", &server_eph_pk, b"\x10\x01"].concat()
+            );
 
             let mut cli_sk_bytes = [0u8; 32];
             let mut shared_key = [0u8; 32];
@@ -1581,8 +1473,7 @@ mod tests {
         {
             let mut client = TcpStream::connect(proxy_addr).await.unwrap();
             // Client sends a plaintext PunchHoleRequest (field 8, wire type 2) immediately
-            let mut plain_req = Vec::new();
-            encode_bytes_field(8, b"peer123456", &mut plain_req);
+            let plain_req = b"\x42\x0apeer123456".to_vec();
             write_frame(&mut client, &plain_req).await.unwrap();
 
             // Client skips the server's KeyExchange frame (like get_next_nonkeyexchange_msg)
