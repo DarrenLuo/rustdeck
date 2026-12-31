@@ -876,7 +876,7 @@ async fn migration_guards_source_and_nonempty_target() {
             .await
             .unwrap();
         use sea_orm_migration::MigratorTrait;
-        rustdeck::store::migration::Migrator::down(&db, Some(1))
+        rustdeck::store::migration::Migrator::down(&db, Some(2))
             .await
             .unwrap();
         db.close().await.unwrap();
@@ -917,6 +917,10 @@ async fn session_storage_upgrade_and_revocation() {
         .unwrap();
     let raw = store.create_token(u.id, "", "", 1).await.unwrap();
     let row = token::Entity::find().one(&db).await.unwrap().unwrap();
+    assert_eq!(
+        store.validate_token(&raw).await.unwrap().session_id,
+        Some(row.id)
+    );
     assert!(row.token.starts_with("sha256:"));
     assert!(store.validate_token(&row.token).await.is_err());
     let mut legacy: token::ActiveModel = row.into();
@@ -971,6 +975,17 @@ async fn oidc_binding_and_last_admin() {
         .await
         .unwrap();
     assert!(user.is_admin);
+    // Two concurrent callbacks for a different subject must share one link,
+    // even when the preferred username is already an administrator's.
+    let (a, b) = tokio::join!(
+        s.resolve_or_provision_oidc_user(&rec, "Another", "one", "", "", &[]),
+        s.resolve_or_provision_oidc_user(&rec, "Another", "one", "", "", &[]),
+    );
+    let second = a.unwrap();
+    assert_eq!(second.id, b.unwrap().id);
+    assert_ne!(second.id, user.id);
+    assert_eq!(second.username, "one_2");
+    assert!(!second.is_admin);
     assert!(
         s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", &[])
             .await
@@ -1290,6 +1305,301 @@ async fn audit_dedup_and_large_scope() {
     assert!(rows.iter().any(|row| row.device_id == "35000"));
     assert!(rows.iter().any(|row| row.device_id == "35001"));
     assert!(rows.iter().all(|row| row.device_id != "99999"));
+}
+
+#[tokio::test]
+async fn overview_counts_match_fleet_lists_and_live_session_visibility() {
+    use rustdeck::store::{AddressBookShare, AuditQuery, CreateAuditInput, UpdateDeviceInput};
+    use rustdeck::{build_app_with_remote_manager, remote::RemoteSessionManager};
+    use std::{sync::Arc, time::Duration};
+
+    let s = Store::open(":memory:").await.unwrap();
+    let root = s.init_initial_admin("root", "password1", "").await.unwrap();
+    let viewer = s
+        .create_user("viewer", "password1", "", "", "", false)
+        .await
+        .unwrap();
+    let timeout = Duration::from_secs(90);
+    let strategy = s
+        .create_strategy("policy", "", &Default::default())
+        .await
+        .unwrap();
+    let group = s
+        .create_device_group("visible", "", &[viewer.id], Some(strategy.id))
+        .await
+        .unwrap();
+    let hidden = s
+        .create_device_group("hidden", "", &[], None)
+        .await
+        .unwrap();
+    for (id, owner, group_id) in [
+        ("101", viewer.id, None),
+        ("102", root.id, Some(group.id)),
+        ("103", root.id, Some(hidden.id)),
+    ] {
+        s.create_manual_device(id, "", "", "", Some(owner), group_id, timeout)
+            .await
+            .unwrap();
+    }
+    s.update_device(
+        "101",
+        UpdateDeviceInput {
+            strategy_id: Some(Some(strategy.id)),
+            ..Default::default()
+        },
+        timeout,
+    )
+    .await
+    .unwrap();
+    s.record_heartbeat("102", "", "", false).await.unwrap();
+    s.record_heartbeat("103", "", "", false).await.unwrap();
+    s.create_shared_address_book(
+        root.id,
+        "team",
+        "",
+        "",
+        &[AddressBookShare {
+            user_id: viewer.id,
+            username: viewer.username.clone(),
+            rule: 1,
+        }],
+    )
+    .await
+    .unwrap();
+    s.create_shared_address_book(root.id, "private", "", "", &[])
+        .await
+        .unwrap();
+    s.create_shared_address_book(viewer.id, "owned", "", "", &[])
+        .await
+        .unwrap();
+    for (kind, device, peer) in [
+        ("conn", "101", "103"),
+        ("conn", "103", "102"),
+        ("conn", "103", ""),
+        ("login", "103", "viewer"),
+        ("login", "101", "root"),
+    ] {
+        s.record_audit(CreateAuditInput {
+            audit_type: kind.into(),
+            device_id: device.into(),
+            peer_id: peer.into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    }
+    s.update_live_conns("101", &[1, 2]);
+    s.update_live_conns("102", &[3]);
+    s.update_live_conns("103", &[4]);
+    s.update_live_conns("unknown", &[5]);
+    let counts = s.count_user_overview_stats(&viewer, timeout).await.unwrap();
+    let devices = s
+        .list_accessible_devices(&viewer, None, timeout)
+        .await
+        .unwrap();
+    assert_eq!(counts.total_devices, devices.len() as u64);
+    assert_eq!(
+        counts.online_devices,
+        devices.iter().filter(|d| d.online).count() as u64
+    );
+    assert_eq!(
+        counts.total_users,
+        s.list_accessible_users(&viewer, Some(1))
+            .await
+            .unwrap()
+            .len() as u64
+    );
+    assert_eq!(
+        counts.total_address_books,
+        s.list_user_address_books_for_console(&viewer)
+            .await
+            .unwrap()
+            .len() as u64
+    );
+    let groups = s.list_accessible_device_groups(&viewer).await.unwrap();
+    assert_eq!(counts.total_groups, groups.len() as u64);
+    assert_eq!(groups[0].device_count, 1);
+    let strategies = s.list_strategies().await.unwrap();
+    assert_eq!(counts.total_strategies, strategies.len() as u64);
+    assert_eq!(
+        (strategies[0].group_count, strategies[0].device_count),
+        (1, 1)
+    );
+    let (_, total) = s
+        .list_audit_logs_paginated(AuditQuery {
+            allowed_device_ids: Some(devices.iter().map(|d| d.id.clone()).collect()),
+            allowed_username: Some(viewer.username.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(counts.total_audits, total);
+    assert_eq!(
+        counts.native_active_connections,
+        s.list_active_connections(&viewer, timeout)
+            .await
+            .unwrap()
+            .len() as u64
+    );
+
+    let remote = Arc::new(RemoteSessionManager::new(4));
+    for (device, actor) in [("102", &root), ("103", &root), ("external", &viewer)] {
+        remote.register_active(
+            device.into(),
+            String::new(),
+            actor.id,
+            actor.username.clone(),
+            String::new(),
+        );
+    }
+    let token = s.create_token(viewer.id, "", "", 1).await.unwrap();
+    let app = build_app_with_remote_manager(s, test_config(), None, remote);
+    let overview = expect_ok_json(
+        &app,
+        Method::GET,
+        "/api/console/overview",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert_eq!(
+        overview["stats"],
+        json!({
+            "total_devices": 2, "online_devices": 1, "total_users": 2,
+            "total_address_books": 3, "total_groups": 1, "total_strategies": 1,
+            "total_audits": 3, "active_connections": 5,
+        })
+    );
+}
+
+#[tokio::test]
+async fn point_visibility_and_signaling_use_managed_grants_without_peer_secrets() {
+    use rustdeck::store::{AddABPeerInput, AddressBookShare, DeviceGroupMember, UpdateDeviceInput};
+    let s = Store::open(":memory:").await.unwrap();
+    let admin = s.init_initial_admin("root", "password1", "").await.unwrap();
+    let viewer = s
+        .create_user("viewer", "password1", "", "", "", false)
+        .await
+        .unwrap();
+    let owner = s
+        .create_user("owner", "password1", "", "", "", false)
+        .await
+        .unwrap();
+    let timeout = std::time::Duration::from_secs(90);
+    let group = s
+        .create_device_group_with_members(
+            "readonly",
+            "",
+            &[DeviceGroupMember {
+                user_id: viewer.id,
+                role: "view_only".into(),
+            }],
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+    for (id, uid, gid) in [
+        ("101", viewer.id, Some(group.id)),
+        ("102", owner.id, Some(group.id)),
+        ("103", owner.id, None),
+        ("104", admin.id, None),
+        ("105", owner.id, None),
+    ] {
+        s.create_manual_device(id, "", "", "", Some(uid), gid, timeout)
+            .await
+            .unwrap();
+    }
+    let share = AddressBookShare {
+        user_id: viewer.id,
+        username: viewer.username.clone(),
+        rule: 1,
+    };
+    let owner_book = s
+        .create_shared_address_book(owner.id, "owner", "", "", std::slice::from_ref(&share))
+        .await
+        .unwrap();
+    let admin_book = s
+        .create_shared_address_book(admin.id, "admin", "", "", &[share])
+        .await
+        .unwrap();
+    let personal = s.ensure_personal_ab(viewer.id).await.unwrap();
+    let encrypted = s
+        .clone()
+        .with_cipher(SecretCipher::from_master_key_str(&"ab".repeat(32)).unwrap());
+    for (book, id) in [
+        (&admin_book, "102"),
+        (&owner_book, "103"),
+        (&owner_book, "104"),
+        (&personal, "104"),
+        (&admin_book, "105"),
+    ] {
+        encrypted
+            .upsert_ab_peer(
+                &book.guid,
+                AddABPeerInput {
+                    id: id.into(),
+                    password: "saved".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+    }
+    assert!(s.resolve_web_remote_access(&viewer, "103").await.is_err());
+    for (id, read_only, group_id) in [
+        ("101", false, Some(group.id)),
+        ("102", true, Some(group.id)),
+        ("103", false, None),
+        ("105", false, None),
+    ] {
+        assert!(s.can_user_view_device(&viewer, id).await.unwrap());
+        let grant = s
+            .resolve_signaling_access(&viewer, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (grant.read_only, grant.target_group_id),
+            (read_only, group_id)
+        );
+        assert_eq!(
+            grant.read_only,
+            encrypted
+                .resolve_web_remote_access(&viewer, id)
+                .await
+                .unwrap()
+                .unwrap()
+                .read_only
+        );
+    }
+    for id in ["104", "unmanaged"] {
+        assert!(!s.can_user_view_device(&viewer, id).await.unwrap());
+        assert!(
+            s.resolve_signaling_access(&viewer, id)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+    assert!(s.can_user_view_device(&admin, "103").await.unwrap());
+    s.update_device(
+        "102",
+        UpdateDeviceInput {
+            status: Some(0),
+            ..Default::default()
+        },
+        timeout,
+    )
+    .await
+    .unwrap();
+    assert!(s.can_user_view_device(&viewer, "102").await.unwrap());
+    assert!(
+        s.resolve_signaling_access(&viewer, "102")
+            .await
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[tokio::test]

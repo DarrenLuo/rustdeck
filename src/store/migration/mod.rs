@@ -5,6 +5,7 @@ mod m20260103_000003_shares_oidc_and_roles;
 mod m20260104_000004_pat_and_device_events;
 mod m20260105_000005_rendezvous_and_relays;
 mod m20260106_000006_security_and_integrity;
+mod m20260107_000007_ab_peers_order_index;
 
 use sea_orm_migration::prelude::*;
 
@@ -20,6 +21,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20260104_000004_pat_and_device_events::Migration),
             Box::new(m20260105_000005_rendezvous_and_relays::Migration),
             Box::new(m20260106_000006_security_and_integrity::Migration),
+            Box::new(m20260107_000007_ab_peers_order_index::Migration),
         ]
     }
 }
@@ -42,6 +44,7 @@ mod tests {
         table_statements as v5_table_statements,
     };
     use super::m20260106_000006_security_and_integrity as v6;
+    use super::m20260107_000007_ab_peers_order_index as v7;
     use sea_orm_migration::prelude::{MysqlQueryBuilder, PostgresQueryBuilder, SqliteQueryBuilder};
     use std::collections::HashSet;
 
@@ -85,6 +88,7 @@ mod tests {
         indexes.extend(v4_index_statements().into_iter().map(|(_, _, s)| s));
         indexes.extend(v5_index_statements().into_iter().map(|(_, _, s)| s));
         indexes.extend(v6::index_statements().into_iter().map(|(_, _, s)| s));
+        indexes.push(v7::index());
         assert!(!indexes.is_empty(), "expected non-empty index list");
 
         // Track TEXT columns per table on MySQL so we can verify neither PRIMARY KEY,

@@ -434,13 +434,17 @@ async fn test_multi_db_compat_and_v100_features() {
 }
 
 #[tokio::test]
-async fn sqlite_rollback_relays_and_security_migration() {
+async fn sqlite_rollback_peer_index_relays_and_security_migrations() {
     use rustdeck::store::migration::Migrator;
     use sea_orm_migration::{MigratorTrait, SchemaManager};
     let db = sea_orm::Database::connect("sqlite::memory:").await.unwrap();
     Migrator::up(&db, None).await.unwrap();
-    Migrator::down(&db, Some(2)).await.unwrap();
     let manager = SchemaManager::new(&db);
+    let index = "idx_ab_peers_guid_created_peer";
+    assert!(manager.has_index("ab_peers", index).await.unwrap());
+    Migrator::down(&db, Some(1)).await.unwrap();
+    assert!(!manager.has_index("ab_peers", index).await.unwrap());
+    Migrator::down(&db, Some(2)).await.unwrap();
     assert!(
         !manager
             .has_column("device_groups", "relay_node_id")
@@ -453,6 +457,7 @@ async fn sqlite_rollback_relays_and_security_migration() {
         ("oidc_user_links", "idx_oidc_user_links_provider_id_sub"),
         ("remote_shares", "idx_remote_shares_created_by_user_id"),
         ("api_tokens", "idx_api_tokens_expires_at"),
+        ("ab_peers", index),
     ] {
         assert!(manager.has_index(tbl, idx).await.unwrap());
     }

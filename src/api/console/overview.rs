@@ -2,7 +2,6 @@ use super::render_qr_svg;
 use crate::{
     api::{AppState, AuthSession, ClientIp, UserPayload, parse_json_body},
     error::{AppError, AppResult},
-    store::AuditQuery as StoreAuditQuery,
 };
 use axum::{Json, body::Bytes, extract::State};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE};
@@ -42,84 +41,35 @@ pub async fn overview(
     AuthSession(session): AuthSession,
 ) -> AppResult<Json<Value>> {
     let timeout = state.config.online_timeout();
-    let (
-        total_devices,
-        online_devices,
-        total_users,
-        total_address_books,
-        total_groups,
-        total_audits,
-        active_connections,
-        total_strategies,
-    ) = if session.user.is_admin {
-        let counts = state.store.count_admin_overview_stats(timeout).await?;
-        let empty_set = std::collections::HashSet::new();
-        let web_active = state
-            .remote_manager
-            .list_active_connections(session.user.id, true, &empty_set)
-            .len() as u64;
-        (
-            counts.total_devices,
-            counts.online_devices,
-            counts.total_users,
-            counts.total_address_books,
-            counts.total_groups,
-            counts.total_audits,
-            counts.native_active_connections.saturating_add(web_active),
-            counts.total_strategies,
-        )
+    let counts = state
+        .store
+        .count_user_overview_stats(&session.user, timeout)
+        .await?;
+    let web_active = if session.user.is_admin {
+        state.remote_manager.active_session_count() as u64
     } else {
-        let devices = state
+        // Limit the database visibility check to devices with an active web session.
+        let sessions = state.remote_manager.list_active_connections(
+            session.user.id,
+            true,
+            &Default::default(),
+        );
+        let ids: Vec<_> = sessions.iter().map(|s| s.device_id.as_str()).collect();
+        let visible = state
             .store
-            .list_accessible_devices(&session.user, None, timeout)
+            .visible_connection_devices(session.user.id, &ids)
             .await?;
-        let online_devices = devices.iter().filter(|d| d.online).count() as u64;
-        let total_users = state
-            .store
-            .list_accessible_users(&session.user, Some(1))
-            .await?
-            .len() as u64;
-        let address_books = state
-            .store
-            .list_user_address_books_for_console(&session.user)
-            .await?;
-        let groups = state
-            .store
-            .list_accessible_device_groups(&session.user)
-            .await?;
-        let accessible_id_set: std::collections::HashSet<String> =
-            devices.iter().map(|d| d.id.clone()).collect();
-        let web_active_connections = state
-            .remote_manager
-            .list_active_connections(session.user.id, false, &accessible_id_set)
-            .len() as u64;
-        let active_connections = state
-            .store
-            .list_active_connections(&session.user, timeout)
-            .await?
-            .len() as u64
-            + web_active_connections;
-        let total_strategies = state.store.list_strategies().await?.len() as u64;
-        let (_, total_audits) = state
-            .store
-            .list_audit_logs_paginated(StoreAuditQuery {
-                page: 1,
-                page_size: 1,
-                allowed_device_ids: Some(devices.iter().map(|d| d.id.clone()).collect()),
-                allowed_username: Some(session.user.username.clone()),
-                ..Default::default()
+        sessions
+            .iter()
+            .filter(|s| {
+                visible.contains(&s.device_id)
+                    || state.remote_manager.is_session_viewer(
+                        &s.device_id,
+                        s.conn_id,
+                        session.user.id,
+                    )
             })
-            .await?;
-        (
-            devices.len() as u64,
-            online_devices,
-            total_users,
-            address_books.len() as u64,
-            groups.len() as u64,
-            total_audits,
-            active_connections,
-            total_strategies,
-        )
+            .count() as u64
     };
 
     let effective_key = state
@@ -197,14 +147,14 @@ pub async fn overview(
     Ok(Json(json!({
         "user": UserPayload::from(&session.user),
         "stats": {
-            "total_devices": total_devices,
-            "online_devices": online_devices,
-            "total_users": total_users,
-            "total_address_books": total_address_books,
-            "total_groups": total_groups,
-            "total_audits": total_audits,
-            "active_connections": active_connections,
-            "total_strategies": total_strategies,
+            "total_devices": counts.total_devices,
+            "online_devices": counts.online_devices,
+            "total_users": counts.total_users,
+            "total_address_books": counts.total_address_books,
+            "total_groups": counts.total_groups,
+            "total_audits": counts.total_audits,
+            "active_connections": counts.native_active_connections.saturating_add(web_active),
+            "total_strategies": counts.total_strategies,
         },
         "server_info": Value::Object(server_info),
     })))

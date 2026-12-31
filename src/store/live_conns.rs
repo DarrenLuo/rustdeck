@@ -1,12 +1,9 @@
 use crate::error::AppResult;
-use crate::store::devices::Device;
-use crate::store::entities::{audit_log, device, device_group_access, user};
+use crate::store::devices::{Device, fleet_scope};
+use crate::store::entities::{audit_log, device, user};
 use crate::store::users::User;
 use crate::store::{Store, clean_device_id, now_ts};
-use sea_orm::{
-    ColumnTrait, Condition, DatabaseBackend, EntityTrait, QueryFilter, QuerySelect, QueryTrait,
-    Statement,
-};
+use sea_orm::{ColumnTrait, DatabaseBackend, EntityTrait, QueryFilter, QuerySelect, Statement};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -229,6 +226,17 @@ impl Store {
         if clean_id.is_empty() {
             return false;
         }
+        if conns.is_empty() {
+            return self.lock_runtime().active_conns.remove(&clean_id).is_some();
+        }
+        // The common heartbeat repeats the same ordered IDs. Avoid even the
+        // temporary deduplication buffers in this case.
+        if let Some(entry) = self.lock_runtime().active_conns.get_mut(&clean_id)
+            && entry.conn_ids == conns
+        {
+            entry.updated_at = now_ts();
+            return false;
+        }
         let mut seen = HashSet::with_capacity(conns.len().min(MAX_CONNS_PER_DEVICE));
         let mut unique = Vec::with_capacity(conns.len().min(MAX_CONNS_PER_DEVICE));
         for &cid in conns {
@@ -241,17 +249,21 @@ impl Store {
         }
         let now = now_ts();
         let mut rt = self.lock_runtime();
-        if unique.is_empty() {
-            return rt.active_conns.remove(&clean_id).is_some();
+        if let Some(entry) = rt.active_conns.get_mut(&clean_id) {
+            entry.updated_at = now;
+            if entry.conn_ids.len() == unique.len()
+                && entry.conn_ids.iter().all(|cid| seen.contains(cid))
+            {
+                return false;
+            }
+            entry.first_seen.retain(|cid, _| seen.contains(cid));
+            for &cid in &unique {
+                entry.first_seen.entry(cid).or_insert(now);
+            }
+            entry.conn_ids = unique;
+            return true;
         }
-        let changed = rt
-            .active_conns
-            .get(&clean_id)
-            .map(|e| e.conn_ids != unique)
-            .unwrap_or(true);
-        if !rt.active_conns.contains_key(&clean_id)
-            && rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES
-        {
+        if rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES {
             rt.active_conns
                 .retain(|_, entry| now.saturating_sub(entry.updated_at) <= LIVE_STALE_EVICT_SECS);
             if rt.active_conns.len() >= MAX_TRACKED_LIVE_DEVICES
@@ -264,16 +276,7 @@ impl Store {
                 rt.active_conns.remove(&oldest_key);
             }
         }
-        let prev_first_seen = rt
-            .active_conns
-            .get(&clean_id)
-            .map(|e| e.first_seen.clone())
-            .unwrap_or_default();
-        let mut first_seen = HashMap::with_capacity(unique.len());
-        for &cid in &unique {
-            let ts = prev_first_seen.get(&cid).copied().unwrap_or(now);
-            first_seen.insert(cid, ts);
-        }
+        let first_seen = unique.iter().map(|&cid| (cid, now)).collect();
         rt.active_conns.insert(
             clean_id,
             LiveDeviceConns {
@@ -282,7 +285,7 @@ impl Store {
                 updated_at: now,
             },
         );
-        changed
+        true
     }
 
     /// Queues a connection ID to be forcibly disconnected on the device's next heartbeat.
@@ -395,16 +398,7 @@ impl Store {
             let mut q =
                 device::Entity::find().filter(device::Column::DeviceId.is_in(ids.iter().cloned()));
             if !viewer.is_admin {
-                let groups = device_group_access::Entity::find()
-                    .select_only()
-                    .column(device_group_access::Column::GroupId)
-                    .filter(device_group_access::Column::UserId.eq(viewer.id))
-                    .into_query();
-                q = q.filter(
-                    Condition::any()
-                        .add(device::Column::UserId.eq(viewer.id))
-                        .add(device::Column::DeviceGroupId.in_subquery(groups)),
-                );
+                q = q.filter(fleet_scope(viewer.id));
             }
             devices.extend(q.all(self.db()).await?);
         }
@@ -691,4 +685,30 @@ fn extract_peer_from_audit_info(info: &serde_json::Value) -> (String, String) {
         peer_name = s.trim().to_string();
     }
     (peer_id, peer_name)
+}
+
+#[tokio::test]
+async fn repeated_heartbeat_preserves_connection_state_in_place() {
+    let store = Store::open(":memory:").await.unwrap();
+    assert!(store.update_live_conns("123", &[7, 8]));
+    assert!(!store.update_live_conns("123", &[7, 8]));
+    let first_seen = {
+        let mut runtime = store.lock_runtime();
+        let entry = runtime.active_conns.get_mut("123").unwrap();
+        entry.updated_at = 1;
+        entry.first_seen.insert(7, 42);
+        std::ptr::from_ref(&entry.first_seen[&7])
+    };
+    assert!(!store.update_live_conns("123", &[8, 7, 8]));
+    {
+        let runtime = store.lock_runtime();
+        let entry = &runtime.active_conns["123"];
+        assert!(entry.updated_at > 1);
+        assert_eq!(first_seen, std::ptr::from_ref(&entry.first_seen[&7]));
+        assert_eq!(entry.conn_ids, [7, 8]);
+    }
+    assert!(store.update_live_conns("123", &[7, 9]));
+    assert_eq!(store.lock_runtime().active_conns["123"].first_seen[&7], 42);
+    assert!(store.update_live_conns("123", &[]));
+    assert!(!store.update_live_conns("123", &[]));
 }

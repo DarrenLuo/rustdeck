@@ -301,6 +301,21 @@ pub fn spawn_background_tasks_with_rendezvous(
                 _ = ticker.tick() => {
                     match store.list_devices_for_watcher(online_timeout).await {
                         Ok(devices) => {
+                            let new_ids: Vec<_> = devices.iter()
+                                .filter(|dev| dev.last_seen_at > 0 && !timeline.contains_key(&dev.id))
+                                .map(|dev| dev.id.clone())
+                                .collect();
+                            match store.get_latest_device_statuses(&new_ids).await {
+                                Ok(latest) => {
+                                    for (id, online) in latest {
+                                        timeline.insert(id, TimelineState {
+                                            recorded: Some(online),
+                                            pending_offline_ip: None,
+                                        });
+                                    }
+                                }
+                                Err(err) => warn!(%err, "Failed to load timeline states, checking individual devices"),
+                            }
                             let mut seen_ids = HashSet::with_capacity(devices.len());
                             for dev in devices {
                                 let dev_id = dev.id.clone();

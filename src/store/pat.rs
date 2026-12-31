@@ -246,6 +246,7 @@ impl Store {
         }
 
         Ok(TokenSession {
+            session_id: None,
             token: trimmed.to_string(),
             user,
             device_id: String::new(),

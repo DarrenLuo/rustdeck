@@ -112,18 +112,17 @@ async fn hydrate_groups<C: ConnectionTrait>(
             });
     }
 
-    // Lightweight single-column projection (avoid hydrating 22 columns per device just to count)
-    let group_device_ids: Vec<Option<i64>> = device::Entity::find()
+    let device_counts: HashMap<i64, i64> = device::Entity::find()
         .select_only()
         .column(device::Column::DeviceGroupId)
+        .column_as(device::Column::Id.count(), "cnt")
         .filter(device::Column::DeviceGroupId.is_in(group_ids))
-        .into_tuple()
+        .group_by(device::Column::DeviceGroupId)
+        .into_tuple::<(i64, i64)>()
         .all(db)
-        .await?;
-    let mut device_counts: HashMap<i64, i64> = HashMap::new();
-    for gid in group_device_ids.into_iter().flatten() {
-        *device_counts.entry(gid).or_insert(0) += 1;
-    }
+        .await?
+        .into_iter()
+        .collect();
 
     let groups = models
         .into_iter()

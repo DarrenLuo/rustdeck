@@ -3,14 +3,19 @@ mod sync;
 use crate::crypto::PURPOSE_AB_PASSWORD;
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
-    ab_peer, address_book, address_book_share, device, device_group, device_group_access, strategy,
-    user,
+    ab_peer, address_book, address_book_share, audit_log, device, device_group,
+    device_group_access, strategy, user,
 };
 use crate::store::users::User;
-use crate::store::{Store, clean_device_id, format_peer_os, normalize_platform, now_ts};
+use crate::store::{
+    AdminOverviewCounts, GROUP_ROLE_VIEW_ONLY, SHARE_RULE_READ, Store, clean_device_id,
+    format_peer_os, normalize_group_role, normalize_platform, now_ts,
+};
+use sea_orm::sea_query::SelectStatement;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, SelectExt, Set,
+    TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -59,6 +64,12 @@ pub struct Device {
     pub watch_offline: bool,
     pub created_at: i64,
     pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SignalingAccess {
+    pub read_only: bool,
+    pub target_group_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -246,7 +257,222 @@ async fn hydrate_devices<C: ConnectionTrait>(
     Ok(devices)
 }
 
+fn user_group_ids(user_id: i64) -> SelectStatement {
+    device_group_access::Entity::find()
+        .select_only()
+        .column(device_group_access::Column::GroupId)
+        .filter(device_group_access::Column::UserId.eq(user_id))
+        .into_query()
+}
+
+// Fleet lists and counts include ownership and group grants. A shared book
+// can grant access to a specific peer without adding it to this inventory.
+pub(super) fn fleet_scope(user_id: i64) -> Condition {
+    Condition::any()
+        .add(device::Column::UserId.eq(user_id))
+        .add(device::Column::DeviceGroupId.in_subquery(user_group_ids(user_id)))
+}
+
 impl Store {
+    pub async fn count_user_overview_stats(
+        &self,
+        user: &User,
+        online_timeout: Duration,
+    ) -> AppResult<AdminOverviewCounts> {
+        if user.is_admin {
+            return self.count_admin_overview_stats(online_timeout).await;
+        }
+        let now = now_ts();
+        let cutoff = now.saturating_sub(online_timeout.as_secs() as i64);
+        let devices = device::Entity::find().filter(fleet_scope(user.id));
+        let total_devices = devices.clone().count(self.db()).await?;
+        let online_devices = devices
+            .clone()
+            .filter(device::Column::LastSeenAt.gt(0))
+            .filter(device::Column::LastSeenAt.gte(cutoff))
+            .count(self.db())
+            .await?;
+        let owners = device::Entity::find()
+            .select_only()
+            .column(device::Column::UserId)
+            .filter(device::Column::DeviceGroupId.in_subquery(user_group_ids(user.id)))
+            .into_query();
+        let total_users = user::Entity::find()
+            .filter(user::Column::Status.eq(1))
+            .filter(
+                Condition::any()
+                    .add(user::Column::Id.eq(user.id))
+                    .add(user::Column::Id.in_subquery(owners)),
+            )
+            .count(self.db())
+            .await?;
+        let shares = address_book_share::Entity::find()
+            .select_only()
+            .column(address_book_share::Column::AbGuid)
+            .filter(address_book_share::Column::UserId.eq(user.id))
+            .into_query();
+        let shared_books = address_book::Entity::find()
+            .filter(address_book::Column::IsPersonal.eq(0))
+            .filter(
+                Condition::any()
+                    .add(address_book::Column::OwnerUserId.eq(user.id))
+                    .add(address_book::Column::Guid.in_subquery(shares)),
+            )
+            .count(self.db())
+            .await?;
+        let total_groups = device_group::Entity::find()
+            .filter(device_group::Column::Id.in_subquery(user_group_ids(user.id)))
+            .count(self.db())
+            .await?;
+        let total_strategies = strategy::Entity::find().count(self.db()).await?;
+        // Match AuditQuery's allowed_user_id and allowed_username scopes
+        // without fetching and parsing a page of audit payloads.
+        let allowed = devices
+            .select_only()
+            .column(device::Column::DeviceId)
+            .into_query();
+        let activity = Condition::all()
+            .add(audit_log::Column::AuditType.ne("login"))
+            .add(
+                Condition::any()
+                    .add(audit_log::Column::DeviceId.in_subquery(allowed.clone()))
+                    .add(audit_log::Column::PeerId.in_subquery(allowed)),
+            );
+        let logins = Condition::all()
+            .add(audit_log::Column::AuditType.eq("login"))
+            .add(audit_log::Column::PeerId.eq(user.username.trim()));
+        let total_audits = audit_log::Entity::find()
+            .filter(Condition::any().add(activity).add(logins))
+            .count(self.db())
+            .await?;
+        let active: Vec<_> = self
+            .lock_runtime()
+            .active_conns
+            .iter()
+            .filter(|(_, entry)| entry.updated_at >= cutoff)
+            .map(|(id, entry)| (id.clone(), entry.conn_ids.len() as u64))
+            .collect();
+        let ids: Vec<_> = active.iter().map(|(id, _)| id.as_str()).collect();
+        let visible = self.visible_connection_devices(user.id, &ids).await?;
+        let native_active_connections = active
+            .into_iter()
+            .filter(|(id, _)| visible.contains(id))
+            .map(|(_, count)| count)
+            .sum();
+        Ok(AdminOverviewCounts {
+            total_devices,
+            online_devices,
+            total_users,
+            total_address_books: shared_books + 1,
+            total_groups,
+            total_strategies,
+            total_audits,
+            native_active_connections,
+        })
+    }
+
+    pub(crate) async fn visible_connection_devices(
+        &self,
+        user_id: i64,
+        device_ids: &[&str],
+    ) -> AppResult<HashSet<String>> {
+        let mut visible = HashSet::new();
+        for batch in device_ids.chunks(500) {
+            visible.extend(
+                device::Entity::find()
+                    .select_only()
+                    .column(device::Column::DeviceId)
+                    .filter(fleet_scope(user_id))
+                    .filter(device::Column::DeviceId.is_in(batch.iter().copied()))
+                    .into_tuple::<String>()
+                    .all(self.db())
+                    .await?,
+            );
+        }
+        Ok(visible)
+    }
+
+    pub async fn can_user_view_device(&self, user: &User, device_id: &str) -> AppResult<bool> {
+        Ok(user.is_admin
+            || self
+                .managed_device_access(user, device_id, false)
+                .await?
+                .is_some())
+    }
+
+    pub async fn resolve_signaling_access(
+        &self,
+        user: &User,
+        device_id: &str,
+    ) -> AppResult<Option<SignalingAccess>> {
+        self.managed_device_access(user, device_id, true).await
+    }
+
+    async fn managed_device_access(
+        &self,
+        user: &User,
+        device_id: &str,
+        require_enabled: bool,
+    ) -> AppResult<Option<SignalingAccess>> {
+        let id = clean_device_id(device_id);
+        let mut target = device::Entity::find().filter(device::Column::DeviceId.eq(&id));
+        if require_enabled {
+            target = target.filter(device::Column::Status.eq(1));
+        }
+        let Some((owner, target_group_id)) = target
+            .select_only()
+            .column(device::Column::UserId)
+            .column(device::Column::DeviceGroupId)
+            .into_tuple::<(Option<i64>, Option<i64>)>()
+            .one(self.db())
+            .await?
+        else {
+            return Ok(None);
+        };
+        let access = |read_only| SignalingAccess {
+            read_only,
+            target_group_id,
+        };
+        if user.is_admin || owner == Some(user.id) {
+            return Ok(Some(access(false)));
+        }
+        // An explicit group view-only grant takes precedence over shared books.
+        if let Some(group) = target_group_id
+            && let Some(role) = device_group_access::Entity::find_by_id((group, user.id))
+                .select_only()
+                .column(device_group_access::Column::Role)
+                .into_tuple::<String>()
+                .one(self.db())
+                .await?
+        {
+            return Ok(Some(access(
+                normalize_group_role(&role) == GROUP_ROLE_VIEW_ONLY,
+            )));
+        }
+
+        // For managed peers only an active admin or the device owner can delegate access.
+        let mut authority = Condition::any().add(
+            Condition::all()
+                .add(user::Column::IsAdmin.ne(0))
+                .add(user::Column::Status.eq(1)),
+        );
+        if let Some(owner) = owner {
+            authority = authority.add(address_book::Column::OwnerUserId.eq(owner));
+        }
+        let shared = address_book::Entity::find()
+            .inner_join(address_book_share::Entity)
+            .inner_join(ab_peer::Entity)
+            .inner_join(user::Entity)
+            .filter(address_book::Column::IsPersonal.eq(0))
+            .filter(address_book_share::Column::UserId.eq(user.id))
+            .filter(address_book_share::Column::Rule.gte(SHARE_RULE_READ))
+            .filter(ab_peer::Column::PeerId.eq(id))
+            .filter(authority)
+            .exists(self.db())
+            .await?;
+        Ok(shared.then(|| access(false)))
+    }
+
     pub async fn get_device_signaling_target(
         &self,
         device_id: &str,
@@ -324,23 +550,7 @@ impl Store {
         }
 
         if !viewer.is_admin {
-            let group_ids: Vec<i64> = device_group_access::Entity::find()
-                .filter(device_group_access::Column::UserId.eq(viewer.id))
-                .all(self.db())
-                .await?
-                .into_iter()
-                .map(|r| r.group_id)
-                .collect();
-
-            if group_ids.is_empty() {
-                query = query.filter(device::Column::UserId.eq(viewer.id));
-            } else {
-                query = query.filter(
-                    Condition::any()
-                        .add(device::Column::UserId.eq(viewer.id))
-                        .add(device::Column::DeviceGroupId.is_in(group_ids)),
-                );
-            }
+            query = query.filter(fleet_scope(viewer.id));
         }
 
         let models = query

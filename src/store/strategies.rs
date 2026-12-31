@@ -260,27 +260,29 @@ impl Store {
             return Ok(Vec::new());
         }
 
-        let mut device_counts: HashMap<i64, i64> = HashMap::new();
-        let bound_devices = device::Entity::find()
+        let device_counts: HashMap<i64, i64> = device::Entity::find()
+            .select_only()
+            .column(device::Column::StrategyId)
+            .column_as(device::Column::Id.count(), "cnt")
             .filter(device::Column::StrategyId.is_not_null())
+            .group_by(device::Column::StrategyId)
+            .into_tuple::<(i64, i64)>()
             .all(self.db())
-            .await?;
-        for d in bound_devices {
-            if let Some(sid) = d.strategy_id {
-                *device_counts.entry(sid).or_insert(0) += 1;
-            }
-        }
+            .await?
+            .into_iter()
+            .collect();
 
-        let mut group_counts: HashMap<i64, i64> = HashMap::new();
-        let bound_groups = device_group::Entity::find()
+        let group_counts: HashMap<i64, i64> = device_group::Entity::find()
+            .select_only()
+            .column(device_group::Column::StrategyId)
+            .column_as(device_group::Column::Id.count(), "cnt")
             .filter(device_group::Column::StrategyId.is_not_null())
+            .group_by(device_group::Column::StrategyId)
+            .into_tuple::<(i64, i64)>()
             .all(self.db())
-            .await?;
-        for g in bound_groups {
-            if let Some(sid) = g.strategy_id {
-                *group_counts.entry(sid).or_insert(0) += 1;
-            }
-        }
+            .await?
+            .into_iter()
+            .collect();
 
         Ok(models
             .into_iter()

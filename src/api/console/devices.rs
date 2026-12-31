@@ -274,16 +274,14 @@ pub async fn add_device_to_ab(
         .store
         .get_device_by_device_id(&device_id, timeout)
         .await?;
-    if !session.user.is_admin {
-        let accessible = state
-            .store
-            .list_accessible_devices(&session.user, None, timeout)
-            .await?;
-        if !accessible.iter().any(|d| d.id == dev.id) {
-            return Err(AppError::forbidden(
-                "You do not have permission to access this device",
-            ));
-        }
+    if !state
+        .store
+        .can_user_view_device(&session.user, &dev.id)
+        .await?
+    {
+        return Err(AppError::forbidden(
+            "You do not have permission to access this device",
+        ));
     }
     let req: AddDeviceToAbRequest = parse_optional_json_body(&body)?;
 
@@ -490,16 +488,14 @@ pub async fn device_timeline(
 ) -> AppResult<Json<Value>> {
     let device_id = clean_device_id(&id);
     let timeout = state.config.online_timeout();
-    if !session.user.is_admin {
-        let accessible = state
-            .store
-            .list_accessible_devices(&session.user, None, timeout)
-            .await?;
-        if !accessible.iter().any(|d| d.id == device_id) {
-            return Err(AppError::forbidden(
-                "You do not have permission to view this device's timeline",
-            ));
-        }
+    if !state
+        .store
+        .can_user_view_device(&session.user, &device_id)
+        .await?
+    {
+        return Err(AppError::forbidden(
+            "You do not have permission to view this device's timeline",
+        ));
     }
     let timeline = state
         .store

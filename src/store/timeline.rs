@@ -7,10 +7,11 @@ use crate::store::entities::{
 };
 use crate::store::{Store, clean_device_id, now_ts};
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set,
+    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::time::Duration;
 
 #[derive(Debug, Clone, Serialize)]
@@ -89,6 +90,40 @@ fn compute_online_seconds(
 }
 
 impl Store {
+    pub async fn get_latest_device_statuses(
+        &self,
+        device_ids: &[String],
+    ) -> AppResult<HashMap<String, bool>> {
+        use sea_orm::sea_query::{Expr, ExprTrait, Query};
+
+        let mut statuses = HashMap::new();
+        for batch in device_ids.chunks(500) {
+            let ranked = device_status_event::Entity::find()
+                .select_only()
+                .column(device_status_event::Column::DeviceId)
+                .column(device_status_event::Column::Status)
+                .column_as(
+                    Expr::cust("ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY recorded_at DESC, id DESC)"),
+                    "rn",
+                )
+                .filter(device_status_event::Column::DeviceId.is_in(batch.iter().cloned()))
+                .into_query();
+            let latest = Query::select()
+                .columns(["device_id", "status"])
+                .from_subquery(ranked, "ranked")
+                .and_where(Expr::col("rn").eq(1))
+                .to_owned();
+            for row in self.db().query_all(&latest).await? {
+                let status: String = row.try_get("", "status")?;
+                statuses.insert(
+                    row.try_get("", "device_id")?,
+                    status.eq_ignore_ascii_case("online"),
+                );
+            }
+        }
+        Ok(statuses)
+    }
+
     /// Records an `"online"` or `"offline"` state transition for `device_id`, deduplicating
     /// consecutive identical states so restarts or repeated heartbeats never bloat the timeline.
     pub async fn record_device_status_event(
@@ -343,4 +378,24 @@ impl Store {
             relay_nodes_healthy: relay_nodes_healthy.max(0) as u64,
         })
     }
+}
+
+#[tokio::test]
+async fn latest_statuses_cross_batches_and_break_timestamp_ties_by_id() {
+    let store = Store::open(":memory:").await.unwrap();
+    store
+        .db()
+        .execute_unprepared(
+            "INSERT INTO device_status_events (device_id,status,recorded_at) VALUES
+         ('0','online',12), ('0','offline',12), ('500','online',12),
+         ('500','offline',11), ('501','online',12)",
+        )
+        .await
+        .unwrap();
+    let ids: Vec<_> = (0..=500).map(|i| i.to_string()).collect();
+    let statuses = store.get_latest_device_statuses(&ids).await.unwrap();
+    assert_eq!(
+        statuses,
+        HashMap::from([("0".into(), false), ("500".into(), true)])
+    );
 }

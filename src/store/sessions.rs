@@ -31,6 +31,7 @@ use std::collections::{HashMap, HashSet};
 
 #[derive(Clone)]
 pub struct TokenSession {
+    pub session_id: Option<i64>,
     pub token: String,
     pub user: User,
     pub device_id: String,
@@ -200,6 +201,7 @@ impl Store {
         }
 
         let raw_token = token_str.to_owned();
+        let session_id = tok_model.id;
         let device_id = tok_model.device_id.clone();
         let device_uuid = tok_model.device_uuid.clone();
         let expires_at = tok_model.expires_at;
@@ -213,6 +215,7 @@ impl Store {
         }
 
         Ok(TokenSession {
+            session_id: Some(session_id),
             token: raw_token,
             user,
             device_id,

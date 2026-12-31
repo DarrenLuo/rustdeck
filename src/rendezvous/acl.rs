@@ -366,7 +366,7 @@ pub async fn evaluate_signaling_acl(
             if let Some(ref user) = authed_user
                 && !user.is_admin
             {
-                match store.resolve_web_remote_access(user, target_peer_id).await {
+                match store.resolve_signaling_access(user, target_peer_id).await {
                     Ok(Some(access)) if access.read_only => {
                         control_permissions = Some(build_view_only_permissions_mask());
                     }
@@ -393,7 +393,7 @@ pub async fn evaluate_signaling_acl(
             };
             let mut control_permissions = None;
             if !user.is_admin {
-                match store.resolve_web_remote_access(&user, target_peer_id).await {
+                match store.resolve_signaling_access(&user, target_peer_id).await {
                     Ok(Some(access)) if access.read_only => {
                         control_permissions = Some(build_view_only_permissions_mask());
                     }
@@ -433,7 +433,7 @@ pub async fn evaluate_signaling_acl(
                     "Access denied: target device is not managed by RustDeck".to_string(),
                 );
             }
-            match store.resolve_web_remote_access(&user, target_peer_id).await {
+            match store.resolve_signaling_access(&user, target_peer_id).await {
                 Ok(Some(access)) => {
                     let control_permissions = if access.read_only {
                         Some(build_view_only_permissions_mask())
@@ -441,7 +441,7 @@ pub async fn evaluate_signaling_acl(
                         None
                     };
                     AclDecision::Allow {
-                        target_group_id,
+                        target_group_id: access.target_group_id,
                         control_permissions,
                         authenticated: true,
                         controller_username: Some(user.username),

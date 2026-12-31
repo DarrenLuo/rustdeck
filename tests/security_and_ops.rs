@@ -585,6 +585,10 @@ async fn audit_note_authorization_and_first_write_window() {
         .await
         .unwrap()
         .token;
+    assert_eq!(
+        store.validate_api_token(&pat, "").await.unwrap().session_id,
+        None
+    );
     for (id, token) in [("500001", &admin), ("500002", &tenant)] {
         expect_ok_json(
             &app,
@@ -896,6 +900,100 @@ async fn test_webhooks_crud_and_permissions() {
 }
 
 #[tokio::test]
+async fn redacted_webhooks_restore_only_known_destinations() {
+    use rustdeck::{crypto::SecretCipher, error::AppError, store::UpsertWebhookInput};
+    let store = Store::open(":memory:")
+        .await
+        .unwrap()
+        .with_cipher(SecretCipher::from_master_key_str(&"ab".repeat(32)).unwrap());
+    let admin = store
+        .init_initial_admin("root", "password1", "")
+        .await
+        .unwrap();
+    let mut input = UpsertWebhookInput {
+        name: "Alerts".into(),
+        provider: "generic".into(),
+        url: "https://example.org/hooks/private-token".into(),
+        secret: "signing-key".into(),
+        events: vec!["device_online".into()],
+        enabled: true,
+    };
+    let hook = store.create_webhook(input.clone()).await.unwrap();
+    let mut backup = store.export_backup_with_options(false).await.unwrap();
+    let wh = &mut backup.webhooks[0];
+    assert!(wh.url.is_empty() && wh.secret.is_empty());
+    wh.enabled = false;
+    wh.provider = "Feishu".into();
+    wh.events = vec!["device_offline".into()];
+    wh.id = None;
+    let fresh = Store::open(":memory:").await.unwrap();
+    let root = fresh
+        .init_initial_admin("root", "password1", "")
+        .await
+        .unwrap();
+    assert_eq!(
+        fresh
+            .import_backup(backup.clone(), root.id)
+            .await
+            .unwrap()
+            .webhooks,
+        0
+    );
+    assert!(fresh.list_webhooks().await.unwrap().is_empty());
+    assert_eq!(
+        store
+            .import_backup(backup.clone(), admin.id)
+            .await
+            .unwrap()
+            .webhooks,
+        1
+    );
+    let restored = store.get_webhook(hook.id).await.unwrap();
+    assert_eq!(restored.url, input.url);
+    assert_eq!(restored.secret, input.secret);
+    assert_eq!(restored.provider, "feishu");
+    assert_eq!(restored.events, ["device_offline"]);
+    assert!(!restored.enabled);
+
+    input.url = "https://example.org/hooks/other-token".into();
+    let other = store.create_webhook(input.clone()).await.unwrap();
+    assert!(matches!(
+        store.import_backup(backup.clone(), admin.id).await,
+        Err(AppError::Conflict(_))
+    ));
+    backup.webhooks[0].id = Some(other.id);
+    store.import_backup(backup.clone(), admin.id).await.unwrap();
+    let updated = store.get_webhook(other.id).await.unwrap();
+    assert!(!updated.enabled);
+    assert_eq!(updated.url, input.url);
+    // Even identical destinations have distinct rows when the backup supplies their IDs.
+    store.create_webhook(input.clone()).await.unwrap();
+    let same_names = store.export_backup_with_options(false).await.unwrap();
+    assert_eq!(
+        store
+            .import_backup(same_names, admin.id)
+            .await
+            .unwrap()
+            .webhooks,
+        3
+    );
+    backup.webhooks[0].name = "Unmatched".into();
+    assert_eq!(
+        store
+            .import_backup(backup.clone(), admin.id)
+            .await
+            .unwrap()
+            .webhooks,
+        0
+    );
+    backup.secrets_redacted = false;
+    assert!(matches!(
+        store.import_backup(backup, admin.id).await,
+        Err(AppError::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
 async fn test_backup_export_and_import_round_trip() {
     // --- App A: Populate full inventory ---
     let (app_a, _store_a) = setup_app_with_config(test_config()).await;
@@ -1097,8 +1195,11 @@ async fn test_backup_export_and_import_round_trip() {
 
     assert_eq!(headers["x-rustdeck-max-import-bytes"], "33554432");
     assert!(!raw_backup.contains("private-backup-secret"));
+    assert!(!raw_backup.contains("https://api.day.app/testkey"));
     let redacted: Value = serde_json::from_str(&raw_backup).expect("valid backup JSON");
     assert_eq!(redacted["secrets_redacted"], true);
+    assert_eq!(redacted["webhooks"][0]["url"], "");
+    assert_eq!(redacted["webhooks"][0]["secret"], "");
     let mut snapshot = expect_ok_json(
         &app_a,
         Method::GET,
@@ -1108,6 +1209,10 @@ async fn test_backup_export_and_import_round_trip() {
     )
     .await;
     assert_eq!(snapshot["secrets_redacted"], false);
+    assert_eq!(
+        snapshot["webhooks"][0]["url"],
+        "https://api.day.app/testkey"
+    );
     assert_eq!(snapshot["webhooks"][0]["secret"], "private-backup-secret");
     snapshot["padding"] = json!("x".repeat(2 * 1024 * 1024));
     assert_eq!(snapshot["version"], 1);

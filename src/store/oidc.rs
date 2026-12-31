@@ -10,7 +10,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, EntityTrait, QueryFilter,
-    QueryOrder, Set,
+    QueryOrder, SelectExt, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -243,6 +243,17 @@ fn provider_links(id: i64, name: &str) -> Condition {
             .add(Link::ProviderId.is_null())
             .add(Link::ProviderName.eq(name)),
     )
+}
+
+async fn jit_password_hash() -> AppResult<String> {
+    tokio::task::spawn_blocking(|| {
+        let mut random = [0u8; 32];
+        rand::rng().fill_bytes(&mut random);
+        bcrypt::hash(URL_SAFE_NO_PAD.encode(random), 10)
+    })
+    .await
+    .map_err(|_| AppError::internal("JIT password worker failed"))?
+    .map_err(|_| AppError::internal("Failed to hash JIT password"))
 }
 
 impl Store {
@@ -533,30 +544,47 @@ impl Store {
                 .iter()
                 .any(|g| g.trim().eq_ignore_ascii_case(provider.admin_group.trim()));
 
-        // Resolve by immutable provider ID, normalized issuer, and exact subject.
-        let tx = self
-            .guarded_transaction(super::WriteGuard::Accounts)
-            .await?;
+        // Only a linked user can sign in without provisioning. An unlinked
+        // username collision still needs a new account and a fresh hash.
+        let links = |name: &str| {
+            oidc_user_link::Entity::find()
+                .filter(provider_links(provider.id, name))
+                .filter(oidc_user_link::Column::Subject.eq(sub))
+        };
+        let mut password_hash =
+            if provider.auto_create_users && !links(&provider.name).exists(self.db()).await? {
+                Some(jit_password_hash().await?)
+            } else {
+                None
+            };
+
         let issuer = provider.issuer.trim().trim_end_matches('/');
-        let current = oidc_provider::Entity::find_by_id(provider.id)
-            .one(&tx)
-            .await?
-            .ok_or_else(|| AppError::forbidden("OIDC provider no longer exists"))?;
-        if current.enabled == 0
-            || current.issuer.trim().trim_end_matches('/') != issuer
-            || current.client_id != provider.client_id
-            || current.admin_group != provider.admin_group
-            || current.token_url != provider.token_url
-            || current.auth_url != provider.auth_url
-        {
-            return Err(AppError::forbidden("OIDC provider changed during sign-in"));
-        }
-        if let Some(link) = oidc_user_link::Entity::find()
-            .filter(provider_links(provider.id, &current.name))
-            .filter(oidc_user_link::Column::Subject.eq(sub))
-            .one(&tx)
-            .await?
-        {
+        let (tx, current, link) = loop {
+            let tx = self
+                .guarded_transaction(super::WriteGuard::Accounts)
+                .await?;
+            let current = oidc_provider::Entity::find_by_id(provider.id)
+                .one(&tx)
+                .await?
+                .ok_or_else(|| AppError::forbidden("OIDC provider no longer exists"))?;
+            if current.enabled == 0
+                || current.issuer.trim().trim_end_matches('/') != issuer
+                || current.client_id != provider.client_id
+                || current.admin_group != provider.admin_group
+                || current.token_url != provider.token_url
+                || current.auth_url != provider.auth_url
+            {
+                return Err(AppError::forbidden("OIDC provider changed during sign-in"));
+            }
+            let link = links(&current.name).one(&tx).await?;
+            if link.is_some() || current.auto_create_users == 0 || password_hash.is_some() {
+                break (tx, current, link);
+            }
+            // A concurrent unlink or change to auto-provisioning invalidated the hint.
+            tx.rollback().await?;
+            password_hash = Some(jit_password_hash().await?);
+        };
+        if let Some(link) = link {
             // MySQL string comparisons may be case- and accent-insensitive.
             if link.subject != sub
                 || link.issuer != issuer
@@ -605,22 +633,15 @@ impl Store {
             sub
         });
 
-        let mut rand_pw = [0u8; 32];
-        rand::rng().fill_bytes(&mut rand_pw);
-        let unguessable_pw = URL_SAFE_NO_PAD.encode(rand_pw);
-        let password_hash = tokio::task::spawn_blocking(move || bcrypt::hash(unguessable_pw, 10))
-            .await
-            .map_err(|_| AppError::internal("JIT password worker failed"))?
-            .map_err(|_| AppError::internal("Failed to hash JIT password"))?;
+        let password_hash = password_hash.expect("provisioning requires a prepared hash");
         let now = now_ts();
 
         let mut candidate = base_name.clone();
         for suffix in 2..=99 {
             let taken = user::Entity::find()
                 .filter(user::Column::Username.eq(&candidate))
-                .one(&tx)
-                .await?
-                .is_some();
+                .exists(&tx)
+                .await?;
             if !taken {
                 break;
             }

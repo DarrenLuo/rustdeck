@@ -331,19 +331,19 @@ async fn get_address_book_conn<C: ConnectionTrait>(
     hydrate_address_book(db, model, rule, cipher).await
 }
 
+fn personal_book(user_id: i64) -> sea_orm::Select<address_book::Entity> {
+    address_book::Entity::find()
+        .filter(address_book::Column::OwnerUserId.eq(user_id))
+        .filter(address_book::Column::IsPersonal.eq(1))
+}
+
 pub(crate) async fn ensure_personal_ab_conn(
     db: &sea_orm::DatabaseTransaction,
     user_id: i64,
     cipher: &SecretCipher,
 ) -> AppResult<AddressBook> {
     super::lock_writers(db, super::WriteGuard::Books).await?;
-    let existing = address_book::Entity::find()
-        .filter(address_book::Column::OwnerUserId.eq(user_id))
-        .filter(address_book::Column::IsPersonal.eq(1))
-        .one(db)
-        .await?;
-
-    if let Some(model) = existing {
+    if let Some(model) = personal_book(user_id).one(db).await? {
         return hydrate_address_book(db, model, SHARE_RULE_FULL_CONTROL, cipher).await;
     }
 
@@ -484,6 +484,10 @@ async fn insert_ab_shares<C: ConnectionTrait>(
 
 impl Store {
     pub async fn ensure_personal_ab(&self, user_id: i64) -> AppResult<AddressBook> {
+        if let Some(model) = personal_book(user_id).one(self.db()).await? {
+            return hydrate_address_book(self.db(), model, SHARE_RULE_FULL_CONTROL, self.cipher())
+                .await;
+        }
         let tx = self.db().begin().await?;
         let book = ensure_personal_ab_conn(&tx, user_id, self.cipher()).await?;
         tx.commit().await?;
@@ -662,4 +666,23 @@ impl Store {
             .await?;
         Ok(())
     }
+}
+
+#[tokio::test]
+async fn existing_personal_book_needs_only_read_access() {
+    let store = Store::open(":memory:").await.unwrap();
+    let owner = store
+        .init_initial_admin("root", "password1", "")
+        .await
+        .unwrap();
+    let book = store.ensure_personal_ab(owner.id).await.unwrap();
+    store
+        .db()
+        .execute_unprepared("PRAGMA query_only = ON")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.ensure_personal_ab(owner.id).await.unwrap().guid,
+        book.guid
+    );
 }

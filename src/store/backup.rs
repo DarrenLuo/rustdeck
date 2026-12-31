@@ -644,17 +644,20 @@ impl Store {
         tx.commit().await?;
         let mut webhooks = Vec::with_capacity(webhook_rows.len());
         for w in webhook_rows {
-            let plain_secret = if include_secrets {
-                self.cipher().decrypt(PURPOSE_WEBHOOK_SECRET, &w.secret)?
+            let (url, secret) = if include_secrets {
+                (
+                    w.url,
+                    self.cipher().decrypt(PURPOSE_WEBHOOK_SECRET, &w.secret)?,
+                )
             } else {
-                String::new()
+                (String::new(), String::new())
             };
             webhooks.push(BackupWebhook {
                 id: Some(w.id),
                 name: w.name,
                 provider: w.provider,
-                url: w.url,
-                secret: plain_secret,
+                url,
+                secret,
                 events: serde_json::from_str(&w.events_json).unwrap_or_default(),
                 enabled: w.enabled != 0,
             });
@@ -1352,31 +1355,17 @@ impl Store {
             }
         }
 
-        // 5. Webhooks (idempotent upsert by name)
+        // 5. Webhooks. A redacted URL can only refer to an existing destination.
         let mut hook_ids = HashSet::new();
         let mut hook_keys = HashSet::new();
         for wh in snapshot.webhooks {
-            let norm = validate_and_normalize_webhook(
-                &wh.name,
-                &wh.provider,
-                &wh.url,
-                &wh.secret,
-                &wh.events,
-                wh.enabled,
-            )?;
-            let stored_wh_secret = self
-                .cipher()
-                .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?;
-            if wh.id.is_some_and(|id| !hook_ids.insert(id))
-                || !hook_keys.insert((norm.name.clone(), norm.url.clone()))
-            {
-                return Err(AppError::conflict("Ambiguous duplicate webhook in backup"));
+            let missing_url = snapshot.secrets_redacted && wh.url.trim().is_empty();
+            let mut query = webhook_config::Entity::find()
+                .filter(webhook_config::Column::Name.eq(wh.name.trim()));
+            if !missing_url {
+                query = query.filter(webhook_config::Column::Url.eq(wh.url.trim()));
             }
-            let mut matches = webhook_config::Entity::find()
-                .filter(webhook_config::Column::Name.eq(&norm.name))
-                .filter(webhook_config::Column::Url.eq(&norm.url))
-                .all(&tx)
-                .await?;
+            let mut matches = query.all(&tx).await?;
             let existing = if matches.len() > 1 {
                 Some(
                     matches
@@ -1387,12 +1376,35 @@ impl Store {
             } else {
                 matches.pop()
             };
+            let (url, hook_id) = if missing_url {
+                let Some(row) = &existing else { continue };
+                (&row.url, Some(row.id))
+            } else {
+                (&wh.url, wh.id)
+            };
+            let norm = validate_and_normalize_webhook(
+                &wh.name,
+                &wh.provider,
+                url,
+                &wh.secret,
+                &wh.events,
+                wh.enabled,
+            )?;
+            if hook_id.is_some_and(|id| !hook_ids.insert(id))
+                || (!missing_url && !hook_keys.insert((norm.name.clone(), norm.url.clone())))
+            {
+                return Err(AppError::conflict("Ambiguous duplicate webhook in backup"));
+            }
             if let Some(existing) = existing {
                 let mut active: webhook_config::ActiveModel = existing.into();
                 active.provider = Set(norm.provider);
-                active.url = Set(norm.url);
+                if !missing_url {
+                    active.url = Set(norm.url);
+                }
                 if !snapshot.secrets_redacted {
-                    active.secret = Set(stored_wh_secret);
+                    active.secret = Set(self
+                        .cipher()
+                        .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?);
                 }
                 active.events_json = Set(norm.events_json);
                 active.enabled = Set(norm.enabled);
@@ -1404,7 +1416,9 @@ impl Store {
                     name: Set(norm.name),
                     provider: Set(norm.provider),
                     url: Set(norm.url),
-                    secret: Set(stored_wh_secret),
+                    secret: Set(self
+                        .cipher()
+                        .encrypt(PURPOSE_WEBHOOK_SECRET, &norm.secret)?),
                     events_json: Set(norm.events_json),
                     enabled: Set(norm.enabled),
                     created_at: Set(now),
