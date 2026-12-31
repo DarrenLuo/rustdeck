@@ -30,7 +30,7 @@ use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
 const FILE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
-const FILE_CMD_QUEUE: usize = 32;
+const FILE_CMD_QUEUE: usize = 64;
 const MAX_FILE_BLOCK_DECOMPRESSED: usize = 4 * 1024 * 1024;
 pub const MAX_UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 

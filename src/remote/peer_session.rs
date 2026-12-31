@@ -35,15 +35,17 @@ use futures_util::{SinkExt, StreamExt};
 use rand::RngCore;
 use serde::Deserialize;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpStream;
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
-use tokio::sync::mpsc::error::TrySendError;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc::error::{TryRecvError, TrySendError};
+use tokio::sync::{Notify, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
 use tracing::{debug, info, warn};
@@ -52,7 +54,7 @@ use uuid::Uuid;
 const HBBS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const HBBS_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const HBBS_RETRY_DELAY: Duration = Duration::from_millis(250);
-const LAN_DIRECT_TIMEOUT: Duration = Duration::from_millis(1200);
+const LAN_DIRECT_TOTAL_TIMEOUT: Duration = Duration::from_millis(2500);
 const PEER_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const AUTH_WAIT_TIMEOUT: Duration = Duration::from_secs(120);
 const AUTH_WS_PING_INTERVAL: Duration = Duration::from_secs(25);
@@ -71,6 +73,9 @@ const WS_VIDEO_QUEUE: usize = 16;
 const MAX_AUDIO_FRAME_BYTES: usize = 64 * 1024;
 const PEER_CTRL_QUEUE: usize = 128;
 const DROP_KEYFRAME_REFRESH_COOLDOWN: Duration = Duration::from_secs(1);
+const KEYFRAME_RETRY_INTERVAL: Duration = Duration::from_millis(1500);
+const QOS_INTERVAL: Duration = Duration::from_secs(2);
+const FPS_RECOVERY_INTERVAL: Duration = Duration::from_secs(4);
 const RTT_PING_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Network target parameters resolved from RustDeck's configuration.
@@ -240,6 +245,12 @@ enum BrowserCmd {
     SetQuality {
         quality: String,
     },
+    ClientQos {
+        #[serde(default)]
+        backlog: u32,
+        #[serde(default)]
+        dropped: u32,
+    },
     SetCodec {
         decoding: SupportedDecoding,
     },
@@ -361,6 +372,11 @@ impl fmt::Debug for BrowserCmd {
                 .debug_struct("SetQuality")
                 .field("quality", quality)
                 .finish(),
+            Self::ClientQos { backlog, dropped } => f
+                .debug_struct("ClientQos")
+                .field("backlog", backlog)
+                .field("dropped", dropped)
+                .finish(),
             Self::SetCodec { decoding } => f
                 .debug_struct("SetCodec")
                 .field("decoding", decoding)
@@ -461,6 +477,53 @@ fn quality_to_fps(q: &str) -> i32 {
         "low" => 20,
         "best" | "high" => 60,
         _ => 30, // Balanced
+    }
+}
+
+struct AdaptiveFpsController {
+    base_fps: i32,
+    current_fps: i32,
+    min_fps: i32,
+    last_change: Instant,
+    last_congestion: Instant,
+}
+
+impl AdaptiveFpsController {
+    fn new(base_fps: i32) -> Self {
+        let now = Instant::now();
+        Self {
+            base_fps,
+            current_fps: base_fps,
+            min_fps: 10,
+            last_change: now,
+            last_congestion: now,
+        }
+    }
+
+    fn on_quality_change(&mut self, new_base_fps: i32) {
+        *self = Self::new(new_base_fps);
+    }
+
+    fn on_congestion(&mut self, now: Instant) -> Option<i32> {
+        self.last_congestion = now;
+        if self.current_fps <= self.min_fps || now - self.last_change < QOS_INTERVAL {
+            return None;
+        }
+        self.current_fps = (self.current_fps * 2 / 3).max(self.min_fps);
+        self.last_change = now;
+        Some(self.current_fps)
+    }
+
+    fn on_recovery_tick(&mut self, now: Instant) -> Option<i32> {
+        if self.current_fps >= self.base_fps
+            || now - self.last_congestion < FPS_RECOVERY_INTERVAL
+            || now - self.last_change < FPS_RECOVERY_INTERVAL
+        {
+            return None;
+        }
+        self.current_fps = (self.current_fps + 5).min(self.base_fps);
+        self.last_change = now;
+        Some(self.current_fps)
     }
 }
 
@@ -868,6 +931,34 @@ async fn query_hbbs_punch_hole(
     Err(last_err)
 }
 
+async fn connect_lan_direct(
+    addr: SocketAddr,
+    peer_id: &str,
+    signed_pk: &[u8],
+    server_pub_key: &str,
+    ws: Option<&mut WebSocket>,
+) -> Result<(PeerReader, PeerWriter), String> {
+    tokio::time::timeout(LAN_DIRECT_TOTAL_TIMEOUT, async {
+        let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
+        crate::net_tune::configure_tcp_stream(&stream, true, true);
+        if let Some(sock) = ws {
+            send_ws_json(
+                sock,
+                json!({
+                    "type": "status",
+                    "stage": "handshaking",
+                    "transport": "direct",
+                    "route_reason": "web_lan_direct"
+                }),
+            )
+            .await;
+        }
+        handshake_peer_e2ee(stream, peer_id, signed_pk, server_pub_key).await
+    })
+    .await
+    .map_err(|_| "LAN direct connection timed out".to_owned())?
+}
+
 /// Connects to the target RustDesk peer via `hbbs` and completes the E2EE handshake.
 /// Attempts fast LAN direct first (excluding unsafe loopback/multicast targets); if
 /// either TCP connect or E2EE handshake fails on LAN direct, transparently fails over
@@ -916,34 +1007,20 @@ async fn establish_and_handshake_peer_inner(
             {
                 attempted_lan = true;
                 debug!(peer_id = %peer_id, lan_addr = %lan_addr, "Attempting fast LAN direct connection");
-                if let Ok(Ok(stream)) =
-                    tokio::time::timeout(LAN_DIRECT_TIMEOUT, TcpStream::connect(lan_addr)).await
+                match connect_lan_direct(
+                    lan_addr,
+                    peer_id,
+                    &pk,
+                    &network.server_pub_key,
+                    ws.as_deref_mut(),
+                )
+                .await
                 {
-                    crate::net_tune::configure_tcp_stream(&stream, true, true);
-                    if let Some(ref mut sock) = ws {
-                        send_ws_json(
-                            sock,
-                            json!({
-                                "type": "status",
-                                "stage": "handshaking",
-                                "transport": "direct",
-                                "route_reason": "web_lan_direct"
-                            }),
-                        )
-                        .await;
+                    Ok((reader, writer)) => {
+                        return Ok((reader, writer, "direct", "web_lan_direct"));
                     }
-                    match handshake_peer_e2ee(stream, peer_id, &pk, &network.server_pub_key).await {
-                        Ok((reader, writer)) => {
-                            return Ok((reader, writer, "direct", "web_lan_direct"));
-                        }
-                        Err(err) => {
-                            warn!(
-                                peer_id = %peer_id,
-                                lan_addr = %lan_addr,
-                                error = %err,
-                                "LAN direct E2EE handshake failed; failing over to hbbr relay"
-                            );
-                        }
+                    Err(err) => {
+                        warn!(%peer_id, %lan_addr, %err, "LAN direct connection failed, trying hbbr relay")
                     }
                 }
             }
@@ -1237,12 +1314,165 @@ pub(super) async fn write_ws_batch(
     .map_err(|err| format!("WebSocket write failed: {err}"))
 }
 
+#[derive(Default)]
+struct VideoQueueState {
+    frames: VecDeque<(i32, WsMessage)>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct VideoFrameQueue {
+    state: Mutex<VideoQueueState>,
+    ready: Notify,
+}
+
+struct VideoQueueSender(Arc<VideoFrameQueue>);
+struct VideoQueueReceiver(Arc<VideoFrameQueue>);
+
+impl VideoFrameQueue {
+    fn channel() -> (VideoQueueSender, VideoQueueReceiver) {
+        let queue = Arc::new(Self::default());
+        (VideoQueueSender(queue.clone()), VideoQueueReceiver(queue))
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum VideoPush {
+    Queued,
+    Dropped(i32),
+    Closed,
+}
+
+impl VideoQueueSender {
+    fn push(&self, display: i32, key: bool, msg: WsMessage) -> VideoPush {
+        let mut state = self.0.state.lock().unwrap();
+        if state.closed {
+            return VideoPush::Closed;
+        }
+        if key {
+            state.frames.retain(|(id, _)| *id != display);
+        }
+        let mut result = VideoPush::Queued;
+        if state.frames.len() >= WS_VIDEO_QUEUE {
+            if !key {
+                return VideoPush::Dropped(display);
+            }
+            // The evicted display will need its own recovery keyframe.
+            let (evicted, _) = state.frames.pop_front().unwrap();
+            result = VideoPush::Dropped(evicted);
+        }
+        state.frames.push_back((display, msg));
+        drop(state);
+        self.0.ready.notify_one();
+        result
+    }
+}
+
+impl Drop for VideoQueueSender {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().closed = true;
+        self.0.ready.notify_one();
+    }
+}
+
+impl VideoQueueReceiver {
+    fn try_recv(&mut self) -> Result<WsMessage, TryRecvError> {
+        let mut state = self.0.state.lock().unwrap();
+        match state.frames.pop_front() {
+            Some((_, msg)) => Ok(msg),
+            None if state.closed => Err(TryRecvError::Disconnected),
+            None => Err(TryRecvError::Empty),
+        }
+    }
+
+    async fn recv(&mut self) -> Option<WsMessage> {
+        loop {
+            match self.try_recv() {
+                Ok(msg) => return Some(msg),
+                Err(TryRecvError::Disconnected) => return None,
+                Err(TryRecvError::Empty) => self.0.ready.notified().await,
+            }
+        }
+    }
+}
+
+impl Drop for VideoQueueReceiver {
+    fn drop(&mut self) {
+        self.0.state.lock().unwrap().closed = true;
+    }
+}
+
+#[derive(Default)]
+struct KeyframeRecovery {
+    // A pending request also marks the display's delta chain as broken.
+    pending_refresh: HashMap<i32, Instant>,
+    // A keyframe can arrive before the request cooldown expires.
+    cooldowns: HashMap<i32, Instant>,
+}
+
+impl KeyframeRecovery {
+    fn request(id: i32, ctrl: &mpsc::Sender<Vec<u8>>) -> Instant {
+        if let Err(err) = ctrl.try_send(encode_misc_refresh_video(Some(id))) {
+            debug!(display = id, %err, "Could not queue video refresh, will retry");
+        }
+        Instant::now()
+    }
+
+    fn on_drop(&mut self, display: i32, ctrl: &mpsc::Sender<Vec<u8>>) {
+        self.pending_refresh.entry(display).or_insert_with(|| {
+            if let Some(last) = self.cooldowns.remove(&display)
+                && last.elapsed() < DROP_KEYFRAME_REFRESH_COOLDOWN
+            {
+                return last;
+            }
+            Self::request(display, ctrl)
+        });
+    }
+
+    fn on_keyframe(&mut self, display: i32) {
+        if let Some(last) = self.pending_refresh.remove(&display) {
+            self.cooldowns.insert(display, last);
+        }
+    }
+
+    async fn retry(&mut self, ctrl: &mpsc::Sender<Vec<u8>>) {
+        let oldest = *self.pending_refresh.values().min().unwrap();
+        tokio::time::sleep_until(oldest + KEYFRAME_RETRY_INTERVAL).await;
+        for (&display, last) in &mut self.pending_refresh {
+            if last.elapsed() >= KEYFRAME_RETRY_INTERVAL {
+                *last = Self::request(display, ctrl);
+            }
+        }
+    }
+}
+
+enum BulkQueue {
+    File(mpsc::Receiver<WsMessage>),
+    Video(VideoQueueReceiver),
+}
+
+impl BulkQueue {
+    async fn recv(&mut self) -> Option<WsMessage> {
+        match self {
+            Self::File(rx) => rx.recv().await,
+            Self::Video(rx) => rx.recv().await,
+        }
+    }
+
+    fn try_recv(&mut self) -> Result<WsMessage, TryRecvError> {
+        match self {
+            Self::File(rx) => rx.try_recv(),
+            Self::Video(rx) => rx.try_recv(),
+        }
+    }
+}
+
 struct DesktopWsQueues {
     ctrl: mpsc::Receiver<WsMessage>,
     audio: mpsc::Receiver<WsMessage>,
     // File and video swap priority after the preferred one supplies a frame.
-    next_bulk: mpsc::Receiver<WsMessage>,
-    other_bulk: mpsc::Receiver<WsMessage>,
+    next_bulk: BulkQueue,
+    other_bulk: BulkQueue,
 }
 
 impl DesktopWsQueues {
@@ -1824,7 +2054,7 @@ pub async fn run_web_remote_bridge(
     let (ws_ctrl_tx, ws_ctrl_rx) = mpsc::channel(WS_CTRL_QUEUE);
     let (ws_audio_tx, ws_audio_rx) = mpsc::channel(WS_AUDIO_QUEUE);
     let (ws_file_tx, ws_file_rx) = mpsc::channel(WS_FILE_QUEUE);
-    let (ws_video_tx, ws_video_rx) = mpsc::channel(WS_VIDEO_QUEUE);
+    let (ws_video_tx, ws_video_rx) = VideoFrameQueue::channel();
     let (peer_ctrl_tx, mut peer_ctrl_rx) = mpsc::channel(PEER_CTRL_QUEUE);
     let (peer_mouse_tx, mut peer_mouse_rx) = watch::channel::<Option<Vec<u8>>>(None);
 
@@ -1834,8 +2064,8 @@ pub async fn run_web_remote_bridge(
         let mut queues = DesktopWsQueues {
             ctrl: ws_ctrl_rx,
             audio: ws_audio_rx,
-            next_bulk: ws_file_rx,
-            other_bulk: ws_video_rx,
+            next_bulk: BulkQueue::File(ws_file_rx),
+            other_bulk: BulkQueue::Video(ws_video_rx),
         };
         while let Some(msg) = queues.recv().await {
             write_ws_batch(&mut ws_sink, msg, || queues.try_recv()).await?;
@@ -1861,13 +2091,18 @@ pub async fn run_web_remote_bridge(
     // Task 3: peer -> browser reader with per-display keyframe latch on delta drops
     let peer_ctrl_for_reader = peer_ctrl_tx.clone();
     let ws_ctrl_for_reader = ws_ctrl_tx.clone();
+    let video_drops = Arc::new(AtomicU64::new(0));
+    let reader_drops = video_drops.clone();
     tasks.reader.spawn(async move {
         let mut close_reason = "Peer closed connection".to_string();
-        let mut drop_deltas_until_keyframe: HashMap<i32, bool> = HashMap::new();
-        let mut last_drop_refresh: Option<tokio::time::Instant> = None;
+        let mut recovery = KeyframeRecovery::default();
 
         loop {
-            match peer_reader.next_message().await {
+            let message = tokio::select! {
+                message = peer_reader.next_message() => message,
+                () = recovery.retry(&peer_ctrl_for_reader), if !recovery.pending_refresh.is_empty() => continue,
+            };
+            match message {
                 Ok(Some(PeerMessage::VideoFrame {
                     display,
                     codec,
@@ -1875,12 +2110,8 @@ pub async fn run_web_remote_bridge(
                 })) => {
                     for frame in frames {
                         if frame.key {
-                            drop_deltas_until_keyframe.insert(display, false);
-                        } else if drop_deltas_until_keyframe
-                            .get(&display)
-                            .copied()
-                            .unwrap_or(false)
-                        {
+                            recovery.on_keyframe(display);
+                        } else if recovery.pending_refresh.contains_key(&display) {
                             // Wait for the requested recovery keyframe instead of feeding
                             // broken delta chains to WebCodecs / MSE.
                             continue;
@@ -1895,30 +2126,13 @@ pub async fn run_web_remote_bridge(
                         bin.extend_from_slice(&frame.data);
                         let ws_msg = WsMessage::Binary(bin.into());
 
-                        if frame.key {
-                            if ws_video_tx.send(ws_msg).await.is_err() {
-                                return "Browser disconnected".to_string();
+                        match ws_video_tx.push(display, frame.key, ws_msg) {
+                            VideoPush::Queued => {}
+                            VideoPush::Dropped(id) => {
+                                reader_drops.fetch_add(1, Ordering::Relaxed);
+                                recovery.on_drop(id, &peer_ctrl_for_reader);
                             }
-                        } else {
-                            match ws_video_tx.try_send(ws_msg) {
-                                Ok(()) => {}
-                                Err(TrySendError::Full(_)) => {
-                                    drop_deltas_until_keyframe.insert(display, true);
-                                    let now_inst = tokio::time::Instant::now();
-                                    let should_refresh = last_drop_refresh.is_none_or(|prev| {
-                                        now_inst.saturating_duration_since(prev)
-                                            >= DROP_KEYFRAME_REFRESH_COOLDOWN
-                                    });
-                                    if should_refresh {
-                                        last_drop_refresh = Some(now_inst);
-                                        let _ = peer_ctrl_for_reader
-                                            .try_send(encode_misc_refresh_video(Some(display)));
-                                    }
-                                }
-                                Err(TrySendError::Closed(_)) => {
-                                    return "Browser disconnected".to_string();
-                                }
-                            }
+                            VideoPush::Closed => return "Browser disconnected".to_owned(),
                         }
                     }
                 }
@@ -1999,7 +2213,7 @@ pub async fn run_web_remote_bridge(
                     }
                 }
                 Ok(Some(PeerMessage::Misc(PeerMisc::SwitchDisplay(sd)))) => {
-                    drop_deltas_until_keyframe.clear();
+                    recovery = KeyframeRecovery::default();
                     let _ = ws_ctrl_for_reader
                         .send(WsMessage::Text(
                             json!({ "type": "display_changed", "display": sd })
@@ -2094,6 +2308,18 @@ pub async fn run_web_remote_bridge(
     // Task 4: browser -> peer command loop (runs in current task alongside kick watch & expiry timer)
     let final_reason;
     let mut heartbeat = WsHeartbeat::new();
+    let mut fps = AdaptiveFpsController::new(login_option.custom_fps);
+    let mut qos = tokio::time::interval_at(Instant::now() + QOS_INTERVAL, QOS_INTERVAL);
+    qos.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let send_fps = |custom_fps| {
+        let option = encode_misc_option(&OptionConfig {
+            custom_fps,
+            ..Default::default()
+        });
+        if let Err(err) = peer_ctrl_tx.try_send(option) {
+            debug!(custom_fps, %err, "Could not queue adaptive FPS update");
+        }
+    };
     let mut file_channel: Option<FileChannelHandle> = None;
     let use_toggle_privacy_msg = peer_version_at_least(&peer_version, 1, 2, 4);
     let session_expiry_instant = params.expires_at.map(|exp_ts| {
@@ -2144,6 +2370,17 @@ pub async fn run_web_remote_bridge(
                 if let Err(reason) = result {
                     final_reason = reason.to_owned();
                     break;
+                }
+            }
+            _ = qos.tick() => {
+                let now = Instant::now();
+                let change = if video_drops.swap(0, Ordering::Relaxed) > 0 {
+                    fps.on_congestion(now)
+                } else {
+                    fps.on_recovery_tick(now)
+                };
+                if let Some(next) = change {
+                    send_fps(next);
                 }
             }
             ws_item = ws_stream.next() => {
@@ -2210,7 +2447,13 @@ pub async fn run_web_remote_bridge(
                                     custom_fps: quality_to_fps(&quality),
                                     ..Default::default()
                                 };
+                                fps.on_quality_change(opt.custom_fps);
                                 control_frame = Some(encode_misc_option(&opt));
+                            }
+                            Ok(BrowserCmd::ClientQos { backlog, dropped }) if dropped > 0 || backlog >= 6 => {
+                                if let Some(next) = fps.on_congestion(Instant::now()) {
+                                    send_fps(next);
+                                }
                             }
                             Ok(BrowserCmd::SetCodec { decoding }) => {
                                 control_frame = Some(encode_misc_option(&OptionConfig {
@@ -2508,22 +2751,44 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn lan_deadline_includes_wait_for_signed_id() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let signing_key = ed25519_dalek::SigningKey::from_bytes(&[1; 32]);
+        let pk = signing_key.verifying_key().to_bytes();
+        let signed = crate::rendezvous::sign_id_pk(&signing_key, "200001", &pk);
+        let server_key = BASE64_STANDARD.encode(pk);
+
+        let start = Instant::now();
+        let (result, _silent_peer) = tokio::join!(
+            connect_lan_direct(addr, "200001", &signed, &server_key, None),
+            async {
+                let (peer, _) = listener.accept().await.unwrap();
+                tokio::time::pause();
+                peer
+            }
+        );
+        assert_eq!(result.err().unwrap(), "LAN direct connection timed out");
+        assert!((Duration::from_millis(2500)..Duration::from_secs(3)).contains(&start.elapsed()));
+    }
+
+    #[tokio::test]
     async fn full_video_queue_does_not_block_audio_or_reorder_control() {
         let (ctrl_tx, ctrl) = mpsc::channel(WS_CTRL_QUEUE);
         let (audio_tx, audio) = mpsc::channel(WS_AUDIO_QUEUE);
         let (file_tx, file) = mpsc::channel(WS_FILE_QUEUE);
-        let (video_tx, video) = mpsc::channel(WS_VIDEO_QUEUE);
+        let (video_tx, video) = VideoFrameQueue::channel();
         let mut queues = DesktopWsQueues {
             ctrl,
             audio,
-            next_bulk: file,
-            other_bulk: video,
+            next_bulk: BulkQueue::File(file),
+            other_bulk: BulkQueue::Video(video),
         };
         let packet = |tag| WsMessage::Binary(vec![tag].into());
         for _ in 0..WS_VIDEO_QUEUE {
-            video_tx.try_send(packet(0x01)).unwrap();
+            assert_eq!(video_tx.push(0, false, packet(0x01)), VideoPush::Queued);
         }
-        assert_eq!(video_tx.capacity(), 0);
+        assert_eq!(video_tx.push(0, false, packet(0x01)), VideoPush::Dropped(0));
         audio_tx.try_send(packet(0x03)).unwrap();
         file_tx.try_send(packet(0x04)).unwrap();
         file_tx.try_send(packet(0x04)).unwrap();
@@ -2537,6 +2802,80 @@ mod tests {
         assert_eq!(queues.recv().await, Some(packet(0x01)));
         assert_eq!(queues.try_recv(), Some(packet(0x04)));
         assert_eq!(queues.try_recv(), Some(packet(0x01)));
+    }
+
+    #[tokio::test]
+    async fn keyframe_replaces_only_its_displays_backlog_when_full() {
+        let (tx, mut rx) = VideoFrameQueue::channel();
+        let packet = |n: usize| WsMessage::Binary(vec![n as u8].into());
+        for i in 0..WS_VIDEO_QUEUE {
+            assert_eq!(tx.push((i % 2) as i32, i < 2, packet(i)), VideoPush::Queued);
+        }
+        assert_eq!(tx.push(0, true, packet(99)), VideoPush::Queued);
+        drop(tx);
+        for i in (1..WS_VIDEO_QUEUE).step_by(2) {
+            assert_eq!(rx.recv().await, Some(packet(i)));
+        }
+        assert_eq!(rx.recv().await, Some(packet(99)));
+        assert_eq!(rx.recv().await, None);
+    }
+
+    #[test]
+    fn new_display_keyframe_evicts_oldest_frame_and_reports_its_display() {
+        let (tx, mut rx) = VideoFrameQueue::channel();
+        let packet = |n: usize| WsMessage::Binary(vec![n as u8].into());
+        for i in 0..WS_VIDEO_QUEUE {
+            assert_eq!(tx.push(1, false, packet(i)), VideoPush::Queued);
+        }
+        assert_eq!(tx.push(2, true, packet(99)), VideoPush::Dropped(1));
+        for i in 1..WS_VIDEO_QUEUE {
+            assert_eq!(rx.try_recv(), Ok(packet(i)));
+        }
+        assert_eq!(rx.try_recv(), Ok(packet(99)));
+        drop(rx);
+        assert_eq!(tx.push(2, true, packet(100)), VideoPush::Closed);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn dropping_video_sender_wakes_waiting_receiver() {
+        let (tx, mut rx) = VideoFrameQueue::channel();
+        let waiter = tokio::spawn(async move { rx.recv().await });
+        tokio::task::yield_now().await;
+        drop(tx);
+        let received = tokio::time::timeout(Duration::from_secs(1), waiter)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received, None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refresh_retries_per_display_after_full_control_queue_and_repeat_drop() {
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut recovery = KeyframeRecovery::default();
+        let start = Instant::now();
+        recovery.on_drop(1, &tx);
+        recovery.on_drop(2, &tx); // First request for display 2 hits the full queue.
+        assert_eq!(rx.try_recv().unwrap(), encode_misc_refresh_video(Some(1)));
+        recovery.on_keyframe(1);
+        recovery.retry(&tx).await;
+        assert_eq!(Instant::now() - start, KEYFRAME_RETRY_INTERVAL);
+        assert_eq!(rx.try_recv().unwrap(), encode_misc_refresh_video(Some(2)));
+
+        recovery.on_keyframe(2);
+        tokio::time::advance(Duration::from_millis(500)).await;
+        recovery.on_drop(2, &tx);
+        assert!(rx.is_empty());
+        recovery.on_drop(1, &tx);
+        assert_eq!(rx.try_recv().unwrap(), encode_misc_refresh_video(Some(1)));
+        recovery.retry(&tx).await;
+        assert_eq!(Instant::now() - start, KEYFRAME_RETRY_INTERVAL * 2);
+        assert_eq!(rx.try_recv().unwrap(), encode_misc_refresh_video(Some(2)));
+        recovery.on_keyframe(2);
+        recovery.retry(&tx).await;
+        assert_eq!(rx.try_recv().unwrap(), encode_misc_refresh_video(Some(1)));
+        recovery.on_keyframe(1);
+        assert!(recovery.pending_refresh.is_empty());
     }
 
     #[tokio::test]
@@ -2578,6 +2917,61 @@ mod tests {
             Err("WebSocket heartbeat timed out")
         );
         assert!(rx.is_empty());
+    }
+
+    #[test]
+    fn desktop_accepts_client_qos_with_optional_counts() {
+        let cmd: BrowserCmd =
+            serde_json::from_str(r#"{"type":"client_qos","backlog":6,"dropped":1}"#).unwrap();
+        assert!(matches!(
+            cmd,
+            BrowserCmd::ClientQos {
+                backlog: 6,
+                dropped: 1
+            }
+        ));
+        let cmd: BrowserCmd = serde_json::from_str(r#"{"type":"client_qos"}"#).unwrap();
+        assert!(matches!(
+            cmd,
+            BrowserCmd::ClientQos {
+                backlog: 0,
+                dropped: 0
+            }
+        ));
+    }
+
+    #[test]
+    fn adaptive_fps_limits_congestion_steps_and_recovers_only_after_clean_intervals() {
+        let mut fps = AdaptiveFpsController::new(30);
+        let start = fps.last_change;
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert_eq!(fps.on_congestion(at(1)), None);
+        assert_eq!(fps.on_congestion(at(2)), Some(20));
+        assert_eq!(fps.on_congestion(at(3)), None);
+        assert_eq!(fps.on_congestion(at(4)), Some(13));
+        assert_eq!(fps.on_congestion(at(6)), Some(10));
+        assert_eq!(fps.on_congestion(at(8)), None);
+        assert_eq!(fps.on_recovery_tick(at(10)), None);
+        assert_eq!(fps.on_recovery_tick(at(12)), Some(15));
+        assert_eq!(fps.on_recovery_tick(at(14)), None);
+        assert_eq!(fps.on_recovery_tick(at(16)), Some(20));
+        assert_eq!(fps.on_recovery_tick(at(20)), Some(25));
+        assert_eq!(fps.on_recovery_tick(at(24)), Some(30));
+        assert_eq!(fps.on_recovery_tick(at(28)), None);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn quality_change_resets_fps_and_cooldowns() {
+        let mut fps = AdaptiveFpsController::new(30);
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert_eq!(fps.on_congestion(Instant::now()), Some(20));
+        tokio::time::advance(Duration::from_secs(3)).await;
+        fps.on_quality_change(60);
+        let now = Instant::now();
+        assert_eq!((fps.current_fps, fps.base_fps), (60, 60));
+        assert_eq!((fps.last_change, fps.last_congestion), (now, now));
+        assert_eq!(fps.on_congestion(now), None);
+        assert_eq!(fps.on_congestion(now + Duration::from_secs(2)), Some(40));
     }
 
     #[test]

@@ -865,15 +865,15 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         let ct = peer_send.encrypt(&vf_msg);
         write_hbb_frame(&mut stream, &ct).await;
 
-        // A live codec change must arrive before the subsequent ordered inputs.
-        let mut codec_option = None;
+        // QoS and codec changes must arrive before the subsequent ordered inputs.
+        let mut options = Vec::new();
         let mut saw_mouse = false;
         let mut saw_clip = String::new();
         while !(saw_mouse && !saw_clip.is_empty()) {
             let ct = read_hbb_frame(&mut stream).await;
             let pt = peer_recv.decrypt(&ct);
             if pt.starts_with(&[0x9a, 0x01]) {
-                codec_option = Some(pt);
+                options.push(pt);
                 continue;
             }
             match decode_peer_message(&pt).unwrap() {
@@ -886,7 +886,7 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
                 _ => {}
             }
         }
-        let _ = peer_events_tx.send((codec_option, saw_mouse, saw_clip));
+        let _ = peer_events_tx.send((options, saw_mouse, saw_clip));
         // Stay open until test finishes kicking
         tokio::time::sleep(Duration::from_secs(5)).await;
     });
@@ -1024,6 +1024,14 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
     assert_eq!(i64::from_le_bytes(bin[4..12].try_into().unwrap()), 42);
     assert_eq!(&bin[12..], &[0xDE, 0xAD, 0xBE, 0xEF]);
 
+    // Once the initial cooldown expires, browser congestion reduces balanced 30 FPS to 20.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(2)).await;
+    tokio::time::resume();
+    ws.send_text(&json!({"type": "client_qos", "backlog": 6}).to_string())
+        .await;
+    ws.send_text(&json!({"type": "client_qos", "dropped": 1}).to_string())
+        .await;
     ws.send_text(
         &json!({"type": "set_codec", "decoding": {"vp9": 1, "h264": 1, "prefer": 2}}).to_string(),
     )
@@ -1036,22 +1044,27 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         ws.recv_json().await,
         json!({"type":"clipboard_ack", "ok":true})
     );
-    let (codec_option, saw_mouse, saw_clip) =
+    let (options, saw_mouse, saw_clip) =
         tokio::time::timeout(Duration::from_secs(5), peer_events_rx)
             .await
             .expect("peer should receive browser events")
             .unwrap();
+    let option_message = |option: &[u8]| {
+        let mut misc = Vec::new();
+        pb_bytes(7, option, &mut misc);
+        let mut msg = Vec::new();
+        pb_bytes(19, &misc, &mut msg);
+        msg
+    };
+    let mut fps = Vec::new();
+    pb_u64(11, 20, &mut fps); // OptionMessage.custom_fps
     let mut decoding = Vec::new();
     pb_u64(1, 1, &mut decoding); // VP9
     pb_u64(2, 1, &mut decoding); // H264
     pb_u64(4, 2, &mut decoding); // prefer H264
     let mut option = Vec::new();
     pb_bytes(10, &decoding, &mut option);
-    let mut misc = Vec::new();
-    pb_bytes(7, &option, &mut misc);
-    let mut expected = Vec::new();
-    pb_bytes(19, &misc, &mut expected);
-    assert_eq!(codec_option, Some(expected));
+    assert_eq!(options, [option_message(&fps), option_message(&option)]);
     assert!(saw_mouse, "peer must receive encrypted MouseEvent");
     assert_eq!(saw_clip, "hello from browser");
 
