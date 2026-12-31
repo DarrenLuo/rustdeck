@@ -34,6 +34,11 @@ const TARGET_LEAD_SEC = 0.04;
 const MAX_LEAD_SEC = 0.18;
 const MAX_DECODE_QUEUE = 8;
 
+export function scheduleAudioStart(now: number, nextPlayTime: number): number | null {
+  if (nextPlayTime - now > MAX_LEAD_SEC) return null;
+  return nextPlayTime < now ? now + TARGET_LEAD_SEC : nextPlayTime;
+}
+
 export class RemoteAudioPlayer {
   private ctx: AudioContext | null = null;
   private gain: GainNode | null = null;
@@ -199,6 +204,9 @@ export class RemoteAudioPlayer {
       if (!this.active || !this.ctx || !this.gain || this.ctx.state !== "running") {
         return;
       }
+      const now = this.ctx.currentTime;
+      const start = scheduleAudioStart(now, this.nextPlayTime);
+      if (start === null) return;
       const frames = data.numberOfFrames;
       const chCount = Math.min(Math.max(data.numberOfChannels, 1), 2);
       if (frames <= 0) return;
@@ -222,18 +230,13 @@ export class RemoteAudioPlayer {
         deinterleaveFloat(interleaved, audioBuf, chCount, frames);
       }
 
-      const now = this.ctx.currentTime;
-      if (this.nextPlayTime < now || this.nextPlayTime - now > MAX_LEAD_SEC) {
-        this.nextPlayTime = now + TARGET_LEAD_SEC;
-      }
-
       const source = this.ctx.createBufferSource();
       source.buffer = audioBuf;
       source.connect(this.gain);
-      source.start(this.nextPlayTime);
-      this.nextPlayTime += audioBuf.duration;
-    } catch {
-      // Ignore individual frame copy/scheduling errors
+      source.start(start);
+      this.nextPlayTime = start + audioBuf.duration;
+    } catch (err) {
+      this.onError?.(err instanceof Error ? err.message : "Audio playback failed");
     } finally {
       data.close();
     }

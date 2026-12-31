@@ -4,7 +4,8 @@
  */
 
 export const FILE_UPLOAD_CHUNK_SIZE = 64 * 1024;
-export const FILE_UPLOAD_WINDOW = 4;
+export const SESSION_UPLOAD_CREDITS = 16;
+export const MAX_UPLOAD_WS_BUFFERED_BYTES = 512 * 1024;
 
 export interface FileTransferTask {
   jobId: number;
@@ -57,54 +58,137 @@ export function validDownloadSize(size: number, reserved = 0): boolean {
   return Number.isSafeInteger(size) && size >= 0 && size <= MAX_DOWNLOAD_BYTES - reserved;
 }
 
+type UploadStep = () => Promise<"more" | "last" | "blocked" | void>;
+
+export class UploadCreditPool {
+  private available = SESSION_UPLOAD_CREDITS;
+  private ready = new Map<UploadWindow, UploadStep>();
+  private running: Promise<void> | null = null;
+  private retry: ReturnType<typeof setTimeout> | undefined;
+
+  enqueue(job: UploadWindow, step: UploadStep) {
+    this.ready.set(job, step);
+    return this.pump();
+  }
+
+  release(count: number) {
+    this.available += count;
+    if (this.ready.size) void this.pump();
+  }
+
+  cancel(job: UploadWindow, count: number) {
+    this.ready.delete(job);
+    if (!this.ready.size) {
+      clearTimeout(this.retry);
+      this.retry = undefined;
+    }
+    this.release(count);
+  }
+
+  private pump(): Promise<void> {
+    if (this.running) return this.running;
+    clearTimeout(this.retry);
+    this.retry = undefined;
+    // One read at a time. Move the writer to the back after each block,
+    // keeping its place across ACKs, reentrant pumps and socket stalls.
+    this.running = Promise.resolve().then(async () => {
+      try {
+        while (this.available > 0 && this.ready.size) {
+          const [job, step] = this.ready.entries().next().value!;
+          const result = await step();
+          // A cancellation queued by send() can already have returned this credit.
+          if (result === "more" || result === "last") this.available--;
+          if (job.cancelled) continue;
+          if (result === "blocked") {
+            this.retry = setTimeout(() => void this.pump(), 20);
+            return;
+          }
+          this.ready.delete(job);
+          if (result === "more") this.ready.set(job, step);
+        }
+      } finally {
+        this.running = null;
+      }
+    });
+    return this.running;
+  }
+}
+
 export class UploadWindow {
   private offset = 0;
   private nextId = 0;
-  private pumping = false;
+  private readonly pool: UploadCreditPool;
   private outstanding = new Map<number, number>();
+  private stopped = false;
   ackedBytes = 0;
   finishedSent = false;
-  cancelled = false;
   readonly file: Blob;
 
-  constructor(file: Blob) {
+  constructor(file: Blob, pool = new UploadCreditPool()) {
     this.file = file;
+    this.pool = pool;
+  }
+
+  get cancelled() {
+    return this.stopped;
+  }
+
+  set cancelled(value: boolean) {
+    this.stopped = value;
+    if (value) {
+      this.pool.cancel(this, this.outstanding.size);
+      this.outstanding.clear();
+    }
   }
 
   acknowledge(id: number): boolean {
     const length = this.outstanding.get(id);
-    if (length === undefined || this.cancelled) return false;
+    if (length === undefined) return false;
     this.outstanding.delete(id);
     this.ackedBytes += length;
+    this.pool.release(1);
     return true;
   }
 
-  // One writer per job. ACKs can arrive while a read is pending, so always
-  // recheck the window after emitting the next sequential block.
-  async pump(send: (id: number, data: ArrayBuffer) => void, finish: () => void) {
-    if (this.pumping || this.cancelled || this.finishedSent) return;
-    this.pumping = true;
-    try {
-      while (!this.cancelled && this.outstanding.size < FILE_UPLOAD_WINDOW) {
-        if (this.offset === this.file.size) {
-          if (!this.outstanding.size && this.ackedBytes === this.file.size) {
-            finish();
-            this.finishedSent = true;
-          }
-          return;
-        }
+  async pump(
+    send: (id: number, data: ArrayBuffer) => void,
+    finish: () => void,
+    canSend?: () => boolean,
+    onError?: (error: unknown) => void,
+  ) {
+    if (this.cancelled || this.finishedSent) return;
+    const fail = (error: unknown) => {
+      this.cancelled = true;
+      if (!onError) throw error;
+      onError(error);
+    };
+    if (this.ackedBytes === this.file.size) {
+      try {
+        finish();
+        this.finishedSent = true;
+      } catch (error) {
+        fail(error);
+      }
+      return;
+    }
+    if (this.offset === this.file.size) return;
+    return this.pool.enqueue(this, async () => {
+      try {
+        if (canSend && !canSend()) return "blocked";
         const end = Math.min(this.file.size, this.offset + FILE_UPLOAD_CHUNK_SIZE);
         const data = await this.file.slice(this.offset, end).arrayBuffer();
         if (this.cancelled) return;
+        if (canSend && !canSend()) return "blocked";
         if (data.byteLength !== end - this.offset) throw new Error("Incomplete file read");
         const id = this.nextId++;
         send(id, data);
         this.outstanding.set(id, data.byteLength);
         this.offset = end;
+        return end === this.file.size ? "last" : "more";
+      } catch (error) {
+        fail(error);
       }
-    } finally {
-      this.pumping = false;
-    }
+    });
   }
 }
 

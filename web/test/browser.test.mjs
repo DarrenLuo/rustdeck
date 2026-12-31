@@ -252,6 +252,42 @@ test("desktop 2FA, clipboard ACKs and exact file targets work on a mocked peer",
   expect(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
 });
 
+test("desktop reports congestion and one recovery, and enabling touchpad picks up the remote cursor", async (t) => {
+  const page = await setup(t);
+  await page.clock.install();
+  const { send, messages } = await socketFor(page, "/remote/123456789");
+  send({ ...ready, peer_info: { ...ready.peer_info, displays: [
+    { width: 1920, height: 1080, x: 0, y: 0, name: "screen", online: true },
+  ] } });
+  const toggle = page.getByRole("button", { name: /Switch to mobile touchpad mode/ });
+  await expect(toggle).toBeVisible();
+  send({ type: "cursor_pos", x: 0, y: 0 });
+  await toggle.click();
+  const cursor = page.locator('main [aria-hidden="true"][style*="left"]');
+  await expect(cursor).toBeVisible();
+  const cursorX = () => cursor.evaluate((el) => parseFloat(el.style.left) / el.parentElement.clientWidth);
+  await expect.poll(cursorX).toBeLessThan(0.1);
+  send({ type: "cursor_pos", x: 960, y: 540 });
+  send({ type: "cursor_pos", x: 1919, y: 1079 });
+  await expect.poll(cursorX).toBeGreaterThan(0.9);
+
+  await page.evaluate(async () => {
+    const { RemoteVideoEngine } = await import("/src/remote/decoder.ts");
+    const samples = [[0, 0], [4, 0], [2, 0], [1, 3], [0, 0], [0, 0]];
+    RemoteVideoEngine.prototype.takeQosSnapshot = () => {
+      const [backlog, dropped] = samples.shift() ?? [0, 0];
+      return { backlog, dropped };
+    };
+  });
+  await page.clock.runFor(6500);
+  const qos = () => messages.filter((m) => m.type === "client_qos");
+  await expect.poll(qos).toEqual([
+    { type: "client_qos", backlog: 4, dropped: 0 },
+    { type: "client_qos", backlog: 1, dropped: 3 },
+    { type: "client_qos", backlog: 0, dropped: 0 },
+  ]);
+});
+
 test("initial OIDC exchange is single-use even under Strict Mode and persistence failures preserve the current session", async (t) => {
   const page = await setup(t);
   await page.addInitScript(() => {
@@ -440,34 +476,75 @@ test("device controls respect group roles, dialogs show errors and resizing rele
   await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe("");
 });
 
-test("overview refresh keeps its existing SSE connection", async (t) => {
+test("SSE refreshes only dirty topics, replays events during a fetch and keeps the stream open", async (t) => {
   const page = await setup(t);
+  await page.clock.install();
   await page.addInitScript(() => {
     const fetch = window.fetch;
     window.streams = 0;
-    window.overviews = 0;
+    window.requests = [];
     window.fetch = (url, options) => {
       if (url === "/api/console/events") {
         ++window.streams;
         const stream = new ReadableStream({
           start(controller) {
-            window.notifyDevices = () => controller.enqueue(new TextEncoder().encode('data: {"kind":"devices"}\r\n\r\n'));
+            window.notify = (kind) => controller.enqueue(new TextEncoder().encode(
+              `data: ${JSON.stringify({ kind })}\r\n\r\n`,
+            ));
             options.signal.addEventListener("abort", () => controller.close());
           },
         });
         return Promise.resolve(new Response(stream));
       }
-      if (url === "/api/console/overview") ++window.overviews;
+      if (url.startsWith("/api/console/")) window.requests.push(url.split("?")[0]);
       return fetch(url, options);
     };
   });
-  await page.goto("/devices");
-  await page.waitForFunction(() => Boolean(window.notifyDevices));
-  const before = await page.evaluate(() => {
-    window.notifyDevices();
-    return [window.streams, window.overviews];
-  });
-  await page.waitForFunction((count) => window.overviews > count, before[1]);
+  await page.goto("/audits");
+  await page.waitForFunction(() => window.notify && window.requests.includes("/api/console/audits"));
   await page.waitForLoadState("networkidle");
-  expect(await page.evaluate(() => window.streams)).toEqual(before[0]);
+  const streams = await page.evaluate(() => {
+    window.requests.length = 0;
+    window.notify("audits");
+    return window.streams;
+  });
+  await page.waitForFunction(() => window.requests.includes("/api/console/audits"));
+  expect(await page.evaluate(() => window.requests)).toEqual([
+    "/api/console/overview", "/api/console/audits",
+  ]);
+
+  const delayed = Promise.withResolvers();
+  await page.route("/api/console/devices", async (route) => {
+    await delayed.promise;
+    await route.fulfill({ json: { data: [] } });
+  });
+  await page.evaluate(() => {
+    window.requests.length = 0;
+    window.notify("devices");
+    window.notify("conns");
+  });
+  await page.waitForFunction(() => window.requests.includes("/api/console/devices"));
+  await page.evaluate(() => window.notify("audits"));
+  await page.clock.runFor(350);
+  expect(await page.evaluate(() => window.requests)).toEqual([
+    "/api/console/overview", "/api/console/devices", "/api/console/devices/active-conns",
+  ]);
+  delayed.resolve();
+  await page.waitForFunction(() => window.requests.includes("/api/console/audits"));
+  await page.waitForLoadState("networkidle");
+  expect(await page.evaluate(() => window.streams)).toBe(streams);
+  expect(await page.evaluate(() => window.requests.slice(3))).toEqual([
+    "/api/console/overview", "/api/console/audits",
+  ]);
+
+  // A continuous stream never reaches the quiet period, so the 1s deadline must flush it.
+  await page.evaluate(() => {
+    window.requests.length = 0;
+    window.notify("conns");
+    for (let ms = 150; ms < 1000; ms += 150) setTimeout(() => window.notify("conns"), ms);
+  });
+  await page.clock.runFor(1050);
+  expect(await page.evaluate(() => window.requests)).toEqual([
+    "/api/console/overview", "/api/console/devices/active-conns",
+  ]);
 });

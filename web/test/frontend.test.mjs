@@ -5,10 +5,12 @@ import { register } from "node:module";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { createSseParser } from "../src/api/sseParser.ts";
+import { scheduleAudioStart } from "../src/remote/audio.ts";
 import { clipboardFrame } from "../src/remote/clipboard.ts";
-import { applyCodecPreference, coalesceUint8Arrays, isCodecPreference } from "../src/remote/decoder.ts";
+import { applyCodecPreference, coalesceUint8Arrays, isCodecPreference, RemoteVideoEngine } from "../src/remote/decoder.ts";
 import {
-  FILE_UPLOAD_CHUNK_SIZE as chunkSize, MAX_DOWNLOAD_BYTES, UploadWindow,
+  FILE_UPLOAD_CHUNK_SIZE as chunkSize, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_WS_BUFFERED_BYTES,
+  SESSION_UPLOAD_CREDITS, UploadCreditPool, UploadWindow,
   joinRemotePath, parentRemotePath, splitPathBreadcrumbs, validDownloadSize,
 } from "../src/remote/fileTransfer.ts";
 import { containedVideoRect, mapClientPointToRemote, releaseKey } from "../src/remote/input.ts";
@@ -58,6 +60,52 @@ test("MSE batches copy single chunks and preserve exact byte ranges in order", (
   assert.deepEqual([...copy], [26, 69, 223, 163]);
   const batch = coalesceUint8Arrays([init, Uint8Array.of(31, 67), Uint8Array.of(0, 255, 1)]);
   assert.deepEqual([...batch], [26, 69, 223, 163, 31, 67, 0, 255, 1]);
+});
+
+test("video QoS reports live backlog and counts only drops since the last snapshot", (t) => {
+  globalThis.window = { setInterval, clearInterval };
+  const wc = new RemoteVideoEngine("webcodecs", {});
+  const mse = new RemoteVideoEngine("mse", {});
+  t.after(() => { wc.destroy(); mse.destroy(); delete globalThis.window; });
+  wc.wcDecoder = { state: "configured", decodeQueueSize: 11, close() {} };
+  wc.wcCodecId = 1;
+  wc.waitingForKey = false;
+  const delta = Uint8Array.of(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  wc.feedVideoPacket(delta.buffer);
+  wc.feedVideoPacket(delta.buffer);
+  assert.deepEqual(wc.takeQosSnapshot(), { backlog: 11, dropped: 2 });
+  wc.wcDecoder.decodeQueueSize = 0;
+  assert.deepEqual(wc.takeQosSnapshot(), { backlog: 0, dropped: 0 });
+
+  mse.mediaSource = { readyState: "closed" };
+  mse.mseCodec = "vp9";
+  mse.sourceBuffer = { updating: true };
+  mse.mseQueue = Array.from({ length: 26 }, () => new Uint8Array(1));
+  mse.waitingForKey = false;
+  mse.feedVideoPacket(delta.buffer);
+  assert.deepEqual(mse.takeQosSnapshot(), { backlog: 26, dropped: 1 });
+  const key = delta.slice();
+  key[2] = 1;
+  mse.feedVideoPacket(key.buffer);
+  assert.deepEqual(mse.takeQosSnapshot(), { backlog: 2, dropped: 25 });
+  assert.deepEqual(mse.takeQosSnapshot(), { backlog: 2, dropped: 0 });
+});
+
+test("an audio burst drops excess packets without overlapping scheduled playback", () => {
+  let next = 0;
+  let dropped = 0;
+  for (let i = 0; i < 10; i++) {
+    const start = scheduleAudioStart(1, next);
+    if (start === null) {
+      dropped++;
+      continue;
+    }
+    assert.equal(start, i === 0 ? 1.04 : next);
+    next = start + 0.02;
+  }
+  assert.ok(dropped > 0);
+  assert.equal(scheduleAudioStart(1.1, next), next);
+  assert.equal(scheduleAudioStart(2, next), 2.04);
 });
 
 test("remote paths retain exact POSIX bytes and Windows drive and UNC prefixes", () => {
@@ -166,20 +214,22 @@ test("SSE ignores a stale response when online replaces an in-flight connection"
 });
 
 test("uploads stay ordered under reentry, count exact lengths and finish only after all unique ACKs", async () => {
-  const upload = new UploadWindow(new Blob([new Uint8Array(4 * chunkSize + 13)]));
+  assert.equal(SESSION_UPLOAD_CREDITS, 16);
+  const upload = new UploadWindow(new Blob([new Uint8Array(16 * chunkSize + 13)]));
   const sent = [];
   let finished = 0;
   const pump = () => upload.pump((id, data) => sent.push([id, data.byteLength]), () => ++finished);
   await Promise.all([pump(), pump()]);
-  assert.deepEqual(sent.map(([id]) => id), [0, 1, 2, 3]);
-  assert.equal(upload.acknowledge(4), false);
+  assert.deepEqual(sent.map(([id]) => id), Array.from({ length: 16 }, (_, id) => id));
+  assert.equal(upload.acknowledge(16), false);
   assert.equal(upload.acknowledge(2), true);
   assert.equal(upload.acknowledge(2), false);
   await pump();
-  assert.deepEqual(sent[4], [4, 13]);
-  assert.equal(upload.acknowledge(4), true);
+  assert.deepEqual(sent[16], [16, 13]);
+  assert.equal(upload.acknowledge(16), true);
   assert.equal(upload.ackedBytes, chunkSize + 13);
-  for (const id of [0, 3]) {
+  for (const [id] of sent) {
+    if (id === 1 || id === 2 || id === 16) continue;
     upload.acknowledge(id);
     await pump();
     assert.equal(finished, 0);
@@ -191,9 +241,98 @@ test("uploads stay ordered under reentry, count exact lengths and finish only af
   assert.equal(upload.ackedBytes, upload.file.size);
 });
 
+test("nine uploads rotate through one 16-block budget and cancellation returns all credits", async () => {
+  const pool = new UploadCreditPool();
+  const file = new Blob([new Uint8Array(32 * chunkSize)]);
+  const jobs = Array.from({ length: 9 }, () => new UploadWindow(file, pool));
+  const pending = new Set();
+  const order = [];
+  const pump = (job, index) => job.pump((id) => {
+    order.push(index);
+    pending.add(`${index}:${id}`);
+    assert.ok(pending.size <= 16);
+  }, assert.fail);
+  await Promise.all(jobs.map(pump));
+  assert.deepEqual(order, Array.from({ length: 16 }, (_, i) => i % 9));
+  for (let i = 0; i < 20; i++) {
+    const key = pending.values().next().value;
+    const [index, id] = key.split(":").map(Number);
+    pending.delete(key);
+    assert.equal(jobs[index].acknowledge(id), true);
+    await pump(jobs[index], index);
+    assert.equal(pending.size, 16);
+    assert.equal(order.at(-1), (16 + i) % 9);
+  }
+  for (let i = 0; i < 8; i++) {
+    jobs[i].cancelled = true;
+    for (const key of pending) if (key.startsWith(i + ":")) pending.delete(key);
+  }
+  await pump(jobs[8], 8);
+  assert.equal(pending.size, 16);
+  assert.ok([...pending].every((key) => key.startsWith("8:")));
+});
+
+test("upload backpressure pauses on a full socket, retries after 20ms and stops on cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal(MAX_UPLOAD_WS_BUFFERED_BYTES, 512 * 1024);
+  let buffered = MAX_UPLOAD_WS_BUFFERED_BYTES;
+  const sent = [];
+  const upload = new UploadWindow(new Blob([new Uint8Array(3 * chunkSize)]));
+  await upload.pump((id, data) => {
+    sent.push(id);
+    buffered += data.byteLength;
+  }, assert.fail, () => buffered <= MAX_UPLOAD_WS_BUFFERED_BYTES);
+  assert.deepEqual(sent, [0]);
+  buffered = 0;
+  t.mock.timers.tick(19);
+  await setImmediate();
+  assert.deepEqual(sent, [0]);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(sent, [0, 1, 2]);
+  const cancelled = new UploadWindow(new Blob(["a"]));
+  let checks = 0;
+  await cancelled.pump(assert.fail, assert.fail, () => { checks++; return false; });
+  cancelled.cancelled = true;
+  t.mock.timers.tick(20);
+  await setImmediate();
+  assert.equal(checks, 1);
+});
+
+test("a socket that fills during a file read blocks the pending chunk until it drains", async () => {
+  const read = Promise.withResolvers();
+  const upload = new UploadWindow({ size: 1, slice: () => ({ arrayBuffer: () => read.promise }) });
+  let writable = true;
+  const sent = [];
+  const pump = () => upload.pump((id) => sent.push(id), assert.fail, () => writable);
+  const pending = pump();
+  await Promise.resolve();
+  writable = false;
+  read.resolve(new ArrayBuffer(1));
+  await pending;
+  assert.deepEqual(sent, []);
+  writable = true;
+  await pump();
+  assert.deepEqual(sent, [0]);
+});
+
+test("failed upload sends free outstanding credits for other jobs", async () => {
+  const pool = new UploadCreditPool();
+  const file = new Blob([new Uint8Array(16 * chunkSize)]);
+  const failed = new UploadWindow(file, pool);
+  await assert.rejects(failed.pump((id) => {
+    if (id === 3) throw new Error("socket closed");
+  }, assert.fail), /socket closed/);
+  assert.equal(failed.acknowledge(0), false);
+  let sent = 0;
+  await new UploadWindow(file, pool).pump(() => sent++, assert.fail);
+  assert.equal(sent, 16);
+});
+
 test("cancelled reads never leak blocks, zero-length uploads finish once, downloads share a budget", async () => {
   const cancelled = new UploadWindow(new Blob(["a"]));
   const pumping = cancelled.pump(assert.fail, assert.fail);
+  await Promise.resolve();
   cancelled.cancelled = true;
   await pumping;
   const empty = new UploadWindow(new Blob());

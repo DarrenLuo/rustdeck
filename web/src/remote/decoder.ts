@@ -337,6 +337,7 @@ export class RemoteVideoEngine {
   private currentWidth = 0;
   private currentHeight = 0;
   private framesInWindow = 0;
+  private droppedSinceQos = 0;
   private hasEmittedFrame = false;
   private fpsTimer: number | null = null;
   private destroyed = false;
@@ -361,6 +362,13 @@ export class RemoteVideoEngine {
       });
       this.framesInWindow = 0;
     }, 1000);
+  }
+
+  takeQosSnapshot(): { backlog: number; dropped: number } {
+    const backlog = this.mode === "mse" ? this.mseQueue.length : this.wcDecoder?.decodeQueueSize ?? 0;
+    const dropped = this.droppedSinceQos;
+    this.droppedSinceQos = 0;
+    return { backlog, dropped };
   }
 
   attachCanvas(canvas: HTMLCanvasElement | null): void {
@@ -600,20 +608,16 @@ export class RemoteVideoEngine {
   ): void {
     if (!this.ensureWebCodecs(codecId, isKey, payload) || !this.wcDecoder) return;
 
-    if (this.waitingForKey) {
-      if (!isKey) {
-        this.requestKeyframeThrottled();
-        return;
-      }
-      this.waitingForKey = false;
-    }
-
     // Backpressure protection: if GPU decode queue falls behind, wait cleanly for next keyframe
     if (this.wcDecoder.decodeQueueSize > 10 && !isKey) {
+      this.droppedSinceQos++;
       this.waitingForKey = true;
+    }
+    if (this.waitingForKey && !isKey) {
       this.requestKeyframeThrottled();
       return;
     }
+    this.waitingForKey = false;
 
     try {
       const chunk = new EncodedVideoChunk({
@@ -736,26 +740,20 @@ export class RemoteVideoEngine {
       this.initMse(codec);
     }
 
-    if (this.waitingForKey) {
-      if (!isKey) {
-        this.requestKeyframeThrottled();
-        return;
-      }
-      this.waitingForKey = false;
-    }
-
     // Drop backlog on keyframe arrival while preserving an un-appended WebM init segment at index 0
     if (isKey && this.mseQueue.length > 6) {
-      if (!this.mseInitAppended && this.sourceBuffer !== null) {
-        this.mseQueue = [this.mseQueue[0]];
-      } else {
-        this.mseQueue = [];
-      }
+      const keep = !this.mseInitAppended && this.sourceBuffer !== null ? 1 : 0;
+      this.droppedSinceQos += this.mseQueue.length - keep;
+      this.mseQueue.length = keep;
     } else if (this.mseQueue.length > 24 && !isKey) {
+      this.droppedSinceQos++;
       this.waitingForKey = true;
+    }
+    if (this.waitingForKey && !isKey) {
       this.requestKeyframeThrottled();
       return;
     }
+    this.waitingForKey = false;
 
     const nowMs = Math.max(0, Math.round(performance.now() - this.mseStartedAt));
     const tsMs = nowMs <= this.mseLastTsMs ? this.mseLastTsMs + 1 : nowMs;
@@ -807,7 +805,10 @@ export class RemoteVideoEngine {
       this.mseInitAppended = true;
     } catch (err) {
       const isQuota = err instanceof DOMException && err.name === "QuotaExceededError";
-      if (isQuota && this.tryPruneMseBuffer(sb, 0.5)) return;
+      if (isQuota) {
+        if (this.tryPruneMseBuffer(sb, 0.5)) return;
+        this.droppedSinceQos += this.mseQueue.length - (this.mseInitAppended ? 0 : 1);
+      }
       // Re-init cleanly if SourceBuffer entered an unrecoverable state
       const codec = this.mseCodec;
       this.waitingForKey = true;

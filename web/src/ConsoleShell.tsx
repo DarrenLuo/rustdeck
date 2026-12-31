@@ -13,7 +13,7 @@ import {
   setUnauthorizedHandler,
 } from "./api/client";
 import { listActiveConns, listDevices } from "./api/devices";
-import { subscribeConsoleEvents } from "./api/events";
+import { subscribeConsoleEvents, type ConsoleSseKind } from "./api/events";
 import { listGroups } from "./api/groups";
 import { exchangeWebOidcCode } from "./api/oidc";
 import { checkForUpdates, getOverview } from "./api/overview";
@@ -112,10 +112,11 @@ export default function ConsoleShell() {
 
   const [sessionGeneration, setSessionGeneration] = useState(() => sessionSnapshot().generation);
   const unsubscribeRef = useRef<(() => void) | null>(null);
-  // Monotonically incremented per fetchAllData call so slower background polls
+  // Monotonically incremented per refresh so slower background polls
   // never overwrite fresher post-mutation refreshes.
   const fetchSeqRef = useRef(0);
   const inFlightRef = useRef(false);
+  const replayTopicsRef = useRef<(() => void) | null>(null);
   const lastFetchedMsRef = useRef(0);
 
   const [bootstrapping, setBootstrapping] = useState(true);
@@ -248,7 +249,10 @@ export default function ConsoleShell() {
     });
   }, []);
 
-  const fetchAllData = useCallback(async (mode: "silent" | "manual" | "mutation" = "silent") => {
+  const refreshData = useCallback(async (
+    mode: "silent" | "manual" | "mutation",
+    topics?: Set<ConsoleSseKind>,
+  ) => {
     const session = sessionSnapshot();
     if (!session.token) return;
     // Skip overlapping background polls while another fetch is already in flight
@@ -261,12 +265,12 @@ export default function ConsoleShell() {
     try {
       const results = await Promise.allSettled([
         getOverview(),
-        listDevices(),
-        listActiveConns(),
-        listAddressBooks(),
-        listGroups(),
-        listStrategies(),
-        listUsers(),
+        !topics || topics.has("devices") ? listDevices() : undefined,
+        !topics || topics.has("conns") ? listActiveConns() : undefined,
+        topics ? undefined : listAddressBooks(),
+        topics ? undefined : listGroups(),
+        topics ? undefined : listStrategies(),
+        topics ? undefined : listUsers(),
       ]);
 
       // Discard results if session changed or a newer fetch superseded this one
@@ -275,70 +279,50 @@ export default function ConsoleShell() {
       }
 
       const [ovRes, devRes, connRes, abRes, grpRes, stratRes, usrRes] = results;
-      let anyFailed = false;
-      let firstError: unknown = null;
-
       if (ovRes.status === "fulfilled") {
         setOverview(ovRes.value);
         setUser(ovRes.value.user);
-      } else {
-        anyFailed = true;
-        firstError ??= ovRes.reason;
       }
-      if (devRes.status === "fulfilled") setDevices(devRes.value);
-      else {
-        anyFailed = true;
-        firstError ??= devRes.reason;
-      }
-      if (connRes.status === "fulfilled") setActiveConns(connRes.value);
-      else {
-        anyFailed = true;
-        firstError ??= connRes.reason;
-      }
-      if (abRes.status === "fulfilled") setAddressBooks(abRes.value);
-      else {
-        anyFailed = true;
-        firstError ??= abRes.reason;
-      }
-      if (grpRes.status === "fulfilled") setGroups(grpRes.value);
-      else {
-        anyFailed = true;
-        firstError ??= grpRes.reason;
-      }
-      if (stratRes.status === "fulfilled") setStrategies(stratRes.value);
-      else {
-        anyFailed = true;
-        firstError ??= stratRes.reason;
-      }
-      if (usrRes.status === "fulfilled") setUsers(usrRes.value);
-      else {
-        anyFailed = true;
-        firstError ??= usrRes.reason;
-      }
+      if (devRes.status === "fulfilled" && devRes.value) setDevices(devRes.value);
+      if (connRes.status === "fulfilled" && connRes.value) setActiveConns(connRes.value);
+      if (abRes.status === "fulfilled" && abRes.value) setAddressBooks(abRes.value);
+      if (grpRes.status === "fulfilled" && grpRes.value) setGroups(grpRes.value);
+      if (stratRes.status === "fulfilled" && stratRes.value) setStrategies(stratRes.value);
+      if (usrRes.status === "fulfilled" && usrRes.value) setUsers(usrRes.value);
 
       const now = Date.now();
-      lastFetchedMsRef.current = now;
-      if (!anyFailed) {
+      const failure = results.find((result) => result.status === "rejected");
+      if (!failure) {
         setLastUpdatedAt(now);
         setSyncError(false);
       } else {
         setSyncError(true);
         if (mode === "manual") {
+          const firstError = failure.reason;
           showToastRef.current(
             firstError instanceof Error ? firstError.message : tRef.current("api.refreshFailed"),
             "error",
           );
         }
       }
-      setInitialDataLoaded(true);
-      setRefreshTick((tick) => tick + 1);
+      if (!topics) {
+        lastFetchedMsRef.current = now;
+        setInitialDataLoaded(true);
+      }
+      if (!topics || topics.has("audits") || topics.has("relays")) {
+        setRefreshTick((tick) => tick + 1);
+      }
     } finally {
       if (seq === fetchSeqRef.current) {
         inFlightRef.current = false;
-        setManualRefreshing(false);
+        if (!topics) setManualRefreshing(false);
+        replayTopicsRef.current?.();
       }
     }
   }, []);
+
+  const fetchAllData = useCallback((mode: "silent" | "manual" | "mutation" = "silent") =>
+    refreshData(mode), [refreshData]);
 
   useEffect(() => onSessionStorageChange(() => {
     clearSessionState();
@@ -422,26 +406,54 @@ export default function ConsoleShell() {
       setSseConnected(false);
       return;
     }
-    let debounceTimer: number | null = null;
+    let dirtyTopics = new Set<ConsoleSseKind>();
+    let debounceTimer: number | undefined;
+    let maxWaitTimer: number | undefined;
+    let disconnected = false;
+    const clearTimers = () => {
+      window.clearTimeout(debounceTimer);
+      window.clearTimeout(maxWaitTimer);
+      maxWaitTimer = undefined;
+    };
+    const flush = () => {
+      clearTimers();
+      if (inFlightRef.current) {
+        replayTopicsRef.current = flush;
+        return;
+      }
+      replayTopicsRef.current = null;
+      const topics = dirtyTopics;
+      dirtyTopics = new Set();
+      if (topics.has("all")) void fetchAllData("silent");
+      else void refreshData("silent", topics);
+    };
     const unsubscribe = subscribeConsoleEvents({
-      onStatusChange: (connected) => setSseConnected(connected),
+      onStatusChange: (connected) => {
+        setSseConnected(connected);
+        if (connected && disconnected) {
+          dirtyTopics.add("all");
+          flush();
+        }
+        disconnected = !connected;
+      },
       onEvent: (kind) => {
-        if (kind === "hello") return;
-        if (document.visibilityState !== "visible") return;
-        if (debounceTimer !== null) window.clearTimeout(debounceTimer);
-        debounceTimer = window.setTimeout(() => {
-          debounceTimer = null;
-          void fetchAllData("silent");
-        }, 250);
+        if (kind === "hello" || document.visibilityState !== "visible") return;
+        dirtyTopics.add(kind);
+        if (replayTopicsRef.current) return;
+        window.clearTimeout(debounceTimer);
+        debounceTimer = window.setTimeout(flush, 250);
+        maxWaitTimer ??= window.setTimeout(flush, 1000);
       },
     });
-    unsubscribeRef.current = unsubscribe;
-    return () => {
+    const stop = () => {
       unsubscribeRef.current = null;
-      if (debounceTimer !== null) window.clearTimeout(debounceTimer);
+      replayTopicsRef.current = null;
+      clearTimers();
       unsubscribe();
     };
-  }, [userId, sessionGeneration, autoRefresh, fetchAllData]);
+    unsubscribeRef.current = stop;
+    return stop;
+  }, [userId, sessionGeneration, autoRefresh, fetchAllData, refreshData]);
 
   // Safety background poll (60s when SSE is live, 15s fallback when disconnected) + tab resume refresh
   useEffect(() => {

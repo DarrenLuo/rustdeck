@@ -55,6 +55,8 @@ import {
 } from "../remote/decoder";
 import {
   buildFileUploadPacket,
+  MAX_UPLOAD_WS_BUFFERED_BYTES,
+  UploadCreditPool,
   UploadWindow,
   validDownloadSize,
   joinRemotePath,
@@ -249,8 +251,12 @@ export default function RemoteSessionPage({
     channels: 2,
   });
   const touchpadRef = useRef<TouchpadController>(new TouchpadController());
+  const touchpadModeRef = useRef(touchpadMode);
+  const remoteCursorPosRef = useRef<{ x: number; y: number } | null>(null);
+  const cursorRafRef = useRef<number | null>(null);
   const nextFileJobIdRef = useRef(1);
   const downloadBuffersRef = useRef<Map<number, ActiveDownloadState>>(new Map());
+  const [uploadPool] = useState(() => new UploadCreditPool());
   const uploadRuntimeRef = useRef<Map<number, ActiveUploadState>>(new Map());
   const pendingFileRefreshJobsRef = useRef<Set<number>>(new Set());
   const pendingCanvasDropFilesRef = useRef<File[]>([]);
@@ -297,6 +303,7 @@ export default function RemoteSessionPage({
   const anyMenuOpenRef = useRef(false);
 
   stageRef.current = stage;
+  touchpadModeRef.current = touchpadMode;
   qualityRef.current = quality;
   codecPrefRef.current = codecPreference;
   currentDisplayRef.current = currentDisplay;
@@ -410,6 +417,25 @@ export default function RemoteSessionPage({
     engine.attachVideo(decoderMode === "mse" ? videoRef.current : null);
   }, [decoderMode, stage]);
 
+  useEffect(() => {
+    if (stage !== "ready") return;
+    let congested = false;
+    const timer = window.setInterval(() => {
+      const snapshot = engineRef.current?.takeQosSnapshot();
+      if (!snapshot) return;
+      const { backlog, dropped } = snapshot;
+      if (backlog >= 4 || dropped > 0) {
+        congested = true;
+      } else if (congested && backlog === 0) {
+        congested = false;
+      } else {
+        return;
+      }
+      sendWsJson({ type: "client_qos", backlog, dropped });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [stage, sendWsJson]);
+
   // Stall recovery watchdog: if ready without a decoded frame (initial or after display switch),
   // proactively ask peer for a fresh keyframe at 2.5s and 6s, and surface manual refresh at 3.5s.
   useEffect(() => {
@@ -511,11 +537,13 @@ export default function RemoteSessionPage({
     void rt.window.pump(
       (id, buf) => send(buildFileUploadPacket(jobId, id, buf)),
       () => send(JSON.stringify({ type: "file_upload_finish", job_id: jobId })),
-    ).catch(() => {
-      if (uploadRuntimeRef.current.get(jobId) === rt) {
-        failTransfer(jobId, tRef.current("remote.files.uploadFailed"));
-      }
-    });
+      () => ws.bufferedAmount <= MAX_UPLOAD_WS_BUFFERED_BYTES,
+      () => {
+        if (uploadRuntimeRef.current.get(jobId) === rt) {
+          failTransfer(jobId, tRef.current("remote.files.uploadFailed"));
+        }
+      },
+    );
   }, [failTransfer]);
 
   // Main WebSocket + Decoder lifecycle (intentionally independent of `t` / `showToast`)
@@ -536,6 +564,11 @@ export default function RemoteSessionPage({
         moveRafRef.current = null;
       }
       pendingMoveRef.current = null;
+      if (cursorRafRef.current !== null) {
+        cancelAnimationFrame(cursorRafRef.current);
+        cursorRafRef.current = null;
+      }
+      remoteCursorPosRef.current = null;
       touchpadRef.current.reset();
       cancelTransfers();
       if (pendingClipboardRef.current) window.clearTimeout(pendingClipboardRef.current.timer);
@@ -966,6 +999,7 @@ export default function RemoteSessionPage({
               return { ...prev, current_display: nextIdx, displays: nextDisplays };
             });
             if (changed) {
+              remoteCursorPosRef.current = null;
               setHasVideoFrame(false);
               engine.resetForDisplaySwitch();
             }
@@ -1024,7 +1058,13 @@ export default function RemoteSessionPage({
           }
           case "cursor_pos":
             touchpadRef.current.syncCursor(msg.x, msg.y);
-            setVirtualCursor({ x: msg.x, y: msg.y });
+            remoteCursorPosRef.current = { x: msg.x, y: msg.y };
+            if (touchpadModeRef.current && cursorRafRef.current === null) {
+              cursorRafRef.current = requestAnimationFrame(() => {
+                cursorRafRef.current = null;
+                if (touchpadModeRef.current) setVirtualCursor(remoteCursorPosRef.current);
+              });
+            }
             break;
           case "rtt":
             setRttMs(msg.rtt_ms);
@@ -1115,7 +1155,7 @@ export default function RemoteSessionPage({
                   ),
                 );
               }
-              pumpUpload(msg.job_id);
+              if (transferred === rt.window.file.size) pumpUpload(msg.job_id);
             }
             break;
           }
@@ -1528,6 +1568,7 @@ export default function RemoteSessionPage({
         );
         if (moved) {
           lastRemotePointRef.current = moved;
+          remoteCursorPosRef.current = moved;
           setVirtualCursor(moved);
         }
         return;
@@ -1733,6 +1774,7 @@ export default function RemoteSessionPage({
     setDisplayMenuOpen(false);
     if (idx === currentDisplayRef.current) return;
     preferredDisplayRef.current = idx;
+    remoteCursorPosRef.current = null;
     setCurrentDisplay(idx);
     setHasVideoFrame(false);
     setWaitingFrameSlow(false);
@@ -1860,17 +1902,9 @@ export default function RemoteSessionPage({
 
   const handleToggleTouchpadMode = () => {
     touchpadRef.current.reset(sendWsJson);
-    setTouchpadMode((prev) => {
-      const next = !prev;
-      if (next) {
-        setMobileBarOpen(true);
-        const pos = touchpadRef.current.getCursorPosition();
-        if (pos) setVirtualCursor({ x: pos.x, y: pos.y });
-      } else {
-        setZoomScale(1);
-      }
-      return next;
-    });
+    setTouchpadMode(!touchpadMode);
+    if (touchpadMode) setZoomScale(1);
+    else setMobileBarOpen(true);
   };
 
   // File Transfer Drawer handlers
@@ -2033,7 +2067,7 @@ export default function RemoteSessionPage({
 
     for (const file of files) {
       const jobId = nextFileJobIdRef.current++;
-      uploadRuntimeRef.current.set(jobId, { name: file.name, window: new UploadWindow(file) });
+      uploadRuntimeRef.current.set(jobId, { name: file.name, window: new UploadWindow(file, uploadPool) });
       appendTransferTask({
         jobId,
         direction: "upload",
@@ -2355,7 +2389,8 @@ export default function RemoteSessionPage({
     const displays = peerInfoRef.current?.displays;
     const selected = displays?.[currentDisplay] ?? displays?.[0];
     setZoomScale(1);
-    setVirtualCursor(touchpadRef.current.recenter(selected, displayWidth, displayHeight, sendWsJson));
+    setVirtualCursor(remoteCursorPosRef.current ??
+      touchpadRef.current.recenter(selected, displayWidth, displayHeight, sendWsJson));
   }, [currentDisplay, displayWidth, displayHeight, originX, originY, stage, touchpadMode, sendWsJson]);
 
   // Project through the same contained video box as pointer input. The fit
