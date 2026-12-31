@@ -111,6 +111,7 @@ pub async fn create_ticket(
         .remote_manager
         .issue_ticket(RemoteTicketPayload {
             user_id: session.user.id,
+            auth_session_id: None,
             username: session.user.username.clone(),
             display_name: session.user.display_name.clone(),
             is_admin: session.user.is_admin,
@@ -294,16 +295,7 @@ pub async fn remote_ws(
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let is_terminal = payload.session_mode == RemoteSessionMode::Terminal;
-            let (session_guard, kick_rx) = state.remote_manager.register_active_guard_with_mode(
-                payload.device_id.clone(),
-                payload.device_hostname.clone(),
-                payload.user_id,
-                payload.username.clone(),
-                payload.client_ip.clone(),
-                payload.share_id,
-                payload.read_only,
-                payload.session_mode,
-            );
+            let (session_guard, kick_rx) = state.remote_manager.register_active_guard(&payload);
             state.events.emit("conns");
             let conn_id = session_guard.conn_id();
             let start_action = if payload.share_id.is_some() {
@@ -389,6 +381,7 @@ pub async fn remote_ws(
                     viewer_display_name: payload.display_name.clone(),
                     conn_id,
                     saved_password: payload.saved_password.clone(),
+                    expires_at: payload.expires_at,
                     network,
                     store: Some(state.store.clone()),
                     manager: std::sync::Arc::clone(&state.remote_manager),
@@ -414,6 +407,7 @@ pub async fn remote_ws(
                 run_web_remote_bridge(socket, params, kick_rx).await
             };
             drop(session_guard);
+            drop(_permit);
             state.events.emit("conns");
 
             let (action, detail) = match &result {

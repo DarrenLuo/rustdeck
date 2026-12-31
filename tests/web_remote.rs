@@ -13,8 +13,10 @@ use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey}
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use rustdeck::remote::wire::{PeerMessage, decode_peer_message, hash_peer_password};
+use rustdeck::remote::{RemoteSessionManager, RemoteSessionMode, RemoteTicketPayload};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -365,6 +367,15 @@ impl TestWsClient {
             TestWsFrame::Close => panic!("expected json, got ws close"),
         }
     }
+
+    async fn recv_after_status(&mut self) -> Value {
+        loop {
+            let event = self.recv_json().await;
+            if event["type"] != "status" {
+                return event;
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -375,7 +386,7 @@ impl TestWsClient {
 async fn active_console_sse_stops_on_shutdown() {
     use axum::{body::Body, http::Request};
     use http_body_util::BodyExt;
-    use rustdeck::{build_app_with_services_and_shutdown, remote::RemoteSessionManager};
+    use rustdeck::build_app_with_services_and_shutdown;
     use tower::ServiceExt;
 
     let cfg = test_config();
@@ -385,7 +396,7 @@ async fn active_console_sse_stops_on_shutdown() {
         store,
         cfg,
         None,
-        std::sync::Arc::new(RemoteSessionManager::new(4)),
+        Arc::new(RemoteSessionManager::new(4)),
         None,
         None,
         rx,
@@ -415,6 +426,146 @@ async fn active_console_sse_stops_on_shutdown() {
             .is_none()
     );
     drop(app);
+}
+
+async fn connect_test_relay(signaling: &mut TcpStream, relay: &TcpListener) -> TcpStream {
+    let mut response = Vec::new();
+    pb_str(2, "test-relay", &mut response);
+    pb_str(4, &relay.local_addr().unwrap().to_string(), &mut response);
+    let mut message = Vec::new();
+    pb_bytes(19, &response, &mut message);
+    write_hbb_frame(signaling, &message).await;
+
+    let (mut peer, _) = relay.accept().await.unwrap();
+    read_hbb_frame(&mut peer).await; // relay registration
+    assert!(read_hbb_frame(&mut peer).await.is_empty()); // keyless handshake
+    peer
+}
+
+struct BridgeSetup {
+    manager: Arc<RemoteSessionManager>,
+    ws: TestWsClient,
+    signaling: TcpStream,
+    relay: TcpListener,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn start_bridge(session_mode: RemoteSessionMode, expires_at: Option<i64>) -> BridgeSetup {
+    let hbbs = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = test_config();
+    cfg.key.clear();
+    cfg.hbbs_upstream = hbbs.local_addr().unwrap().to_string();
+    cfg.hbbs_relay_upstream = relay.local_addr().unwrap().to_string();
+    let (_, store) = setup_app_with_config(cfg.clone()).await;
+    let manager = Arc::new(RemoteSessionManager::new(1));
+    let app = rustdeck::build_app_with_remote_manager(store, cfg, None, manager.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let ticket = manager
+        .issue_ticket(RemoteTicketPayload {
+            user_id: 1,
+            auth_session_id: Some(10),
+            username: "admin".into(),
+            display_name: "Admin".into(),
+            is_admin: true,
+            device_id: "200002".into(),
+            device_hostname: "test-peer".into(),
+            saved_password: None,
+            client_ip: "127.0.0.1".into(),
+            read_only: false,
+            allow_file_transfer: false,
+            watermark_text: None,
+            expires_at,
+            share_id: None,
+            session_mode,
+        })
+        .unwrap();
+    let path = format!("/api/console/remote/ws?ticket={ticket}");
+    let mut ws = TestWsClient::connect(addr, &path).await.unwrap();
+    ws.send_text(r#"{"type":"hello","request_approval":true}"#)
+        .await;
+    let (mut signaling, _) = hbbs.accept().await.unwrap();
+    read_hbb_frame(&mut signaling).await;
+    BridgeSetup {
+        manager,
+        ws,
+        signaling,
+        relay,
+        server,
+    }
+}
+
+#[tokio::test]
+async fn kick_interrupts_stalled_desktop_and_terminal_setup() {
+    for session_mode in [RemoteSessionMode::Desktop, RemoteSessionMode::Terminal] {
+        for wait_for_hash in [false, true] {
+            let BridgeSetup {
+                manager,
+                mut ws,
+                mut signaling,
+                relay,
+                server,
+            } = tokio::time::timeout(Duration::from_secs(10), start_bridge(session_mode, None))
+                .await
+                .expect("bridge did not contact the ID server");
+            let mut upstream = if wait_for_hash {
+                tokio::time::timeout(
+                    Duration::from_secs(5),
+                    connect_test_relay(&mut signaling, &relay),
+                )
+                .await
+                .expect("bridge did not reach the peer challenge")
+            } else {
+                signaling
+            };
+            assert_eq!(manager.kick_sessions_by_session(10), 1);
+            tokio::time::timeout(Duration::from_secs(2), async {
+                let event = ws.recv_after_status().await;
+                assert_eq!(event["reason_code"], "admin_kicked", "{event}");
+                assert_eq!(upstream.read(&mut [0]).await.unwrap(), 0);
+                while !manager.has_available_slot_for(1, true) {
+                    tokio::task::yield_now().await;
+                }
+                assert_eq!(manager.active_session_count(), 0);
+            })
+            .await
+            .expect("kick must release the stalled upstream and session slot");
+            server.abort();
+        }
+    }
+}
+
+#[tokio::test]
+async fn terminal_closes_at_expiry_after_login() {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let BridgeSetup {
+            mut ws,
+            mut signaling,
+            relay,
+            server,
+            ..
+        } = start_bridge(
+            RemoteSessionMode::Terminal,
+            Some(common::now_unix_secs() as i64 + 2),
+        )
+        .await;
+        let mut peer = connect_test_relay(&mut signaling, &relay).await;
+        // Hash challenge, then successful LoginResponse with empty PeerInfo.
+        write_hbb_frame(&mut peer, &[0x4a, 0]).await;
+        assert_eq!(read_hbb_frame(&mut peer).await[0], (7 << 3) | 2);
+        write_hbb_frame(&mut peer, &[0x42, 2, 0x12, 0]).await;
+        assert_eq!(ws.recv_after_status().await["type"], "ready");
+        let closed = ws.recv_json().await;
+        assert_eq!(closed["type"], "closed");
+        assert_eq!(closed["reason"], "Session expired");
+        peer.read_to_end(&mut Vec::new()).await.unwrap();
+        server.abort();
+    })
+    .await
+    .expect("expired terminal must close the peer connection");
 }
 
 async fn exercise_two_factor_login(mode: &str) {
@@ -461,16 +612,7 @@ async fn exercise_two_factor_login(mode: &str) {
 
     let (mut signaling, _) = hbbs.accept().await.unwrap();
     read_hbb_frame(&mut signaling).await;
-    let mut response = Vec::new();
-    pb_str(2, "test-2fa", &mut response);
-    pb_str(4, &relay.local_addr().unwrap().to_string(), &mut response);
-    let mut message = Vec::new();
-    pb_bytes(19, &response, &mut message);
-    write_hbb_frame(&mut signaling, &message).await;
-
-    let (mut peer, _) = relay.accept().await.unwrap();
-    read_hbb_frame(&mut peer).await; // relay registration
-    assert!(read_hbb_frame(&mut peer).await.is_empty()); // keyless handshake
+    let mut peer = connect_test_relay(&mut signaling, &relay).await;
     let mut hash = Vec::new();
     pb_str(1, "salt", &mut hash);
     pb_str(2, "challenge", &mut hash);
@@ -487,13 +629,8 @@ async fn exercise_two_factor_login(mode: &str) {
         let mut msg = Vec::new();
         pb_bytes(8, &error, &mut msg);
         write_hbb_frame(&mut peer, &msg).await;
-        loop {
-            let ev = ws.recv_json().await;
-            if ev["type"] != "status" {
-                assert_eq!(ev["type"], "auth_2fa_required", "{ev}");
-                break;
-            }
-        }
+        let ev = ws.recv_after_status().await;
+        assert_eq!(ev["type"], "auth_2fa_required", "{ev}");
         ws.send_text(&json!({"type":tag, "code":code}).to_string())
             .await;
         assert_eq!(read_hbb_frame(&mut peer).await, encode_auth_2fa(code));
@@ -1964,6 +2101,22 @@ async fn test_web_remote_guest_share_read_only_watermark_and_live_revoke_kick() 
         let ct = peer_send.encrypt(&login_resp_msg);
         write_hbb_frame(&mut stream, &ct).await;
 
+        // A peer can ignore disable_clipboard. The cursor ID marks the end of both
+        // clipboard messages on the same ordered browser control queue.
+        let mut clipboard = Vec::new();
+        pb_str(2, "private clipboard", &mut clipboard);
+        let mut single = Vec::new();
+        pb_bytes(16, &clipboard, &mut single);
+        let mut list = Vec::new();
+        pb_bytes(1, &clipboard, &mut list);
+        let mut multi = Vec::new();
+        pb_bytes(28, &list, &mut multi);
+        let mut cursor = Vec::new();
+        pb_u64(14, 42, &mut cursor);
+        for msg in [single, multi, cursor] {
+            write_hbb_frame(&mut stream, &peer_send.encrypt(&msg)).await;
+        }
+
         // Loop reading frames from bridge until we see Misc (field 19 -> RefreshVideo)
         let mut saw_forbidden = false;
         let mut saw_refresh = false;
@@ -2131,6 +2284,7 @@ async fn test_web_remote_guest_share_read_only_watermark_and_live_revoke_kick() 
             .contains("guest:VendorBob")
     );
     assert!(ready_ev["expires_at"].as_i64().unwrap_or(0) > 0);
+    assert_eq!(ws.recv_json().await, json!({"type":"cursor_id", "id":"42"}));
 
     // Attempt forbidden control inputs (mouse, key, clipboard, file_open) followed by allowed refresh_video
     ws.send_text(&json!({ "type": "mouse", "mask": 0, "x": 100, "y": 100 }).to_string())

@@ -7,8 +7,8 @@
 use crate::remote::RemoteSessionManager;
 use crate::remote::peer_session::{
     RemoteNetworkTarget, SessionOutcome, SessionTasks, VerifiedCredential, WsHeartbeat,
-    establish_and_handshake_peer, is_two_factor_challenge, send_ws_json, send_ws_message,
-    wait_for_kick, write_ws_batch,
+    close_kicked_setup, establish_and_handshake_peer, is_two_factor_challenge, send_ws_json,
+    send_ws_message, wait_for_expiry, wait_for_kick, wait_for_peer_hash, write_ws_batch,
 };
 use crate::remote::wire::{
     OptionConfig, PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc, PeerTerminalResponse,
@@ -47,6 +47,7 @@ pub struct TerminalSessionParams {
     pub viewer_display_name: String,
     pub conn_id: i32,
     pub saved_password: Option<String>,
+    pub expires_at: Option<i64>,
     pub network: RemoteNetworkTarget,
     pub store: Option<Store>,
     pub manager: Arc<RemoteSessionManager>,
@@ -146,6 +147,11 @@ pub async fn run_web_terminal_bridge(
     params: TerminalSessionParams,
     mut kick_rx: watch::Receiver<bool>,
 ) -> Result<SessionOutcome, String> {
+    let hello = tokio::select! {
+        biased;
+        _ = wait_for_kick(&mut kick_rx) => return Ok(close_kicked_setup(&mut ws, "none", "").await),
+        hello = tokio::time::timeout(TERM_HANDSHAKE_TIMEOUT, recv_term_cmd(&mut ws)) => hello,
+    };
     let (
         init_rows,
         init_cols,
@@ -153,7 +159,7 @@ pub async fn run_web_terminal_bridge(
         initial_password,
         initial_approval,
         initial_remember,
-    ) = match tokio::time::timeout(TERM_HANDSHAKE_TIMEOUT, recv_term_cmd(&mut ws)).await {
+    ) = match hello {
         Ok(Ok(Some(TerminalBrowserCmd::Hello {
             rows,
             cols,
@@ -195,51 +201,32 @@ pub async fn run_web_terminal_bridge(
 
     send_ws_json(&mut ws, json!({ "type": "status", "stage": "connecting" })).await;
 
-    let (mut peer_reader, mut peer_writer, transport, route_reason) =
-        match establish_and_handshake_peer(&params.peer_id, &params.network, &mut ws).await {
-            Ok(res) => res,
+    let (mut peer_reader, mut peer_writer, transport, route_reason) = tokio::select! {
+        biased;
+        _ = wait_for_kick(&mut kick_rx) => return Ok(close_kicked_setup(&mut ws, "none", "").await),
+        result = establish_and_handshake_peer(&params.peer_id, &params.network, &mut ws) => match result {
+            Ok(peer) => peer,
             Err(err) => {
                 send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
                 return Err(err);
             }
-        };
-
+        }
+    };
     params
         .manager
         .update_session_route(params.conn_id, transport, route_reason);
 
-    // Wait for Hash { salt, challenge }
-    let (salt, challenge) = loop {
-        let msg =
-            match tokio::time::timeout(TERM_HANDSHAKE_TIMEOUT, peer_reader.next_message()).await {
-                Ok(Ok(Some(m))) => m,
-                Ok(Ok(None)) => {
-                    let err = "Peer closed connection before auth".to_string();
-                    send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                    return Err(err);
-                }
-                Ok(Err(e)) => {
-                    send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
-                    return Err(e);
-                }
-                Err(_) => {
-                    let err = "Timed out waiting for peer auth challenge".to_string();
-                    send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                    return Err(err);
-                }
-            };
-        match msg {
-            PeerMessage::Hash { salt, challenge } => break (salt, challenge),
-            PeerMessage::Misc(PeerMisc::CloseReason(reason)) => {
-                send_ws_json(&mut ws, json!({ "type": "error", "message": reason })).await;
-                return Err(reason);
+    let (salt, challenge) = tokio::select! {
+        biased;
+        _ = wait_for_kick(&mut kick_rx) => {
+            return Ok(close_kicked_setup(&mut ws, transport, route_reason).await);
+        }
+        result = wait_for_peer_hash(&mut peer_reader, &mut peer_writer) => match result {
+            Ok(hash) => hash,
+            Err(err) => {
+                send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
+                return Err(err);
             }
-            PeerMessage::TestDelay { time, from_client } if !from_client => {
-                peer_writer
-                    .send_raw(&encode_test_delay(time, false))
-                    .await?;
-            }
-            _ => {}
         }
     };
 
@@ -352,17 +339,7 @@ pub async fn run_web_terminal_bridge(
     let peer_info = loop {
         tokio::select! {
             _ = wait_for_kick(&mut kick_rx) => {
-                send_ws_json(&mut ws, json!({
-                    "type": "closed",
-                    "reason": "Disconnected by administrator",
-                    "reason_code": "admin_kicked",
-                })).await;
-                return Ok(SessionOutcome {
-                    transport: transport.to_string(),
-                    route_reason: route_reason.to_string(),
-                    peer_hostname: String::new(),
-                    close_reason: "Disconnected by administrator".to_string(),
-                });
+                return Ok(close_kicked_setup(&mut ws, transport, route_reason).await);
             }
             _ = tokio::time::sleep_until(auth_deadline) => {
                 let err = "Authentication timed out".to_string();
@@ -724,9 +701,21 @@ pub async fn run_web_terminal_bridge(
 
     let mut heartbeat = WsHeartbeat::new();
     let mut final_reason = "Browser disconnected".to_string();
+    let expiry = wait_for_expiry(params.expires_at);
+    tokio::pin!(expiry);
 
     loop {
         tokio::select! {
+            _ = &mut expiry => {
+                peer_writer_task.abort();
+                final_reason = "Session expired".to_owned();
+                let _ = ws_out_tx.try_send(WsMessage::Text(
+                    json!({"type": "closed", "reason": final_reason, "reason_code": "session_expired"})
+                        .to_string()
+                        .into(),
+                ));
+                break;
+            }
             _ = wait_for_kick(&mut kick_rx) => {
                 final_reason = "Disconnected by administrator".to_string();
                 let _ = ws_out_tx

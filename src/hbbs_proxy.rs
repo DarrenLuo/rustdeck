@@ -246,6 +246,20 @@ pub async fn run_proxy(
     }
 }
 
+async fn resolve_udp_upstream(upstream: &str) -> Option<SocketAddr> {
+    match tokio::time::timeout(Duration::from_secs(3), tokio::net::lookup_host(upstream)).await {
+        Ok(Ok(mut addrs)) => {
+            if let Some(addr) = addrs.next() {
+                return Some(addr);
+            }
+            warn!(%upstream, "hbbs UDP proxy could not resolve upstream address");
+        }
+        Ok(Err(err)) => warn!(%upstream, error = %err, "hbbs UDP proxy DNS lookup failed"),
+        Err(_) => warn!(%upstream, "hbbs UDP proxy DNS lookup timed out"),
+    }
+    None
+}
+
 /// Runs the optional bidirectional UDP transparent proxy on the same port as the TCP
 /// `KeyExchange` proxy, forwarding RustDesk UDP registration/heartbeat datagrams
 /// (`RegisterPeer` / `RegisterPk` / `PunchHole` / `RequestRelay`) to upstream `hbbs`.
@@ -266,7 +280,27 @@ pub async fn run_udp_proxy(
     let client_socket = Arc::new(client_socket);
     let started = tokio::time::Instant::now();
     let mut sessions: HashMap<SocketAddr, UdpSession> = HashMap::new();
-    let mut cached_upstream: Option<(SocketAddr, u64)> = None;
+    let initial = tokio::select! {
+        _ = wait_watch_true(&mut shutdown_rx) => return,
+        addr = resolve_udp_upstream(&upstream_addr) => addr,
+    };
+    let (upstream_tx, upstream_rx) = watch::channel(initial);
+    // Dropping the receiver on shutdown also cancels an in-flight DNS refresh.
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = upstream_tx.closed() => break,
+                resolved = async {
+                    tokio::time::sleep(Duration::from_secs(UDP_DNS_REFRESH_SECS)).await;
+                    resolve_udp_upstream(&upstream_addr).await
+                } => {
+                    if let Some(addr) = resolved {
+                        upstream_tx.send_replace(Some(addr));
+                    }
+                }
+            }
+        }
+    });
     let mut cleanup_tick = tokio::time::interval(UDP_CLEANUP_INTERVAL);
     cleanup_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut recv_buf = vec![0u8; UDP_MAX_DATAGRAM];
@@ -329,33 +363,8 @@ pub async fn run_udp_proxy(
                         continue;
                     }
 
-                    let resolved = match cached_upstream {
-                        Some((addr, ts)) if now_secs.saturating_sub(ts) < UDP_DNS_REFRESH_SECS => addr,
-                        _ => match tokio::time::timeout(
-                            Duration::from_secs(3),
-                            tokio::net::lookup_host(&upstream_addr),
-                        )
-                        .await
-                        {
-                            Ok(Ok(mut addrs)) => match addrs.next() {
-                                Some(addr) => {
-                                    cached_upstream = Some((addr, now_secs));
-                                    addr
-                                }
-                                None => {
-                                    warn!(upstream = %upstream_addr, "hbbs UDP proxy could not resolve upstream address");
-                                    continue;
-                                }
-                            },
-                            Ok(Err(err)) => {
-                                warn!(upstream = %upstream_addr, error = %err, "hbbs UDP proxy DNS lookup failed");
-                                continue;
-                            }
-                            Err(_) => {
-                                warn!(upstream = %upstream_addr, "hbbs UDP proxy DNS lookup timed out");
-                                continue;
-                            }
-                        },
+                    let Some(resolved) = *upstream_rx.borrow() else {
+                        continue;
                     };
 
                     let bind_addr = if resolved.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
@@ -405,11 +414,9 @@ pub async fn run_udp_proxy(
             _ = cleanup_tick.tick() => {
                 prune_sessions(&mut sessions, started.elapsed().as_secs());
             }
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("hbbs UDP proxy shutting down");
-                    break;
-                }
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                info!("hbbs UDP proxy shutting down");
+                break;
             }
         }
     }

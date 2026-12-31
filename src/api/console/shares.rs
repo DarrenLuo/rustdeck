@@ -329,6 +329,7 @@ async fn issue_guest_ticket(
 
     let ws_ticket = match state.remote_manager.issue_ticket(RemoteTicketPayload {
         user_id: 0,
+        auth_session_id: None,
         username: viewer_username,
         display_name: display_label,
         is_admin: false,

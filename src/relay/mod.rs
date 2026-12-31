@@ -183,8 +183,11 @@ impl BuiltinRelayHandle {
     }
 
     pub async fn list_active_streams(&self) -> Vec<ActiveRelayStreamInfo> {
-        let guard = self.core.active.lock().await;
-        let mut list: Vec<ActiveRelayStreamInfo> = guard
+        let mut list: Vec<ActiveRelayStreamInfo> = self
+            .core
+            .active
+            .lock()
+            .await
             .values()
             .map(|e| ActiveRelayStreamInfo {
                 uuid: e.uuid.clone(),

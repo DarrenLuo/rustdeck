@@ -42,6 +42,7 @@ impl RemoteSessionMode {
 #[derive(Clone)]
 pub struct RemoteTicketPayload {
     pub user_id: i64,
+    pub auth_session_id: Option<i64>,
     pub username: String,
     pub display_name: String,
     pub is_admin: bool,
@@ -61,6 +62,7 @@ impl fmt::Debug for RemoteTicketPayload {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteTicketPayload")
             .field("user_id", &self.user_id)
+            .field("auth_session_id", &self.auth_session_id)
             .field("username", &self.username)
             .field("display_name", &self.display_name)
             .field("is_admin", &self.is_admin)
@@ -108,6 +110,7 @@ struct ActiveSessionEntry {
     device_id: String,
     device_hostname: String,
     viewer_user_id: i64,
+    auth_session_id: Option<i64>,
     viewer_username: String,
     viewer_ip: String,
     share_id: Option<i64>,
@@ -278,78 +281,11 @@ impl RemoteSessionManager {
 
     /// Registers an active Web Remote session wrapped in an RAII [`ActiveSessionGuard`]
     /// so cleanup always occurs on drop.
-    #[allow(clippy::too_many_arguments)]
     pub fn register_active_guard(
         self: &Arc<Self>,
-        device_id: String,
-        device_hostname: String,
-        viewer_user_id: i64,
-        viewer_username: String,
-        viewer_ip: String,
-        share_id: Option<i64>,
-        read_only: bool,
+        payload: &RemoteTicketPayload,
     ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
-        let (conn_id, kick_rx) = self.register_active_with_share(
-            device_id,
-            device_hostname,
-            viewer_user_id,
-            viewer_username,
-            viewer_ip,
-            share_id,
-            read_only,
-        );
-        (
-            ActiveSessionGuard {
-                manager: Arc::clone(self),
-                conn_id,
-            },
-            kick_rx,
-        )
-    }
-
-    /// Registers an active Web Remote session and returns its synthetic negative `conn_id`
-    /// plus a `watch::Receiver<bool>` triggered if an administrator kicks the session.
-    pub fn register_active(
-        &self,
-        device_id: String,
-        device_hostname: String,
-        viewer_user_id: i64,
-        viewer_username: String,
-        viewer_ip: String,
-    ) -> (i32, watch::Receiver<bool>) {
-        self.register_active_with_share(
-            device_id,
-            device_hostname,
-            viewer_user_id,
-            viewer_username,
-            viewer_ip,
-            None,
-            false,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_active_guard_with_mode(
-        self: &Arc<Self>,
-        device_id: String,
-        device_hostname: String,
-        viewer_user_id: i64,
-        viewer_username: String,
-        viewer_ip: String,
-        share_id: Option<i64>,
-        read_only: bool,
-        session_mode: RemoteSessionMode,
-    ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
-        let (conn_id, kick_rx) = self.register_active_with_share_mode(
-            device_id,
-            device_hostname,
-            viewer_user_id,
-            viewer_username,
-            viewer_ip,
-            share_id,
-            read_only,
-            session_mode,
-        );
+        let (conn_id, kick_rx) = self.register_active(payload);
         (
             ActiveSessionGuard {
                 manager: Arc::clone(self),
@@ -370,41 +306,8 @@ impl RemoteSessionManager {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_active_with_share(
-        &self,
-        device_id: String,
-        device_hostname: String,
-        viewer_user_id: i64,
-        viewer_username: String,
-        viewer_ip: String,
-        share_id: Option<i64>,
-        read_only: bool,
-    ) -> (i32, watch::Receiver<bool>) {
-        self.register_active_with_share_mode(
-            device_id,
-            device_hostname,
-            viewer_user_id,
-            viewer_username,
-            viewer_ip,
-            share_id,
-            read_only,
-            RemoteSessionMode::Desktop,
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn register_active_with_share_mode(
-        &self,
-        device_id: String,
-        device_hostname: String,
-        viewer_user_id: i64,
-        viewer_username: String,
-        viewer_ip: String,
-        share_id: Option<i64>,
-        read_only: bool,
-        session_mode: RemoteSessionMode,
-    ) -> (i32, watch::Receiver<bool>) {
+    /// Track the session identity without retaining credentials from the ticket.
+    pub fn register_active(&self, payload: &RemoteTicketPayload) -> (i32, watch::Receiver<bool>) {
         let mut conn_id = self.next_conn_id.fetch_sub(1, Ordering::Relaxed);
         self.total_started.fetch_add(1, Ordering::Relaxed);
         if conn_id >= 0 {
@@ -420,14 +323,15 @@ impl RemoteSessionManager {
             conn_id,
             ActiveSessionEntry {
                 conn_id,
-                device_id,
-                device_hostname,
-                viewer_user_id,
-                viewer_username,
-                viewer_ip,
-                share_id,
-                read_only,
-                session_mode,
+                device_id: payload.device_id.clone(),
+                device_hostname: payload.device_hostname.clone(),
+                viewer_user_id: payload.user_id,
+                auth_session_id: payload.auth_session_id,
+                viewer_username: payload.username.clone(),
+                viewer_ip: payload.client_ip.clone(),
+                share_id: payload.share_id,
+                read_only: payload.read_only,
+                session_mode: payload.session_mode,
                 transport: "web_remote".to_string(),
                 route_reason: String::new(),
                 started_at: now_ts(),
@@ -470,45 +374,71 @@ impl RemoteSessionManager {
         false
     }
 
-    /// Immediately kicks all active sessions and invalidates pending tickets belonging to `share_id`.
-    pub fn kick_sessions_by_share(&self, share_id: i64) -> usize {
-        {
-            let mut tickets = self
-                .tickets
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tickets.retain(|_, v| v.payload.share_id != Some(share_id));
-        }
-        let map = self
+    fn kick_matching(
+        &self,
+        ticket_matches: impl Fn(&RemoteTicketPayload) -> bool,
+        session_matches: impl Fn(&ActiveSessionEntry) -> bool,
+    ) -> usize {
+        self.tickets
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retain(|_, ticket| !ticket_matches(&ticket.payload));
+
+        let active = self
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut kicked = 0usize;
-        for entry in map.values() {
-            if entry.share_id == Some(share_id) {
-                let _ = entry.kick_tx.send(true);
+        let mut kicked = 0;
+        for entry in active.values() {
+            if session_matches(entry) && entry.kick_tx.send(true).is_ok() {
                 kicked += 1;
             }
         }
         kicked
     }
 
+    pub fn kick_sessions_by_session(&self, auth_session_id: i64) -> usize {
+        self.kick_matching(
+            |ticket| ticket.auth_session_id == Some(auth_session_id),
+            |session| session.auth_session_id == Some(auth_session_id),
+        )
+    }
+
+    pub fn kick_sessions_by_user(&self, user_id: i64) -> usize {
+        self.kick_sessions_by_user_except_session(user_id, None)
+    }
+
+    pub fn kick_sessions_by_user_except_session(
+        &self,
+        user_id: i64,
+        keep_session_id: Option<i64>,
+    ) -> usize {
+        let matches = |user, session| {
+            user == user_id && (keep_session_id.is_none() || session != keep_session_id)
+        };
+        self.kick_matching(
+            |ticket| matches(ticket.user_id, ticket.auth_session_id),
+            |session| matches(session.viewer_user_id, session.auth_session_id),
+        )
+    }
+
+    pub fn kick_sessions_by_device(&self, device_id: &str) -> usize {
+        self.kick_matching(
+            |ticket| ticket.device_id == device_id,
+            |session| session.device_id == device_id,
+        )
+    }
+
+    pub fn kick_sessions_by_share(&self, share_id: i64) -> usize {
+        self.kick_matching(
+            |ticket| ticket.share_id == Some(share_id),
+            |session| session.share_id == Some(share_id),
+        )
+    }
+
     /// Gracefully kicks all active Web Remote sessions and clears pending tickets on server shutdown.
     pub fn shutdown_all(&self) {
-        {
-            let mut tickets = self
-                .tickets
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            tickets.clear();
-        }
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        for entry in active.values() {
-            let _ = entry.kick_tx.send(true);
-        }
+        self.kick_matching(|_| true, |_| true);
     }
 
     /// Lists active Web Remote sessions visible to the viewer (admins see all; regular users
@@ -585,6 +515,7 @@ mod tests {
     fn sample_payload() -> RemoteTicketPayload {
         RemoteTicketPayload {
             user_id: 1,
+            auth_session_id: Some(10),
             username: "admin".to_string(),
             display_name: "Administrator".to_string(),
             is_admin: true,
@@ -612,15 +543,56 @@ mod tests {
     }
 
     #[test]
+    fn kicks_invalidate_matching_tickets_and_signal_only_matching_sessions() {
+        fn check(kick: impl Fn(&RemoteSessionManager) -> usize, expected: [bool; 4]) {
+            let manager = RemoteSessionManager::new(4);
+            let sessions = [
+                (1, Some(10), "a"),
+                (1, Some(11), "b"),
+                (1, None, "a"),
+                (2, Some(20), "a"),
+            ]
+            .map(|(user_id, auth_session_id, device_id)| {
+                let payload = RemoteTicketPayload {
+                    user_id,
+                    auth_session_id,
+                    device_id: device_id.to_owned(),
+                    ..sample_payload()
+                };
+                let (_, kick_rx) = manager.register_active(&payload);
+                (manager.issue_ticket(payload).unwrap(), kick_rx)
+            });
+
+            assert_eq!(kick(&manager), expected.iter().filter(|&&k| k).count());
+            for ((ticket, kick_rx), kicked) in sessions.into_iter().zip(expected) {
+                assert_eq!(*kick_rx.borrow(), kicked);
+                assert_eq!(manager.consume_ticket(&ticket).is_none(), kicked);
+            }
+        }
+
+        check(
+            |m| m.kick_sessions_by_session(10),
+            [true, false, false, false],
+        );
+        check(|m| m.kick_sessions_by_user(1), [true, true, true, false]);
+        check(
+            |m| m.kick_sessions_by_user_except_session(1, Some(11)),
+            [true, false, true, false],
+        );
+        check(
+            |m| m.kick_sessions_by_user_except_session(1, None),
+            [true, true, true, false],
+        );
+        check(
+            |m| m.kick_sessions_by_device("a"),
+            [true, false, true, true],
+        );
+    }
+
+    #[test]
     fn active_session_registration_and_kick() {
         let mgr = RemoteSessionManager::new(2);
-        let (cid, kick_rx) = mgr.register_active(
-            "123456789".to_string(),
-            "host1".to_string(),
-            1,
-            "alice".to_string(),
-            "10.0.0.2".to_string(),
-        );
+        let (cid, kick_rx) = mgr.register_active(&sample_payload());
         assert!(cid < 0);
         assert!(!*kick_rx.borrow());
 

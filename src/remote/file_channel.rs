@@ -421,142 +421,11 @@ async fn run_file_channel(
     let mut active_uploads: HashMap<i32, u64> = HashMap::new();
 
     loop {
+        // Each peer response produces at most one message on this download lane.
+        // Snapshot capacity once so a concurrent dequeue cannot disable both branches.
+        let full = ws_file_tx.capacity() == 0;
         tokio::select! {
-            peer_res = peer_reader.next_message() => {
-                match peer_res {
-                    Ok(Some(PeerMessage::FileResponse(fr))) => {
-                        match fr {
-                            PeerFileResponse::Dir { id, path, entries } => {
-                                if !emit_ctrl(
-                                    &ws_file_tx,
-                                    json!({
-                                        "type": "file_dir",
-                                        "id": id,
-                                        "path": path,
-                                        "entries": entries
-                                    }),
-                                ).await {
-                                    break;
-                                }
-                            }
-                            PeerFileResponse::Digest {
-                                id,
-                                file_num,
-                                last_modified,
-                                file_size,
-                                ..
-                            } => {
-                                // Send on ws_file_tx so meta -> 0x04 blocks -> file_done stay strictly FIFO ordered.
-                                let _ = emit_ctrl(
-                                    &ws_file_tx,
-                                    json!({
-                                        "type": "file_download_meta",
-                                        "job_id": id,
-                                        "file_num": file_num,
-                                        "file_size": file_size,
-                                        "last_modified": last_modified
-                                    }),
-                                ).await;
-                                // Confirm download from offset 0 so peer streams file blocks.
-                                let confirm = encode_file_send_confirm(id, file_num, false, 0);
-                                if peer_writer.send_raw(&confirm).await.is_err() {
-                                    break;
-                                }
-                            }
-                            PeerFileResponse::Block {
-                                id,
-                                file_num,
-                                data,
-                                compressed,
-                                ..
-                            } => {
-                                let raw = if compressed {
-                                    match decompress_zstd_bounded(&data, MAX_FILE_BLOCK_DECOMPRESSED) {
-                                        Ok(d) => d,
-                                        Err(err) => {
-                                            let _ = emit_ctrl(
-                                                &ws_file_tx,
-                                                json!({
-                                                    "type": "file_error",
-                                                    "job_id": id,
-                                                    "file_num": file_num,
-                                                    "error": format!("Failed to decompress file chunk: {err}")
-                                                }),
-                                            ).await;
-                                            if peer_writer.send_raw(&encode_file_cancel(id)).await.is_err() { return; }
-                                            continue;
-                                        }
-                                    }
-                                } else {
-                                    data
-                                };
-                                let mut bin = Vec::with_capacity(9 + raw.len());
-                                bin.push(0x04u8); // FileDownloadChunk binary packet
-                                bin.extend_from_slice(&id.to_le_bytes());
-                                bin.extend_from_slice(&file_num.to_le_bytes());
-                                bin.extend_from_slice(&raw);
-                                if ws_file_tx.send(WsMessage::Binary(bin.into())).await.is_err() {
-                                    break;
-                                }
-                            }
-                            PeerFileResponse::Done { id, file_num } => {
-                                active_uploads.remove(&id);
-                                // Strictly ordered after all preceding 0x04 download blocks on ws_file_tx.
-                                if !emit_ctrl(
-                                    &ws_file_tx,
-                                    json!({
-                                        "type": "file_done",
-                                        "job_id": id,
-                                        "file_num": file_num
-                                    }),
-                                ).await {
-                                    break;
-                                }
-                            }
-                            PeerFileResponse::Error { id, error, file_num } => {
-                                active_uploads.remove(&id);
-                                if !emit_ctrl(
-                                    &ws_file_tx,
-                                    json!({
-                                        "type": "file_error",
-                                        "job_id": id,
-                                        "file_num": file_num,
-                                        "error": error
-                                    }),
-                                ).await {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    Ok(Some(PeerMessage::TestDelay { time, from_client })) if !from_client => {
-                        if peer_writer.send_raw(&encode_test_delay(time, false)).await.is_err() { return; }
-                    }
-                    Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason)))) => {
-                        let _ = emit_ctrl(
-                            &ws_file_tx,
-                            json!({ "type": "file_status", "state": "closed", "message": reason }),
-                        ).await;
-                        break;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => {
-                        let _ = emit_ctrl(
-                            &ws_file_tx,
-                            json!({ "type": "file_status", "state": "closed" }),
-                        ).await;
-                        break;
-                    }
-                    Err(err) => {
-                        debug!(peer_id = %cfg.peer_id, error = %err, "File channel peer read error");
-                        let _ = emit_ctrl(
-                            &ws_file_tx,
-                            json!({ "type": "file_status", "state": "error", "message": err }),
-                        ).await;
-                        break;
-                    }
-                }
-            }
+            biased;
             maybe_cmd = cmd_rx.recv() => {
                 let Some(cmd) = maybe_cmd else {
                     break;
@@ -692,6 +561,146 @@ async fn run_file_channel(
                         json!({ "type": "file_status", "state": "error", "message": err }),
                     ).await;
                     break;
+                }
+            }
+            slot = ws_file_tx.reserve(), if full => {
+                if slot.is_err() {
+                    break;
+                }
+            }
+            peer_res = peer_reader.next_message(), if !full => {
+                match peer_res {
+                    Ok(Some(PeerMessage::FileResponse(fr))) => {
+                        match fr {
+                            PeerFileResponse::Dir { id, path, entries } => {
+                                if !emit_ctrl(
+                                    &ws_file_tx,
+                                    json!({
+                                        "type": "file_dir",
+                                        "id": id,
+                                        "path": path,
+                                        "entries": entries
+                                    }),
+                                ).await {
+                                    break;
+                                }
+                            }
+                            PeerFileResponse::Digest {
+                                id,
+                                file_num,
+                                last_modified,
+                                file_size,
+                                ..
+                            } => {
+                                // Send on ws_file_tx so meta -> 0x04 blocks -> file_done stay strictly FIFO ordered.
+                                let _ = emit_ctrl(
+                                    &ws_file_tx,
+                                    json!({
+                                        "type": "file_download_meta",
+                                        "job_id": id,
+                                        "file_num": file_num,
+                                        "file_size": file_size,
+                                        "last_modified": last_modified
+                                    }),
+                                ).await;
+                                // Confirm download from offset 0 so peer streams file blocks.
+                                let confirm = encode_file_send_confirm(id, file_num, false, 0);
+                                if peer_writer.send_raw(&confirm).await.is_err() {
+                                    break;
+                                }
+                            }
+                            PeerFileResponse::Block {
+                                id,
+                                file_num,
+                                data,
+                                compressed,
+                                ..
+                            } => {
+                                let raw = if compressed {
+                                    match decompress_zstd_bounded(&data, MAX_FILE_BLOCK_DECOMPRESSED) {
+                                        Ok(d) => d,
+                                        Err(err) => {
+                                            let _ = emit_ctrl(
+                                                &ws_file_tx,
+                                                json!({
+                                                    "type": "file_error",
+                                                    "job_id": id,
+                                                    "file_num": file_num,
+                                                    "error": format!("Failed to decompress file chunk: {err}")
+                                                }),
+                                            ).await;
+                                            if peer_writer.send_raw(&encode_file_cancel(id)).await.is_err() { return; }
+                                            continue;
+                                        }
+                                    }
+                                } else {
+                                    data
+                                };
+                                let mut bin = Vec::with_capacity(9 + raw.len());
+                                bin.push(0x04u8); // FileDownloadChunk binary packet
+                                bin.extend_from_slice(&id.to_le_bytes());
+                                bin.extend_from_slice(&file_num.to_le_bytes());
+                                bin.extend_from_slice(&raw);
+                                if ws_file_tx.send(WsMessage::Binary(bin.into())).await.is_err() {
+                                    break;
+                                }
+                            }
+                            PeerFileResponse::Done { id, file_num } => {
+                                active_uploads.remove(&id);
+                                // Strictly ordered after all preceding 0x04 download blocks on ws_file_tx.
+                                if !emit_ctrl(
+                                    &ws_file_tx,
+                                    json!({
+                                        "type": "file_done",
+                                        "job_id": id,
+                                        "file_num": file_num
+                                    }),
+                                ).await {
+                                    break;
+                                }
+                            }
+                            PeerFileResponse::Error { id, error, file_num } => {
+                                active_uploads.remove(&id);
+                                if !emit_ctrl(
+                                    &ws_file_tx,
+                                    json!({
+                                        "type": "file_error",
+                                        "job_id": id,
+                                        "file_num": file_num,
+                                        "error": error
+                                    }),
+                                ).await {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    Ok(Some(PeerMessage::TestDelay { time, from_client })) if !from_client => {
+                        if peer_writer.send_raw(&encode_test_delay(time, false)).await.is_err() { return; }
+                    }
+                    Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason)))) => {
+                        let _ = emit_ctrl(
+                            &ws_file_tx,
+                            json!({ "type": "file_status", "state": "closed", "message": reason }),
+                        ).await;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) => {
+                        let _ = emit_ctrl(
+                            &ws_file_tx,
+                            json!({ "type": "file_status", "state": "closed" }),
+                        ).await;
+                        break;
+                    }
+                    Err(err) => {
+                        debug!(peer_id = %cfg.peer_id, error = %err, "File channel peer read error");
+                        let _ = emit_ctrl(
+                            &ws_file_tx,
+                            json!({ "type": "file_status", "state": "error", "message": err }),
+                        ).await;
+                        break;
+                    }
                 }
             }
         }

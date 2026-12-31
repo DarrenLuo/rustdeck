@@ -486,6 +486,7 @@ struct AdaptiveFpsController {
     min_fps: i32,
     last_change: Instant,
     last_congestion: Instant,
+    retry_congestion: bool,
 }
 
 impl AdaptiveFpsController {
@@ -497,6 +498,7 @@ impl AdaptiveFpsController {
             min_fps: 10,
             last_change: now,
             last_congestion: now,
+            retry_congestion: false,
         }
     }
 
@@ -504,26 +506,38 @@ impl AdaptiveFpsController {
         *self = Self::new(new_base_fps);
     }
 
-    fn on_congestion(&mut self, now: Instant) -> Option<i32> {
-        self.last_congestion = now;
-        if self.current_fps <= self.min_fps || now - self.last_change < QOS_INTERVAL {
-            return None;
+    fn update(&mut self, now: Instant, congested: bool, ctrl: &mpsc::Sender<Vec<u8>>) {
+        let next = if congested || self.retry_congestion {
+            self.last_congestion = now;
+            if self.current_fps <= self.min_fps || now - self.last_change < QOS_INTERVAL {
+                return;
+            }
+            (self.current_fps * 2 / 3).max(self.min_fps)
+        } else {
+            if self.current_fps >= self.base_fps
+                || now - self.last_congestion < FPS_RECOVERY_INTERVAL
+                || now - self.last_change < FPS_RECOVERY_INTERVAL
+            {
+                return;
+            }
+            (self.current_fps + 5).min(self.base_fps)
+        };
+        let option = encode_misc_option(&OptionConfig {
+            custom_fps: next,
+            ..Default::default()
+        });
+        match ctrl.try_send(option) {
+            Ok(()) => {
+                self.current_fps = next;
+                self.last_change = now;
+                self.retry_congestion = false;
+            }
+            Err(err) => {
+                // Recovery is retried on every clean tick. A drop may only be reported once.
+                self.retry_congestion = next < self.current_fps;
+                debug!(custom_fps = next, %err, "Could not queue adaptive FPS update");
+            }
         }
-        self.current_fps = (self.current_fps * 2 / 3).max(self.min_fps);
-        self.last_change = now;
-        Some(self.current_fps)
-    }
-
-    fn on_recovery_tick(&mut self, now: Instant) -> Option<i32> {
-        if self.current_fps >= self.base_fps
-            || now - self.last_congestion < FPS_RECOVERY_INTERVAL
-            || now - self.last_change < FPS_RECOVERY_INTERVAL
-        {
-            return None;
-        }
-        self.current_fps = (self.current_fps + 5).min(self.base_fps);
-        self.last_change = now;
-        Some(self.current_fps)
     }
 }
 
@@ -1245,6 +1259,60 @@ pub(super) async fn wait_for_kick(kick_rx: &mut watch::Receiver<bool>) {
     let _ = kick_rx.wait_for(|v| *v).await;
 }
 
+pub(super) async fn close_kicked_setup(
+    ws: &mut WebSocket,
+    transport: &str,
+    route_reason: &str,
+) -> SessionOutcome {
+    let reason = "Disconnected by administrator";
+    send_ws_json(
+        ws,
+        json!({"type": "closed", "reason": reason, "reason_code": "admin_kicked"}),
+    )
+    .await;
+    SessionOutcome {
+        transport: transport.to_owned(),
+        route_reason: route_reason.to_owned(),
+        peer_hostname: String::new(),
+        close_reason: reason.to_owned(),
+    }
+}
+
+pub(super) async fn wait_for_expiry(expires_at: Option<i64>) {
+    match expires_at {
+        Some(expiry) => {
+            let remaining = (expiry - crate::store::now_ts()).max(0) as u64;
+            tokio::time::sleep(Duration::from_secs(remaining)).await;
+        }
+        None => std::future::pending().await,
+    }
+}
+
+pub(super) async fn wait_for_peer_hash(
+    reader: &mut PeerReader,
+    writer: &mut PeerWriter,
+) -> Result<(String, String), String> {
+    loop {
+        let message = tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, reader.next_message())
+            .await
+            .map_err(|_| "Timed out waiting for peer authentication challenge".to_owned())??
+            .ok_or_else(|| "Peer closed connection before auth".to_owned())?;
+        match message {
+            PeerMessage::Hash { salt, challenge } => return Ok((salt, challenge)),
+            PeerMessage::TestDelay {
+                time,
+                from_client: false,
+            } => {
+                writer.send_raw(&encode_test_delay(time, false)).await?;
+            }
+            PeerMessage::Misc(PeerMisc::CloseReason(reason)) => {
+                return Err(format!("Peer closed connection: {reason}"));
+            }
+            _ => {}
+        }
+    }
+}
+
 pub(super) fn is_two_factor_challenge(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     ["tfa_check", "2fa", "two-factor", "verification"]
@@ -1344,6 +1412,15 @@ enum VideoPush {
 }
 
 impl VideoQueueSender {
+    fn evict_other_displays(&self, active_display: i32) {
+        self.0
+            .state
+            .lock()
+            .unwrap()
+            .frames
+            .retain(|(id, _)| *id == active_display);
+    }
+
     fn push(&self, display: i32, key: bool, msg: WsMessage) -> VideoPush {
         let mut state = self.0.state.lock().unwrap();
         if state.closed {
@@ -1411,6 +1488,11 @@ struct KeyframeRecovery {
 }
 
 impl KeyframeRecovery {
+    fn clear_other_displays(&mut self, active_display: i32) {
+        self.pending_refresh.retain(|&id, _| id == active_display);
+        self.cooldowns.retain(|&id, _| id == active_display);
+    }
+
     fn request(id: i32, ctrl: &mpsc::Sender<Vec<u8>>) -> Instant {
         if let Err(err) = ctrl.try_send(encode_misc_refresh_video(Some(id))) {
             debug!(display = id, %err, "Could not queue video refresh, will retry");
@@ -1597,6 +1679,11 @@ pub async fn run_web_remote_bridge(
     mut kick_rx: watch::Receiver<bool>,
 ) -> Result<SessionOutcome, String> {
     // 1. Wait for browser's `hello` capability message first (tells us WebCodecs vs HTTP fallback)
+    let hello = tokio::select! {
+        biased;
+        _ = wait_for_kick(&mut kick_rx) => return Ok(close_kicked_setup(&mut ws, "none", "").await),
+        hello = tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, recv_browser_cmd(&mut ws)) => hello,
+    };
     let (
         decoding,
         initial_quality,
@@ -1604,7 +1691,7 @@ pub async fn run_web_remote_bridge(
         initial_password,
         initial_approval,
         initial_remember,
-    ) = match tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, recv_browser_cmd(&mut ws)).await {
+    ) = match hello {
         Ok(Ok(Some(BrowserCmd::Hello {
             decoding,
             quality,
@@ -1647,52 +1734,32 @@ pub async fn run_web_remote_bridge(
     send_ws_json(&mut ws, json!({ "type": "status", "stage": "connecting" })).await;
 
     // 2 & 3. Establish transport (LAN direct with automatic hbbr failover) + fail-closed NaCl E2EE
-    let (mut peer_reader, mut peer_writer, transport, route_reason) =
-        match establish_and_handshake_peer(&params.peer_id, &params.network, &mut ws).await {
-            Ok(res) => res,
+    let (mut peer_reader, mut peer_writer, transport, route_reason) = tokio::select! {
+        biased;
+        _ = wait_for_kick(&mut kick_rx) => return Ok(close_kicked_setup(&mut ws, "none", "").await),
+        result = establish_and_handshake_peer(&params.peer_id, &params.network, &mut ws) => match result {
+            Ok(peer) => peer,
             Err(err) => {
                 send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
                 return Err(err);
             }
-        };
+        }
+    };
     if let Some(ref mgr) = params.manager {
         mgr.update_session_route(params.conn_id, transport, route_reason);
     }
 
-    // 4. Receive peer's Hash { salt, challenge }
-    let (salt, challenge) = loop {
-        let msg =
-            match tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, peer_reader.next_message()).await {
-                Ok(Ok(Some(m))) => m,
-                Ok(Ok(None)) => {
-                    let err = "Peer closed connection before auth".to_string();
-                    send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                    return Err(err);
-                }
-                Ok(Err(e)) => {
-                    let err = format!("Peer read error before auth: {e}");
-                    send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                    return Err(err);
-                }
-                Err(_) => {
-                    let err = "Timed out waiting for peer authentication challenge".to_string();
-                    send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
-                    return Err(err);
-                }
-            };
-        match msg {
-            PeerMessage::Hash { salt, challenge } => break (salt, challenge),
-            PeerMessage::TestDelay { time, from_client } if !from_client => {
-                peer_writer
-                    .send_raw(&encode_test_delay(time, false))
-                    .await?;
+    let (salt, challenge) = tokio::select! {
+        biased;
+        _ = wait_for_kick(&mut kick_rx) => {
+            return Ok(close_kicked_setup(&mut ws, transport, route_reason).await);
+        }
+        result = wait_for_peer_hash(&mut peer_reader, &mut peer_writer) => match result {
+            Ok(hash) => hash,
+            Err(err) => {
+                send_ws_json(&mut ws, json!({ "type": "error", "message": err })).await;
+                return Err(err);
             }
-            PeerMessage::Misc(PeerMisc::CloseReason(reason)) => {
-                let msg = format!("Peer closed connection: {reason}");
-                send_ws_json(&mut ws, json!({ "type": "error", "message": msg })).await;
-                return Err(msg);
-            }
-            _ => {}
         }
     };
 
@@ -1807,21 +1874,7 @@ pub async fn run_web_remote_bridge(
     let peer_info: PeerInfo = loop {
         tokio::select! {
             _ = wait_for_kick(&mut kick_rx) => {
-                send_ws_json(
-                    &mut ws,
-                    json!({
-                        "type": "closed",
-                        "reason": "Disconnected by administrator",
-                        "reason_code": "admin_kicked",
-                    }),
-                )
-                .await;
-                return Ok(SessionOutcome {
-                    transport: transport.to_string(),
-                    route_reason: route_reason.to_string(),
-                    peer_hostname: String::new(),
-                    close_reason: "Disconnected by administrator".to_string(),
-                });
+                return Ok(close_kicked_setup(&mut ws, transport, route_reason).await);
             }
             _ = tokio::time::sleep_until(auth_deadline) => {
                 let err = "Authentication timed out".to_string();
@@ -2055,6 +2108,9 @@ pub async fn run_web_remote_bridge(
     let (ws_audio_tx, ws_audio_rx) = mpsc::channel(WS_AUDIO_QUEUE);
     let (ws_file_tx, ws_file_rx) = mpsc::channel(WS_FILE_QUEUE);
     let (ws_video_tx, ws_video_rx) = VideoFrameQueue::channel();
+    let ws_video_tx = Arc::new(ws_video_tx);
+    let video_for_commands = ws_video_tx.clone();
+    let (display_tx, mut display_rx) = watch::channel(peer_info.current_display);
     let (peer_ctrl_tx, mut peer_ctrl_rx) = mpsc::channel(PEER_CTRL_QUEUE);
     let (peer_mouse_tx, mut peer_mouse_rx) = watch::channel::<Option<Vec<u8>>>(None);
 
@@ -2099,8 +2155,13 @@ pub async fn run_web_remote_bridge(
 
         loop {
             let message = tokio::select! {
-                message = peer_reader.next_message() => message,
+                biased;
+                _ = display_rx.changed() => {
+                    recovery.clear_other_displays(*display_rx.borrow_and_update());
+                    continue;
+                }
                 () = recovery.retry(&peer_ctrl_for_reader), if !recovery.pending_refresh.is_empty() => continue,
+                message = peer_reader.next_message() => message,
             };
             match message {
                 Ok(Some(PeerMessage::VideoFrame {
@@ -2192,10 +2253,10 @@ pub async fn run_web_remote_bridge(
                             .into(),
                     ));
                 }
-                Ok(Some(PeerMessage::Clipboard(cb))) => {
+                Ok(Some(PeerMessage::Clipboard(cb))) if !params.read_only => {
                     forward_clipboard_to_browser(&cb, &ws_ctrl_for_reader);
                 }
-                Ok(Some(PeerMessage::MultiClipboards(list))) => {
+                Ok(Some(PeerMessage::MultiClipboards(list))) if !params.read_only => {
                     for cb in &list {
                         forward_clipboard_to_browser(cb, &ws_ctrl_for_reader);
                     }
@@ -2213,7 +2274,8 @@ pub async fn run_web_remote_bridge(
                     }
                 }
                 Ok(Some(PeerMessage::Misc(PeerMisc::SwitchDisplay(sd)))) => {
-                    recovery = KeyframeRecovery::default();
+                    ws_video_tx.evict_other_displays(sd.display);
+                    recovery.clear_other_displays(sd.display);
                     let _ = ws_ctrl_for_reader
                         .send(WsMessage::Text(
                             json!({ "type": "display_changed", "display": sd })
@@ -2311,32 +2373,14 @@ pub async fn run_web_remote_bridge(
     let mut fps = AdaptiveFpsController::new(login_option.custom_fps);
     let mut qos = tokio::time::interval_at(Instant::now() + QOS_INTERVAL, QOS_INTERVAL);
     qos.set_missed_tick_behavior(MissedTickBehavior::Delay);
-    let send_fps = |custom_fps| {
-        let option = encode_misc_option(&OptionConfig {
-            custom_fps,
-            ..Default::default()
-        });
-        if let Err(err) = peer_ctrl_tx.try_send(option) {
-            debug!(custom_fps, %err, "Could not queue adaptive FPS update");
-        }
-    };
     let mut file_channel: Option<FileChannelHandle> = None;
     let use_toggle_privacy_msg = peer_version_at_least(&peer_version, 1, 2, 4);
-    let session_expiry_instant = params.expires_at.map(|exp_ts| {
-        let now_s = crate::store::now_ts();
-        let remaining_secs = (exp_ts - now_s).max(0) as u64;
-        tokio::time::Instant::now() + Duration::from_secs(remaining_secs)
-    });
+    let expiry = wait_for_expiry(params.expires_at);
+    tokio::pin!(expiry);
 
     loop {
         tokio::select! {
-            _ = async {
-                if let Some(deadline) = session_expiry_instant {
-                    tokio::time::sleep_until(deadline).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {
+            _ = &mut expiry => {
                 final_reason = "Share link expired".to_string();
                 let _ = ws_ctrl_tx.try_send(WsMessage::Text(
                     json!({
@@ -2373,15 +2417,8 @@ pub async fn run_web_remote_bridge(
                 }
             }
             _ = qos.tick() => {
-                let now = Instant::now();
-                let change = if video_drops.swap(0, Ordering::Relaxed) > 0 {
-                    fps.on_congestion(now)
-                } else {
-                    fps.on_recovery_tick(now)
-                };
-                if let Some(next) = change {
-                    send_fps(next);
-                }
+                let congested = video_drops.swap(0, Ordering::Relaxed) > 0;
+                fps.update(Instant::now(), congested, &peer_ctrl_tx);
             }
             ws_item = ws_stream.next() => {
                 heartbeat.received();
@@ -2435,6 +2472,8 @@ pub async fn run_web_remote_bridge(
                                 }
                             }
                             Ok(BrowserCmd::SwitchDisplay { display }) if display >= 0 => {
+                                video_for_commands.evict_other_displays(display);
+                                display_tx.send_replace(display);
                                 if peer_ctrl_tx.try_send(encode_misc_switch_display(display)).is_err() {
                                     final_reason = "Peer control queue unavailable".to_owned();
                                     break;
@@ -2447,13 +2486,14 @@ pub async fn run_web_remote_bridge(
                                     custom_fps: quality_to_fps(&quality),
                                     ..Default::default()
                                 };
+                                if peer_ctrl_tx.try_send(encode_misc_option(&opt)).is_err() {
+                                    final_reason = "Peer control queue unavailable".to_owned();
+                                    break;
+                                }
                                 fps.on_quality_change(opt.custom_fps);
-                                control_frame = Some(encode_misc_option(&opt));
                             }
                             Ok(BrowserCmd::ClientQos { backlog, dropped }) if dropped > 0 || backlog >= 6 => {
-                                if let Some(next) = fps.on_congestion(Instant::now()) {
-                                    send_fps(next);
-                                }
+                                fps.update(Instant::now(), true, &peer_ctrl_tx);
                             }
                             Ok(BrowserCmd::SetCodec { decoding }) => {
                                 control_frame = Some(encode_misc_option(&OptionConfig {
@@ -2638,6 +2678,7 @@ pub async fn run_web_remote_bridge(
     }
 
     tasks.reader.shutdown().await;
+    drop(video_for_commands);
     // Don't forward stale input after a kick or share expiry.
     peer_writer_task.abort();
     if let Some(ch) = file_channel.take() {
@@ -2821,6 +2862,29 @@ mod tests {
     }
 
     #[test]
+    fn display_switch_preserves_only_selected_frames_and_refresh_state() {
+        let (tx, mut rx) = VideoFrameQueue::channel();
+        let mut recovery = KeyframeRecovery::default();
+        let packet = |tag| WsMessage::Binary(vec![tag].into());
+        for i in 0..WS_VIDEO_QUEUE {
+            let display = (i % 2) as i32;
+            assert_eq!(tx.push(display, i < 2, packet(i as u8)), VideoPush::Queued);
+        }
+        let now = Instant::now();
+        recovery.pending_refresh.extend([(0, now), (1, now)]);
+        recovery.cooldowns.extend([(1, now), (2, now)]);
+        tx.evict_other_displays(1);
+        recovery.clear_other_displays(1);
+
+        for i in (1..WS_VIDEO_QUEUE).step_by(2) {
+            assert_eq!(rx.try_recv(), Ok(packet(i as u8)));
+        }
+        assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
+        assert_eq!(recovery.pending_refresh, HashMap::from([(1, now)]));
+        assert_eq!(recovery.cooldowns, HashMap::from([(1, now)]));
+    }
+
+    #[test]
     fn new_display_keyframe_evicts_oldest_frame_and_reports_its_display() {
         let (tx, mut rx) = VideoFrameQueue::channel();
         let packet = |n: usize| WsMessage::Binary(vec![n as u8].into());
@@ -2944,34 +3008,78 @@ mod tests {
     fn adaptive_fps_limits_congestion_steps_and_recovers_only_after_clean_intervals() {
         let mut fps = AdaptiveFpsController::new(30);
         let start = fps.last_change;
+        let (tx, mut rx) = mpsc::channel(1);
+        for (seconds, expected) in [
+            (1, None),
+            (2, Some(20)),
+            (3, None),
+            (4, Some(13)),
+            (6, Some(10)),
+            (8, None),
+            (10, None),
+            (12, Some(15)),
+            (14, None),
+            (16, Some(20)),
+            (20, Some(25)),
+            (24, Some(30)),
+            (28, None),
+        ] {
+            fps.update(start + Duration::from_secs(seconds), seconds <= 8, &tx);
+            assert_eq!(
+                rx.try_recv().ok(),
+                expected.map(|custom_fps| encode_misc_option(&OptionConfig {
+                    custom_fps,
+                    ..Default::default()
+                })),
+                "at {seconds}s"
+            );
+        }
+    }
+
+    #[test]
+    fn adaptive_fps_retries_full_queue_without_committing_the_change() {
+        let mut fps = AdaptiveFpsController::new(30);
+        let start = fps.last_change;
         let at = |seconds| start + Duration::from_secs(seconds);
-        assert_eq!(fps.on_congestion(at(1)), None);
-        assert_eq!(fps.on_congestion(at(2)), Some(20));
-        assert_eq!(fps.on_congestion(at(3)), None);
-        assert_eq!(fps.on_congestion(at(4)), Some(13));
-        assert_eq!(fps.on_congestion(at(6)), Some(10));
-        assert_eq!(fps.on_congestion(at(8)), None);
-        assert_eq!(fps.on_recovery_tick(at(10)), None);
-        assert_eq!(fps.on_recovery_tick(at(12)), Some(15));
-        assert_eq!(fps.on_recovery_tick(at(14)), None);
-        assert_eq!(fps.on_recovery_tick(at(16)), Some(20));
-        assert_eq!(fps.on_recovery_tick(at(20)), Some(25));
-        assert_eq!(fps.on_recovery_tick(at(24)), Some(30));
-        assert_eq!(fps.on_recovery_tick(at(28)), None);
+        let (tx, mut rx) = mpsc::channel(1);
+        tx.try_send(vec![]).unwrap();
+        fps.update(at(2), true, &tx);
+        assert_eq!((fps.current_fps, fps.last_change), (30, start));
+        rx.try_recv().unwrap();
+        fps.update(at(4), false, &tx);
+        assert_eq!((fps.current_fps, fps.last_change), (20, at(4)));
+
+        // The queued reduction fills the channel at the first recovery attempt.
+        fps.update(at(8), false, &tx);
+        assert_eq!((fps.current_fps, fps.last_change), (20, at(4)));
+        rx.try_recv().unwrap();
+        fps.update(at(10), false, &tx);
+        assert_eq!((fps.current_fps, fps.last_change), (25, at(10)));
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            encode_misc_option(&OptionConfig {
+                custom_fps: 25,
+                ..Default::default()
+            })
+        );
     }
 
     #[tokio::test(start_paused = true)]
     async fn quality_change_resets_fps_and_cooldowns() {
         let mut fps = AdaptiveFpsController::new(30);
+        let (tx, _rx) = mpsc::channel(2);
         tokio::time::advance(Duration::from_secs(2)).await;
-        assert_eq!(fps.on_congestion(Instant::now()), Some(20));
+        fps.update(Instant::now(), true, &tx);
+        assert_eq!(fps.current_fps, 20);
         tokio::time::advance(Duration::from_secs(3)).await;
         fps.on_quality_change(60);
         let now = Instant::now();
         assert_eq!((fps.current_fps, fps.base_fps), (60, 60));
         assert_eq!((fps.last_change, fps.last_congestion), (now, now));
-        assert_eq!(fps.on_congestion(now), None);
-        assert_eq!(fps.on_congestion(now + Duration::from_secs(2)), Some(40));
+        fps.update(now, true, &tx);
+        assert_eq!(fps.current_fps, 60);
+        fps.update(now + Duration::from_secs(2), true, &tx);
+        assert_eq!(fps.current_fps, 40);
     }
 
     #[test]
