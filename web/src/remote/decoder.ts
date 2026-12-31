@@ -312,6 +312,7 @@ export class RemoteVideoEngine {
   private wcCodecString = "";
   private wcPreferSoftware = false;
   private wcConsecutiveErrors = 0;
+  private tabHidden = false;
   private waitingForKey = true;
   private lastKeyframeReqAt = 0;
 
@@ -431,13 +432,18 @@ export class RemoteVideoEngine {
     }
   }
 
-  /** Called when the browser tab transitions back from hidden to visible. */
-  notifyTabVisible(): void {
+  setTabHidden(hidden: boolean): void {
+    if (this.tabHidden === hidden) return;
+    this.tabHidden = hidden;
+    if (!hidden) this.notifyTabVisible();
+  }
+
+  private notifyTabVisible(): void {
     if (this.destroyed) return;
     if (this.mode === "mse") {
       this.syncMseLiveEdge();
     }
-    this.lastKeyframeReqAt = 0;
+    this.lastKeyframeReqAt = -Infinity;
     this.requestKeyframeThrottled();
   }
 
@@ -447,6 +453,10 @@ export class RemoteVideoEngine {
    */
   feedVideoPacket(buf: ArrayBuffer): void {
     if (this.destroyed || buf.byteLength <= 12) return;
+    if (this.tabHidden) {
+      this.waitingForKey = true;
+      return;
+    }
     const view = new DataView(buf);
     if (view.getUint8(0) !== 0x01) return;
 
@@ -479,8 +489,7 @@ export class RemoteVideoEngine {
   }
 
   private requestKeyframeThrottled(): void {
-    if (this.destroyed) return;
-    if (typeof document !== "undefined" && document.hidden) return;
+    if (this.destroyed || this.tabHidden) return;
     const now = performance.now();
     if (now - this.lastKeyframeReqAt >= KEYFRAME_REQUEST_COOLDOWN_MS) {
       this.lastKeyframeReqAt = now;

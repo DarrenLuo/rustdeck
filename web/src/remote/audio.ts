@@ -43,6 +43,7 @@ export class RemoteAudioPlayer {
   private ctx: AudioContext | null = null;
   private gain: GainNode | null = null;
   private decoder: AudioDecoder | null = null;
+  private activeSources = new Set<AudioBufferSourceNode>();
   private active = false;
   private sampleRate = 48_000;
   private channels = 2;
@@ -136,6 +137,15 @@ export class RemoteAudioPlayer {
   public stop(): void {
     this.active = false;
     this.nextPlayTime = 0;
+    for (const source of this.activeSources) {
+      try {
+        source.stop();
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "InvalidStateError")) throw err;
+      }
+      source.disconnect();
+    }
+    this.activeSources.clear();
     if (this.decoder) {
       try {
         if (this.decoder.state !== "closed") {
@@ -234,6 +244,8 @@ export class RemoteAudioPlayer {
       source.buffer = audioBuf;
       source.connect(this.gain);
       source.start(start);
+      this.activeSources.add(source);
+      source.onended = () => this.activeSources.delete(source);
       this.nextPlayTime = start + audioBuf.duration;
     } catch (err) {
       this.onError?.(err instanceof Error ? err.message : "Audio playback failed");

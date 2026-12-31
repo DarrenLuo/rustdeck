@@ -120,6 +120,7 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
         guest_name: guestName.trim() || undefined,
         passcode: info.requires_passcode ? passcode : undefined,
       });
+      setPasscode("");
       setActiveTicket(ticket);
     } catch (err) {
       if (err instanceof ApiError && err.retryAfter) {

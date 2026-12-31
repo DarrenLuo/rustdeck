@@ -2,8 +2,9 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react"
 import { flushSync } from "react-dom";
 import { Loader2 } from "lucide-react";
 import { listAddressBooks } from "./api/addressbook";
-import { getSetupStatus, logout } from "./api/auth";
+import { getSetupStatus } from "./api/auth";
 import {
+  apiFetch,
   clearStoredToken,
   getStoredToken,
   isCurrentSession,
@@ -132,9 +133,10 @@ export default function ConsoleShell() {
   );
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [auditRefreshTick, setAuditRefreshTick] = useState(0);
+  const [relayRefreshTick, setRelayRefreshTick] = useState(0);
   const [lastUpdatedAt, setLastUpdatedAt] = useState<number | null>(null);
   const [syncError, setSyncError] = useState(false);
-  const [loggingOut, setLoggingOut] = useState(false);
   const [changePwdOpen, setChangePwdOpen] = useState(false);
   const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
 
@@ -308,10 +310,10 @@ export default function ConsoleShell() {
       if (!topics) {
         lastFetchedMsRef.current = now;
         setInitialDataLoaded(true);
-      }
-      if (!topics || topics.has("audits") || topics.has("relays")) {
         setRefreshTick((tick) => tick + 1);
       }
+      if (!topics || topics.has("audits")) setAuditRefreshTick((tick) => tick + 1);
+      if (!topics || topics.has("relays")) setRelayRefreshTick((tick) => tick + 1);
     } finally {
       if (seq === fetchSeqRef.current) {
         inFlightRef.current = false;
@@ -567,18 +569,18 @@ export default function ConsoleShell() {
     await fetchAllData("mutation");
   };
 
-  const handleLogout = async () => {
-    if (loggingOut) return;
-    setLoggingOut(true);
-    const session = sessionSnapshot();
-    try {
-      await logout();
-    } catch {
-      // Clear local session regardless of network failure
-    } finally {
-      setLoggingOut(false);
-    }
-    if (!isCurrentSession(session)) return;
+  const handleLogout = () => {
+    const controller = new AbortController();
+    const timeout = window.setTimeout(() => controller.abort(), 3000);
+    // apiFetch snapshots the token synchronously, before local sign-out.
+    void apiFetch("/api/logout", {
+      method: "POST",
+      body: {},
+      signal: controller.signal,
+      skipUnauthorizedEvent: true,
+    }).catch((err) => {
+      if (!controller.signal.aborted) console.warn("Server logout failed", err);
+    }).finally(() => window.clearTimeout(timeout));
     clearStoredToken();
     clearSessionState();
     showToast(t("auth.loggedOut"), "info");
@@ -628,8 +630,7 @@ export default function ConsoleShell() {
         onManualRefresh={() => void fetchAllData("manual")}
         onOpenCommandPalette={() => setCmdPaletteOpen(true)}
         onOpenChangePassword={() => setChangePwdOpen(true)}
-        onLogout={() => void handleLogout()}
-        loggingOut={loggingOut}
+        onLogout={handleLogout}
         activeConnCount={activeConns.length}
         serverVersion={overview?.server_info?.version}
         lastUpdatedAt={lastUpdatedAt}
@@ -711,7 +712,7 @@ export default function ConsoleShell() {
           )}
           {effectivePage === "audits" && (
             <AuditsPage
-              refreshTick={refreshTick}
+              auditRefreshTick={auditRefreshTick}
               navSeq={navSeq}
               onNavigate={navigate}
             />
@@ -719,6 +720,7 @@ export default function ConsoleShell() {
           {effectivePage === "system" && (
             <SystemPage
               refreshTick={refreshTick}
+              relayRefreshTick={relayRefreshTick}
               onBackupImported={() => fetchAllData("mutation")}
             />
           )}
@@ -745,7 +747,7 @@ export default function ConsoleShell() {
         onOpenChangePassword={() => setChangePwdOpen(true)}
         onManualRefresh={() => void fetchAllData("manual")}
         onToggleAutoRefresh={toggleAutoRefresh}
-        onLogout={() => void handleLogout()}
+        onLogout={handleLogout}
       />
     </ConfirmProvider>
   );

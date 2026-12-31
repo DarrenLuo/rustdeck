@@ -100,6 +100,7 @@ type KeyboardLockNav = Navigator & {
 
 const RECONNECT_DELAYS_SEC = [1, 2, 4, 8] as const;
 const CODEC_STORAGE_KEY = "rustdeck_remote_codec";
+const MAX_CONCURRENT_UPLOAD_STARTS = 4;
 
 interface ActiveDownloadState {
   name: string;
@@ -257,7 +258,9 @@ export default function RemoteSessionPage({
   const nextFileJobIdRef = useRef(1);
   const downloadBuffersRef = useRef<Map<number, ActiveDownloadState>>(new Map());
   const [uploadPool] = useState(() => new UploadCreditPool());
+  const pendingUploadsRef = useRef(new Map<number, { file: File; dirPath: string }>());
   const uploadRuntimeRef = useRef<Map<number, ActiveUploadState>>(new Map());
+  const uploadRefreshPendingRef = useRef(false);
   const pendingFileRefreshJobsRef = useRef<Set<number>>(new Set());
   const pendingCanvasDropFilesRef = useRef<File[]>([]);
   const canvasDragDepthRef = useRef(0);
@@ -443,15 +446,15 @@ export default function RemoteSessionPage({
       setWaitingFrameSlow(false);
       return;
     }
-    const t1 = window.setTimeout(() => {
+    const requestFrame = () => {
+      if (document.visibilityState === "hidden") return;
       sendWsJson({ type: "refresh_video", display: currentDisplayRef.current });
-    }, 2500);
+    };
+    const t1 = window.setTimeout(requestFrame, 2500);
     const tSlow = window.setTimeout(() => {
       setWaitingFrameSlow(true);
     }, 3500);
-    const t2 = window.setTimeout(() => {
-      sendWsJson({ type: "refresh_video", display: currentDisplayRef.current });
-    }, 6000);
+    const t2 = window.setTimeout(requestFrame, 6000);
     return () => {
       window.clearTimeout(t1);
       window.clearTimeout(tSlow);
@@ -478,12 +481,10 @@ export default function RemoteSessionPage({
     return () => window.clearInterval(id);
   }, [stage, expiresAt]);
 
-  // Refresh keyframe and live-edge sync cleanly when tab returns from background
+  // Skip decoding while hidden and resync on return.
   useEffect(() => {
     const onVisChange = () => {
-      if (!document.hidden && stageRef.current === "ready") {
-        engineRef.current?.notifyTabVisible();
-      }
+      engineRef.current?.setTabHidden(document.visibilityState === "hidden");
     };
     document.addEventListener("visibilitychange", onVisChange);
     return () => document.removeEventListener("visibilitychange", onVisChange);
@@ -500,7 +501,19 @@ export default function RemoteSessionPage({
     }
   }, []);
 
+  const closeFileDrawer = useCallback(() => {
+    pendingCanvasDropFilesRef.current = [];
+    setFilesOpen(false);
+    if (!hasActiveFileTransferRef.current && fileChannelState !== "idle") {
+      sendWsJson({ type: "file_close" });
+      setFileChannelState("idle");
+    }
+  }, [fileChannelState, sendWsJson]);
+
   const cancelTransfers = useCallback(() => {
+    // Replacing the queue invalidates overwrite confirmations for the old channel.
+    pendingUploadsRef.current = new Map();
+    uploadRefreshPendingRef.current = false;
     for (const rt of uploadRuntimeRef.current.values()) rt.window.cancelled = true;
     uploadRuntimeRef.current.clear();
     downloadBuffersRef.current.clear();
@@ -514,17 +527,50 @@ export default function RemoteSessionPage({
     ));
   }, []);
 
+  const pumpUploadStarts = useCallback(() => {
+    // Map iteration preserves selection order and lets us cancel queued IDs directly.
+    for (const [jobId, { file, dirPath }] of pendingUploadsRef.current) {
+      if (uploadRuntimeRef.current.size >= MAX_CONCURRENT_UPLOAD_STARTS) break;
+      pendingUploadsRef.current.delete(jobId);
+      uploadRuntimeRef.current.set(jobId, { name: file.name, window: new UploadWindow(file, uploadPool) });
+      sendWsJson({
+        type: "file_upload_start",
+        job_id: jobId,
+        dir_path: dirPath,
+        file_name: file.name,
+        file_size: file.size,
+        modified_time: Math.floor((file.lastModified || Date.now()) / 1000),
+      });
+    }
+  }, [sendWsJson, uploadPool]);
+
+  const settleUpload = useCallback((jobId: number, completed: boolean) => {
+    const upload = uploadRuntimeRef.current.get(jobId);
+    if (!upload) return;
+    if (completed) uploadRefreshPendingRef.current = true;
+    else upload.window.cancelled = true;
+    uploadRuntimeRef.current.delete(jobId);
+    lastProgressPaintRef.current.delete(jobId);
+    pumpUploadStarts();
+    if (uploadRuntimeRef.current.size === 0 && uploadRefreshPendingRef.current) {
+      uploadRefreshPendingRef.current = false;
+      sendWsJson({
+        type: "file_read_dir",
+        path: fileCurrentPathRef.current,
+        include_hidden: fileIncludeHiddenRef.current,
+      });
+    }
+  }, [pumpUploadStarts, sendWsJson]);
+
   const failTransfer = useCallback((jobId: number, error: string) => {
     downloadBuffersRef.current.delete(jobId);
-    const upload = uploadRuntimeRef.current.get(jobId);
-    if (upload) upload.window.cancelled = true;
-    uploadRuntimeRef.current.delete(jobId);
     setFileTransfers((prev) => prev.map((tr) =>
       tr.jobId === jobId ? { ...tr, status: "error", error } : tr,
     ));
     showToastRef.current(error, "error");
     sendWsJson({ type: "file_cancel", job_id: jobId });
-  }, [sendWsJson]);
+    settleUpload(jobId, false);
+  }, [sendWsJson, settleUpload]);
 
   const pumpUpload = useCallback((jobId: number) => {
     const rt = uploadRuntimeRef.current.get(jobId);
@@ -753,7 +799,7 @@ export default function RemoteSessionPage({
           }
         },
         onRequestKeyframe: () => {
-          if (stale()) return;
+          if (stale() || stageRef.current !== "ready") return;
           sendWsJson({ type: "refresh_video", display: currentDisplayRef.current });
         },
         onError: (msg) => {
@@ -772,6 +818,7 @@ export default function RemoteSessionPage({
       });
       engine.attachCanvas(probe.mode === "webcodecs" ? canvasRef.current : null);
       engine.attachVideo(probe.mode === "mse" ? videoRef.current : null);
+      engine.setTabHidden(document.visibilityState === "hidden");
       engineRef.current = engine;
 
       if (stale()) return;
@@ -911,6 +958,7 @@ export default function RemoteSessionPage({
               setReadOnly(msg.read_only);
               if (msg.read_only) {
                 setClipboardOpen(false);
+                pendingCanvasDropFilesRef.current = [];
                 setFilesOpen(false);
                 setTouchpadMode(false);
                 setMobileBarOpen(false);
@@ -1191,7 +1239,7 @@ export default function RemoteSessionPage({
                 failTransfer(msg.job_id, tRef.current("remote.files.uploadFailed"));
                 break;
               }
-              uploadRuntimeRef.current.delete(msg.job_id);
+              settleUpload(msg.job_id, true);
               setFileTransfers((prev) =>
                 prev.map((tr) =>
                   tr.jobId === msg.job_id
@@ -1203,11 +1251,6 @@ export default function RemoteSessionPage({
                 tRef.current("remote.files.uploadDoneToast", { name: up.name }),
                 "success",
               );
-              sendWsJson({
-                type: "file_read_dir",
-                path: fileCurrentPathRef.current,
-                include_hidden: fileIncludeHiddenRef.current,
-              });
             }
             if (pendingFileRefreshJobsRef.current.delete(msg.job_id)) {
               setFileLoadingDir(true);
@@ -1221,11 +1264,7 @@ export default function RemoteSessionPage({
           }
           case "file_error": {
             downloadBuffersRef.current.delete(msg.job_id);
-            const up = uploadRuntimeRef.current.get(msg.job_id);
-            if (up) {
-              up.window.cancelled = true;
-              uploadRuntimeRef.current.delete(msg.job_id);
-            }
+            settleUpload(msg.job_id, false);
             pendingFileRefreshJobsRef.current.delete(msg.job_id);
             setFileLoadingDir(false);
             setFileTransfers((prev) =>
@@ -1338,7 +1377,7 @@ export default function RemoteSessionPage({
       window.removeEventListener("pagehide", onPageHide);
       cleanup();
     };
-  }, [normalizedId, guestTicket, isGuest, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload, failTransfer, cancelTransfers]);
+  }, [normalizedId, guestTicket, isGuest, sessionNonce, sendWsJson, clearReconnectTimers, pumpUpload, settleUpload, failTransfer, cancelTransfers]);
 
   const targetPlatform = useMemo(
     () => normalizeTargetPlatform(peerInfo?.platform || ticketInfo?.platform),
@@ -1384,13 +1423,7 @@ export default function RemoteSessionPage({
           setQualityMenuOpen(false);
           setDisplayMenuOpen(false);
           setClipboardOpen(false);
-          if (filesOpen) {
-            setFilesOpen(false);
-            if (!hasActiveFileTransferRef.current) {
-              sendWsJson({ type: "file_close" });
-              setFileChannelState("idle");
-            }
-          }
+          if (filesOpen) closeFileDrawer();
           return;
         }
       }
@@ -1483,6 +1516,7 @@ export default function RemoteSessionPage({
     targetPlatform,
     macClient,
     releaseHeldKeys,
+    closeFileDrawer,
     sendWsJson,
   ]);
 
@@ -1910,38 +1944,18 @@ export default function RemoteSessionPage({
   // File Transfer Drawer handlers
   const handleToggleFiles = () => {
     if (readOnly || !allowFileTransfer) return;
-    setFilesOpen((prev) => {
-      const next = !prev;
-      if (next) {
-        setClipboardOpen(false);
-        setShortcutMenuOpen(false);
-        setQualityMenuOpen(false);
-        setDisplayMenuOpen(false);
-        if (
-          fileChannelState === "idle" ||
-          fileChannelState === "closed" ||
-          fileChannelState === "error"
-        ) {
-          setFileChannelState("connecting");
-          setFileChannelError("");
-          sendWsJson({
-            type: "file_open",
-            path: fileCurrentPathRef.current,
-            include_hidden: fileIncludeHiddenRef.current,
-          });
-        }
-      } else {
-        const hasActive = fileTransfers.some((tr) => tr.status === "active");
-        if (!hasActive && fileChannelState !== "idle") {
-          sendWsJson({ type: "file_close" });
-          setFileChannelState("idle");
-        }
-      }
-      return next;
-    });
+    if (filesOpen) return closeFileDrawer();
+    setFilesOpen(true);
+    setClipboardOpen(false);
+    setShortcutMenuOpen(false);
+    setQualityMenuOpen(false);
+    setDisplayMenuOpen(false);
+    if (fileChannelState === "idle" || fileChannelState === "closed" || fileChannelState === "error") {
+      openFileChannel();
+    }
   };
 
-  const handleRetryFileChannel = () => {
+  const openFileChannel = () => {
     setFileChannelState("connecting");
     setFileChannelError("");
     sendWsJson({
@@ -2005,12 +2019,11 @@ export default function RemoteSessionPage({
     }
   };
 
-  const appendTransferTask = (task: FileTransferTask) => {
+  const appendTransferTasks = (tasks: FileTransferTask[]) => {
     setFileTransfers((prev) => {
-      const next = [task, ...prev];
-      const active = next.filter((tr) => tr.status === "active");
-      const finished = next.filter((tr) => tr.status !== "active").slice(0, 20);
-      return [...active, ...finished];
+      const active = prev.filter((tr) => tr.status === "active");
+      const finished = prev.filter((tr) => tr.status !== "active").slice(0, 20);
+      return [...tasks, ...active, ...finished];
     });
   };
 
@@ -2028,7 +2041,7 @@ export default function RemoteSessionPage({
       totalBytes: entry.size,
       receivedBytes: 0,
     });
-    appendTransferTask({
+    appendTransferTasks([{
       jobId,
       direction: "download",
       name: entry.name,
@@ -2037,12 +2050,12 @@ export default function RemoteSessionPage({
       transferredBytes: 0,
       startedAt: Date.now(),
       status: "active",
-    });
+    }]);
     sendWsJson({ type: "file_download", job_id: jobId, path: fullPath });
   };
 
   const handleFileUpload = async (files: File[]) => {
-    const attempt = attemptIdRef.current;
+    const pending = pendingUploadsRef.current;
     const dirPath = fileCurrentPathRef.current;
     if (!dirPath || files.length === 0) return;
 
@@ -2061,14 +2074,14 @@ export default function RemoteSessionPage({
         confirmText: t("remote.files.overwriteBtn"),
         danger: true,
       });
-      if (!ok || attemptIdRef.current !== attempt || fileCurrentPathRef.current !== dirPath) return;
+      if (!ok || pendingUploadsRef.current !== pending || fileCurrentPathRef.current !== dirPath) return;
     }
     if (stageRef.current !== "ready" || readOnlyRef.current || fileChannelState !== "ready") return;
 
-    for (const file of files) {
+    const tasks = files.map((file): FileTransferTask => {
       const jobId = nextFileJobIdRef.current++;
-      uploadRuntimeRef.current.set(jobId, { name: file.name, window: new UploadWindow(file, uploadPool) });
-      appendTransferTask({
+      pending.set(jobId, { file, dirPath });
+      return {
         jobId,
         direction: "upload",
         name: file.name,
@@ -2077,26 +2090,18 @@ export default function RemoteSessionPage({
         transferredBytes: 0,
         startedAt: Date.now(),
         status: "active",
-      });
-      sendWsJson({
-        type: "file_upload_start",
-        job_id: jobId,
-        dir_path: dirPath,
-        file_name: file.name,
-        file_size: file.size,
-        modified_time: Math.floor((file.lastModified || Date.now()) / 1000),
-      });
-    }
+      };
+    });
+    appendTransferTasks(tasks);
+    pumpUploadStarts();
   };
 
   const handleCancelFileTransfer = (jobId: number) => {
-    downloadBuffersRef.current.delete(jobId);
-    const up = uploadRuntimeRef.current.get(jobId);
-    if (up) {
-      up.window.cancelled = true;
-      uploadRuntimeRef.current.delete(jobId);
+    if (!pendingUploadsRef.current.delete(jobId)) {
+      downloadBuffersRef.current.delete(jobId);
+      sendWsJson({ type: "file_cancel", job_id: jobId });
+      settleUpload(jobId, false);
     }
-    sendWsJson({ type: "file_cancel", job_id: jobId });
     setFileTransfers((prev) =>
       prev.map((tr) => (tr.jobId === jobId ? { ...tr, status: "cancelled" } : tr)),
     );
@@ -2297,13 +2302,7 @@ export default function RemoteSessionPage({
     } else {
       pendingCanvasDropFilesRef.current.push(...files);
       if (fileChannelState === "idle" || fileChannelState === "closed" || fileChannelState === "error") {
-        setFileChannelError("");
-        setFileChannelState("connecting");
-        sendWsJson({
-          type: "file_open",
-          path: fileCurrentPathRef.current,
-          include_hidden: fileIncludeHiddenRef.current,
-        });
+        openFileChannel();
       }
     }
   };
@@ -2496,13 +2495,9 @@ export default function RemoteSessionPage({
         onToggleMobileBar={() => setMobileBarOpen((v) => !v)}
         onResetZoom={() => setZoomScale(1)}
         onToggleClipboard={() => {
-          setClipboardOpen((v) => {
-            if (!v) {
-              setFilesOpen(false);
-              setClipboardUnread(false);
-            }
-            return !v;
-          });
+          if (filesOpen) closeFileDrawer();
+          if (!clipboardOpen) setClipboardUnread(false);
+          setClipboardOpen(!clipboardOpen);
         }}
         onToggleFullscreen={() => void handleToggleFullscreen()}
         onToggleHudPinned={() => setHudPinned((v) => !v)}
@@ -2619,7 +2614,7 @@ export default function RemoteSessionPage({
           loadingDir={fileLoadingDir}
           includeHidden={fileIncludeHidden}
           transfers={fileTransfers}
-          onRetryOpen={handleRetryFileChannel}
+          onRetryOpen={openFileChannel}
           onNavigate={handleFileNavigate}
           onRefresh={handleFileRefresh}
           onToggleHidden={handleFileToggleHidden}
@@ -2633,7 +2628,7 @@ export default function RemoteSessionPage({
             setFileTransfers((prev) => prev.filter((tr) => tr.status === "active"))
           }
           onNotify={(msg, tone) => showToast(msg, tone)}
-          onClose={handleToggleFiles}
+          onClose={closeFileDrawer}
         />
       )}
 

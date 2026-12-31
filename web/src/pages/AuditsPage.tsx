@@ -49,7 +49,7 @@ type AuditFilter =
 type TimeRangeKey = "all" | "1h" | "24h" | "7d" | "30d";
 
 interface AuditsPageProps {
-  refreshTick: number;
+  auditRefreshTick: number;
   navSeq: number;
   onNavigate: NavNavigate;
 }
@@ -110,7 +110,7 @@ function buildCsvFilename(typeFilter: AuditFilter): string {
 }
 
 export function AuditsPage({
-  refreshTick,
+  auditRefreshTick,
   navSeq,
   onNavigate,
 }: AuditsPageProps) {
@@ -148,9 +148,8 @@ export function AuditsPage({
 
   const reqSeqRef = useRef(0);
   const abortRef = useRef<AbortController | null>(null);
+  const pendingSilentRefresh = useRef(false);
   const totalRef = useRef(0);
-  const pageRef = useRef(page);
-  pageRef.current = page;
   totalRef.current = total;
 
   const tzLabel = useMemo(() => getLocalTimezoneLabel(), []);
@@ -202,12 +201,17 @@ export function AuditsPage({
   }, [typeFilter, rangeFilter, deviceIdFilter, debouncedKeyword, page]);
 
   const loadAudits = useCallback(
-    async (opts: { silent?: boolean } = {}) => {
-      abortRef.current?.abort();
+    async function loadAudits(silent = false) {
+      // Filter and page changes abort in the foreground effect cleanup.
+      if (silent && abortRef.current) {
+        pendingSilentRefresh.current = true;
+        return;
+      }
+      pendingSilentRefresh.current = false;
       const ctrl = new AbortController();
       abortRef.current = ctrl;
       const seq = ++reqSeqRef.current;
-      if (!opts.silent) setLoading(true);
+      if (!silent) setLoading(true);
       try {
         const res = await listAudits(
           {
@@ -225,10 +229,12 @@ export function AuditsPage({
         if (page > lastPage) setPage(lastPage);
         setAudits(res.data);
         setTotal(res.total);
-        if (page === 1) setNewLogsCount(0);
+        setNewLogsCount(0);
       } catch (err) {
         if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
-        if (!opts.silent) {
+        if (silent) {
+          console.warn("Audit refresh failed", err);
+        } else {
           showToastRef.current(
             err instanceof Error
               ? err.message
@@ -237,8 +243,10 @@ export function AuditsPage({
           );
         }
       } finally {
-        if (seq === reqSeqRef.current) {
+        if (!ctrl.signal.aborted && seq === reqSeqRef.current) {
+          abortRef.current = null;
           setLoading(false);
+          if (pendingSilentRefresh.current) void loadAudits(true);
         }
       }
     },
@@ -247,22 +255,25 @@ export function AuditsPage({
 
   // Foreground load whenever filters or page change
   useEffect(() => {
-    void loadAudits({ silent: false });
+    setNewLogsCount(0);
+    void loadAudits();
     return () => {
       abortRef.current?.abort();
     };
   }, [loadAudits]);
 
   // Handle background auto-refresh tick without shifting pages > 1
-  const lastRefreshTickRef = useRef(refreshTick);
+  const lastRefreshTickRef = useRef(auditRefreshTick);
   useEffect(() => {
-    if (refreshTick === lastRefreshTickRef.current) return;
-    lastRefreshTickRef.current = refreshTick;
-    if (pageRef.current === 1) {
-      void loadAudits({ silent: true });
+    if (auditRefreshTick === lastRefreshTickRef.current) return;
+    lastRefreshTickRef.current = auditRefreshTick;
+    if (page === 1) {
+      void loadAudits(true);
       return;
     }
     // On page > 1, only probe total count to notify user of newly arrived entries
+    const ctrl = new AbortController();
+    const seq = reqSeqRef.current;
     void listAudits({
       page: 1,
       page_size: 1,
@@ -270,17 +281,19 @@ export function AuditsPage({
       device_id: deviceIdFilter || undefined,
       keyword: debouncedKeyword || undefined,
       from_ts: computeFromTs(rangeFilter),
-    })
+    }, ctrl.signal)
       .then((res) => {
-        if (res.total > totalRef.current) {
-          setNewLogsCount(res.total - totalRef.current);
-        }
+        if (ctrl.signal.aborted || seq !== reqSeqRef.current) return;
+        setNewLogsCount(Math.max(0, res.total - totalRef.current));
       })
-      .catch(() => {
-        // Ignore silent probe failures
+      .catch((err) => {
+        if (!ctrl.signal.aborted) console.warn("Audit count probe failed", err);
       });
+    return () => ctrl.abort();
   }, [
-    refreshTick,
+    auditRefreshTick,
+    navSeq,
+    page,
     loadAudits,
     typeFilter,
     deviceIdFilter,

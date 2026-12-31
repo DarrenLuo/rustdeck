@@ -112,6 +112,72 @@ test("stale JSON and blob 401s cannot clear a newer login, even with token reuse
   expect(results).toEqual([[401, "original"], [401, "original"]]);
 });
 
+test("a successful export still reading its body is discarded on account change or logout", async (t) => {
+  const page = await setup(t);
+  await page.goto("/devices");
+  await expect(page.locator("aside")).toBeVisible();
+  const results = await page.evaluate(async () => {
+    const api = await import("/src/api/client.ts");
+    const saved = window.fetch;
+    const results = [];
+    try {
+      for (const nextToken of ["bob", ""]) {
+        const reading = Promise.withResolvers();
+        const body = Promise.withResolvers();
+        window.fetch = async () => ({
+          status: 200, ok: true,
+          blob() { reading.resolve(); return body.promise; },
+        });
+        const pending = api.apiDownloadBlob("/api/export").then(() => "downloaded", (err) => err.name);
+        await reading.promise;
+        if (nextToken) api.setStoredToken(nextToken);
+        else api.clearStoredToken();
+        body.resolve(new Blob(["private"]));
+        results.push([await pending, api.getStoredToken()]);
+      }
+    } finally {
+      window.fetch = saved;
+    }
+    return results;
+  });
+  expect(results).toEqual([["AbortError", "bob"], ["AbortError", ""]]);
+});
+
+test("returning from a 2FA challenge never restores the password", async (t) => {
+  const page = await setup(t, "");
+  await page.route("/api/login", (route) => route.fulfill({
+    json: { type: "email_check", tfa_type: "tfa_check", secret: "challenge", user },
+  }));
+  await page.goto("/");
+  await page.locator('input[autocomplete="username"]').fill("alice");
+  const password = page.locator('input[autocomplete="current-password"]');
+  await password.fill("private");
+  await password.press("Enter");
+  await expect(page.locator('input[autocomplete="one-time-code"]')).toBeVisible();
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await expect(password).toHaveValue("");
+});
+
+test("sign out clears the console immediately and times out a stalled revocation", async (t) => {
+  const page = await setup(t);
+  await page.clock.install();
+  await page.addInitScript(() => {
+    const fetch = window.fetch;
+    window.fetch = (url, options) => {
+      if (url !== "/api/logout") return fetch(url, options);
+      window.revocation = options;
+      return new Promise((_, reject) => options.signal?.addEventListener("abort", () => reject(options.signal.reason)));
+    };
+  });
+  await page.goto("/devices");
+  await page.getByRole("button", { name: "Sign out" }).click();
+  expect(await page.evaluate((k) => [window.revocation.headers.Authorization, localStorage.getItem(k)], key))
+    .toEqual(["Bearer original", null]);
+  await expect(page.locator('input[autocomplete="username"]')).toBeVisible();
+  await page.clock.runFor(3000);
+  expect(await page.evaluate(() => window.revocation.signal.aborted)).toBe(true);
+});
+
 test("guest links scrub both URL formats, survive page reload and post credentials in request bodies", async (t) => {
   const page = await setup(t);
   for (const url of ["/share#ticket-a", "/share/ticket-a"]) {
@@ -166,10 +232,19 @@ async function socketFor(page, path) {
 test("terminal blocks input until open succeeds and retries in the same session", async (t) => {
   const page = await setup(t);
   const { send, messages } = await socketFor(page, "/terminal/123456789");
+  send({ type: "auth_required", reason: "password_needed" });
+  const password = page.locator('input[type="password"]');
+  await password.fill("private");
+  await password.press("Enter");
+  await expect.poll(() => messages.some((m) => m.type === "auth")).toBe(true);
+  send({ type: "auth_required", reason: "wrong_password" });
+  await expect(password).toHaveValue("");
   send({ type: "auth_2fa_required", message: "tfa_check" });
   await page.getByPlaceholder("000000").fill("012345");
   await page.getByRole("button", { name: "Verify Code" }).click();
   await expect.poll(() => messages.find((m) => m.type === "auth_2fa")).toEqual({ type: "auth_2fa", code: "012345" });
+  send({ type: "auth_2fa_required", message: "tfa_check" });
+  await expect(page.getByPlaceholder("000000")).toHaveValue("");
   send(ready);
   const paste = page.getByTitle("Paste local clipboard into terminal");
   await expect(paste).toBeDisabled();
@@ -250,6 +325,79 @@ test("desktop 2FA, clipboard ACKs and exact file targets work on a mocked peer",
   send({ type: "closed", reason: "Done" });
   await expect(page.getByText("Remote Session Ended")).toBeVisible();
   expect(await page.evaluate(() => window.dispatchEvent(new Event("beforeunload", { cancelable: true })))).toBe(true);
+});
+
+test("closing Files or switching drawers discards canvas drops awaiting a directory", async (t) => {
+  const page = await setup(t);
+  const { send, messages } = await socketFor(page, "/remote/123456789");
+  send(ready);
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await expect(button("Files")).toBeVisible();
+  const connecting = page.getByText("Establishing encrypted file transfer channel...");
+  const drop = async (name) => {
+    await page.locator("main").evaluate((surface, name) => {
+      const dataTransfer = new DataTransfer();
+      dataTransfer.items.add(new File(["contents"], name));
+      surface.dispatchEvent(new DragEvent("drop", { bubbles: true, dataTransfer }));
+    }, name);
+    await expect(connecting).toBeVisible();
+  };
+  const transfers = [];
+  for (const dismiss of ["Close", "Escape", "Clipboard"]) {
+    await drop("stale");
+    if (dismiss === "Escape") await page.keyboard.press("Escape");
+    else await button(dismiss).click();
+    await expect(connecting).toHaveCount(0);
+    await drop(dismiss);
+    send({ type: "file_status", state: "ready" });
+    send({ type: "file_dir", path: "/uploads", entries: [] });
+    transfers.push(dismiss);
+    await expect.poll(() => messages.filter((m) => m.type === "file_upload_start").map((m) => m.file_name))
+      .toEqual(transfers);
+    send({ type: "file_status", state: "closed", message: "Finished" });
+    await expect(page.getByText("Finished", { exact: true })).toBeVisible();
+    await button("Close").click();
+  }
+});
+
+test("file uploads start four at a time, drop cancelled work and refresh once when drained", async (t) => {
+  const page = await setup(t);
+  const { send, messages } = await socketFor(page, "/remote/123456789");
+  const starts = () => messages.filter((m) => m.type === "file_upload_start");
+  const refreshes = () => messages.filter((m) => m.type === "file_read_dir");
+  send(ready);
+  await page.getByRole("button", { name: "Files", exact: true }).click();
+  send({ type: "file_status", state: "ready" });
+  send({ type: "file_dir", path: "/uploads", entries: [] });
+  const input = page.locator('input[type="file"]');
+  const file = (i) => ({ name: "file-" + i, mimeType: "text/plain", buffer: Buffer.alloc(0) });
+  await input.setInputFiles(Array.from({ length: 68 }, (_, i) => file(i)));
+  const cancel = (i) => page.getByRole("button", { name: "Cancel: file-" + i, exact: true });
+  await expect(cancel(67)).toBeAttached();
+  await expect.poll(() => starts().length).toBe(4);
+  await cancel(4).click();
+  await cancel(1).click();
+  await expect.poll(() => starts().map((m) => m.file_name)).toEqual(["file-0", "file-1", "file-2", "file-3", "file-5"]);
+  expect(messages.filter((m) => m.type === "file_cancel").map((m) => m.job_id)).toEqual([starts()[1].job_id]);
+  send({ type: "file_error", job_id: starts()[0].job_id, error: "Denied" });
+  await expect.poll(() => starts().length).toBe(6);
+  send({ type: "file_status", state: "error", message: "Channel lost" });
+  await expect(page.getByText("Channel lost")).toBeVisible();
+  send({ type: "file_status", state: "ready" });
+  send({ type: "file_dir", path: "/new", entries: [] });
+  await input.setInputFiles([70, 71, 72, 73, 74].map(file));
+  await expect.poll(() => starts().slice(6).map((m) => m.file_name)).toEqual(["file-70", "file-71", "file-72", "file-73"]);
+  const finish = async (jobs) => {
+    for (const { job_id } of jobs) send({ type: "file_upload_ready", job_id });
+    await expect.poll(() => jobs.every(({ job_id }) =>
+      messages.some((m) => m.type === "file_upload_finish" && m.job_id === job_id))).toBe(true);
+    for (const { job_id } of jobs) send({ type: "file_done", job_id, file_num: 0 });
+  };
+  await finish(starts().slice(6));
+  await expect.poll(() => starts().length).toBe(11);
+  expect(refreshes()).toHaveLength(0);
+  await finish(starts().slice(10));
+  await expect.poll(() => refreshes().map((m) => m.path)).toEqual(["/new"]);
 });
 
 test("desktop reports congestion and one recovery, and enabling touchpad picks up the remote cursor", async (t) => {
@@ -476,8 +624,7 @@ test("device controls respect group roles, dialogs show errors and resizing rele
   await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe("");
 });
 
-test("SSE refreshes only dirty topics, replays events during a fetch and keeps the stream open", async (t) => {
-  const page = await setup(t);
+async function mockConsoleEvents(page) {
   await page.clock.install();
   await page.addInitScript(() => {
     const fetch = window.fetch;
@@ -500,6 +647,79 @@ test("SSE refreshes only dirty topics, replays events during a fetch and keeps t
       return fetch(url, options);
     };
   });
+}
+
+test("audit events leave System alone and relay events refresh only signaling and relays", async (t) => {
+  const page = await setup(t);
+  await mockConsoleEvents(page);
+  await page.route("/api/console/overview", (route) => route.fulfill({
+    json: { user: { ...user, is_admin: true }, server_info: {} },
+  }));
+  await page.goto("/system");
+  await page.waitForLoadState("networkidle");
+  expect(await page.evaluate(() => window.requests)).toEqual(expect.arrayContaining([
+    "/api/console/webhooks", "/api/console/oidc/providers", "/api/console/relays",
+  ]));
+  await page.evaluate(() => { window.requests.length = 0; window.notify("audits"); });
+  await page.waitForFunction(() => window.requests.includes("/api/console/overview"));
+  await page.evaluate(() => window.notify("relays"));
+  await page.waitForFunction(() => window.requests.includes("/api/console/relays"));
+  expect(await page.evaluate(() => window.requests)).toEqual([
+    "/api/console/overview", "/api/console/overview", "/api/console/signaling/status", "/api/console/relays",
+  ]);
+});
+
+test("audit ticks replay once after a slow page one load and navigation cancels count probes", async (t) => {
+  const page = await setup(t);
+  await mockConsoleEvents(page);
+  await page.goto("/audits");
+  await page.waitForLoadState("networkidle");
+  await page.evaluate(() => {
+    const fetch = window.fetch;
+    window.queries = [];
+    window.fetch = (url, options) => {
+      if (!url.startsWith("/api/console/audits?")) return fetch(url, options);
+      return new Promise((resolve) => {
+        window.queries.push({
+          signal: options.signal,
+          finish: (total) => resolve(Response.json({ data: [], total })),
+        });
+      });
+    };
+  });
+  const tick = async (name) => {
+    await page.route("/api/console/overview", (route) => route.fulfill({
+      json: { user: { ...user, display_name: name }, server_info: {} },
+    }), { times: 1 });
+    await page.evaluate(() => window.notify("audits"));
+    await expect(page.locator("aside")).toContainText(name);
+  };
+  await tick("First");
+  await page.waitForFunction(() => window.queries.length === 1);
+  await tick("Second");
+  await tick("Third");
+  expect(await page.evaluate(() => window.queries.map((q) => q.signal.aborted))).toEqual([false]);
+  await page.evaluate(() => window.queries[0].finish(500));
+  await page.waitForFunction(() => window.queries.length === 2);
+  const next = page.getByRole("button", { name: "Next", exact: true });
+  await next.click();
+  await page.waitForFunction(() => window.queries.length === 3);
+  expect(await page.evaluate(() => window.queries[1].signal.aborted)).toBe(true);
+  await page.evaluate(() => window.queries[2].finish(500));
+  await expect(next).toBeEnabled();
+  await tick("Fourth");
+  await page.waitForFunction(() => window.queries.length === 4);
+  await next.click();
+  await page.waitForFunction(() => window.queries.length === 5);
+  expect(await page.evaluate(() => window.queries[3].signal.aborted)).toBe(true);
+  await page.evaluate(() => { window.queries[4].finish(500); window.queries[3].finish(600); });
+  await expect(next).toBeEnabled();
+  await expect(page.getByText(/new log entries arrived/)).toHaveCount(0);
+});
+
+test("SSE refreshes only dirty topics, replays events during a fetch and keeps the stream open", async (t) => {
+  const page = await setup(t);
+  await mockConsoleEvents(page);
   await page.goto("/audits");
   await page.waitForFunction(() => window.notify && window.requests.includes("/api/console/audits"));
   await page.waitForLoadState("networkidle");

@@ -36,8 +36,13 @@ export function buildProvisioningScript(
       "if (-not (Test-Path $Exe)) { throw 'RustDesk executable not found at Program Files\\RustDesk\\rustdesk.exe' }",
       "& $Exe --config $ConfigStr",
     );
-    if (pw) {
-      lines.push(`& $Exe --password '${escapePsSingle(pw)}'`);
+    if (pw === "<REDACTED>") {
+      lines.push("& $Exe --password '<REDACTED>'");
+    } else if (pw) {
+      // PowerShell treats typographic quotes as delimiters, so keep password bytes out of its syntax.
+      const bytes = new TextEncoder().encode(pw);
+      const encoded = btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(""));
+      lines.push(`& $Exe --password ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encoded}')))`);
     }
     lines.push(
       "Restart-Service -Name 'RustDesk' -ErrorAction SilentlyContinue",

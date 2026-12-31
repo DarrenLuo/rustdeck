@@ -149,6 +149,7 @@ export function CommandPalette({
   onCloseRef.current = onClose;
 
   const items = useMemo<PaletteItem[]>(() => {
+    if (!open) return [];
     const kw = query.trim().toLowerCase();
     const kwCompact = kw.replace(/\s+/g, "");
     const list: PaletteItem[] = [];
@@ -365,6 +366,7 @@ export function CommandPalette({
 
     return list;
   }, [
+    open,
     query,
     user.is_admin,
     devices,

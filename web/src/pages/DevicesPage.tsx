@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BellOff,
@@ -172,14 +172,15 @@ export function DevicesPage({
     });
   }, [devices]);
 
-  const activeDeviceSet = useMemo(() => {
-    const s = new Set<string>();
-    for (const c of activeConns) s.add(c.device_id);
-    for (const d of devices) {
-      if (d.active_conn_count > 0) s.add(d.id);
-    }
-    return s;
-  }, [activeConns, devices]);
+  const connsByDevice = useMemo(
+    () => Map.groupBy(activeConns, (conn) => conn.device_id),
+    [activeConns],
+  );
+
+  const isActiveDevice = useCallback(
+    (device: Device) => device.active_conn_count > 0 || connsByDevice.has(device.id),
+    [connsByDevice],
+  );
 
   const groupMap = useMemo(() => {
     const map = new Map<number, DeviceGroup>();
@@ -192,10 +193,10 @@ export function DevicesPage({
       all: devices.length,
       online: devices.filter((d) => d.online).length,
       offline: devices.filter((d) => !d.online).length,
-      active: devices.filter((d) => activeDeviceSet.has(d.id)).length,
+      active: devices.filter(isActiveDevice).length,
       unbound: devices.filter((d) => d.user_id === null).length,
     }),
-    [devices, activeDeviceSet],
+    [devices, isActiveDevice],
   );
 
   const handleSortChange = (key: DeviceSortKey) => {
@@ -218,7 +219,7 @@ export function DevicesPage({
     const list = devices.filter((d) => {
       if (filter === "online" && !d.online) return false;
       if (filter === "offline" && d.online) return false;
-      if (filter === "active" && !activeDeviceSet.has(d.id)) return false;
+      if (filter === "active" && !isActiveDevice(d)) return false;
       if (filter === "unbound" && d.user_id !== null) return false;
       if (groupFilter && String(d.device_group_id ?? "") !== groupFilter) return false;
       if (platformFilter) {
@@ -274,7 +275,7 @@ export function DevicesPage({
       if (cmp !== 0) return cmp * mult;
       return a.id.localeCompare(b.id);
     });
-  }, [devices, filter, groupFilter, platformFilter, search, sort, activeDeviceSet]);
+  }, [devices, filter, groupFilter, platformFilter, search, sort, isActiveDevice]);
 
   const visibleSelectedIds = useMemo(
     () => filtered.filter((d) => selectedIds.has(d.id)).map((d) => d.id),
@@ -846,7 +847,7 @@ export function DevicesPage({
         currentUser={currentUser}
         devices={filtered}
         totalDeviceCount={devices.length}
-        activeConns={activeConns}
+        connsByDevice={connsByDevice}
         groupMap={groupMap}
         wakingId={wakingId}
         claimingId={claimingId}

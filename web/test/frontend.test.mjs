@@ -5,7 +5,7 @@ import { register } from "node:module";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { createSseParser } from "../src/api/sseParser.ts";
-import { scheduleAudioStart } from "../src/remote/audio.ts";
+import { RemoteAudioPlayer, scheduleAudioStart } from "../src/remote/audio.ts";
 import { clipboardFrame } from "../src/remote/clipboard.ts";
 import { applyCodecPreference, coalesceUint8Arrays, isCodecPreference, RemoteVideoEngine } from "../src/remote/decoder.ts";
 import {
@@ -89,6 +89,64 @@ test("video QoS reports live backlog and counts only drops since the last snapsh
   mse.feedVideoPacket(key.buffer);
   assert.deepEqual(mse.takeQosSnapshot(), { backlog: 2, dropped: 25 });
   assert.deepEqual(mse.takeQosSnapshot(), { backlog: 2, dropped: 0 });
+});
+
+test("hidden tabs skip both video pipelines and request one keyframe on resume", (t) => {
+  globalThis.window = { setInterval, clearInterval };
+  const key = Uint8Array.of(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  for (const mode of ["webcodecs", "mse"]) {
+    const request = t.mock.fn();
+    const engine = new RemoteVideoEngine(mode, { onRequestKeyframe: request });
+    t.after(() => engine.destroy());
+    const decode = t.mock.method(engine, mode === "webcodecs" ? "decodeWebCodecs" : "decodeMse", () => {});
+    engine.waitingForKey = false;
+    engine.setTabHidden(false);
+    engine.setTabHidden(true);
+    engine.feedVideoPacket(key.buffer);
+    assert.equal(engine.waitingForKey, true);
+    assert.equal(decode.mock.callCount(), 0);
+    assert.equal(request.mock.callCount(), 0);
+    engine.setTabHidden(false);
+    engine.setTabHidden(false);
+    assert.equal(request.mock.callCount(), 1);
+    engine.feedVideoPacket(key.buffer);
+    assert.equal(decode.mock.callCount(), 1);
+  }
+  t.after(() => { delete globalThis.window; });
+});
+
+test("muting and destroying audio retire scheduled sources before suspending playback", () => {
+  const player = new RemoteAudioPlayer();
+  const events = [];
+  const sources = [];
+  player.ctx = {
+    state: "running", currentTime: 1,
+    createBuffer: () => ({ duration: 0.02, getChannelData: () => new Float32Array(1) }),
+    createBufferSource() {
+      const id = sources.length;
+      const source = {
+        connect() {}, start() {},
+        stop() { events.push("stop" + id); },
+        disconnect() { events.push("disconnect" + id); },
+      };
+      sources.push(source);
+      return source;
+    },
+    async suspend() { events.push("suspend"); },
+    async close() { events.push("close"); },
+  };
+  player.gain = {};
+  player.active = true;
+  const frame = { numberOfFrames: 1, numberOfChannels: 1, format: "f32-planar", copyTo() {}, close() {} };
+  player.handleDecodedAudio(frame);
+  player.handleDecodedAudio(frame);
+  sources[0].onended();
+  player.stop();
+  assert.deepEqual(events, ["stop1", "disconnect1", "suspend"]);
+  player.active = true;
+  player.handleDecodedAudio(frame);
+  player.destroy();
+  assert.deepEqual(events.slice(3), ["stop2", "disconnect2", "suspend", "close"]);
 });
 
 test("an audio burst drops excess packets without overlapping scheduled playback", () => {
@@ -397,6 +455,18 @@ test("letterboxed zoom projection and key release use the emitted mapping", () =
     { width: 1920, height: 1080, x: -1920, y: 0 }), { x: -960, y: 540 });
   const cmd = { type: "key", chr: 93, down: true, mode: 1, modifiers: [1] };
   assert.deepEqual(releaseKey(cmd), { ...cmd, down: false });
+});
+
+test("PowerShell provisioning passes UTF-8 passwords as data and preserves redacted previews", () => {
+  const script = (permanentPassword) => buildProvisioningScript("windows", { config_string: "abc" },
+    { autoInstall: false, permanentPassword }).content;
+  const password = "密码\u2018\u2019\u201a\u201b'\"$env:PATH\r\n$(Get-Date)\t";
+  const content = script(password);
+  const encoded = Buffer.from(password, "utf8").toString("base64");
+  assert.ok(content.includes(`& $Exe --password ([System.Text.Encoding]::UTF8.GetString([System.Convert]::FromBase64String('${encoded}')))`));
+  assert.doesNotMatch(content, /Get-Date|env:PATH/);
+  assert.match(script("<REDACTED>"), /--password '<REDACTED>'/);
+  assert.doesNotMatch(script(""), /--password/);
 });
 
 test("Linux installer uses private temp dirs, verifies SHA-256 when available and falls back without python3", () => {

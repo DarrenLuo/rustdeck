@@ -29,11 +29,13 @@ import { useI18n } from "../i18n";
 
 interface SystemPageProps {
   refreshTick: number;
+  relayRefreshTick: number;
   onBackupImported: () => Promise<void>;
 }
 
 export function SystemPage({
   refreshTick,
+  relayRefreshTick,
   onBackupImported,
 }: SystemPageProps) {
   const { t } = useI18n();
@@ -323,7 +325,7 @@ export function SystemPage({
       </section>
 
       {/* Section B: Built-in Signaling Engine & Multi-hbbr Relay Pool */}
-      <SignalingRelaySection refreshTick={refreshTick} />
+      <SignalingRelaySection refreshTick={relayRefreshTick} />
 
       {/* Section C: OIDC / OAuth2 Enterprise SSO Providers */}
       <OidcProvidersSection refreshTick={refreshTick} />

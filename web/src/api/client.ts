@@ -230,5 +230,9 @@ export async function apiDownloadBlob(
     throw new ApiError(message, response.status, retryAfter);
   }
 
-  return response.blob();
+  const blob = await response.blob();
+  if (!isCurrentSession(session)) {
+    throw new DOMException("Session changed during download", "AbortError");
+  }
+  return blob;
 }

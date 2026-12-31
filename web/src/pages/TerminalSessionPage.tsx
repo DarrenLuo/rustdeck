@@ -207,6 +207,12 @@ export default function TerminalSessionPage({
     }
   }, [fontSize, sendJson]);
 
+  const resetAuthInputs = useCallback(() => {
+    setAuthPassword("");
+    setAuth2faCode("");
+    setAuthSubmitting(false);
+  }, []);
+
   const connect = useCallback(async () => {
     const seq = ++sessionSeqRef.current;
     if (wsRef.current) {
@@ -224,7 +230,7 @@ export default function TerminalSessionPage({
     setEndReason("");
     setAdminKicked(false);
     setAuthReason("");
-    setAuthSubmitting(false);
+    resetAuthInputs();
     setPid(null);
     setExitCode(null);
     setTransport(null);
@@ -293,7 +299,7 @@ export default function TerminalSessionPage({
               break;
             }
             case "auth_required": {
-              setAuthSubmitting(false);
+              resetAuthInputs();
               setAuthReason(typeof msg.reason === "string" ? msg.reason : "");
               if (msg.transport === "direct" || msg.transport === "relay") {
                 setTransport(msg.transport);
@@ -307,14 +313,12 @@ export default function TerminalSessionPage({
             }
             case "tfa_check":
             case "auth_2fa_required": {
-              setAuthSubmitting(false);
+              resetAuthInputs();
               setStage("auth_2fa");
               break;
             }
             case "ready": {
-              setAuthSubmitting(false);
-              setAuthPassword("");
-              setAuth2faCode("");
+              resetAuthInputs();
               if (msg.transport === "direct" || msg.transport === "relay") {
                 setTransport(msg.transport);
               }
@@ -376,6 +380,7 @@ export default function TerminalSessionPage({
               break;
             }
             case "closed": {
+              resetAuthInputs();
               changeShell("exited");
               setEndReason(typeof msg.reason === "string" ? msg.reason : "");
               setAdminKicked(msg.reason_code === "admin_kicked");
@@ -383,6 +388,7 @@ export default function TerminalSessionPage({
               break;
             }
             case "error": {
+              resetAuthInputs();
               changeShell("exited");
               setEndReason(typeof msg.message === "string" ? msg.message : "");
               setStage("error");
@@ -396,6 +402,7 @@ export default function TerminalSessionPage({
 
       ws.onclose = () => {
         if (seq !== sessionSeqRef.current) return;
+        resetAuthInputs();
         changeShell("exited");
         setStage((prev) => (prev === "error" || prev === "closed" ? prev : "closed"));
       };
@@ -404,7 +411,7 @@ export default function TerminalSessionPage({
       setEndReason(err instanceof Error ? err.message : tRef.current("remote.error.connectionLost"));
       setStage("error");
     }
-  }, [normalizedId, changeShell]);
+  }, [normalizedId, changeShell, resetAuthInputs]);
 
   useEffect(() => {
     void connect();
@@ -495,6 +502,7 @@ export default function TerminalSessionPage({
 
   const handleDisconnect = () => {
     sessionSeqRef.current += 1;
+    resetAuthInputs();
     changeShell("exited");
     sendJson({ type: "disconnect" });
     wsRef.current?.close();

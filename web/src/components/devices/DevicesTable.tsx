@@ -55,7 +55,7 @@ interface DevicesTableProps {
   currentUser: User;
   devices: Device[];
   totalDeviceCount: number;
-  activeConns: ActiveConnection[];
+  connsByDevice: Map<string, ActiveConnection[]>;
   groupMap: Map<number, DeviceGroup>;
   wakingId: string | null;
   claimingId: string | null;
@@ -87,7 +87,7 @@ export function DevicesTable({
   currentUser,
   devices,
   totalDeviceCount,
-  activeConns,
+  connsByDevice,
   groupMap,
   wakingId,
   claimingId,
@@ -226,7 +226,7 @@ export function DevicesTable({
       ),
     );
     const canOperate = canManage || isGroupManager;
-    const devLiveConns = activeConns.filter((c) => c.device_id === dev.id);
+    const devLiveConns = connsByDevice.get(dev.id) ?? [];
     const liveCount = Math.max(dev.active_conn_count, devLiveConns.length);
     return { canManage, devGroup, canOperate, devLiveConns, liveCount };
   };
@@ -670,19 +670,7 @@ export function DevicesTable({
           {/* Mobile Card Layout (< md) */}
           <div className="divide-y divide-[var(--border-subtle)] md:hidden">
             {devices.map((dev) => {
-              const canManage =
-                currentUser.is_admin || dev.user_id === currentUser.id;
-              const devGroup = dev.device_group_id
-                ? groupMap.get(dev.device_group_id)
-                : undefined;
-              const isGroupManager = Boolean(
-                devGroup?.members?.some(
-                  (m) => m.user_id === currentUser.id && m.role === "manage",
-                ),
-              );
-              const canOperate = canManage || isGroupManager;
-              const devLiveConns = activeConns.filter((c) => c.device_id === dev.id);
-              const liveCount = Math.max(dev.active_conn_count, devLiveConns.length);
+              const { canOperate, devLiveConns, liveCount } = getDevicePerms(dev);
               const controllerLabels = Array.from(
                 new Set(
                   devLiveConns
@@ -833,21 +821,9 @@ export function DevicesTable({
               </thead>
               <tbody className="divide-y divide-[var(--border-subtle)]">
                 {devices.map((dev) => {
-                  const canManage =
-                    currentUser.is_admin || dev.user_id === currentUser.id;
-                  const devGroup = dev.device_group_id
-                    ? groupMap.get(dev.device_group_id)
-                    : undefined;
-                  const isGroupManager = Boolean(
-                    devGroup?.members?.some(
-                      (m) => m.user_id === currentUser.id && m.role === "manage",
-                    ),
-                  );
-                  const canOperate = canManage || isGroupManager;
+                  const { canManage, devGroup, canOperate, devLiveConns, liveCount } = getDevicePerms(dev);
                   const inheritedGroup =
                     !dev.strategy_name && devGroup ? devGroup : undefined;
-                  const devLiveConns = activeConns.filter((c) => c.device_id === dev.id);
-                  const liveCount = Math.max(dev.active_conn_count, devLiveConns.length);
                   const controllerLabels = Array.from(
                     new Set(
                       devLiveConns

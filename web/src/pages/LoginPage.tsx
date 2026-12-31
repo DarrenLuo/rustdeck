@@ -79,6 +79,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
     try {
       const res = await login(username.trim(), password);
       if (res.type === "email_check" && res.tfa_type === "tfa_check") {
+        setPassword("");
         setPending2fa({
           username: res.user?.name || username.trim(),
           secret: res.secret,
@@ -339,6 +340,7 @@ export function LoginPage({ onAuthenticated }: LoginPageProps) {
                 <button
                   type="button"
                   onClick={() => {
+                    setPassword("");
                     setPending2fa(null);
                     setError("");
                     setTfaCode("");
