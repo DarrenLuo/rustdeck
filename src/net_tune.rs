@@ -9,12 +9,11 @@ use tokio::net::{TcpStream, UdpSocket};
 const TCP_KEEPALIVE_TIME: Duration = Duration::from_secs(30);
 const TCP_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(10);
 const TCP_KEEPALIVE_RETRIES: u32 = 3;
-const HIGH_THROUGHPUT_TCP_BUF: usize = 256 * 1024;
 pub const UDP_SIGNALING_BUF: usize = 2 * 1024 * 1024;
 
-pub fn configure_tcp_stream(stream: &TcpStream, keepalive: bool, high_throughput_buf: bool) {
+/// Leave TCP buffer sizes unset so the kernel can autotune them for each link.
+pub fn configure_tcp_stream(stream: &TcpStream, keepalive: bool, _high_throughput_buf: bool) {
     let _ = stream.set_nodelay(true);
-    let socket = SockRef::from(stream);
     if keepalive {
         let ka = TcpKeepalive::new().with_time(TCP_KEEPALIVE_TIME);
         // socket2 supports interval and retry counts on these platforms.
@@ -40,11 +39,7 @@ pub fn configure_tcp_stream(stream: &TcpStream, keepalive: bool, high_throughput
         let ka = ka
             .with_interval(TCP_KEEPALIVE_INTERVAL)
             .with_retries(TCP_KEEPALIVE_RETRIES);
-        let _ = socket.set_tcp_keepalive(&ka);
-    }
-    if high_throughput_buf {
-        let _ = socket.set_recv_buffer_size(HIGH_THROUGHPUT_TCP_BUF);
-        let _ = socket.set_send_buffer_size(HIGH_THROUGHPUT_TCP_BUF);
+        let _ = SockRef::from(stream).set_tcp_keepalive(&ka);
     }
 }
 

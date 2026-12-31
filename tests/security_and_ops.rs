@@ -32,6 +32,46 @@ fn sqlite_url_for(path: &std::path::Path) -> String {
 }
 
 #[tokio::test]
+async fn device_telemetry_has_a_separate_per_ip_budget() {
+    let app = build_app(Store::open(":memory:").await.unwrap(), test_config());
+    let request = |method, path| {
+        send_raw_with_headers(
+            &app,
+            method,
+            path,
+            None,
+            Some("application/json"),
+            &[("x-forwarded-for", "192.0.2.8")],
+            "{}".into(),
+        )
+    };
+
+    for _ in 0..600 {
+        assert_eq!(
+            request(Method::POST, "/api/heartbeat").await.0,
+            StatusCode::OK
+        );
+    }
+    for path in ["/api/heartbeat", "/api/sysinfo", "/api/audit/conn"] {
+        let (status, headers, _) = request(Method::POST, path).await;
+        assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{path}");
+        assert!(headers.contains_key(header::RETRY_AFTER));
+    }
+
+    // Anonymous audit note edits still use the public budget. An empty note lacks a GUID.
+    for _ in 0..120 {
+        assert_eq!(
+            request(Method::PUT, "/api/audit").await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        request(Method::PUT, "/api/audit").await.0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+}
+
+#[tokio::test]
 async fn test_security_headers_and_trust_proxy_enforcement() {
     let mut cfg = test_config();
     cfg.trust_proxy = false;

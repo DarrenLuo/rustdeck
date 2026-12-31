@@ -37,7 +37,7 @@ use crate::store::{Store, unmap_ipv4};
 use ed25519_dalek::SigningKey;
 use rand::RngCore;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -722,39 +722,35 @@ async fn compute_online_states(core: &RendezvousCore, peer_ids: &[String]) -> Ve
     if peer_ids.is_empty() {
         return Vec::new();
     }
-    // Lightweight indexed lookup for HTTP-heartbeat online devices (no full-fleet hydration)
-    let http_online = core
-        .store
-        .list_online_device_ids_in(peer_ids, core.online_timeout)
-        .await
-        .unwrap_or_default();
-
-    // Clone matching Arc<RwLock<PeerEntry>> handles under a brief read lock so core.peers.read()
-    // is never held across inner entry.read().await calls.
-    let entries: Vec<Option<Arc<RwLock<PeerEntry>>>> = {
-        let peers_guard = core.peers.read().await;
-        peer_ids
-            .iter()
-            .map(|id| {
-                if http_online.contains(id) {
-                    None
-                } else {
-                    peers_guard.get(id).cloned()
-                }
-            })
-            .collect()
+    // Release the map lock before waiting for individual entries.
+    let entries: Vec<_> = {
+        let peers = core.peers.read().await;
+        peer_ids.iter().map(|id| peers.get(id).cloned()).collect()
     };
 
     let mut flags = Vec::with_capacity(peer_ids.len());
-    for (id, entry_opt) in peer_ids.iter().zip(entries) {
-        let online = if http_online.contains(id) {
-            true
-        } else if let Some(entry) = entry_opt {
-            entry.read().await.is_online()
-        } else {
-            false
+    let mut unresolved = HashSet::new();
+    for (id, entry) in peer_ids.iter().zip(entries) {
+        let online = match entry {
+            Some(entry) => entry.read().await.is_online(),
+            None => false,
         };
         flags.push(online);
+        if !online {
+            unresolved.insert(id);
+        }
+    }
+
+    if !unresolved.is_empty() {
+        let unresolved: Vec<String> = unresolved.into_iter().cloned().collect();
+        let http_online = core
+            .store
+            .list_online_device_ids_in(&unresolved, core.online_timeout)
+            .await
+            .unwrap_or_default();
+        for (online, id) in flags.iter_mut().zip(peer_ids) {
+            *online = *online || http_online.contains(id);
+        }
     }
     encode_online_bitmap(&flags)
 }
@@ -2122,6 +2118,37 @@ mod tests {
             task.await.unwrap();
         }
         handle
+    }
+
+    #[tokio::test]
+    async fn online_states_skip_sql_for_live_peers_and_fall_back_to_heartbeats() {
+        use sea_orm::TransactionTrait;
+
+        let store = Store::open(":memory:").await.unwrap();
+        let handle = isolated_handle(store.clone()).await;
+        let core = &handle.core;
+        core.peers.write().await.insert(
+            "111".into(),
+            Arc::new(RwLock::new(PeerEntry {
+                transport: Some(PeerTransport::Udp("127.0.0.1:9999".parse().unwrap())),
+                last_seen: Some(Instant::now()),
+                ..PeerEntry::default()
+            })),
+        );
+
+        // Hold SQLite's only connection. Any attempt to query it would block.
+        let tx = store.db().begin().await.unwrap();
+        let live = ["111".into(), "111".into()];
+        let states =
+            tokio::time::timeout(Duration::from_secs(1), compute_online_states(core, &live))
+                .await
+                .unwrap();
+        assert_eq!(states, [0b1100_0000]);
+        tx.rollback().await.unwrap();
+
+        store.record_heartbeat("222", "", "", true).await.unwrap();
+        let mixed = ["111", "333", "222", "222", "111"].map(String::from);
+        assert_eq!(compute_online_states(core, &mixed).await, [0b1011_1000]);
     }
 
     #[tokio::test]

@@ -50,6 +50,7 @@ const RATE_LIMIT_MAX_KEYS: usize = 16_384;
 const RATE_LIMIT_SWEEP_INTERVAL: Duration = Duration::from_secs(10);
 
 const UNAUTH_MAX_REQUESTS: usize = 120;
+pub(crate) const DEVICE_TELEMETRY_MAX_REQUESTS: usize = 600;
 const UNAUTH_WINDOW_SECS: u64 = 60;
 
 #[derive(Debug, Default)]
@@ -280,19 +281,30 @@ struct UnauthRateState {
     last_sweep: Option<Instant>,
 }
 
-/// Sliding-window rate limiter for unauthenticated RustDesk daemon endpoints
-/// (`/api/sysinfo`, `/api/heartbeat`, `/api/audit/*`).
-///
-/// Allows up to 120 requests per 60 seconds per non-empty client IP with bounded
-/// key capacity and time-throttled pruning.
-#[derive(Debug, Default)]
+/// Per-IP sliding-window rate limiter for unauthenticated requests.
+#[derive(Debug)]
 pub struct UnauthRateLimiter {
+    max_requests: usize,
     inner: Mutex<UnauthRateState>,
+}
+
+impl Default for UnauthRateLimiter {
+    fn default() -> Self {
+        Self::with_limit(UNAUTH_MAX_REQUESTS)
+    }
 }
 
 impl UnauthRateLimiter {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn with_limit(max_requests: usize) -> Self {
+        assert!(max_requests > 0);
+        Self {
+            max_requests,
+            inner: Mutex::default(),
+        }
     }
 
     pub fn check_and_record(&self, ip: &str) -> Result<(), u64> {
@@ -321,10 +333,8 @@ impl UnauthRateLimiter {
         let entries = state.buckets.entry(norm_ip.to_string()).or_default();
         entries.retain(|ts| now.saturating_duration_since(*ts) < window);
 
-        if entries.len() >= UNAUTH_MAX_REQUESTS {
-            let cutoff_idx = entries.len() - UNAUTH_MAX_REQUESTS;
-            let oldest_relevant = entries[cutoff_idx];
-            let elapsed = now.saturating_duration_since(oldest_relevant);
+        if entries.len() >= self.max_requests {
+            let elapsed = now.saturating_duration_since(entries[0]);
             let remaining = window.saturating_sub(elapsed).as_secs().max(1);
             return Err(remaining);
         }
@@ -340,6 +350,7 @@ pub struct AppState {
     pub config: Config,
     pub login_limiter: Arc<LoginRateLimiter>,
     pub unauth_limiter: Arc<UnauthRateLimiter>,
+    pub device_limiter: Arc<UnauthRateLimiter>,
     pub setup_token: Arc<console::setup::SetupTokenGuard>,
     pub remote_manager: Arc<crate::remote::RemoteSessionManager>,
     pub oidc_flows: Arc<crate::oidc::OidcFlowManager>,

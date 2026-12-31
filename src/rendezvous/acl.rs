@@ -6,7 +6,6 @@ use crate::rendezvous::wire::build_view_only_permissions_mask;
 use crate::store::{IpCidr, RelayNode, Store, parse_cidr_list, unmap_ipv4};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::time::Duration;
 
 /// Pre-parsed relay node cached in memory for zero-allocation signaling lookups.
 #[derive(Debug, Clone)]
@@ -320,22 +319,13 @@ pub async fn evaluate_signaling_acl(
     }
 
     // Look up target device in RustDeck inventory (fail closed on transient DB errors)
-    let device_opt = match store
-        .get_device_by_device_id(target_peer_id, Duration::from_secs(90))
-        .await
-    {
-        Ok(dev) => Some(dev),
-        Err(crate::error::AppError::NotFound(_)) => None,
-        Err(_) => {
-            return AclDecision::Deny("Failed to verify target device status".to_string());
-        }
+    let Ok(target) = store.get_device_signaling_target(target_peer_id).await else {
+        return AclDecision::Deny("Failed to verify target device status".to_string());
     };
-    if let Some(ref dev) = device_opt
-        && dev.status != 1
-    {
+    if target.is_some_and(|target| target.status != 1) {
         return AclDecision::Deny("Target device is disabled by administrator".to_string());
     }
-    let target_group_id = device_opt.as_ref().and_then(|d| d.device_group_id);
+    let target_group_id = target.and_then(|target| target.device_group_id);
 
     // Internal Web Remote bridge has already enforced RBAC / Guest Share permissions on HTTP layer
     if is_internal {
@@ -438,7 +428,7 @@ pub async fn evaluate_signaling_acl(
             }
             // In strict mode, non-admins may only connect to devices registered in RustDeck
             // inventory (preventing personal address-book bypasses for unmanaged peers).
-            if device_opt.is_none() {
+            if target.is_none() {
                 return AclDecision::Deny(
                     "Access denied: target device is not managed by RustDeck".to_string(),
                 );

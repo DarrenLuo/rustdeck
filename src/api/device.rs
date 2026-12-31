@@ -1,7 +1,7 @@
 use crate::{
     api::{AppState, ClientIp, extract_bearer_token, parse_json_body},
     error::{AppError, AppResult},
-    store::{CreateAuditInput, SysinfoUpsert, clean_device_id},
+    store::{CreateAuditInput, HeartbeatOutcome, SysinfoUpsert, clean_device_id},
 };
 use axum::{
     Json,
@@ -69,7 +69,7 @@ pub async fn sysinfo(
     ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> AppResult<Response> {
-    if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+    if let Err(retry_after) = state.device_limiter.check_and_record(&client_ip) {
         return Ok(rate_limited_response(retry_after));
     }
 
@@ -132,7 +132,7 @@ pub async fn heartbeat(
     ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> AppResult<Response> {
-    if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+    if let Err(retry_after) = state.device_limiter.check_and_record(&client_ip) {
         return Ok(rate_limited_response(retry_after));
     }
 
@@ -142,7 +142,11 @@ pub async fn heartbeat(
         return Ok(Json(json!({})).into_response());
     }
 
-    let need_sysinfo = match state
+    let HeartbeatOutcome::Accepted {
+        need_sysinfo,
+        strategy_id,
+        device_group_id,
+    } = state
         .store
         .record_heartbeat(
             &device_id,
@@ -151,11 +155,8 @@ pub async fn heartbeat(
             state.config.allow_unbound_register,
         )
         .await?
-    {
-        crate::store::HeartbeatOutcome::Rejected => {
-            return Ok(Json(json!({})).into_response());
-        }
-        crate::store::HeartbeatOutcome::Accepted { need_sysinfo } => need_sysinfo,
+    else {
+        return Ok(Json(json!({})).into_response());
     };
 
     let conns = req.conns.unwrap_or_default();
@@ -170,9 +171,10 @@ pub async fn heartbeat(
     if state.store.update_live_conns(&device_id, &conns) {
         state.events.emit("conns");
     }
+    let client_modified_at = req.modified_at.unwrap_or(0);
     let strategy = state
         .store
-        .get_effective_strategy_for_device(&device_id)
+        .get_effective_strategy_if_changed(strategy_id, device_group_id, client_modified_at)
         .await?;
     let disconnects = state.store.take_pending_disconnects(&device_id);
 
@@ -184,15 +186,12 @@ pub async fn heartbeat(
         resp.insert("disconnect".to_string(), json!(disconnects));
     }
 
-    let client_modified_at = req.modified_at.unwrap_or(0);
-    if let Some(strategy) = strategy
-        && strategy.revision != client_modified_at
-    {
+    if let Some((revision, config_options)) = strategy {
         resp.insert(
             "strategy".to_string(),
-            json!({ "config_options": strategy.config_options }),
+            json!({ "config_options": config_options }),
         );
-        resp.insert("modified_at".to_string(), json!(strategy.revision));
+        resp.insert("modified_at".to_string(), json!(revision));
     }
 
     Ok(Json(Value::Object(resp)).into_response())
@@ -305,7 +304,7 @@ async fn record_audit_event(
     audit_type: &str,
     body: &Bytes,
 ) -> AppResult<Response> {
-    if let Err(retry_after) = state.unauth_limiter.check_and_record(&client_ip) {
+    if let Err(retry_after) = state.device_limiter.check_and_record(&client_ip) {
         return Ok(rate_limited_response(retry_after));
     }
 

@@ -100,6 +100,9 @@ fn build_app_with_events(
         config,
         login_limiter: Arc::new(api::LoginRateLimiter::new()),
         unauth_limiter: Arc::new(api::UnauthRateLimiter::new()),
+        device_limiter: Arc::new(api::UnauthRateLimiter::with_limit(
+            api::DEVICE_TELEMETRY_MAX_REQUESTS,
+        )),
         setup_token: Arc::new(api::console::setup::SetupTokenGuard::new(setup_token)),
         remote_manager,
         oidc_flows: Arc::new(oidc::OidcFlowManager::new()),

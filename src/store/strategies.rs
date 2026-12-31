@@ -4,7 +4,7 @@ use crate::store::{Store, clean_device_id, now_ts};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, Set, Value,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, Value,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -292,6 +292,45 @@ impl Store {
             .collect())
     }
 
+    /// Resolve the assignments read by the heartbeat without hydrating console counts.
+    pub async fn get_effective_strategy_if_changed(
+        &self,
+        strategy_id: Option<i64>,
+        device_group_id: Option<i64>,
+        client_modified_at: i64,
+    ) -> AppResult<Option<(i64, BTreeMap<String, String>)>> {
+        let effective_id = match (strategy_id, device_group_id) {
+            (None, Some(gid)) => device_group::Entity::find_by_id(gid)
+                .select_only()
+                .column(device_group::Column::StrategyId)
+                .into_tuple::<Option<i64>>()
+                .one(self.db())
+                .await?
+                .flatten(),
+            _ => strategy_id,
+        };
+        let Some(id) = effective_id else {
+            return Ok(None);
+        };
+        let Some((revision, options_json)) = strategy::Entity::find_by_id(id)
+            .select_only()
+            .column(strategy::Column::Revision)
+            .column(strategy::Column::ConfigOptionsJson)
+            .into_tuple::<(i64, String)>()
+            .one(self.db())
+            .await?
+        else {
+            return Ok(None);
+        };
+        if revision == client_modified_at {
+            return Ok(None);
+        }
+        let options = serde_json::from_str(&options_json).map_err(|err| {
+            AppError::internal(format!("Invalid options for strategy {id}: {err}"))
+        })?;
+        Ok(Some((revision, sanitize_strategy_options(&options))))
+    }
+
     /// Resolves the effective strategy for `device_id`: direct device assignment
     /// takes precedence, falling back to its device group's strategy.
     pub async fn get_effective_strategy_for_device(
@@ -340,6 +379,52 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn heartbeat_strategy_checks_revision_before_parsing_direct_or_inherited_options() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let mut store = Store::open(":memory:").await.unwrap();
+        let policy = store
+            .create_strategy("Policy", "", &BTreeMap::new())
+            .await
+            .unwrap();
+        let group = store
+            .create_device_group("Ops", "", &[], Some(policy.id))
+            .await
+            .unwrap();
+        let queries = Arc::new(AtomicUsize::new(0));
+        let count = queries.clone();
+        store.db.set_metric_callback(move |_| {
+            count.fetch_add(1, Ordering::Relaxed);
+        });
+
+        // Bypass write-time sanitization to exercise the heartbeat read path.
+        let dirty = r#"{" API-SERVER ":"blocked"," enable-clipboard ":"N"}"#;
+        let clean = BTreeMap::from([("enable-clipboard".into(), "N".into())]);
+        for (raw, revision, expected) in [
+            ("invalid", policy.revision, None),
+            (dirty, 0, Some((policy.revision, clean))),
+        ] {
+            strategy::Entity::update_many()
+                .col_expr(strategy::Column::ConfigOptionsJson, Expr::value(raw))
+                .exec(store.db())
+                .await
+                .unwrap();
+            for (direct, expected_queries) in [(Some(policy.id), 1), (None, 2)] {
+                queries.store(0, Ordering::Relaxed);
+                let result = store
+                    .get_effective_strategy_if_changed(direct, Some(group.id), revision)
+                    .await
+                    .unwrap();
+                assert_eq!(queries.load(Ordering::Relaxed), expected_queries);
+                assert_eq!(result, expected);
+            }
+        }
+    }
 
     #[test]
     fn sanitize_strips_all_blocked_options_and_keeps_policy_options() {

@@ -4,7 +4,7 @@ use crate::store::entities::{ab_peer, device, device_group_access};
 use crate::store::{Store, clean_device_id, non_empty_or, normalize_platform, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionTrait,
+    TransactionTrait, sea_query::Expr,
 };
 use std::time::Duration;
 
@@ -191,7 +191,7 @@ impl Store {
             .one(&tx)
             .await?;
 
-        let (final_hostname, final_os_username, final_platform) = if let Some(ex) = existing {
+        if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
             if !ex_uuid.is_empty() && ex_uuid != in_uuid {
                 tracing::warn!(
@@ -206,7 +206,7 @@ impl Store {
             let os_username = non_empty_or(in_os_username, &ex.os_username);
             let os = non_empty_or(in_os, &ex.os);
             let platform = if !in_platform.is_empty() {
-                in_platform
+                in_platform.clone()
             } else if !ex.platform.is_empty() {
                 ex.platform.clone()
             } else {
@@ -219,10 +219,10 @@ impl Store {
 
             let mut active: device::ActiveModel = ex.into();
             active.uuid = Set(uuid);
-            active.hostname = Set(hostname.clone());
-            active.os_username = Set(os_username.clone());
+            active.hostname = Set(hostname);
+            active.os_username = Set(os_username);
             active.os = Set(os);
-            active.platform = Set(platform.clone());
+            active.platform = Set(platform);
             active.cpu = Set(cpu);
             active.memory = Set(memory);
             active.version = Set(version);
@@ -230,7 +230,6 @@ impl Store {
             active.last_seen_at = Set(now);
             active.updated_at = Set(now);
             active.update(&tx).await?;
-            (hostname, os_username, platform)
         } else {
             if !allow_unbound_register {
                 tracing::warn!(
@@ -264,32 +263,22 @@ impl Store {
                 watch_offline: Set(0),
             };
             active.insert(&tx).await?;
-            (
-                in_hostname.to_string(),
-                in_os_username.to_string(),
-                in_platform,
-            )
-        };
-
-        let matching_peers = ab_peer::Entity::find()
-            .filter(ab_peer::Column::PeerId.eq(&clean_id))
-            .all(&tx)
-            .await?;
-
-        for peer in matching_peers {
-            let mut peer_am: ab_peer::ActiveModel = peer.into();
-            if !final_os_username.is_empty() {
-                peer_am.username = Set(final_os_username.clone());
-            }
-            if !final_hostname.is_empty() {
-                peer_am.hostname = Set(final_hostname.clone());
-            }
-            if !final_platform.is_empty() {
-                peer_am.platform = Set(final_platform.clone());
-            }
-            peer_am.updated_at = Set(now);
-            peer_am.update(&tx).await?;
         }
+
+        // An omitted field must leave each book's own value intact.
+        let mut peers = ab_peer::Entity::update_many()
+            .filter(ab_peer::Column::PeerId.eq(&clean_id))
+            .col_expr(ab_peer::Column::UpdatedAt, Expr::value(now));
+        for (column, value) in [
+            (ab_peer::Column::Username, in_os_username),
+            (ab_peer::Column::Hostname, in_hostname),
+            (ab_peer::Column::Platform, in_platform.as_str()),
+        ] {
+            if !value.is_empty() {
+                peers = peers.col_expr(column, Expr::value(value));
+            }
+        }
+        peers.exec(&tx).await?;
 
         tx.commit().await?;
         Ok(true)
@@ -322,7 +311,7 @@ impl Store {
             .one(&tx)
             .await?;
 
-        let need_sysinfo = if let Some(ex) = existing {
+        let outcome = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
             // Reject explicit UUID spoofing, while still allowing legacy clients that omit
             // `uuid` on heartbeat to maintain online presence without changing the stored UUID.
@@ -334,7 +323,11 @@ impl Store {
                 return Ok(HeartbeatOutcome::Rejected);
             }
 
-            let need = ex.hostname.trim().is_empty() || ex.os.trim().is_empty();
+            let accepted = HeartbeatOutcome::Accepted {
+                need_sysinfo: ex.hostname.trim().is_empty() || ex.os.trim().is_empty(),
+                strategy_id: ex.strategy_id,
+                device_group_id: ex.device_group_id,
+            };
             let final_uuid = non_empty_or(in_uuid, &ex.uuid);
             let final_ip = non_empty_or(in_ip, &ex.ip);
 
@@ -344,7 +337,7 @@ impl Store {
             active.last_seen_at = Set(now);
             active.updated_at = Set(now);
             active.update(&tx).await?;
-            need
+            accepted
         } else {
             if !allow_unbound_register {
                 return Ok(HeartbeatOutcome::Rejected);
@@ -374,11 +367,15 @@ impl Store {
                 watch_offline: Set(0),
             };
             active.insert(&tx).await?;
-            true
+            HeartbeatOutcome::Accepted {
+                need_sysinfo: true,
+                strategy_id: None,
+                device_group_id: None,
+            }
         };
 
         tx.commit().await?;
-        Ok(HeartbeatOutcome::Accepted { need_sysinfo })
+        Ok(outcome)
     }
 
     /// Touches a device on `/api/currentUser`, binding `user_id` only if the device
@@ -471,5 +468,85 @@ impl Store {
 
         tx.commit().await?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::AddABPeerInput;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    #[tokio::test]
+    async fn sysinfo_updates_matching_address_books_once_and_preserves_empty_fields() {
+        let mut store = Store::open(":memory:").await.unwrap();
+        store
+            .upsert_device_sysinfo(
+                SysinfoUpsert {
+                    device_id: "123".into(),
+                    os_username: "previous-user".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        let owner = store
+            .create_user("owner", "OwnerPass123!", "", "", "", false)
+            .await
+            .unwrap();
+        for name in ["Ops", "Support"] {
+            let book = store
+                .create_shared_address_book(owner.id, name, "", "", &[])
+                .await
+                .unwrap();
+            store
+                .upsert_ab_peer(
+                    &book.guid,
+                    AddABPeerInput {
+                        id: "123".into(),
+                        username: name.into(),
+                        alias: name.into(),
+                        hostname: "old-host".into(),
+                        platform: "Windows".into(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap();
+        }
+
+        let peer_queries = Arc::new(AtomicUsize::new(0));
+        let count = peer_queries.clone();
+        store.db.set_metric_callback(move |info| {
+            if info.statement.sql.contains("ab_peers") {
+                count.fetch_add(1, Ordering::Relaxed);
+            }
+        });
+        store
+            .upsert_device_sysinfo(
+                SysinfoUpsert {
+                    device_id: "1 23".into(),
+                    hostname: "new-host".into(),
+                    os: "Ubuntu".into(),
+                    ..Default::default()
+                },
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(peer_queries.load(Ordering::Relaxed), 1);
+
+        // Read the stored rows directly, since list_ab_peers overlays live device data.
+        let peers = ab_peer::Entity::find().all(store.db()).await.unwrap();
+        assert_eq!(peers.len(), 2);
+        for peer in peers {
+            assert_eq!(peer.hostname, "new-host");
+            assert_eq!(peer.platform, "Linux");
+            assert_eq!(peer.username, peer.alias);
+        }
     }
 }

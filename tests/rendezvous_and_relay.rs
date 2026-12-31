@@ -44,13 +44,19 @@ use tokio::sync::watch;
 use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
 
 #[tokio::test]
-async fn tuned_tcp_stream_disables_nagle() {
+async fn tuned_tcp_stream_preserves_kernel_buffers_and_enables_keepalive_and_nodelay() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let stream = TcpStream::connect(listener.local_addr().unwrap())
         .await
         .unwrap();
+    let socket = socket2::SockRef::from(&stream);
+    let recv = socket.recv_buffer_size().unwrap();
+    let send = socket.send_buffer_size().unwrap();
     configure_tcp_stream(&stream, true, true);
     assert!(stream.nodelay().unwrap());
+    assert!(socket.keepalive().unwrap());
+    assert_eq!(socket.recv_buffer_size().unwrap(), recv);
+    assert_eq!(socket.send_buffer_size().unwrap(), send);
 }
 
 #[tokio::test]
@@ -816,6 +822,54 @@ async fn test_rendezvous_punch_hole_tcp_udp_lan_and_webrtc_ice() {
 // =============================================================================
 // Test 3: Strict Signaling ACL, Disabled Device Hard-Block & View-Only ControlPermissions
 // =============================================================================
+
+#[tokio::test]
+async fn signaling_target_reports_only_known_device_status_and_group() {
+    let store = Store::open(":memory:").await.unwrap();
+    let id = "444555666";
+    assert!(
+        store
+            .get_device_signaling_target(id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let group = store
+        .create_device_group("Ops", "", &[], None)
+        .await
+        .unwrap();
+    let timeout = Duration::from_secs(90);
+    store
+        .create_manual_device(id, "", "", "", None, Some(group.id), timeout)
+        .await
+        .unwrap();
+    let target = store
+        .get_device_signaling_target(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((target.status, target.device_group_id), (1, Some(group.id)));
+
+    store
+        .update_device(
+            id,
+            UpdateDeviceInput {
+                status: Some(0),
+                device_group_id: Some(None),
+                ..Default::default()
+            },
+            timeout,
+        )
+        .await
+        .unwrap();
+    let target = store
+        .get_device_signaling_target(id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((target.status, target.device_group_id), (0, None));
+}
 
 #[tokio::test]
 async fn test_signaling_acl_modes_disabled_device_and_view_only_permissions() {

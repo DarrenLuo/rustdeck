@@ -61,10 +61,20 @@ pub struct Device {
     pub updated_at: i64,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct DeviceSignalingTarget {
+    pub status: i32,
+    pub device_group_id: Option<i64>,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HeartbeatOutcome {
     Rejected,
-    Accepted { need_sysinfo: bool },
+    Accepted {
+        need_sysinfo: bool,
+        strategy_id: Option<i64>,
+        device_group_id: Option<i64>,
+    },
 }
 
 #[derive(Debug, Default, Clone)]
@@ -237,6 +247,28 @@ async fn hydrate_devices<C: ConnectionTrait>(
 }
 
 impl Store {
+    pub async fn get_device_signaling_target(
+        &self,
+        device_id: &str,
+    ) -> AppResult<Option<DeviceSignalingTarget>> {
+        let Some((status, device_group_id)) = device::Entity::find()
+            .select_only()
+            .column(device::Column::Status)
+            .column(device::Column::DeviceGroupId)
+            .filter(device::Column::DeviceId.eq(clean_device_id(device_id)))
+            .into_tuple::<(i64, Option<i64>)>()
+            .one(self.db())
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(DeviceSignalingTarget {
+            status: i32::try_from(status)
+                .map_err(|_| AppError::internal("Invalid device status"))?,
+            device_group_id,
+        }))
+    }
+
     pub async fn get_device_by_device_id(
         &self,
         device_id: &str,
