@@ -252,6 +252,9 @@ pub async fn change_password(
             state
                 .login_limiter
                 .record_success(&client_ip, &session.user.username);
+            state
+                .remote_manager
+                .kick_sessions_by_user_except_session(session.user.id, session.session_id);
             Ok(Json(json!({ "ok": true })))
         }
         Err(err) => {

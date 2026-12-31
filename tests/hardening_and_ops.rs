@@ -1444,13 +1444,23 @@ async fn overview_counts_match_fleet_lists_and_live_session_visibility() {
 
     let remote = Arc::new(RemoteSessionManager::new(4));
     for (device, actor) in [("102", &root), ("103", &root), ("external", &viewer)] {
-        remote.register_active(
-            device.into(),
-            String::new(),
-            actor.id,
-            actor.username.clone(),
-            String::new(),
-        );
+        remote.register_active(&rustdeck::remote::RemoteTicketPayload {
+            user_id: actor.id,
+            auth_session_id: None,
+            username: actor.username.clone(),
+            display_name: actor.display_name.clone(),
+            is_admin: actor.is_admin,
+            device_id: device.into(),
+            device_hostname: String::new(),
+            saved_password: None,
+            client_ip: String::new(),
+            read_only: false,
+            allow_file_transfer: false,
+            watermark_text: None,
+            expires_at: None,
+            share_id: None,
+            session_mode: rustdeck::remote::RemoteSessionMode::Desktop,
+        });
     }
     let token = s.create_token(viewer.id, "", "", 1).await.unwrap();
     let app = build_app_with_remote_manager(s, test_config(), None, remote);

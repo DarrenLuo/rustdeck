@@ -180,6 +180,7 @@ pub async fn revoke_session(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     state.store.revoke_session_by_id(id, &session.user).await?;
+    state.remote_manager.kick_sessions_by_session(id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -191,5 +192,8 @@ pub async fn revoke_other_sessions(
         .store
         .revoke_other_sessions(session.user.id, &session.token)
         .await?;
+    state
+        .remote_manager
+        .kick_sessions_by_user_except_session(session.user.id, session.session_id);
     Ok(Json(json!({ "revoked": revoked })))
 }

@@ -111,7 +111,7 @@ pub async fn create_ticket(
         .remote_manager
         .issue_ticket(RemoteTicketPayload {
             user_id: session.user.id,
-            auth_session_id: None,
+            auth_session_id: session.session_id,
             username: session.user.username.clone(),
             display_name: session.user.display_name.clone(),
             is_admin: session.user.is_admin,
@@ -122,7 +122,7 @@ pub async fn create_ticket(
             read_only: access.read_only,
             allow_file_transfer,
             watermark_text: watermark_text.clone(),
-            expires_at: None,
+            expires_at: (session.expires_at > 0).then_some(session.expires_at),
             share_id: None,
             session_mode,
         })

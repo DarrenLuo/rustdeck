@@ -239,6 +239,9 @@ pub async fn update_device(
         .store
         .update_device(&device_id, input, timeout)
         .await?;
+    if updated.status != 1 {
+        state.remote_manager.kick_sessions_by_device(&device_id);
+    }
     Ok(Json(updated))
 }
 
@@ -349,6 +352,7 @@ pub async fn delete_device(
     }
 
     state.store.delete_device(&device_id).await?;
+    state.remote_manager.kick_sessions_by_device(&device_id);
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -714,7 +718,12 @@ pub async fn batch_devices(
         };
 
         match result {
-            Ok(()) => succeeded.push(device_id),
+            Ok(()) => {
+                if (action == "set_status" && req.status == Some(0)) || action == "delete" {
+                    state.remote_manager.kick_sessions_by_device(&device_id);
+                }
+                succeeded.push(device_id);
+            }
             Err(err) => failed.push(json!({ "device_id": device_id, "error": err.to_string() })),
         }
     }

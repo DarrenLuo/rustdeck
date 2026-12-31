@@ -2353,3 +2353,224 @@ async fn test_web_remote_guest_share_read_only_watermark_and_live_revoke_kick() 
     hbbs_task.abort();
     hbbr_task.abort();
 }
+
+#[tokio::test]
+async fn revocation_endpoints_kick_bound_web_remote_sessions_and_tickets() {
+    let mut cfg = test_config();
+    cfg.hbbs_upstream = "127.0.0.1:21116".into();
+    let (_, store) = setup_app_with_config(cfg.clone()).await;
+    let manager = Arc::new(RemoteSessionManager::new(8));
+    let app = rustdeck::build_app_with_remote_manager(store, cfg, None, manager.clone());
+
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    // Create a non-admin operator and two devices owned by that operator.
+    let created_user = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({
+            "username": "alice",
+            "password": "alice-password-123",
+            "is_admin": false
+        })),
+    )
+    .await;
+    let alice_id = created_user["id"].as_i64().unwrap();
+
+    for device_id in ["300001", "300002"] {
+        let (status, _) = post_sysinfo(
+            &app,
+            None,
+            json!({
+                "id": device_id,
+                "uuid": format!("uuid-{device_id}"),
+                "hostname": format!("host-{device_id}"),
+                "os": "Linux"
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        expect_ok_json(
+            &app,
+            Method::PUT,
+            &format!("/api/console/devices/{device_id}"),
+            Some(&admin_token),
+            Some(json!({ "user_id": alice_id })),
+        )
+        .await;
+    }
+
+    // Two distinct login sessions for alice.
+    let alice_tok_1 = login_as(&app, "alice", "alice-password-123").await;
+    let alice_tok_2 = login_as(&app, "alice", "alice-password-123").await;
+    let sessions_json = get_json(&app, "/api/console/sessions", Some(&alice_tok_1))
+        .await
+        .1;
+    let alice_sid_1 = sessions_json["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["is_current"] == true)
+        .unwrap()["id"]
+        .as_i64()
+        .unwrap();
+
+    // 1) Session-scoped revocation: session 1 active + pending ticket must both be terminated,
+    // while session 2 stays alive.
+    let t1_active = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&alice_tok_1),
+        Some(json!({ "device_id": "300001", "mode": "desktop" })),
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t1_pending = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&alice_tok_1),
+        Some(json!({ "device_id": "300001", "mode": "desktop" })),
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t2_active = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&alice_tok_2),
+        Some(json!({ "device_id": "300001", "mode": "desktop" })),
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let p1 = manager.consume_ticket(&t1_active).unwrap();
+    assert_eq!(p1.auth_session_id, Some(alice_sid_1));
+    assert!(p1.expires_at.is_some());
+    let (_g1, kick1) = manager.register_active_guard(&p1);
+
+    let p2 = manager.consume_ticket(&t2_active).unwrap();
+    let (_g2, kick2) = manager.register_active_guard(&p2);
+
+    expect_ok_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/console/sessions/{alice_sid_1}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert!(
+        *kick1.borrow(),
+        "revoked login session must kick its remote session"
+    );
+    assert!(
+        manager.consume_ticket(&t1_pending).is_none(),
+        "revoked login session must purge pending tickets"
+    );
+    assert!(
+        !*kick2.borrow(),
+        "unrelated login session must remain active"
+    );
+
+    // 2) Logout kicks the session bound to that bearer token.
+    let (status, _, _) = post_json(&app, "/api/logout", Some(&alice_tok_2), Some(json!({}))).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(*kick2.borrow(), "logout must kick its bound remote session");
+
+    // 3) Disabling a user kicks their active remote sessions.
+    let alice_tok_3 = login_as(&app, "alice", "alice-password-123").await;
+    let t3 = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&alice_tok_3),
+        Some(json!({ "device_id": "300001", "mode": "terminal" })),
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_g3, kick3) = manager.register_active_guard(&manager.consume_ticket(&t3).unwrap());
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/users/{alice_id}"),
+        Some(&admin_token),
+        Some(json!({ "status": 0 })),
+    )
+    .await;
+    assert!(
+        *kick3.borrow(),
+        "disabling user must kick active remote sessions"
+    );
+
+    // 4) Disabling a device (single and batch) kicks active sessions targeting that device.
+    let t_dev1 = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&admin_token),
+        Some(json!({ "device_id": "300001", "mode": "desktop" })),
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let t_dev2 = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/remote/ticket",
+        Some(&admin_token),
+        Some(json!({ "device_id": "300002", "mode": "desktop" })),
+    )
+    .await["ticket"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (_gd1, kick_d1) = manager.register_active_guard(&manager.consume_ticket(&t_dev1).unwrap());
+    let (_gd2, kick_d2) = manager.register_active_guard(&manager.consume_ticket(&t_dev2).unwrap());
+
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        "/api/console/devices/300001",
+        Some(&admin_token),
+        Some(json!({ "status": 0 })),
+    )
+    .await;
+    assert!(
+        *kick_d1.borrow(),
+        "disabling device must kick active remote sessions"
+    );
+    assert!(
+        !*kick_d2.borrow(),
+        "other device session must remain active"
+    );
+
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&admin_token),
+        Some(json!({
+            "action": "set_status",
+            "device_ids": ["300002"],
+            "status": 0
+        })),
+    )
+    .await;
+    assert!(
+        *kick_d2.borrow(),
+        "batch set_status=0 must kick active remote sessions"
+    );
+}

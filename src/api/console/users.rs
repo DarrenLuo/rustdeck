@@ -103,6 +103,7 @@ pub async fn update_user(
     require_admin(&session)?;
     let req: UpdateUserRequest = parse_json_body(&body)?;
     let new_password = req.password.filter(|p| !p.is_empty());
+    let password_changed = new_password.is_some();
 
     let user = state
         .store
@@ -118,6 +119,9 @@ pub async fn update_user(
             },
         )
         .await?;
+    if user.status != 1 || password_changed {
+        state.remote_manager.kick_sessions_by_user(user.id);
+    }
     Ok(Json(user))
 }
 
@@ -131,6 +135,7 @@ pub async fn delete_user(
         return Err(AppError::bad_request("Cannot delete current user"));
     }
     state.store.delete_user(id).await?;
+    state.remote_manager.kick_sessions_by_user(id);
     Ok(Json(json!({ "ok": true })))
 }
 

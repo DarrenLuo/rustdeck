@@ -568,5 +568,8 @@ pub async fn logout(
     AuthSession(session): AuthSession,
 ) -> AppResult<Json<Value>> {
     state.store.delete_token(&session.token).await?;
+    if let Some(session_id) = session.session_id {
+        state.remote_manager.kick_sessions_by_session(session_id);
+    }
     Ok(Json(json!({})))
 }
