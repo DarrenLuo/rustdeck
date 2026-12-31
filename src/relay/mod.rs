@@ -408,7 +408,7 @@ async fn handle_relay_leg(
     permit: OwnedSemaphorePermit,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    crate::net_tune::configure_tcp_stream(&stream, true, true);
+    crate::net_tune::configure_tcp_stream(&stream, true);
 
     let frame = match tokio::time::timeout(
         HANDSHAKE_READ_TIMEOUT,

@@ -497,7 +497,7 @@ async fn handle_connection(
     signing_key: &SigningKey,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), String> {
-    crate::net_tune::configure_tcp_stream(&client, true, false);
+    crate::net_tune::configure_tcp_stream(&client, true);
 
     match accept_key_exchange_or_plaintext(&mut client, signing_key, MAX_FRAME_LEN).await? {
         NegotiatedStream::Closed => Ok(()),
@@ -595,7 +595,7 @@ async fn connect_upstream(upstream_addr: &str) -> Result<TcpStream, String> {
         .await
         .map_err(|_| format!("timed out connecting to upstream hbbs '{upstream_addr}'"))?
         .map_err(|e| format!("failed to connect to upstream hbbs '{upstream_addr}': {e}"))?;
-    crate::net_tune::configure_tcp_stream(&stream, true, false);
+    crate::net_tune::configure_tcp_stream(&stream, true);
     Ok(stream)
 }
 

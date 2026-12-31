@@ -674,7 +674,7 @@ async fn connect_via_hbbr_once(
         .await
         .map_err(|_| format!("Timed out connecting to hbbs ({hbbs_addr})"))?
         .map_err(|e| format!("Failed to connect to hbbs ({hbbs_addr}): {e}"))?;
-    crate::net_tune::configure_tcp_stream(&hbbs, true, false);
+    crate::net_tune::configure_tcp_stream(&hbbs, true);
 
     let uuid = Uuid::new_v4().to_string();
     let secure = !network.server_pub_key.trim().is_empty();
@@ -858,7 +858,7 @@ async fn dial_hbbr(
     .await
     .map_err(|_| format!("Timed out connecting to relay server ({relay_addr})"))?
     .map_err(|e| format!("Failed to connect to relay server ({relay_addr}): {e}"))?;
-    crate::net_tune::configure_tcp_stream(&conn, true, true);
+    crate::net_tune::configure_tcp_stream(&conn, true);
 
     let req = encode_request_relay(peer_id, uuid, "", licence_key, false);
     write_frame_with_timeout(&mut conn, &req, FRAME_WRITE_TIMEOUT)
@@ -901,7 +901,7 @@ async fn query_hbbs_punch_hole(
                     .await
                     .map_err(|_| format!("Timed out connecting to ID server ({hbbs_addr})"))?
                     .map_err(|e| format!("Failed to connect to ID server ({hbbs_addr}): {e}"))?;
-            crate::net_tune::configure_tcp_stream(&hbbs, true, false);
+            crate::net_tune::configure_tcp_stream(&hbbs, true);
 
             let internal_tok = internal_token_for_peer(&hbbs, network);
             let punch_req = encode_punch_hole_request_with_token(
@@ -940,7 +940,7 @@ async fn connect_lan_direct(
 ) -> Result<(PeerReader, PeerWriter), String> {
     tokio::time::timeout(LAN_DIRECT_TOTAL_TIMEOUT, async {
         let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
-        crate::net_tune::configure_tcp_stream(&stream, true, true);
+        crate::net_tune::configure_tcp_stream(&stream, true);
         if let Some(sock) = ws {
             send_ws_json(
                 sock,

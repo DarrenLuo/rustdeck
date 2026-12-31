@@ -52,7 +52,7 @@ async fn tuned_tcp_stream_preserves_kernel_buffers_and_enables_keepalive_and_nod
     let socket = socket2::SockRef::from(&stream);
     let recv = socket.recv_buffer_size().unwrap();
     let send = socket.send_buffer_size().unwrap();
-    configure_tcp_stream(&stream, true, true);
+    configure_tcp_stream(&stream, true);
     assert!(stream.nodelay().unwrap());
     assert!(socket.keepalive().unwrap());
     assert_eq!(socket.recv_buffer_size().unwrap(), recv);

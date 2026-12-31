@@ -429,7 +429,7 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
 
     let mut server_shutdown_rx = shutdown_tx.subscribe();
     let server = axum::serve(
-        listener.tap_io(|stream| configure_tcp_stream(stream, true, false)),
+        listener.tap_io(|stream| configure_tcp_stream(stream, true)),
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
     .with_graceful_shutdown(async move {

@@ -12,7 +12,7 @@ const TCP_KEEPALIVE_RETRIES: u32 = 3;
 pub const UDP_SIGNALING_BUF: usize = 2 * 1024 * 1024;
 
 /// Leave TCP buffer sizes unset so the kernel can autotune them for each link.
-pub fn configure_tcp_stream(stream: &TcpStream, keepalive: bool, _high_throughput_buf: bool) {
+pub fn configure_tcp_stream(stream: &TcpStream, keepalive: bool) {
     let _ = stream.set_nodelay(true);
     if keepalive {
         let ka = TcpKeepalive::new().with_time(TCP_KEEPALIVE_TIME);
