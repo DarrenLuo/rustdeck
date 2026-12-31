@@ -43,7 +43,7 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.triAllow": "Allow",
   "strategies.triDeny": "Deny",
   "strategies.sectionAccess": "Access & Authentication",
-  "strategies.sectionWhitelists": "Connection Allowlists (comma-separated, leave empty to omit)",
+  "strategies.sectionWhitelists": "Connection Allowlists & Blocklist (comma-separated, leave empty to omit)",
   "strategies.formSyncNotice":
     "After saving, bound devices sync automatically on the next heartbeat (3–15s). ID/Relay/API server addresses and public keys are protected by client security rules and cannot be modified by policies.",
   "strategies.errNameRequired": "Please enter a policy name",
@@ -59,7 +59,7 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.createdToast": "Policy template created",
   "strategies.saveFailed": "Failed to save policy",
 
-  // Strategies — 24 Official RustDesk Strategy Options
+  // Strategies — 25 Official RustDesk Strategy Options
   "strategies.opt.enableClipboard": "Clipboard",
   "strategies.opt.enableFileTransfer": "File Transfer",
   "strategies.opt.enableAudio": "Audio",
@@ -86,6 +86,8 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.opt.idleHeartbeatIntervalPlaceholder": "Default 15s, range 15–300",
   "strategies.opt.whitelist": "IP Allowlist (whitelist)",
   "strategies.opt.whitelistPlaceholder": "e.g. 192.168.1.0/24, 10.0.0.5",
+  "strategies.opt.ipBlacklist": "IP Blocklist (ip-blacklist)",
+  "strategies.opt.ipBlacklistPlaceholder": "e.g. 203.0.113.0/24, 198.51.100.7",
   "strategies.opt.idWhitelist": "Allowed ID Allowlist (id-whitelist)",
   "strategies.opt.idWhitelistPlaceholder": "e.g. 123456789, 987654321",
 
@@ -113,6 +115,8 @@ export const security: Record<keyof typeof zhSecurity, string> = {
   "strategies.rule.idleHeartbeatText": "Idle Heartbeat: {seconds}s",
   "strategies.rule.ipWhitelistLabel": "IP Allowlist",
   "strategies.rule.ipWhitelistText": "IP Allowlist ({count})",
+  "strategies.rule.ipBlacklistLabel": "IP Blocklist",
+  "strategies.rule.ipBlacklistText": "IP Blocklist ({count})",
   "strategies.rule.idWhitelistLabel": "ID Allowlist",
   "strategies.rule.idWhitelistText": "ID Allowlist ({count})",
 

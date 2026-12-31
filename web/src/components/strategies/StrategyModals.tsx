@@ -484,7 +484,7 @@ export function StrategyFormModal({
           })()}
         </section>
 
-        {/* Section 3: Whitelists */}
+        {/* Section 3: Allowlists and blocklist */}
         <section className="space-y-3 rounded-xl border border-slate-800 bg-slate-950/50 p-4">
           <h3 className="inline-flex items-center gap-1.5 text-xs font-semibold text-slate-200">
             <Globe className="h-4 w-4 text-violet-400" />
@@ -492,7 +492,10 @@ export function StrategyFormModal({
           </h3>
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
             {STRATEGY_WHITELIST_FIELDS.map((wl) => (
-              <label key={wl.key} className="block">
+              <label
+                key={wl.key}
+                className={wl.key === "id-whitelist" ? "block sm:col-span-2" : "block"}
+              >
                 <span className="mb-1 block text-xs text-slate-300">
                   {t(wl.labelKey)}
                 </span>

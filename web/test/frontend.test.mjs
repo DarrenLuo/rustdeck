@@ -16,11 +16,14 @@ import { terminalFrames } from "../src/remote/terminal.ts";
 import { runDeviceBatches } from "../src/utils/deviceBatch.ts";
 import { buildProvisioningScript } from "../src/utils/provisioning.ts";
 
-// Stub only the token provider so Node doesn't have to load the React i18n tree.
+// Stub the token provider and translator so Node doesn't have to load the React i18n tree.
 register("data:text/javascript," + encodeURIComponent(`
   export function resolve(name, context, next) {
     if (name === "./client" && context.parentURL.endsWith("/api/events.ts")) {
       return { url: "data:text/javascript,export const getStoredToken = () => 'token'", shortCircuit: true };
+    }
+    if (name === "../i18n" && context.parentURL.endsWith("/utils/strategyCatalog.ts")) {
+      return { url: "data:text/javascript,export const translate = (key, params) => params ? key + ':' + params.count : key", shortCircuit: true };
     }
     return next(name, context);
   }
@@ -267,6 +270,14 @@ test("Linux installer uses private temp dirs, verifies SHA-256 when available an
   assert.match(content, /sha256sum --check --strict -[\s\S]+RUSTDESK_REQUIRE_SHA256[\s\S]+apt-get install/);
   assert.match(content, /--proto-redir "=https"/);
   assert.ok(content.includes("'p'\\''ass'"));
+});
+
+test("IP blocklist rules show the blocked address count in rose", async () => {
+  const { describeStrategyOptions } = await import("../src/utils/strategyCatalog.ts");
+  const [rule] = describeStrategyOptions({ "ip-blacklist": "203.0.113.0/24, 198.51.100.7" });
+  assert.equal(rule.key, "ip-blacklist");
+  assert.equal(rule.tone, "rose");
+  assert.equal(rule.text, "strategies.rule.ipBlacklistText:2");
 });
 
 test("English and Simplified Chinese locale files, keys and placeholders match", async (t) => {

@@ -89,6 +89,8 @@ const OUTBOUND_SEND_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_ONLINE_QUERY_PEERS: usize = 5000;
 /// UDP datagram receive buffer size.
 const UDP_RECV_BUF_LEN: usize = 65_535;
+/// Maximum IPv4 UDP payload after the IP and UDP headers.
+const MAX_UDP_PAYLOAD: usize = 65_507;
 
 /// Atomic telemetry snapshot exposed to `/metrics` and `/api/console/signaling/status`.
 #[derive(Debug, Clone, Default, Serialize)]
@@ -454,6 +456,10 @@ async fn udp_send_to(
     bytes: &[u8],
     dest: SocketAddr,
 ) -> std::io::Result<usize> {
+    if bytes.len() > MAX_UDP_PAYLOAD {
+        debug!(peer = %dest, len = bytes.len(), "dropping oversized rendezvous UDP datagram");
+        return Ok(0);
+    }
     let wire_dest = match (core.udp_is_v6, dest) {
         (true, SocketAddr::V4(v4)) => {
             SocketAddr::V6(SocketAddrV6::new(v4.ip().to_ipv6_mapped(), v4.port(), 0, 0))
@@ -2116,6 +2122,28 @@ mod tests {
             task.await.unwrap();
         }
         handle
+    }
+
+    #[tokio::test]
+    async fn udp_send_to_drops_oversized_datagrams_and_delivers_normal_payloads() {
+        let handle = isolated_handle(Store::open(":memory:").await.unwrap()).await;
+        let core = &handle.core;
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = peer.local_addr().unwrap();
+        let oversized = vec![0; MAX_UDP_PAYLOAD + 1];
+        assert_eq!(udp_send_to(core, &oversized, dest).await.unwrap(), 0);
+
+        let payload = b"ping";
+        assert_eq!(
+            udp_send_to(core, payload, dest).await.unwrap(),
+            payload.len()
+        );
+        let mut buf = [0; 16];
+        let len = tokio::time::timeout(Duration::from_secs(3), peer.recv(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&buf[..len], payload);
     }
 
     #[tokio::test]

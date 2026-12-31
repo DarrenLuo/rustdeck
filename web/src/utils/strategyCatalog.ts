@@ -122,7 +122,7 @@ export const STRATEGY_ACCESS_SELECTS: StrategySelectField[] = [
   },
 ];
 
-/** 2 numeric fields + 2 whitelist keys (completes all 24 official RustDesk strategy keys) */
+/** 2 numeric fields + 3 IP/ID list keys (completes all 25 official RustDesk strategy keys) */
 export const STRATEGY_TIMEOUT_FIELD: StrategyTextField = {
   key: "auto-disconnect-timeout",
   labelKey: "strategies.opt.autoDisconnectTimeout",
@@ -142,6 +142,12 @@ export const STRATEGY_WHITELIST_FIELDS: StrategyTextField[] = [
     key: "whitelist",
     labelKey: "strategies.opt.whitelist",
     placeholderKey: "strategies.opt.whitelistPlaceholder",
+    kind: "csv",
+  },
+  {
+    key: "ip-blacklist",
+    labelKey: "strategies.opt.ipBlacklist",
+    placeholderKey: "strategies.opt.ipBlacklistPlaceholder",
     kind: "csv",
   },
   {
@@ -252,6 +258,19 @@ export function describeStrategyOptions(
       value: ipWl,
       text: t("strategies.rule.ipWhitelistText", { count }),
       tone: "violet",
+    });
+  }
+
+  const ipBl = String(opts["ip-blacklist"] ?? "").trim();
+  if (ipBl) {
+    seen.add("ip-blacklist");
+    const count = ipBl.split(",").map((s) => s.trim()).filter(Boolean).length;
+    items.push({
+      key: "ip-blacklist",
+      label: t("strategies.rule.ipBlacklistLabel"),
+      value: ipBl,
+      text: t("strategies.rule.ipBlacklistText", { count }),
+      tone: "rose",
     });
   }
 

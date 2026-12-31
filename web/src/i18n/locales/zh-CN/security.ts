@@ -39,7 +39,7 @@ export const security = {
   "strategies.triAllow": "允许",
   "strategies.triDeny": "禁止",
   "strategies.sectionAccess": "访问与认证",
-  "strategies.sectionWhitelists": "连接白名单（逗号分隔，留空不下发）",
+  "strategies.sectionWhitelists": "连接黑白名单（逗号分隔，留空不下发）",
   "strategies.formSyncNotice":
     "保存后所有绑定设备将在下次心跳（3–15 秒）自动拉取同步；ID/中继/API 服务器地址与公钥 (Key) 等受客户端安全规则保护，不会被策略修改。",
   "strategies.errNameRequired": "请输入策略名称",
@@ -54,7 +54,7 @@ export const security = {
   "strategies.createdToast": "策略模板已创建",
   "strategies.saveFailed": "保存失败",
 
-  // Strategies — 24 Official RustDesk Strategy Options
+  // Strategies — 25 Official RustDesk Strategy Options
   "strategies.opt.enableClipboard": "剪贴板",
   "strategies.opt.enableFileTransfer": "文件传输",
   "strategies.opt.enableAudio": "音频传输",
@@ -81,6 +81,8 @@ export const security = {
   "strategies.opt.idleHeartbeatIntervalPlaceholder": "留空默认 15 秒，范围 15–300",
   "strategies.opt.whitelist": "IP 白名单 (whitelist)",
   "strategies.opt.whitelistPlaceholder": "例如 192.168.1.0/24, 10.0.0.5",
+  "strategies.opt.ipBlacklist": "IP 黑名单 (ip-blacklist)",
+  "strategies.opt.ipBlacklistPlaceholder": "例如 203.0.113.0/24, 198.51.100.7",
   "strategies.opt.idWhitelist": "允许连接的 ID 白名单 (id-whitelist)",
   "strategies.opt.idWhitelistPlaceholder": "例如 123456789, 987654321",
 
@@ -108,6 +110,8 @@ export const security = {
   "strategies.rule.idleHeartbeatText": "空闲心跳: {seconds} 秒",
   "strategies.rule.ipWhitelistLabel": "IP 白名单",
   "strategies.rule.ipWhitelistText": "IP 白名单 ({count})",
+  "strategies.rule.ipBlacklistLabel": "IP 黑名单",
+  "strategies.rule.ipBlacklistText": "IP 黑名单 ({count})",
   "strategies.rule.idWhitelistLabel": "ID 白名单",
   "strategies.rule.idWhitelistText": "ID 白名单 ({count})",
 
