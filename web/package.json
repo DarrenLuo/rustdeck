@@ -7,6 +7,8 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "build": "tsc --noEmit && vite build",
+    "test:unit": "node --experimental-strip-types --test test/frontend.test.mjs",
+    "test:browser": "node --test test/browser.test.mjs",
     "test:e2e": "playwright test"
   },
   "dependencies": {
