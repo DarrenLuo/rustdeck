@@ -12,10 +12,13 @@ use common::{
     delete_json, expect_ok_json, get_json, login_as, post_json, post_sysinfo, put_json, send_empty,
     send_raw, send_raw_with_headers, setup_app_with_config, test_config,
 };
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode, jwk::Jwk};
+use rustdeck::store::{Store, UpsertOidcProviderInput};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::net::TcpListener;
 
@@ -461,8 +464,27 @@ struct MockIdpState {
     issuer: String,
     expected_client_id: String,
     expected_client_secret: String,
-    /// Pending auth_code -> (expected_s256_challenge, sub, preferred_username, email, groups)
+    signing_key: Arc<Mutex<MockSigningKey>>,
+    jwks_requests: Arc<AtomicUsize>,
+    userinfo_requests: Arc<AtomicUsize>,
     codes: Arc<Mutex<HashMap<String, MockCodeGrant>>>,
+}
+
+struct MockSigningKey {
+    kid: &'static str,
+    private: EncodingKey,
+}
+
+impl MockSigningKey {
+    fn new(kid: &'static str) -> Self {
+        // RFC 8410 PKCS#8 wrapper for a random 32-byte Ed25519 seed.
+        let mut der = hex::decode("302e020100300506032b657004220420").unwrap();
+        der.extend(rand::random::<[u8; 32]>());
+        Self {
+            kid,
+            private: EncodingKey::from_ed_der(&der),
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -490,7 +512,16 @@ async fn mock_oidc_discovery(State(st): State<MockIdpState>) -> Json<Value> {
         "authorization_endpoint": format!("{}/authorize", st.issuer),
         "token_endpoint": format!("{}/token", st.issuer),
         "userinfo_endpoint": format!("{}/userinfo", st.issuer),
+        "jwks_uri": format!("{}/.well-known/jwks.json", st.issuer),
     }))
+}
+
+async fn mock_oidc_jwks(State(st): State<MockIdpState>) -> Json<Value> {
+    st.jwks_requests.fetch_add(1, Ordering::Relaxed);
+    let key = st.signing_key.lock().unwrap();
+    let mut jwk = Jwk::from_encoding_key(&key.private, Algorithm::EdDSA).unwrap();
+    jwk.common.key_id = Some(key.kid.into());
+    Json(json!({ "keys": [jwk] }))
 }
 
 async fn mock_oidc_token(
@@ -523,9 +554,16 @@ async fn mock_oidc_token(
         );
     }
 
-    // Build unsigned JWT id_token payload containing standard OIDC claims
-    let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
-    let claims = json!({
+    if form.code == "userinfo_only" {
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "access_token": format!("mock_at_{}", form.code),
+                "token_type": "Bearer",
+            })),
+        );
+    }
+    let mut claims = json!({
         "iss": st.issuer,
         "aud": form.client_id,
         "exp": common::now_unix_secs() + 300,
@@ -536,8 +574,46 @@ async fn mock_oidc_token(
         "email": grant.email,
         "groups": grant.groups,
     });
-    let payload = URL_SAFE_NO_PAD.encode(claims.to_string().as_bytes());
-    let id_token = format!("{hdr}.{payload}.");
+    match form.code.as_str() {
+        "expired" => claims["exp"] = json!(common::now_unix_secs() - 120),
+        "premature" => claims["nbf"] = json!(common::now_unix_secs() + 120),
+        "wrong_audience" => claims["aud"] = json!(["different-client"]),
+        "mixed_audience" => claims["aud"] = json!([form.client_id, 2]),
+        "missing_audience" => {
+            claims.as_object_mut().unwrap().remove("aud");
+        }
+        "missing_exp" => {
+            claims.as_object_mut().unwrap().remove("exp");
+        }
+        "invalid_exp" => claims["exp"] = json!("1234"),
+        "cached" => {
+            claims["aud"] = json!([form.client_id, "second"]);
+            claims["nbf"] = json!(common::now_unix_secs() + 30);
+        }
+        _ => {}
+    }
+    let key = st.signing_key.lock().unwrap();
+    let mut header = Header::new(Algorithm::EdDSA);
+    header.kid = match form.code.as_str() {
+        "cached_again" => None,
+        "unknown_kid" => Some("unknown".into()),
+        _ => Some(key.kid.into()),
+    };
+    let id_token = match form.code.as_str() {
+        "wrong_key" => encode(&header, &claims, &MockSigningKey::new(key.kid).private).unwrap(),
+        "unsigned" => {
+            let hdr = URL_SAFE_NO_PAD.encode(r#"{"alg":"none","typ":"JWT"}"#);
+            let payload = URL_SAFE_NO_PAD.encode(claims.to_string());
+            format!("{hdr}.{payload}.")
+        }
+        "hmac" => encode(
+            &Header::new(Algorithm::HS256),
+            &claims,
+            &EncodingKey::from_secret(&[42; 32]).unwrap(),
+        )
+        .unwrap(),
+        _ => encode(&header, &claims, &key.private).unwrap(),
+    };
 
     (
         StatusCode::OK,
@@ -553,6 +629,7 @@ async fn mock_oidc_userinfo(
     State(st): State<MockIdpState>,
     headers: HeaderMap,
 ) -> (StatusCode, Json<Value>) {
+    st.userinfo_requests.fetch_add(1, Ordering::Relaxed);
     let auth = headers
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -581,36 +658,11 @@ async fn mock_oidc_userinfo(
 }
 
 fn parse_query_params(url: &str) -> HashMap<String, String> {
-    let query = url.split_once('?').map(|(_, q)| q).unwrap_or("");
-    let mut out = HashMap::new();
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            out.insert(k.to_string(), percent_decode_simple(v));
-        }
-    }
-    out
-}
-
-fn percent_decode_simple(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let Ok(b) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(b);
-                i += 3;
-                continue;
-            }
-        } else if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    url::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .into_owned()
+        .collect()
 }
 
 async fn web_login_token(app: &Router, start: &HeaderMap, callback: &HeaderMap) -> String {
@@ -672,14 +724,15 @@ async fn web_login_token(app: &Router, start: &HeaderMap, callback: &HeaderMap) 
     token.to_owned()
 }
 
-#[tokio::test]
-async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
-    // 1. Spin up mock OIDC IdP on loopback
+async fn start_mock_idp() -> MockIdpState {
     let idp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let idp_addr = idp_listener.local_addr().unwrap();
     let issuer = format!("http://{idp_addr}");
     let idp_state = MockIdpState {
-        issuer: issuer.clone(),
+        issuer,
+        signing_key: Arc::new(Mutex::new(MockSigningKey::new("key-1"))),
+        jwks_requests: Arc::new(AtomicUsize::new(0)),
+        userinfo_requests: Arc::new(AtomicUsize::new(0)),
         expected_client_id: "rustdeck-client".to_string(),
         expected_client_secret: "super-secret-xyz".to_string(),
         codes: Arc::new(Mutex::new(HashMap::new())),
@@ -689,12 +742,161 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
             "/.well-known/openid-configuration",
             get(mock_oidc_discovery),
         )
+        .route("/.well-known/jwks.json", get(mock_oidc_jwks))
         .route("/token", post(mock_oidc_token))
         .route("/userinfo", get(mock_oidc_userinfo))
         .with_state(idp_state.clone());
-    let idp_task = tokio::spawn(async move {
-        let _ = axum::serve(idp_listener, idp_router).await;
+    tokio::spawn(async move {
+        axum::serve(idp_listener, idp_router).await.unwrap();
     });
+    idp_state
+}
+
+async fn setup_oidc_with_overrides(discover: bool) -> (Router, Store, MockIdpState) {
+    let idp = start_mock_idp().await;
+    let (app, store) = setup_app_with_config(test_config()).await;
+    store
+        .create_oidc_provider(UpsertOidcProviderInput {
+            name: "corp-sso".into(),
+            issuer: if discover {
+                idp.issuer.clone()
+            } else {
+                String::new()
+            },
+            auth_url: format!("{}/custom-authorize?prompt=login", idp.issuer),
+            token_url: format!("{}/token", idp.issuer),
+            userinfo_url: format!("{}/userinfo", idp.issuer),
+            client_id: idp.expected_client_id.clone(),
+            client_secret: Some(idp.expected_client_secret.clone()),
+            enabled: true,
+            auto_create_users: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    (app, store, idp)
+}
+
+async fn mock_web_callback(app: &Router, idp: &MockIdpState, code: &str) -> (HeaderMap, HeaderMap) {
+    let (_, start, _) = send_empty(app, Method::GET, "/api/oidc/web/start/corp-sso", None).await;
+    let params = parse_query_params(start[header::LOCATION].to_str().unwrap());
+    assert_eq!(params["prompt"], "login");
+    idp.codes.lock().unwrap().insert(
+        code.into(),
+        MockCodeGrant {
+            nonce: params["nonce"].clone(),
+            code_challenge: params["code_challenge"].clone(),
+            sub: "test-subject".into(),
+            preferred_username: "test.sso".into(),
+            email: "test@example.org".into(),
+            groups: vec![],
+        },
+    );
+    let (status, callback, _) = send_empty(
+        app,
+        Method::GET,
+        &format!("/api/oidc/callback?code={code}&state={}", params["state"]),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::TEMPORARY_REDIRECT);
+    (start, callback)
+}
+
+#[tokio::test]
+async fn oidc_rejects_invalid_id_tokens_before_userinfo_or_provisioning() {
+    let (app, store, idp) = setup_oidc_with_overrides(true).await;
+    for code in [
+        "unsigned",
+        "hmac",
+        "wrong_key",
+        "expired",
+        "premature",
+        "wrong_audience",
+        "mixed_audience",
+        "missing_audience",
+        "missing_exp",
+        "invalid_exp",
+    ] {
+        let (_, callback) = mock_web_callback(&app, &idp, code).await;
+        let location = callback[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("/#oidc_error="), "{code}: {location}");
+        assert_eq!(idp.userinfo_requests.load(Ordering::Relaxed), 0, "{code}");
+        if matches!(code, "unsigned" | "hmac") {
+            assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 0);
+        }
+        assert!(
+            store
+                .get_user_by_username("test.sso")
+                .await
+                .unwrap()
+                .is_none(),
+            "{code}"
+        );
+    }
+    assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 1);
+    let (_, callback) = mock_web_callback(&app, &idp, "unknown_kid").await;
+    assert!(
+        callback[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/#oidc_error=")
+    );
+    assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 2);
+}
+
+#[tokio::test]
+async fn oidc_without_jwks_rejects_id_tokens_but_allows_oauth_userinfo() {
+    let (app, store, idp) = setup_oidc_with_overrides(false).await;
+    let (_, callback) = mock_web_callback(&app, &idp, "signed").await;
+    assert!(
+        callback[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .starts_with("/#oidc_error=")
+    );
+    assert_eq!(idp.userinfo_requests.load(Ordering::Relaxed), 0);
+    assert!(
+        store
+            .get_user_by_username("test.sso")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let (start, callback) = mock_web_callback(&app, &idp, "userinfo_only").await;
+    web_login_token(&app, &start, &callback).await;
+    assert_eq!(idp.userinfo_requests.load(Ordering::Relaxed), 1);
+    assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn oidc_signed_login_caches_jwks_and_refreshes_once_on_key_rotation() {
+    let (app, store, idp) = setup_oidc_with_overrides(true).await;
+    for code in ["first", "cached"] {
+        let (start, callback) = mock_web_callback(&app, &idp, code).await;
+        web_login_token(&app, &start, &callback).await;
+        assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 1);
+    }
+    assert!(
+        store
+            .get_user_by_username("test.sso")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    *idp.signing_key.lock().unwrap() = MockSigningKey::new("key-2");
+    for code in ["rotated", "cached_again"] {
+        let (start, callback) = mock_web_callback(&app, &idp, code).await;
+        web_login_token(&app, &start, &callback).await;
+        assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[tokio::test]
+async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
+    let idp_state = start_mock_idp().await;
+    let issuer = &idp_state.issuer;
 
     let cfg = test_config();
     let (app, _store) = setup_app_with_config(cfg).await;
@@ -1197,6 +1399,4 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-
-    idp_task.abort();
 }

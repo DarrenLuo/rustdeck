@@ -1,70 +1,86 @@
-//! Pure-Rust RFC 4648 Base32, FIPS 180-4 SHA-1, RFC 2104 HMAC-SHA1,
-//! RFC 4226 HOTP, and RFC 6238 TOTP implementation (zero external crypto crates).
+//! RFC 6238 TOTP generation, verification, and recovery codes.
 
+use crate::oidc::percent_encode;
 use rand::RngCore;
-use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
+use totp_rs::{Algorithm, Builder, Secret, Totp};
+use url::Url;
 
-const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
 const RECOVERY_ALPHABET: &[u8; 32] = b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
 const TOTP_PERIOD_SECS: u64 = 30;
 
 /// Generates a 20-byte (160-bit) random secret encoded as 32-character
 /// uppercase RFC 4648 Base32 without padding.
 pub fn generate_secret() -> String {
-    let mut bytes = [0u8; 20];
-    rand::rng().fill_bytes(&mut bytes);
-    base32_encode(&bytes)
+    Secret::from(rand::random::<[u8; 20]>()).to_base32()
 }
 
-/// Builds a standard `otpauth://totp/...` provisioning URI with safely
-/// percent-encoded `issuer` and `account` components.
-pub fn build_otpauth_uri(issuer: &str, account: &str, secret: &str) -> String {
-    let enc_issuer = percent_encode(issuer.trim());
-    let enc_account = percent_encode(account.trim());
-    let clean_secret: String = secret
+fn normalize_secret(secret: &str) -> String {
+    secret
         .chars()
         .filter(|c| !c.is_ascii_whitespace() && *c != '-' && *c != '=')
         .map(|c| c.to_ascii_uppercase())
-        .collect();
-    format!(
-        "otpauth://totp/{enc_issuer}:{enc_account}?secret={clean_secret}&issuer={enc_issuer}&algorithm=SHA1&digits=6&period=30"
-    )
+        .collect()
 }
 
-/// Computes the 6-digit zero-padded RFC 6238 TOTP code for `secret` at `unix_secs`.
-pub fn generate_totp_at(secret: &str, unix_secs: u64) -> Result<String, String> {
-    let key = base32_decode(secret)?;
-    let counter = unix_secs / TOTP_PERIOD_SECS;
-    Ok(hotp_code(&key, counter))
+/// Builds an authenticator provisioning URI with a single issuer:account label.
+pub fn build_otpauth_uri(issuer: &str, account: &str, secret: &str) -> String {
+    let issuer = issuer.trim();
+    let mut uri = Url::parse("otpauth://totp/").unwrap();
+    uri.set_path(&format!(
+        "{}:{}",
+        percent_encode(issuer),
+        percent_encode(account.trim())
+    ));
+    uri.query_pairs_mut()
+        .append_pair("secret", &normalize_secret(secret))
+        .append_pair("issuer", issuer)
+        .append_pair("algorithm", "SHA1")
+        .append_pair("digits", "6")
+        .append_pair("period", "30");
+    uri.as_str().replace('+', "%20")
 }
 
-/// Verifies a 6-digit TOTP `code` against `secret` at `unix_secs` allowing
-/// `±skew_steps` 30-second windows using constant-time byte comparison.
-pub fn verify_totp_at(secret: &str, code: &str, unix_secs: u64, skew_steps: i64) -> bool {
-    let trimmed = code.trim();
-    if trimmed.len() != 6 || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
+fn totp(secret: &str) -> Result<Totp, String> {
+    let secret = Secret::try_from_base32(normalize_secret(secret)).map_err(|e| e.to_string())?;
+    if secret.as_bytes().is_empty() {
+        return Err("TOTP secret is empty".into());
     }
 
-    let Ok(key) = base32_decode(secret) else {
+    // Supply counters directly so the public skew range isn't limited to u16.
+    // Existing accounts may have secrets shorter than the RFC recommendation.
+    Ok(Builder::new()
+        .with_secret(secret)
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_step_duration(1)
+        .with_skew(0)
+        .build_noncompliant())
+}
+
+/// Computes the 6-digit zero-padded RFC 6238 TOTP code at the given time.
+pub fn generate_totp_at(secret: &str, unix_secs: u64) -> Result<String, String> {
+    Ok(totp(secret)?
+        .generate(unix_secs / TOTP_PERIOD_SECS)
+        .to_string())
+}
+
+/// Verifies a 6-digit TOTP within the requested window of 30-second steps.
+pub fn verify_totp_at(secret: &str, code: &str, unix_secs: u64, skew_steps: i64) -> bool {
+    let code = code.trim();
+    if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Ok(totp) = totp(secret) else {
         return false;
     };
-
-    let skew = skew_steps.max(0);
-    let base_step = unix_secs / TOTP_PERIOD_SECS;
-    let code_bytes = trimmed.as_bytes();
+    let step = unix_secs / TOTP_PERIOD_SECS;
+    let skew = skew_steps.max(0) as u64;
+    // Check the whole window so timing does not reveal the matching step.
     let mut matched = false;
-
-    for delta in -skew..=skew {
-        if let Some(step) = base_step.checked_add_signed(delta) {
-            let expected = hotp_code(&key, step);
-            if constant_time_eq(expected.as_bytes(), code_bytes) {
-                matched = true;
-            }
-        }
+    for counter in step.saturating_sub(skew)..=step + skew {
+        matched |= totp.check(code, counter).is_some();
     }
-
     matched
 }
 
@@ -102,183 +118,6 @@ pub fn generate_recovery_codes(count: usize) -> Vec<String> {
     codes
 }
 
-fn hotp_code(key: &[u8], counter: u64) -> String {
-    let mac = hmac_sha1(key, &counter.to_be_bytes());
-    let offset = (mac[19] & 0x0f) as usize;
-    let bin_code: u32 = ((u32::from(mac[offset]) & 0x7f) << 24)
-        | (u32::from(mac[offset + 1]) << 16)
-        | (u32::from(mac[offset + 2]) << 8)
-        | u32::from(mac[offset + 3]);
-    format!("{:06}", bin_code % 1_000_000)
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn percent_encode(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for &b in input.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
-            out.push(b as char);
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity((data.len() * 8).div_ceil(5));
-    let mut buffer: u32 = 0;
-    let mut bits_left: u32 = 0;
-
-    for &byte in data {
-        buffer = (buffer << 8) | u32::from(byte);
-        bits_left += 8;
-        while bits_left >= 5 {
-            bits_left -= 5;
-            let idx = ((buffer >> bits_left) & 0x1f) as usize;
-            out.push(BASE32_ALPHABET[idx] as char);
-        }
-        buffer &= (1u32 << bits_left) - 1;
-    }
-
-    if bits_left > 0 {
-        let idx = ((buffer << (5 - bits_left)) & 0x1f) as usize;
-        out.push(BASE32_ALPHABET[idx] as char);
-    }
-
-    out
-}
-
-fn base32_decode(input: &str) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(input.len() * 5 / 8);
-    let mut buffer: u32 = 0;
-    let mut bits_left: u32 = 0;
-    let mut saw_symbol = false;
-
-    for ch in input.chars() {
-        if ch.is_ascii_whitespace() || ch == '-' || ch == '=' {
-            continue;
-        }
-        let upper = ch.to_ascii_uppercase();
-        let val: u32 = match upper {
-            'A'..='Z' => u32::from(upper as u8 - b'A'),
-            '2'..='7' => u32::from(upper as u8 - b'2' + 26),
-            _ => return Err(format!("Invalid Base32 character: '{ch}'")),
-        };
-        saw_symbol = true;
-        buffer = (buffer << 5) | val;
-        bits_left += 5;
-        if bits_left >= 8 {
-            bits_left -= 8;
-            out.push(((buffer >> bits_left) & 0xff) as u8);
-            buffer &= (1u32 << bits_left) - 1;
-        }
-    }
-
-    if !saw_symbol || out.is_empty() {
-        return Err("TOTP secret is empty".to_string());
-    }
-
-    Ok(out)
-}
-
-fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    const BLOCK_SIZE: usize = 64;
-    let mut key_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = sha1(key);
-        key_block[..20].copy_from_slice(&hashed);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
-    }
-
-    let mut inner_input = Vec::with_capacity(BLOCK_SIZE + msg.len());
-    for &b in &key_block {
-        inner_input.push(b ^ 0x36);
-    }
-    inner_input.extend_from_slice(msg);
-    let inner_hash = sha1(&inner_input);
-
-    let mut outer_input = [0u8; BLOCK_SIZE + 20];
-    for (i, &b) in key_block.iter().enumerate() {
-        outer_input[i] = b ^ 0x5c;
-    }
-    outer_input[BLOCK_SIZE..].copy_from_slice(&inner_hash);
-    sha1(&outer_input)
-}
-
-fn sha1(msg: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (msg.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity(msg.len() + 72);
-    padded.extend_from_slice(msg);
-    padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0x00);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    let mut w = [0u32; 80];
-    for chunk in padded.as_chunks::<64>().0 {
-        for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
-                _ => (b ^ c ^ d, 0xCA62_C1D6u32),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut digest = [0u8; 20];
-    digest[0..4].copy_from_slice(&h0.to_be_bytes());
-    digest[4..8].copy_from_slice(&h1.to_be_bytes());
-    digest[8..12].copy_from_slice(&h2.to_be_bytes());
-    digest[12..16].copy_from_slice(&h3.to_be_bytes());
-    digest[16..20].copy_from_slice(&h4.to_be_bytes());
-    digest
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -286,38 +125,43 @@ mod tests {
     const RFC_SECRET_B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
 
     #[test]
-    fn sha1_standard_vectors() {
+    fn hmac_sha1_standard_vectors() {
+        let totp = totp(RFC_SECRET_B32).unwrap();
         assert_eq!(
-            hex::encode(sha1(b"")),
-            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+            hex::encode(totp.sign(0)),
+            "cc93cf18508d94934c64b65d8ba7667fb7cde4b0"
         );
         assert_eq!(
-            hex::encode(sha1(b"abc")),
-            "a9993e364706816aba3e25717850c26c9cd0d89d"
+            hex::encode(totp.sign(1)),
+            "75a48a19d4cbe100644e8ac1397eea747a2d33ab"
         );
     }
 
     #[test]
     fn base32_round_trip_and_flexible_decode() {
-        let encoded = base32_encode(b"12345678901234567890");
+        let encoded = Secret::from(*b"12345678901234567890").to_base32();
         assert_eq!(encoded, RFC_SECRET_B32);
+        let formatted = "gezd-gnbv gy3t qojq gezd gnbv gy3t qojq====";
         assert_eq!(
-            base32_decode("gezd-gnbv gy3t qojq gezd gnbv gy3t qojq====").unwrap(),
+            totp(formatted).unwrap().secret().as_bytes(),
             b"12345678901234567890"
         );
-        assert!(base32_decode("INVALID!10").is_err());
-        assert!(base32_decode("   ").is_err());
+        assert!(verify_totp_at(formatted, "287082", 59, 0));
+        assert!(generate_totp_at("INVALID!10", 0).is_err());
+        assert!(generate_totp_at("   ", 0).is_err());
     }
 
     #[test]
     fn rfc4226_hotp_sha1_vectors() {
-        let key = b"12345678901234567890";
         let expected = [
             "755224", "287082", "359152", "969429", "338314", "254676", "287922", "162583",
             "399871", "520489",
         ];
         for (counter, exp) in expected.iter().enumerate() {
-            assert_eq!(hotp_code(key, counter as u64), *exp);
+            assert_eq!(
+                generate_totp_at(RFC_SECRET_B32, counter as u64 * TOTP_PERIOD_SECS).unwrap(),
+                *exp
+            );
         }
     }
 
@@ -350,7 +194,11 @@ mod tests {
     fn generate_secret_and_verify_with_skew() {
         let secret = generate_secret();
         assert_eq!(secret.len(), 32);
-        assert!(secret.bytes().all(|b| BASE32_ALPHABET.contains(&b)));
+        assert!(
+            secret
+                .bytes()
+                .all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
+        );
 
         let t = 1_700_000_015u64;
         let code = generate_totp_at(&secret, t).unwrap();
@@ -369,6 +217,15 @@ mod tests {
             .as_secs();
         let now_code = generate_totp_at(&secret, now).unwrap();
         assert!(verify_totp(&secret, &now_code));
+    }
+
+    #[test]
+    fn skew_handles_the_epoch_and_negative_steps() {
+        assert!(verify_totp_at(RFC_SECRET_B32, "287082", 0, 1));
+        assert!(verify_totp_at(RFC_SECRET_B32, "359152", 0, 2));
+        assert!(!verify_totp_at(RFC_SECRET_B32, "287082", 0, -1));
+        assert!(verify_totp_at(RFC_SECRET_B32, "755224", 0, -1));
+        assert!(!verify_totp_at(RFC_SECRET_B32, "+55224", 0, 1));
     }
 
     #[test]
