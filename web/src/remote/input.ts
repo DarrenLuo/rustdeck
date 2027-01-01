@@ -1,4 +1,4 @@
-import type { RemoteDisplayInfo } from "../api/remote";
+export { containedVideoRect, mapClientPointToRemote } from "./viewport.ts";
 
 /**
  * Clean-room RustDesk wire ControlKey enum values.
@@ -582,56 +582,6 @@ export function extractEventModifiers(
     if (e.getModifierState("NumLock")) mods.push(ControlKey.NumLock);
   }
   return mods;
-}
-
-/** Compute the visible video bounds inside an object-contain surface. */
-export function containedVideoRect(
-  rect: Pick<DOMRect, "left" | "top" | "width" | "height">,
-  width: number,
-  height: number,
-) {
-  const scale = Math.min(rect.width / width, rect.height / height);
-  const w = width * scale;
-  const h = height * scale;
-  return { width: w, height: h, left: rect.left + (rect.width - w) / 2, top: rect.top + (rect.height - h) / 2 };
-}
-
-export function mapClientPointToRemote(
-  clientX: number,
-  clientY: number,
-  surfaceRect: DOMRect,
-  videoWidth: number,
-  videoHeight: number,
-  display?: RemoteDisplayInfo,
-): { x: number; y: number } | null {
-  const aspectW = videoWidth || display?.width || 0;
-  const aspectH = videoHeight || display?.height || 0;
-  const targetW = display && display.width > 0 ? display.width : aspectW;
-  const targetH = display && display.height > 0 ? display.height : aspectH;
-  if (
-    aspectW <= 0 ||
-    aspectH <= 0 ||
-    targetW <= 0 ||
-    targetH <= 0 ||
-    surfaceRect.width <= 0 ||
-    surfaceRect.height <= 0
-  ) {
-    return null;
-  }
-
-  const box = containedVideoRect(surfaceRect, aspectW, aspectH);
-  const relX = (clientX - box.left) / box.width;
-  const relY = (clientY - box.top) / box.height;
-  const clampedX = Math.max(0, Math.min(1, relX));
-  const clampedY = Math.max(0, Math.min(1, relY));
-
-  const originX = display?.x ?? 0;
-  const originY = display?.y ?? 0;
-
-  return {
-    x: originX + Math.round(clampedX * (targetW - 1)),
-    y: originY + Math.round(clampedY * (targetH - 1)),
-  };
 }
 
 export function buildMouseMoveCmd(x: number, y: number): MouseCmdPayload {

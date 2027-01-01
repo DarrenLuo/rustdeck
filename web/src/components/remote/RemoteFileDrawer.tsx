@@ -250,7 +250,7 @@ export function RemoteFileDrawer({
       onDragOver={handleDragOver}
       onDragLeave={handleDragLeave}
       onDrop={handleDrop}
-      className={`fixed top-14 right-3 bottom-3 z-40 flex w-[460px] max-w-[calc(100vw-1.5rem)] flex-col overflow-hidden rounded-2xl border bg-slate-900/95 shadow-2xl backdrop-blur-xl select-text transition ${
+      className={`fixed inset-x-[max(8px,env(safe-area-inset-left),env(safe-area-inset-right))] bottom-2 z-40 flex h-[82dvh] flex-col overflow-hidden overscroll-contain rounded-2xl border bg-slate-900/95 pb-[env(safe-area-inset-bottom)] shadow-2xl backdrop-blur-xl select-text transition sm:pointer-fine:inset-x-auto sm:pointer-fine:top-14 sm:pointer-fine:right-3 sm:pointer-fine:bottom-3 sm:pointer-fine:h-auto sm:pointer-fine:w-[460px] ${
         dragging
           ? "border-blue-400 ring-2 ring-blue-500/40"
           : "border-slate-700/80"
@@ -408,7 +408,7 @@ export function RemoteFileDrawer({
                       }
                     }}
                     onBlur={() => setEditingPath(false)}
-                    className="min-w-0 flex-1 rounded-lg border border-blue-500 bg-slate-950 px-2 py-1 font-mono text-xs text-slate-100 focus:outline-none"
+                    className="min-w-0 flex-1 rounded-lg border border-blue-500 bg-slate-950 px-2 py-1 font-mono text-base text-slate-100 focus:outline-none sm:pointer-fine:text-xs"
                   />
                 </form>
               ) : (
@@ -466,7 +466,7 @@ export function RemoteFileDrawer({
                   ref={fileInputRef}
                   type="file"
                   multiple
-                  className="hidden"
+                  className="hidden text-base sm:pointer-fine:text-xs"
                   onChange={(e) => {
                     const files = Array.from(e.target.files ?? []);
                     if (files.length > 0) onUploadFiles(files);
@@ -515,7 +515,7 @@ export function RemoteFileDrawer({
                   }}
                   placeholder={t("remote.files.filterPlaceholder")}
                   aria-label={t("remote.files.filterPlaceholder")}
-                  className="w-full rounded-lg border border-slate-800 bg-slate-950/90 py-1 pr-7 pl-8 text-xs text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none"
+                  className="w-full rounded-lg border border-slate-800 bg-slate-950/90 py-1 pr-7 pl-8 text-base text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none sm:pointer-fine:text-xs"
                 />
                 {filterText && (
                   <button
@@ -547,7 +547,7 @@ export function RemoteFileDrawer({
                     }
                   }}
                   placeholder={t("remote.files.newFolderPlaceholder")}
-                  className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-xs text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none"
+                  className="min-w-0 flex-1 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-1 text-base text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none sm:pointer-fine:text-xs"
                 />
                 <button
                   type="submit"
@@ -623,7 +623,7 @@ export function RemoteFileDrawer({
                                 setRenamingPath(null);
                               }
                             }}
-                            className="min-w-0 flex-1 rounded border border-blue-500 bg-slate-950 px-1.5 py-0.5 text-xs text-slate-100 focus:outline-none"
+                            className="min-w-0 flex-1 rounded border border-blue-500 bg-slate-950 px-1.5 py-0.5 text-base text-slate-100 focus:outline-none sm:pointer-fine:text-xs"
                           />
                           <button
                             type="submit"

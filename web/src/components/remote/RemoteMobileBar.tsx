@@ -1,410 +1,199 @@
-import { useEffect, useRef, useState } from "react";
-import {
-  ArrowDown,
-  ArrowLeft,
-  ArrowRight,
-  ArrowUp,
-  CornerDownLeft,
-  Delete,
-  Keyboard,
-  X,
-} from "lucide-react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, useState } from "react";
+import { ArrowDown, ArrowLeft, ArrowRight, ArrowUp, CornerDownLeft, Delete, X } from "lucide-react";
 import { useI18n } from "../../i18n";
 import {
-  buildTextSequenceCmd,
-  ControlKey,
-  type KeyCmdPayload,
-  type TargetPlatform,
+  buildTextSequenceCmd, ControlKey, type KeyCmdPayload, type TargetPlatform,
 } from "../../remote/input";
 
 interface RemoteMobileBarProps {
-  targetPlatform?: TargetPlatform;
+  targetPlatform: TargetPlatform;
   onSendKeyCmd: (cmd: KeyCmdPayload) => void;
-  onClose?: () => void;
+  onClose: () => void;
+  autoFocus: boolean;
 }
 
-type StickyMod = {
-  id: "ctrl" | "alt" | "shift" | "win";
-  label: string;
-  controlKey: number;
-};
-
-const STICKY_MODS: StickyMod[] = [
-  { id: "ctrl", label: "Ctrl", controlKey: ControlKey.Control },
-  { id: "alt", label: "Alt", controlKey: ControlKey.Alt },
-  { id: "shift", label: "Shift", controlKey: ControlKey.Shift },
-  { id: "win", label: "Win", controlKey: ControlKey.Meta },
-];
+const SENTINEL = "\u200b";
+const keyStyle = "inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#1a1e27] px-2.5 text-[12px] font-medium text-zinc-100 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] active:bg-[#252b38] disabled:opacity-40 aria-pressed:border-orange-500/70 aria-pressed:bg-orange-600 aria-pressed:text-white";
 
 export function RemoteMobileBar({
-  targetPlatform = "windows",
-  onSendKeyCmd,
-  onClose,
+  targetPlatform, onSendKeyCmd, onClose, autoFocus,
 }: RemoteMobileBarProps) {
   const { t } = useI18n();
-  const [latched, setLatched] = useState<Record<string, boolean>>({});
-  const [keyboardOpen, setKeyboardOpen] = useState(false);
-  const [textDraft, setTextDraft] = useState("");
+  const [latched, setLatched] = useState<number[]>([]);
+  const [batch, setBatch] = useState(false);
+  const [draft, setDraft] = useState("");
   const [viewportBottomPx, setViewportBottomPx] = useState(0);
-  const inputRef = useRef<HTMLInputElement | null>(null);
-  const latchedRef = useRef(latched);
-  latchedRef.current = latched;
-  const onSendRef = useRef(onSendKeyCmd);
-  onSendRef.current = onSendKeyCmd;
+  const liveRef = useRef<HTMLInputElement>(null);
+  const batchRef = useRef<HTMLTextAreaElement>(null);
+  const composing = useRef(false);
+  const mac = targetPlatform === "macos";
 
-  // Track visualViewport keyboard height on mobile iOS/Android so the bar rides cleanly above soft keyboard
+  useLayoutEffect(() => {
+    if (autoFocus) (batch ? batchRef : liveRef).current!.focus({ preventScroll: true });
+  }, [autoFocus, batch]);
+
   useEffect(() => {
     const vv = window.visualViewport;
     if (!vv) return;
-    const syncOffset = () => {
-      const obscured = Math.max(
-        0,
-        Math.round(window.innerHeight - vv.height - vv.offsetTop),
-      );
-      setViewportBottomPx(obscured);
-    };
-    syncOffset();
-    vv.addEventListener("resize", syncOffset);
-    vv.addEventListener("scroll", syncOffset);
+    const sync = () => setViewportBottomPx(Math.max(0, window.innerHeight - vv.height - vv.offsetTop));
+    sync();
+    vv.addEventListener("resize", sync);
+    vv.addEventListener("scroll", sync);
     return () => {
-      vv.removeEventListener("resize", syncOffset);
-      vv.removeEventListener("scroll", syncOffset);
+      vv.removeEventListener("resize", sync);
+      vv.removeEventListener("scroll", sync);
     };
   }, []);
 
-  // Release any latched modifiers cleanly on unmount
-  useEffect(() => {
-    return () => {
-      for (const mod of STICKY_MODS) {
-        if (latchedRef.current[mod.id]) {
-          onSendRef.current({
-            type: "key",
-            down: false,
-            control_key: mod.controlKey,
-            mode: 0,
-          });
-        }
-      }
-    };
-  }, []);
+  // Latches are local until the next key. Closing the bar can never leave a
+  // modifier held on the remote peer.
+  function tap(key: Pick<KeyCmdPayload, "control_key" | "chr">, mods = latched) {
+    const emit = (cmd: Omit<KeyCmdPayload, "type">) => onSendKeyCmd({ type: "key", mode: 0, ...cmd });
+    for (const control_key of mods) emit({ control_key, down: true });
+    const modifiers = mods.length ? mods : undefined;
+    emit({ ...key, down: true, modifiers });
+    emit({ ...key, down: false, modifiers });
+    for (const control_key of mods.toReversed()) emit({ control_key, down: false });
+    if (latched.length) setLatched([]);
+  }
 
-  const toggleMod = (mod: StickyMod) => {
-    const nextDown = !latched[mod.id];
-    setLatched((prev) => ({ ...prev, [mod.id]: nextDown }));
-    onSendKeyCmd({
-      type: "key",
-      down: nextDown,
-      control_key: mod.controlKey,
-      mode: 0,
-    });
-  };
-
-  const releaseAllLatched = () => {
-    const active = STICKY_MODS.filter((m) => latchedRef.current[m.id]);
-    if (active.length === 0) return;
-    setLatched({});
-    for (const mod of active) {
-      onSendKeyCmd({
-        type: "key",
-        down: false,
-        control_key: mod.controlKey,
-        mode: 0,
-      });
+  function sendText(text: string) {
+    if (latched.length && /^[ -~]/.test(text)) {
+      tap({ chr: text[0].toLowerCase().charCodeAt(0) });
+      text = text.slice(1);
     }
-  };
-
-  const tapControlKey = (controlKey: number) => {
-    const activeModKeys = STICKY_MODS.filter((m) => latched[m.id]).map(
-      (m) => m.controlKey,
-    );
-    onSendKeyCmd({
-      type: "key",
-      down: true,
-      control_key: controlKey,
-      modifiers: activeModKeys.length > 0 ? activeModKeys : undefined,
-      mode: 0,
-    });
-    onSendKeyCmd({
-      type: "key",
-      down: false,
-      control_key: controlKey,
-      modifiers: activeModKeys.length > 0 ? activeModKeys : undefined,
-      mode: 0,
-    });
-    releaseAllLatched();
-  };
-
-  const sendComboChar = (ch: string) => {
-    const modKey =
-      targetPlatform === "macos" ? ControlKey.Meta : ControlKey.Control;
-    const code = ch.toLowerCase().charCodeAt(0);
-    onSendKeyCmd({ type: "key", down: true, control_key: modKey, mode: 0 });
-    onSendKeyCmd({
-      type: "key",
-      down: true,
-      chr: code,
-      modifiers: [modKey],
-      mode: 0,
-    });
-    onSendKeyCmd({
-      type: "key",
-      down: false,
-      chr: code,
-      modifiers: [modKey],
-      mode: 0,
-    });
-    onSendKeyCmd({ type: "key", down: false, control_key: modKey, mode: 0 });
-  };
-
-  const handleSendText = () => {
-    if (!textDraft) return;
-    const activeModKeys = STICKY_MODS.filter((m) => latched[m.id]).map(
-      (m) => m.controlKey,
-    );
-    // If a modifier is latched and the user entered a single ASCII key, emit it as a real hotkey
-    if (activeModKeys.length > 0 && textDraft.length === 1) {
-      const code = textDraft.toLowerCase().charCodeAt(0);
-      if (code >= 0x20 && code <= 0x7e) {
-        onSendKeyCmd({
-          type: "key",
-          down: true,
-          chr: code,
-          modifiers: activeModKeys,
-          mode: 0,
-        });
-        onSendKeyCmd({
-          type: "key",
-          down: false,
-          chr: code,
-          modifiers: activeModKeys,
-          mode: 0,
-        });
-        setTextDraft("");
-        releaseAllLatched();
-        return;
-      }
-    }
-    const cmd = buildTextSequenceCmd(textDraft);
+    const cmd = buildTextSequenceCmd(text);
     if (cmd) onSendKeyCmd(cmd);
-    setTextDraft("");
-    releaseAllLatched();
-  };
+  }
 
-  const primaryModPrefix = targetPlatform === "macos" ? "⌘" : "Ctrl+";
+  function sendDraft() {
+    sendText(draft);
+    setDraft("");
+  }
+
+  // React's synthetic beforeinput omits inputType on some mobile keyboards.
+  // A cancelled native event won't produce input. Non-cancellable deletions
+  // are handled by the sentinel-backed input event below.
+  const beforeInput = useEffectEvent((event: InputEvent) => {
+    if (event.isComposing || composing.current) return;
+    if (event.inputType === "deleteContentBackward" && event.cancelable) {
+      event.preventDefault();
+      tap({ control_key: ControlKey.Backspace });
+    } else if (event.inputType === "insertLineBreak" || event.inputType === "insertParagraph") {
+      event.preventDefault();
+      tap({ control_key: ControlKey.Return });
+    }
+  });
+
+  useLayoutEffect(() => {
+    if (batch) return;
+    const el = liveRef.current!;
+    const handle = (event: InputEvent) => beforeInput(event);
+    el.addEventListener("beforeinput", handle);
+    return () => el.removeEventListener("beforeinput", handle);
+  }, [batch]);
+
+  const modifiers = [
+    [ControlKey.Control, "Ctrl"], [ControlKey.Alt, mac ? "Opt" : "Alt"],
+    [ControlKey.Shift, "Shift"], [ControlKey.Meta, mac ? "Cmd" : "Win"],
+  ] as const;
+  const controls = [
+    [ControlKey.Escape, "Esc"], [ControlKey.Tab, "Tab"],
+    [ControlKey.Return, "Enter", CornerDownLeft], [ControlKey.Backspace, "Backspace", Delete],
+    [ControlKey.Delete, "Del"], [ControlKey.LeftArrow, t("remote.mobile.arrowLeft"), ArrowLeft],
+    [ControlKey.UpArrow, t("remote.mobile.arrowUp"), ArrowUp],
+    [ControlKey.DownArrow, t("remote.mobile.arrowDown"), ArrowDown],
+    [ControlKey.RightArrow, t("remote.mobile.arrowRight"), ArrowRight],
+  ] as const;
 
   return (
-    <div
-      className="pointer-events-none fixed right-2 left-2 z-30 flex flex-col items-center gap-2 transition-[bottom] duration-150"
-      style={{
-        bottom:
-          viewportBottomPx > 0
-            ? `${viewportBottomPx + 8}px`
-            : "max(0.75rem, env(safe-area-inset-bottom))",
-      }}
+    <section data-remote-controls aria-label={t("remote.hud.mobileBar")}
+      className="fixed inset-x-[max(8px,env(safe-area-inset-left),env(safe-area-inset-right))] z-50 mx-auto flex max-w-2xl flex-col gap-1.5 rounded-2xl border border-white/12 bg-[#11141b]/95 p-2 text-zinc-100 shadow-[0_14px_38px_rgba(0,0,0,0.72)] backdrop-blur-xl [color-scheme:dark]"
+      style={{ bottom: viewportBottomPx ? viewportBottomPx + 6 : "max(8px, env(safe-area-inset-bottom))" }}
+      onPointerDown={(e) => { if ((e.target as HTMLElement).closest("button")) e.preventDefault(); }}
     >
-      {/* Keep input mounted so clicking the keyboard toggle can focus synchronously on iOS Safari */}
-      <div
-        className={
-          keyboardOpen
-            ? "pointer-events-auto flex w-full max-w-md items-center gap-1.5 rounded-xl border border-blue-500/40 bg-slate-900/95 px-2.5 py-1.5 shadow-2xl backdrop-blur-xl"
-            : "pointer-events-none fixed -top-[9999px] h-0 w-0 overflow-hidden opacity-0"
-        }
-        aria-hidden={!keyboardOpen}
-      >
-        <input
-          ref={inputRef}
-          type="text"
-          tabIndex={keyboardOpen ? 0 : -1}
-          value={textDraft}
-          onChange={(e) => setTextDraft(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" && !e.nativeEvent.isComposing) {
-              e.preventDefault();
-              if (textDraft) {
-                handleSendText();
-              } else {
-                tapControlKey(ControlKey.Return);
-              }
-            } else if (e.key === "Backspace" && !textDraft) {
-              e.preventDefault();
-              tapControlKey(ControlKey.Backspace);
-            }
-          }}
-          placeholder={t("remote.mobile.inputPlaceholder")}
-          className="min-w-0 flex-1 bg-transparent text-base text-slate-100 placeholder-slate-400 focus:outline-none sm:text-sm"
-        />
-        <button
-          type="button"
-          tabIndex={keyboardOpen ? 0 : -1}
-          onClick={handleSendText}
-          disabled={!textDraft}
-          className="rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-40"
-        >
-          {t("remote.mobile.sendText")}
+      <div className="flex items-center gap-1.5">
+        <button type="button" className={keyStyle} onClick={() => setBatch(!batch)}
+          aria-pressed={batch} aria-label={t(batch ? "remote.mobile.live" : "remote.mobile.batch")}>
+          {t(batch ? "remote.mobile.live" : "remote.mobile.batch")}
         </button>
-        <button
-          type="button"
-          tabIndex={keyboardOpen ? 0 : -1}
-          onClick={() => {
-            setKeyboardOpen(false);
-            inputRef.current?.blur();
-          }}
-          aria-label={t("common.close")}
-          className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-        >
-          <X className="h-3.5 w-3.5" />
-        </button>
-      </div>
-
-      <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-slate-700/80 bg-slate-900/92 px-2 py-1.5 text-xs whitespace-nowrap shadow-2xl backdrop-blur-xl">
-        {/* Soft Keyboard Toggle (synchronous focus for iOS Safari) */}
-        <button
-          type="button"
-          onClick={() => {
-            if (keyboardOpen) {
-              setKeyboardOpen(false);
-              inputRef.current?.blur();
-            } else {
-              setKeyboardOpen(true);
-              inputRef.current?.focus();
-            }
-          }}
-          aria-pressed={keyboardOpen}
-          aria-label={t("remote.mobile.softKeyboard")}
-          title={t("remote.mobile.softKeyboard")}
-          className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 font-medium transition ${
-            keyboardOpen
-              ? "border-blue-500/50 bg-blue-600/25 text-blue-200"
-              : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
-          }`}
-        >
-          <Keyboard className="h-3.5 w-3.5" />
-        </button>
-
-        <div className="mx-0.5 h-4 w-px shrink-0 bg-slate-700/80" />
-
-        {/* One-tap Copy/Paste/All/Undo */}
-        {(["c", "v", "a", "z"] as const).map((k) => (
-          <button
-            key={k}
-            type="button"
-            onClick={() => sendComboChar(k)}
-            className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 font-mono text-[11px] text-cyan-200 hover:bg-slate-700"
-          >
-            {primaryModPrefix}
-            {k.toUpperCase()}
-          </button>
-        ))}
-
-        <div className="mx-0.5 h-4 w-px shrink-0 bg-slate-700/80" />
-
-        {/* Sticky Modifiers */}
-        {STICKY_MODS.map((mod) => (
-          <button
-            key={mod.id}
-            type="button"
-            onClick={() => toggleMod(mod)}
-            aria-pressed={Boolean(latched[mod.id])}
-            className={`shrink-0 rounded-lg border px-2 py-1 font-mono text-[11px] font-medium transition ${
-              latched[mod.id]
-                ? "border-blue-400 bg-blue-600 text-white shadow-sm"
-                : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
-            }`}
-          >
-            {mod.label}
-          </button>
-        ))}
-
-        <div className="mx-0.5 h-4 w-px shrink-0 bg-slate-700/80" />
-
-        {/* Instant Control Keys */}
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.Escape)}
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 font-mono text-[11px] text-slate-200 hover:bg-slate-700"
-        >
-          Esc
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.Tab)}
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 font-mono text-[11px] text-slate-200 hover:bg-slate-700"
-        >
-          Tab
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.Return)}
-          title="Enter"
-          aria-label="Enter"
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-200 hover:bg-slate-700"
-        >
-          <CornerDownLeft className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.Backspace)}
-          title="Backspace"
-          aria-label="Backspace"
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-200 hover:bg-slate-700"
-        >
-          <Delete className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.Delete)}
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 font-mono text-[11px] text-slate-200 hover:bg-slate-700"
-        >
-          Del
-        </button>
-
-        <div className="mx-0.5 h-4 w-px shrink-0 bg-slate-700/80" />
-
-        {/* Arrow Keys */}
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.LeftArrow)}
-          aria-label="Left"
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-200 hover:bg-slate-700"
-        >
-          <ArrowLeft className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.UpArrow)}
-          aria-label="Up"
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-200 hover:bg-slate-700"
-        >
-          <ArrowUp className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.DownArrow)}
-          aria-label="Down"
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-200 hover:bg-slate-700"
-        >
-          <ArrowDown className="h-3.5 w-3.5" />
-        </button>
-        <button
-          type="button"
-          onClick={() => tapControlKey(ControlKey.RightArrow)}
-          aria-label="Right"
-          className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-200 hover:bg-slate-700"
-        >
-          <ArrowRight className="h-3.5 w-3.5" />
-        </button>
-
-        {onClose && (
-          <button
-            type="button"
-            onClick={onClose}
-            aria-label={t("common.close")}
-            className="ml-0.5 shrink-0 rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-slate-100"
-          >
-            <X className="h-3.5 w-3.5" />
-          </button>
+        {batch ? (
+          <>
+            <textarea
+              ref={batchRef}
+              rows={2}
+              value={draft}
+              onChange={(e) => setDraft(e.currentTarget.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) {
+                  e.preventDefault();
+                  if (draft) sendDraft();
+                  else tap({ control_key: ControlKey.Return });
+                }
+              }}
+              placeholder={t("remote.mobile.inputPlaceholder")}
+              className="min-w-0 flex-1 resize-none rounded-xl border border-white/10 bg-[#090b0f] px-3 py-2 text-base text-zinc-100 placeholder-zinc-500 focus:border-orange-500/70 focus:outline-none sm:pointer-fine:text-sm"
+            />
+            <button type="button" className={`${keyStyle} border-orange-500/50 bg-orange-600 text-white active:bg-orange-500`} disabled={!draft} onClick={sendDraft}>{t("remote.mobile.sendText")}</button>
+          </>
+        ) : (
+          <div className="relative min-w-0 flex-1">
+            <input
+              ref={liveRef}
+              defaultValue={SENTINEL}
+              onFocus={(e) => e.currentTarget.setSelectionRange(1, 1)}
+              aria-label={t("remote.mobile.liveHint")}
+              autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
+              className="peer min-h-11 w-full rounded-xl border border-white/10 bg-[#090b0f] px-3 text-base text-zinc-100 focus:border-orange-500/70 focus:outline-none sm:pointer-fine:text-sm"
+              onKeyDown={(e) => {
+                if (composing.current || e.nativeEvent.isComposing) return;
+                if (e.key === "Backspace" || e.key === "Enter") {
+                  e.preventDefault();
+                  tap({ control_key: e.key === "Backspace" ? ControlKey.Backspace : ControlKey.Return });
+                }
+              }}
+              onCompositionStart={() => { composing.current = true; }}
+              onCompositionEnd={(e) => {
+                composing.current = false;
+                sendText(e.data);
+                e.currentTarget.value = SENTINEL;
+              }}
+              onInput={(e) => {
+                const event = e.nativeEvent as InputEvent;
+                if (composing.current || event.isComposing) return;
+                const el = e.currentTarget;
+                if (event.inputType === "deleteContentBackward") tap({ control_key: ControlKey.Backspace });
+                else if (event.inputType !== "insertFromComposition" && event.inputType !== "insertCompositionText") {
+                  sendText(el.value.replace(SENTINEL, ""));
+                }
+                el.value = SENTINEL;
+              }}
+            />
+            <span className="pointer-events-none absolute inset-x-3 top-1/2 -translate-y-1/2 truncate text-[12px] text-zinc-400 peer-focus:opacity-60">{t("remote.mobile.liveHint")}</span>
+          </div>
         )}
+        <button type="button" className={keyStyle} aria-label={t("common.close")} onClick={onClose}><X className="size-4" aria-hidden="true" /></button>
       </div>
-    </div>
+      <div className="flex items-center gap-1 overflow-x-auto overscroll-contain">
+        {modifiers.map(([key, label]) => (
+          <button type="button" key={key} className={`${keyStyle} font-mono`} aria-pressed={latched.includes(key)}
+            onClick={() => setLatched((held) => held.includes(key) ? held.filter((k) => k !== key) : [...held, key])}>
+            {label}
+          </button>
+        ))}
+        <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-white/10" />
+        {controls.map(([key, label, Icon]) => (
+          <button type="button" key={key} className={`${keyStyle} font-mono`} aria-label={label} onClick={() => tap({ control_key: key })}>
+            {Icon ? <Icon className="size-4" aria-hidden="true" /> : label}
+          </button>
+        ))}
+        <span aria-hidden="true" className="mx-0.5 h-6 w-px shrink-0 bg-white/10" />
+        {["c", "v", "a", "z"].map((key) => (
+          <button type="button" key={key} className={`${keyStyle} font-mono text-teal-200`} onClick={() => tap({ chr: key.charCodeAt(0) }, [mac ? ControlKey.Meta : ControlKey.Control])}>
+            {mac ? "⌘" : "Ctrl+"}{key.toUpperCase()}
+          </button>
+        ))}
+      </div>
+    </section>
   );
 }

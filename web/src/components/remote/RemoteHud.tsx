@@ -17,7 +17,6 @@ import {
   Maximize2,
   Minimize2,
   Monitor,
-  MoreHorizontal,
   Pin,
   PinOff,
   PowerOff,
@@ -58,8 +57,8 @@ export type RemoteSessionStage =
 
 export type RemoteScaleMode = "fit" | "actual";
 
-const CODEC_ORDER = ["h264", "vp9", "h265", "av1", "vp8"] as const;
-const CODEC_LABELS: Record<(typeof CODEC_ORDER)[number], string> = {
+export const CODEC_ORDER = ["h264", "vp9", "h265", "av1", "vp8"] as const;
+export const CODEC_LABELS: Record<(typeof CODEC_ORDER)[number], string> = {
   h264: "H.264",
   vp9: "VP9",
   h265: "H.265",
@@ -67,7 +66,13 @@ const CODEC_LABELS: Record<(typeof CODEC_ORDER)[number], string> = {
   vp8: "VP8",
 };
 
-interface RemoteHudProps {
+export const routeLabels: Record<string, TranslationKey> = {
+  web_lan_direct: "dashboard.activeConns.reason.web_lan_direct",
+  web_lan_fallback: "dashboard.activeConns.reason.web_lan_fallback",
+  web_relay: "dashboard.activeConns.reason.web_relay",
+};
+
+export interface RemoteHudProps {
   stage: RemoteSessionStage;
   displayName: string;
   normalizedId: string;
@@ -171,7 +176,6 @@ export function RemoteHud({
   privacyModeOn,
   terminalSupported = false,
   touchpadMode,
-  mobileBarOpen,
   zoomScale,
   readOnly = false,
   allowFileTransfer = true,
@@ -196,7 +200,6 @@ export function RemoteHud({
   onTogglePrivacyMode,
   onOpenTerminal,
   onToggleTouchpadMode,
-  onToggleMobileBar,
   onResetZoom,
   onToggleClipboard,
   onToggleFullscreen,
@@ -207,7 +210,6 @@ export function RemoteHud({
   const { t } = useI18n();
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [diagOpen, setDiagOpen] = useState(false);
-  const [moreOpen, setMoreOpen] = useState(false);
   const [hudOffsetX, setHudOffsetX] = useState(0);
   const dragStateRef = useRef<{ startX: number; baseOffset: number } | null>(
     null,
@@ -220,7 +222,6 @@ export function RemoteHud({
     if (el) el.inert = !hudVisible;
     if (!hudVisible) {
       setDiagOpen(false);
-      setMoreOpen(false);
     }
   }, [hudVisible]);
 
@@ -228,7 +229,6 @@ export function RemoteHud({
   useEffect(() => {
     if (shortcutMenuOpen || qualityMenuOpen || displayMenuOpen) {
       setDiagOpen(false);
-      setMoreOpen(false);
     }
   }, [shortcutMenuOpen, qualityMenuOpen, displayMenuOpen]);
 
@@ -277,7 +277,7 @@ export function RemoteHud({
       : "auto";
   const codecOptions: CodecPreference[] = ["auto", ...orderedCodecs];
   const codecSelector =
-    (qualityMenuOpen || moreOpen) &&
+    qualityMenuOpen &&
     decoderMode === "webcodecs" &&
     orderedCodecs.length > 1 && (
       <div className="mt-1.5 border-t border-slate-800 pt-1.5">
@@ -302,10 +302,7 @@ export function RemoteHud({
                 type="button"
                 role="radio"
                 aria-checked={selected}
-                onClick={() => {
-                  onCodecPreferenceChange(option);
-                  setMoreOpen(false);
-                }}
+                onClick={() => onCodecPreferenceChange(option)}
                 className={`flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-blue-400 ${
                   spanFull ? "col-span-2" : ""
                 } ${
@@ -448,10 +445,7 @@ export function RemoteHud({
           <div className="relative shrink-0">
             <button
               type="button"
-              onClick={() => {
-                setDiagOpen((v) => !v);
-                setMoreOpen(false);
-              }}
+              onClick={() => setDiagOpen((v) => !v)}
               aria-expanded={diagOpen}
               aria-label={t("remote.hud.diagTitle")}
               className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 font-mono text-[11px] tabular-nums transition ${
@@ -549,14 +543,7 @@ export function RemoteHud({
                             : "text-amber-300"
                         }
                       >
-                        {(() => {
-                          const map: Record<string, TranslationKey> = {
-                            web_lan_direct: "dashboard.activeConns.reason.web_lan_direct",
-                            web_lan_fallback: "dashboard.activeConns.reason.web_lan_fallback",
-                            web_relay: "dashboard.activeConns.reason.web_relay",
-                          };
-                          return map[routeReason] ? t(map[routeReason]) : routeReason;
-                        })()}
+                        {routeLabels[routeReason] ? t(routeLabels[routeReason]) : routeReason}
                       </dd>
                     </div>
                   )}
@@ -1064,151 +1051,6 @@ export function RemoteHud({
               <span className="absolute -top-0.5 -right-0.5 h-2 w-2 rounded-full bg-cyan-400" />
             )}
           </button>
-        )}
-
-        {/* Mobile < sm Overflow "More" Popover */}
-        {stage === "ready" && (
-          <div className="relative shrink-0 sm:hidden">
-            <button
-              type="button"
-              onClick={() => {
-                setMoreOpen((v) => !v);
-                setDiagOpen(false);
-              }}
-              aria-expanded={moreOpen}
-              aria-label={t("remote.hud.more")}
-              className="rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 hover:bg-slate-700"
-            >
-              <MoreHorizontal className="h-3.5 w-3.5" />
-            </button>
-            {moreOpen && (
-              <div className="absolute top-full right-0 mt-1.5 w-56 space-y-1 rounded-xl border border-slate-700 bg-slate-900 p-1.5 text-xs whitespace-normal shadow-2xl">
-                {!readOnly && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onToggleMobileBar();
-                      setMoreOpen(false);
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                  >
-                    <span className="inline-flex items-center gap-2">
-                      <Keyboard className="h-3.5 w-3.5 text-blue-400" />
-                      <span>{t("remote.hud.mobileBar")}</span>
-                    </span>
-                    {mobileBarOpen && (
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    )}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleScaleMode();
-                    setMoreOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                >
-                  <span>
-                    {scaleMode === "fit"
-                      ? t("remote.hud.scaleActual")
-                      : t("remote.hud.scaleFit")}
-                  </span>
-                </button>
-                <div className="px-0.5 pt-1">
-                  <div className="px-1.5 pb-1 text-[11px] font-medium text-slate-400">
-                    {t("remote.hud.quality")}
-                  </div>
-                  <div
-                    role="radiogroup"
-                    aria-label={t("remote.hud.quality")}
-                    className="grid grid-cols-3 gap-0.5 rounded-lg bg-slate-950/70 p-0.5 ring-1 ring-slate-800/90"
-                  >
-                    {(["low", "balanced", "best"] as const).map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        role="radio"
-                        aria-checked={quality === q}
-                        onClick={() => {
-                          onQualityChange(q);
-                          setMoreOpen(false);
-                        }}
-                        className={`rounded-md px-1.5 py-1 text-[11px] font-medium transition-colors duration-150 ${
-                          quality === q
-                            ? "bg-blue-600/30 text-blue-100 ring-1 ring-blue-500/40"
-                            : "text-slate-300 hover:bg-slate-800/80 hover:text-slate-100"
-                        }`}
-                      >
-                        {q === "low"
-                          ? t("remote.hud.qualityLow")
-                          : q === "best"
-                            ? t("remote.hud.qualityBest")
-                            : t("remote.hud.qualityBalanced")}
-                      </button>
-                    ))}
-                  </div>
-                  {codecSelector}
-                </div>
-                <button
-                  type="button"
-                  disabled={!audioSupported}
-                  onClick={() => {
-                    onToggleAudio();
-                    setMoreOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800 disabled:opacity-45"
-                >
-                  <span>
-                    {audioEnabled
-                      ? t("remote.hud.audioMute")
-                      : t("remote.hud.audioUnmute")}
-                  </span>
-                </button>
-                {!readOnly && privacySupported && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      onTogglePrivacyMode();
-                      setMoreOpen(false);
-                    }}
-                    className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                  >
-                    <span>
-                      {privacyModeOn
-                        ? t("remote.hud.privacyOff")
-                        : t("remote.hud.privacyOn")}
-                    </span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    onRefreshVideo();
-                    setMoreOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-blue-300 hover:bg-slate-800"
-                >
-                  <RefreshCw className="h-3.5 w-3.5" />
-                  <span>{t("remote.hud.refreshVideo")}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    onToggleHudPinned();
-                    setMoreOpen(false);
-                  }}
-                  className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-slate-200 hover:bg-slate-800"
-                >
-                  <span>
-                    {hudPinned
-                      ? t("remote.hud.unpinToolbar")
-                      : t("remote.hud.pinToolbar")}
-                  </span>
-                </button>
-              </div>
-            )}
-          </div>
         )}
 
         {/* Fullscreen Toggle */}

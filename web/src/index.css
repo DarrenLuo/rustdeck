@@ -702,6 +702,63 @@ html[data-theme="light"] .shadow-black\/40 {
   max-width: 240px;
 }
 
+/* Precision recessed micro-dot texture for mobile portrait trackpad */
+.remote-trackpad-surface {
+  background-image: radial-gradient(rgba(255, 255, 255, 0.065) 1px, transparent 1px);
+  background-size: 18px 18px;
+}
+
+/* Native top-layer entry animation for mobile remote action sheet */
+dialog.remote-mobile-sheet {
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: cubic-bezier(0.22, 1, 0.36, 1);
+  transition-behavior: allow-discrete;
+}
+
+dialog.remote-mobile-sheet::backdrop {
+  background-color: rgba(0, 0, 0, 0);
+  transition-property: background-color, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+dialog.remote-mobile-sheet[open] {
+  opacity: 1;
+}
+
+dialog.remote-mobile-sheet[open]::backdrop {
+  background-color: rgba(0, 0, 0, 0.6);
+}
+
+@starting-style {
+  dialog.remote-mobile-sheet[open] {
+    opacity: 0;
+  }
+
+  dialog.remote-mobile-sheet[open]::backdrop {
+    background-color: rgba(0, 0, 0, 0);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  dialog.remote-mobile-sheet {
+    transform: translateY(16px);
+  }
+
+  dialog.remote-mobile-sheet[open] {
+    transform: translateY(0);
+  }
+
+  @starting-style {
+    dialog.remote-mobile-sheet[open] {
+      transform: translateY(16px);
+    }
+  }
+}
+
 /* Windows Forced Colors (High Contrast) support */
 @media (forced-colors: active) {
   .surface-card,

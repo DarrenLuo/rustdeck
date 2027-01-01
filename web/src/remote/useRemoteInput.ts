@@ -1,7 +1,7 @@
 import {
   useCallback,
   useEffect,
-  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -10,17 +10,17 @@ import {
   type RefObject,
 } from "react";
 import type { RemoteDisplayInfo, RemoteServerEvent } from "../api/remote";
-import type { RemoteSessionStage } from "../components/remote/RemoteHud";
+import type { RemoteScaleMode, RemoteSessionStage } from "../components/remote/RemoteHud";
 import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import { readStorage, writeStorage } from "../utils/storage";
-import { parseCursorBinaryPacket, type DecoderMode } from "./decoder";
+import { parseCursorBinaryPacket, type DecoderMode, type ParsedCursorData } from "./decoder";
 import {
   buildKeyEventCmd,
   buildMouseButtonCmd,
   buildMouseMoveCmd,
   buildMouseWheelCmd,
-  containedVideoRect,
+  MOUSE_TYPE_MOVE,
   releaseKey,
   type KeyCmdPayload,
   buildShortcutSequence,
@@ -34,13 +34,19 @@ import {
   type RemoteShortcutId,
   type WheelAccumulator,
 } from "./input";
-import { TouchpadController } from "./touchpad";
+import { TouchpadController, type Gesture } from "./touchpad";
+import {
+  clampViewport, followCursor, initialViewport, remoteToStagePx, resolveRemoteCoordSpace,
+  stageOrigin, stageSize, transformViewport, type Point, type Viewport,
+} from "./viewport";
 
 type KeyboardLockNav = Navigator & {
   keyboard?: { lock?: (keys?: string[]) => Promise<void>; unlock?: () => void };
 };
 
 interface InputOptions {
+  mobile: boolean;
+  scaleMode: RemoteScaleMode;
   stage: RemoteSessionStage;
   stageRef: RefObject<RemoteSessionStage>;
   readOnlyRef: RefObject<boolean>;
@@ -62,15 +68,8 @@ interface InputOptions {
   };
 }
 
-function detectCoarsePointer(): boolean {
-  if (typeof window === "undefined" || typeof window.matchMedia !== "function") {
-    return false;
-  }
-  return window.matchMedia("(pointer: coarse)").matches;
-}
-
 export function useRemoteInput({
-  stage, stageRef, readOnlyRef, sendWsJson, platform, currentDisplay, activeDisplayInfo,
+  mobile, scaleMode, stage, stageRef, readOnlyRef, sendWsJson, platform, currentDisplay, activeDisplayInfo,
   surface: { decoderMode, videoCanvasRef, videoElementRef, videoSize },
   overlays: { menu, drawerOpen, closeMenus, dismiss },
 }: InputOptions) {
@@ -83,26 +82,32 @@ export function useRemoteInput({
     () => readStorage<string>("rustdeck_swap_cmd_ctrl", "0") === "1",
   );
   const [isFullscreen, setIsFullscreen] = useState(false);
-  const [touchpadMode, setTouchpadMode] = useState<boolean>(() => detectCoarsePointer());
-  const [mobileBarOpen, setMobileBarOpen] = useState<boolean>(() => detectCoarsePointer());
-  const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number } | null>(null);
+  const [touchpadMode, setTouchpadMode] = useState(mobile);
+  const [mobileBarOpen, setMobileBarOpen] = useState(false);
+  const [dragLocked, setDragLocked] = useState(false);
   const [zoomScale, setZoomScale] = useState(1);
-  const [activeCursorCss, setActiveCursorCss] = useState<string>("default");
+  const [activeCursor, setActiveCursor] = useState<ParsedCursorData>();
   const [touchpad] = useState(() => new TouchpadController());
-  const touchpadModeRef = useRef(touchpadMode);
-  const remoteCursorPosRef = useRef<{ x: number; y: number } | null>(null);
+  const mainRef = useRef<HTMLElement>(null);
+  const stageBoxRef = useRef<HTMLDivElement>(null);
+  const cursorRef = useRef<HTMLDivElement>(null);
+  const rippleRef = useRef<HTMLDivElement>(null);
+  const viewRef = useRef(initialViewport);
+  const remoteCursorPosRef = useRef<Point | null>(null);
   const cursorRafRef = useRef<number | null>(null);
   const imeInputRef = useRef<HTMLInputElement | null>(null);
   const pressedCodesRef = useRef(new Map<string, KeyCmdPayload>());
   const pressedMouseButtonsRef = useRef(new Map<number, number>());
   const lastRemotePointRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
   const isComposingRef = useRef(false);
-  const cursorCacheRef = useRef<Map<string, string>>(new Map());
+  const cursorCacheRef = useRef(new Map<string, ParsedCursorData>());
   const pendingMoveRef = useRef<{ x: number; y: number } | null>(null);
   const moveRafRef = useRef<number | null>(null);
   const wheelAccumRef = useRef<WheelAccumulator>({ x: 0, y: 0 });
   const viewOnlyToastShownRef = useRef(false);
-  touchpadModeRef.current = touchpadMode;
+  const space = resolveRemoteCoordSpace(activeDisplayInfo, videoSize, targetPlatform);
+  const cursorEmbedded = Boolean(activeDisplayInfo?.cursor_embedded);
+  const nativeScroll = !mobile && scaleMode === "actual";
 
   const releaseHeldKeys = useCallback((nonModifiersOnly = false) => {
     for (const [code, cmd] of pressedCodesRef.current) {
@@ -143,7 +148,7 @@ export function useRemoteInput({
 
   function resetCursor() {
     cursorCacheRef.current.clear();
-    setActiveCursorCss("default");
+    setActiveCursor(undefined);
   }
 
   function disableTouchpad() {
@@ -159,24 +164,18 @@ export function useRemoteInput({
       const oldestKey = cache.keys().next().value;
       if (oldestKey !== undefined) cache.delete(oldestKey);
     }
-    cache.set(parsed.id, parsed.cssCursor);
-    setActiveCursorCss(parsed.cssCursor);
+    cache.set(parsed.id, parsed);
+    setActiveCursor(parsed);
   }
 
   function handleCursor(msg: Extract<RemoteServerEvent, { type: "cursor_id" | "cursor_pos" }>) {
     if (msg.type === "cursor_id") {
-      const cached = cursorCacheRef.current.get(msg.id);
-      if (cached) setActiveCursorCss(cached);
+      setActiveCursor(cursorCacheRef.current.get(msg.id));
       return;
     }
-    touchpad.syncCursor(msg.x, msg.y);
+    touchpad.syncCursor(msg);
     remoteCursorPosRef.current = { x: msg.x, y: msg.y };
-    if (touchpadModeRef.current && cursorRafRef.current === null) {
-      cursorRafRef.current = requestAnimationFrame(() => {
-        cursorRafRef.current = null;
-        if (touchpadModeRef.current) setVirtualCursor(remoteCursorPosRef.current);
-      });
-    }
+    if (touchpadMode) scheduleCursor();
   }
 
   // Track fullscreen changes & always release navigator.keyboard lock on exit / unmount
@@ -202,6 +201,7 @@ export function useRemoteInput({
     const shouldSkipKeyCapture = (target: EventTarget | null): boolean => {
       if (drawerOpen) return true;
       if (!(target instanceof HTMLElement)) return false;
+      if (target.closest("[data-remote-controls]")) return true;
       if (target === imeInputRef.current) return false;
       const tag = target.tagName;
       return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || target.isContentEditable;
@@ -286,7 +286,7 @@ export function useRemoteInput({
         const upCmd = buildMouseButtonCmd(btn, false, pt.x, pt.y, []);
         if (upCmd) sendWsJson(upCmd);
       }
-      touchpad.reset(sendWsJson);
+      touchpad.reset();
     };
 
     window.addEventListener("focusin", onFocusIn, true);
@@ -422,54 +422,172 @@ export function useRemoteInput({
     },
   } satisfies ComponentProps<"input">;
 
-  // Both canvas and MSE video surfaces use the same remote coordinate system.
-  function resolvePointerCoords(e: ReactPointerEvent<HTMLElement>) {
+  const { width: videoWidth, height: videoHeight } = videoSize;
+  const video = useMemo(() => ({ width: videoWidth, height: videoHeight }), [videoWidth, videoHeight]);
+
+  // The wrapper owns both the bitmap and the cursor. Keep frame-rate updates
+  // local to these elements; only the zoom badge needs React state.
+  const applyView = useCallback((next: Viewport) => {
+    const container = mainRef.current!.getBoundingClientRect();
+    const size = stageSize(container, video, scaleMode, window.devicePixelRatio);
+    const view = clampViewport(next, container, size);
+    const origin = stageOrigin(view, container, size);
+    const style = stageBoxRef.current!.style;
+    style.width = `${size.width}px`;
+    style.height = `${size.height}px`;
+    style.transform = nativeScroll ? "none"
+      : `translate3d(${origin.x}px, ${origin.y}px, 0) scale(${view.scale})`;
+    if (viewRef.current.scale !== view.scale) setZoomScale(view.scale);
+    viewRef.current = view;
+  }, [video, scaleMode, nativeScroll]);
+
+  const project = useCallback((point: Point) => {
+    const rect = stageBoxRef.current!.getBoundingClientRect();
+    const px = remoteToStagePx(point, rect, space);
+    const { scale } = viewRef.current;
+    return { x: px.x / scale, y: px.y / scale };
+  }, [space.x, space.y, space.width, space.height]);
+
+  const paintCursor = useCallback((follow: boolean) => {
+    const pos = project(touchpad.position);
+    const view = viewRef.current;
+    if (follow && !nativeScroll && (view.scale > 1 || scaleMode === "actual")) {
+      const container = mainRef.current!.getBoundingClientRect();
+      const size = stageSize(container, video, scaleMode, window.devicePixelRatio);
+      const next = followCursor(view, container, size, pos);
+      if (view.panX !== next.panX || view.panY !== next.panY) applyView(next);
+    }
+    const el = cursorRef.current;
+    if (el) {
+      el.style.left = `${pos.x}px`;
+      el.style.top = `${pos.y}px`;
+    }
+  }, [project, touchpad, nativeScroll, scaleMode, video, applyView]);
+
+  function scheduleCursor() {
+    if (cursorRafRef.current !== null) return;
+    cursorRafRef.current = requestAnimationFrame(() => {
+      cursorRafRef.current = null;
+      paintCursor(true);
+    });
+  }
+
+  useLayoutEffect(() => {
+    const resize = () => {
+      applyView(viewRef.current);
+      paintCursor(false);
+    };
+    resize();
+    const observer = new ResizeObserver(resize);
+    observer.observe(mainRef.current!);
+    window.addEventListener("resize", resize);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", resize);
+      if (cursorRafRef.current !== null) cancelAnimationFrame(cursorRafRef.current);
+      cursorRafRef.current = null;
+    };
+  }, [applyView, paintCursor, cursorEmbedded, touchpadMode]);
+
+  useLayoutEffect(() => {
+    applyView(initialViewport);
+    if (stage === "ready" && space.width && space.height) {
+      touchpad.syncCursor(remoteCursorPosRef.current ?? {
+        x: space.x + Math.round((space.width - 1) / 2),
+        y: space.y + Math.round((space.height - 1) / 2),
+      });
+      paintCursor(false);
+    }
+    return () => {
+      cancelPendingMouseMove();
+      touchpad.reset();
+    };
+  }, [stage, currentDisplay, touchpad, applyView, paintCursor, cancelPendingMouseMove]);
+
+  function transform(from: Point, to: Point, factor: number) {
+    if (nativeScroll) return;
+    const container = mainRef.current!.getBoundingClientRect();
+    const size = stageSize(container, video, scaleMode, window.devicePixelRatio);
+    const local = (p: Point) => ({ x: p.x - container.left, y: p.y - container.top });
+    applyView(transformViewport(viewRef.current, container, size, local(from), local(to), factor));
+  }
+
+  function resolvePointerCoords(x: number, y: number) {
     return mapClientPointToRemote(
-      e.clientX,
-      e.clientY,
-      e.currentTarget.getBoundingClientRect(),
-      videoSize.width,
-      videoSize.height,
-      activeDisplayInfo,
+      x, y, stageBoxRef.current!.getBoundingClientRect(),
+      videoWidth, videoHeight, activeDisplayInfo, targetPlatform,
     );
   }
 
-  function handleSurfacePointerMove(e: ReactPointerEvent<HTMLElement>) {
-    if (readOnlyRef.current || stageRef.current !== "ready") return;
-    if (touchpadMode && e.pointerType === "touch") {
-      e.preventDefault();
-      const moved = touchpad.onPointerMove(
-        e.pointerId,
-        e.clientX,
-        e.clientY,
-        activeDisplayInfo,
-        videoSize.width,
-        videoSize.height,
-        sendWsJson,
-        (ratio) => {
-          setZoomScale((prev) => Math.max(1, Math.min(3, prev * ratio)));
-        },
-      );
-      if (moved) {
-        lastRemotePointRef.current = moved;
-        remoteCursorPosRef.current = moved;
-        setVirtualCursor(moved);
-      }
-      return;
-    }
-    if (!e.isPrimary) return;
-    const pt = resolvePointerCoords(e);
-    if (!pt) return;
-    lastRemotePointRef.current = pt;
-    pendingMoveRef.current = pt;
+  function queueMouseMove(point: Point) {
+    lastRemotePointRef.current = point;
+    pendingMoveRef.current = point;
     if (moveRafRef.current === null) {
       moveRafRef.current = requestAnimationFrame(flushPendingMouseMove);
     }
   }
 
+  function gesture(): Gesture {
+    return {
+      mode: readOnlyRef.current ? "view" : touchpadMode ? "touchpad" : "direct",
+      space,
+      transform,
+      panWithTwo: readOnlyRef.current || scaleMode === "actual" || viewRef.current.scale > 1,
+      mapPoint: ({ x, y }) => resolvePointerCoords(x, y)!,
+      send(cmd) {
+        if (cmd.mask === MOUSE_TYPE_MOVE) {
+          const point = { x: cmd.x, y: cmd.y };
+          remoteCursorPosRef.current = point;
+          if (touchpadMode) scheduleCursor();
+          queueMouseMove(point);
+          return;
+        }
+        // Preserve move/down/up ordering even for a tap inside one frame.
+        if (moveRafRef.current !== null) {
+          cancelAnimationFrame(moveRafRef.current);
+          flushPendingMouseMove();
+        }
+        sendWsJson(cmd);
+      },
+      feedback(point, kind) {
+        if (kind === "lock" || kind === "context") navigator.vibrate?.(15);
+        if (kind === "lock" || kind === "unlock") {
+          setDragLocked(kind === "lock");
+          return;
+        }
+        const ripple = rippleRef.current!;
+        const pos = project(point);
+        ripple.style.left = `${pos.x}px`;
+        ripple.style.top = `${pos.y}px`;
+        const scale = 1 / viewRef.current.scale;
+        ripple.animate([
+          { transform: `scale(${scale * 0.35})`, opacity: 1 },
+          { transform: `scale(${scale * 1.5})`, opacity: 0 },
+        ], { duration: 320, easing: "ease-out" });
+      },
+    };
+  }
+
+  function usesTouchGestures(e: ReactPointerEvent<HTMLElement>) {
+    return e.pointerType === "touch" || e.currentTarget.hasAttribute("data-touchpad");
+  }
+
+  function handleSurfacePointerMove(e: ReactPointerEvent<HTMLElement>) {
+    if (stageRef.current !== "ready") return;
+    if (usesTouchGestures(e)) {
+      e.preventDefault();
+      touchpad.onPointerMove(e.pointerId, { x: e.clientX, y: e.clientY });
+      return;
+    }
+    if (readOnlyRef.current || !e.isPrimary) return;
+    const pt = resolvePointerCoords(e.clientX, e.clientY);
+    if (pt) queueMouseMove(pt);
+  }
+
   function handleSurfacePointerDown(e: ReactPointerEvent<HTMLElement>) {
     if (stageRef.current !== "ready") return;
-    if (readOnlyRef.current) {
+    const touch = usesTouchGestures(e);
+    if (readOnlyRef.current && !touch) {
       closeMenus();
       if (!viewOnlyToastShownRef.current) {
         viewOnlyToastShownRef.current = true;
@@ -477,8 +595,9 @@ export function useRemoteInput({
       }
       return;
     }
-    const touch = touchpadMode && e.pointerType === "touch";
     if (!touch && !e.isPrimary) return;
+    const pt = resolvePointerCoords(e.clientX, e.clientY);
+    if (!pt) return;
     e.preventDefault();
     closeMenus();
     if (!touch && !drawerOpen) focusSurface();
@@ -488,125 +607,45 @@ export function useRemoteInput({
       // The pointer may already have left the active document.
     }
     if (touch) {
-      touchpad.onPointerDown(
-        e.pointerId,
-        e.clientX,
-        e.clientY,
-        activeDisplayInfo,
-        videoSize.width,
-        videoSize.height,
-        sendWsJson,
-      );
-      const pos = touchpad.getCursorPosition();
-      if (pos) setVirtualCursor({ x: pos.x, y: pos.y });
+      touchpad.onPointerDown(e.pointerId, { x: e.clientX, y: e.clientY }, gesture());
       return;
     }
 
     cancelPendingMouseMove();
-    const pt = resolvePointerCoords(e);
-    if (!pt) return;
     lastRemotePointRef.current = pt;
     sendWsJson(buildMouseMoveCmd(pt.x, pt.y));
-    const cmd = buildMouseButtonCmd(
-      e.button,
-      true,
-      pt.x,
-      pt.y,
-      extractEventModifiers(e, swapCmdCtrl),
-    );
+    const cmd = buildMouseButtonCmd(e.button, true, pt.x, pt.y, extractEventModifiers(e, swapCmdCtrl));
     if (cmd) {
       pressedMouseButtonsRef.current.set(e.pointerId, e.button);
       sendWsJson(cmd);
     }
   }
 
-  function releaseCapture(e: ReactPointerEvent<HTMLElement>) {
-    e.preventDefault();
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // Capture may already be lost on cancellation.
-    }
-  }
-
   function releasePointerButton(e: ReactPointerEvent<HTMLElement>) {
-    if (stageRef.current !== "ready" || readOnlyRef.current) return;
-    if (touchpadMode && e.pointerType === "touch") {
-      releaseCapture(e);
-      touchpad.onPointerUpOrCancel(e.pointerId, e.type !== "pointerup", sendWsJson);
+    if (stageRef.current !== "ready") return;
+    if (usesTouchGestures(e)) {
+      touchpad.onPointerUpOrCancel(e.pointerId, e.type !== "pointerup");
       return;
     }
     const button = pressedMouseButtonsRef.current.get(e.pointerId);
     if (button === undefined) return;
     pressedMouseButtonsRef.current.delete(e.pointerId);
-    releaseCapture(e);
+    e.preventDefault();
     cancelPendingMouseMove();
-    const pt = (e.type === "pointerup" && resolvePointerCoords(e))
+    const pt = (e.type === "pointerup" && resolvePointerCoords(e.clientX, e.clientY))
       || lastRemotePointRef.current;
     lastRemotePointRef.current = pt;
-    const cmd = buildMouseButtonCmd(
-      button,
-      false,
-      pt.x,
-      pt.y,
-      extractEventModifiers(e, swapCmdCtrl),
-    );
+    const cmd = buildMouseButtonCmd(button, false, pt.x, pt.y, extractEventModifiers(e, swapCmdCtrl));
     if (cmd) sendWsJson(cmd);
   }
 
+  const cancelGesture = useCallback(() => touchpad.reset(), [touchpad]);
+
   const handleToggleTouchpadMode = () => {
-    touchpad.reset(sendWsJson);
+    touchpad.reset();
     setTouchpadMode(!touchpadMode);
-    if (touchpadMode) setZoomScale(1);
-    else setMobileBarOpen(true);
+    if (!mobile && !touchpadMode) setMobileBarOpen(true);
   };
-
-  // Touchpad cursor projection
-  const cursorEmbedded = Boolean(activeDisplayInfo?.cursor_embedded);
-  const [surfaceSize, setSurfaceSize] = useState({ width: 0, height: 0 });
-  useEffect(() => {
-    const surface = videoCanvasRef.current ?? videoElementRef.current;
-    if (!surface || !touchpadMode) return;
-    const observer = new ResizeObserver(([entry]) => {
-      setSurfaceSize({ width: entry.contentRect.width, height: entry.contentRect.height });
-    });
-    observer.observe(surface);
-    return () => observer.disconnect();
-  }, [decoderMode, touchpadMode, videoCanvasRef, videoElementRef]);
-
-  const displayWidth = activeDisplayInfo?.width || videoSize.width;
-  const displayHeight = activeDisplayInfo?.height || videoSize.height;
-  const originX = activeDisplayInfo?.x ?? 0;
-  const originY = activeDisplayInfo?.y ?? 0;
-  // Peer info updates can replace the display object without changing its geometry.
-  const recenterCursor = useEffectEvent(() => {
-    setZoomScale(1);
-    setVirtualCursor(remoteCursorPosRef.current ??
-      touchpad.recenter(activeDisplayInfo, displayWidth, displayHeight, sendWsJson));
-  });
-  useEffect(() => {
-    if (!touchpadMode || stage !== "ready" || !displayWidth || !displayHeight) return;
-    recenterCursor();
-  }, [currentDisplay, displayWidth, displayHeight, originX, originY, stage, touchpadMode]);
-
-  // Project through the same contained video box as pointer input. The fit
-  // surface fills its parent, with zoom applied around its center.
-  const virtualCursorPosition = useMemo(() => {
-    const { width, height } = surfaceSize;
-    if (!touchpadMode || cursorEmbedded || !virtualCursor || stage !== "ready" ||
-        !width || !height || !displayWidth || !displayHeight) return null;
-    const zoom = zoomScale > 1.01 ? zoomScale : 1;
-    const box = containedVideoRect({
-      width: width * zoom, height: height * zoom,
-      left: width * (1 - zoom) / 2, top: height * (1 - zoom) / 2,
-    }, videoSize.width || displayWidth, videoSize.height || displayHeight);
-    const u = Math.max(0, Math.min(1, (virtualCursor.x - originX) / Math.max(1, displayWidth - 1)));
-    const v = Math.max(0, Math.min(1, (virtualCursor.y - originY) / Math.max(1, displayHeight - 1)));
-    return { left: box.left + u * box.width, top: box.top + v * box.height };
-  }, [touchpadMode, cursorEmbedded, virtualCursor, stage, displayWidth, displayHeight,
-      originX, originY, videoSize, zoomScale, surfaceSize]);
 
   return {
     disconnect,
@@ -615,8 +654,21 @@ export function useRemoteInput({
     disableTouchpad,
     handleCursor,
     handleCursorPacket,
-    cursor: cursorEmbedded ? "none" : activeCursorCss,
-    virtualCursorPosition,
+    cursor: cursorEmbedded ? "none" : activeCursor?.cssCursor ?? "default",
+    showCursor: touchpadMode && !cursorEmbedded && stage === "ready" && space.width > 0 && space.height > 0,
+    activeCursor,
+    dragLocked,
+    cancelGesture,
+    nativeScroll,
+    mainRef,
+    stageBoxRef,
+    cursorRef,
+    rippleRef,
+    click: (button: 0 | 2) => touchpad.click(button, gesture()),
+    scroll: (dy: number) => {
+      const cmd = buildMouseWheelCmd(0, dy * 3, 0, [], wheelAccumRef.current);
+      if (cmd) sendWsJson(cmd);
+    },
     imeInputProps,
     sendShortcut,
     closeMobileBar: () => setMobileBarOpen(false),
@@ -640,7 +692,7 @@ export function useRemoteInput({
       onToggleTouchpadMode: handleToggleTouchpadMode,
       onToggleFullscreen: handleToggleFullscreen,
       onToggleMobileBar: () => setMobileBarOpen((v) => !v),
-      onResetZoom: () => setZoomScale(1),
+      onResetZoom: () => applyView(initialViewport),
     },
   };
 }

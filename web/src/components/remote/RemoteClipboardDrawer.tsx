@@ -84,7 +84,7 @@ export function RemoteClipboardDrawer({
   return (
     <aside
       aria-label={t("remote.clipboard.title")}
-      className="fixed top-16 right-4 z-40 max-h-[calc(100dvh-5rem)] w-[360px] overflow-y-auto max-w-[92vw] rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 shadow-2xl backdrop-blur-xl select-text"
+      className="fixed inset-x-[max(8px,env(safe-area-inset-left),env(safe-area-inset-right))] bottom-2 z-40 max-h-[82dvh] overflow-y-auto overscroll-contain rounded-2xl border border-slate-700/80 bg-slate-900/95 p-4 pb-[max(1rem,env(safe-area-inset-bottom))] shadow-2xl backdrop-blur-xl select-text sm:pointer-fine:inset-x-auto sm:pointer-fine:top-16 sm:pointer-fine:right-4 sm:pointer-fine:bottom-auto sm:pointer-fine:max-h-[calc(100dvh-5rem)] sm:pointer-fine:w-[360px]"
     >
       <div className="mb-3 flex items-center justify-between">
         <div className="flex items-center gap-2 text-sm font-semibold text-slate-100">
@@ -146,7 +146,7 @@ export function RemoteClipboardDrawer({
               disabled={!canWriteLocal}
               checked={canWriteLocal && autoSyncLocal}
               onChange={(e) => onToggleAutoSyncLocal(e.target.checked)}
-              className="h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 accent-blue-500"
+              className="h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-base accent-blue-500 sm:pointer-fine:text-xs"
             />
           </label>
         </div>
@@ -255,7 +255,7 @@ export function RemoteClipboardDrawer({
               }
             }}
             placeholder={t("remote.clipboard.sendPlaceholder")}
-            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-xs text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none"
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 text-base text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none sm:pointer-fine:text-xs"
           />
           <div className="mt-1.5 flex items-center justify-between gap-2">
             <div className="flex items-center gap-2">
@@ -266,7 +266,7 @@ export function RemoteClipboardDrawer({
                     type="file"
                     accept="image/*"
                     onChange={handlePickImage}
-                    className="hidden"
+                    className="hidden text-base sm:pointer-fine:text-xs"
                   />
                   <button
                     type="button"

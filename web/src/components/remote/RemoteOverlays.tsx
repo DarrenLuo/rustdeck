@@ -54,6 +54,8 @@ interface RemoteOverlaysProps {
   onExitToConsole: () => void;
 }
 
+const overlayLayout = "fixed inset-0 z-30 flex items-center-safe justify-center overflow-y-auto overscroll-contain p-6 pt-[calc(env(safe-area-inset-top)+52px)] pb-[max(1.5rem,env(safe-area-inset-bottom))] sm:pointer-fine:pt-6";
+
 export function RemoteOverlays({
   stage,
   displayName,
@@ -127,7 +129,7 @@ export function RemoteOverlays({
     <>
       {/* Waiting for initial decoded frame overlay */}
       {stage === "ready" && !hasVideoFrame && (
-        <div className="pointer-events-none fixed inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-slate-950/75 p-6 text-center text-sm text-slate-300">
+        <div className="pointer-events-none absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-slate-950/75 p-6 text-center text-sm text-slate-300 sm:pointer-fine:fixed">
           <Loader2 className="h-7 w-7 animate-spin text-blue-400" />
           <span>{t("remote.stage.waitingFrame")}</span>
           {activeDisplayInfo && (
@@ -158,7 +160,7 @@ export function RemoteOverlays({
         stage === "connecting" ||
         stage === "handshaking" ||
         stage === "auth_waiting_accept") && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-6">
+        <div className={`${overlayLayout} bg-slate-950/90`}>
           <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/95 p-7 text-center shadow-2xl">
             <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-blue-500/15 text-blue-400">
               <Loader2 className="h-6 w-6 animate-spin" />
@@ -227,7 +229,7 @@ export function RemoteOverlays({
 
       {/* Password / Click-to-Accept Auth Modal */}
       {stage === "auth_required" && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-6 select-text">
+        <div className={`${overlayLayout} bg-slate-950/90 select-text`}>
           <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/95 p-6 shadow-2xl">
             <div className="flex items-center gap-3">
               <div className="flex h-10 w-10 items-center justify-center rounded-xl bg-blue-500/15 text-blue-400">
@@ -278,7 +280,7 @@ export function RemoteOverlays({
                     value={authPassword}
                     onChange={(e) => onAuthPasswordChange(e.target.value)}
                     placeholder={t("remote.auth.passwordPlaceholder")}
-                    className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2.5 pr-10 pl-3.5 text-sm text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none"
+                    className="w-full rounded-xl border border-slate-700 bg-slate-950 py-2.5 pr-10 pl-3.5 text-base text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-none sm:pointer-fine:text-sm"
                   />
                   <button
                     type="button"
@@ -302,7 +304,7 @@ export function RemoteOverlays({
                     type="checkbox"
                     checked={rememberPassword}
                     onChange={(e) => onToggleRememberPassword(e.target.checked)}
-                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-blue-500 focus:ring-blue-500"
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 rounded border-slate-600 bg-slate-900 text-base text-blue-500 focus:ring-blue-500 sm:pointer-fine:text-xs"
                   />
                   <span className="space-y-0.5">
                     <span className="block font-medium text-slate-200">
@@ -359,7 +361,7 @@ export function RemoteOverlays({
 
       {/* Remote Peer 2FA Prompt */}
       {stage === "auth_2fa_required" && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-6 select-text">
+        <div className={`${overlayLayout} bg-slate-950/90 select-text`}>
           <div className="w-full max-w-sm rounded-2xl border border-slate-800 bg-slate-900/95 p-6 shadow-2xl">
             <h2 className="text-base font-semibold text-slate-100">
               {t("remote.auth.2faTitle")}
@@ -386,7 +388,7 @@ export function RemoteOverlays({
                 value={auth2faCode}
                 onChange={(e) => onAuth2faCodeChange(e.target.value)}
                 placeholder={t("remote.auth.2faPlaceholder")}
-                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-center font-mono text-lg tracking-widest text-slate-100 focus:border-blue-500 focus:outline-none"
+                className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-center font-mono text-base tracking-widest text-slate-100 focus:border-blue-500 focus:outline-none sm:pointer-fine:text-lg"
               />
               <button
                 type="submit"
@@ -415,7 +417,7 @@ export function RemoteOverlays({
 
       {/* Exponential Backoff Auto-Reconnecting Overlay */}
       {stage === "reconnecting" && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/90 p-6 select-text">
+        <div className={`${overlayLayout} bg-slate-950/90 select-text`}>
           <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/95 p-7 text-center shadow-2xl">
             <div className="mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl bg-amber-500/15 text-amber-400">
               <Loader2 className="h-6 w-6 animate-spin" />
@@ -453,7 +455,7 @@ export function RemoteOverlays({
 
       {/* Closed / Error Screen */}
       {(stage === "closed" || stage === "error") && (
-        <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/92 p-6 select-text">
+        <div className={`${overlayLayout} bg-slate-950/92 select-text`}>
           <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900/95 p-7 text-center shadow-2xl">
             <div
               className={`mx-auto mb-4 flex h-12 w-12 items-center justify-center rounded-2xl ${

@@ -1,289 +1,239 @@
-import type { RemoteDisplayInfo } from "../api/remote";
 import {
-  buildMouseButtonCmd,
-  buildMouseMoveCmd,
-  buildMouseWheelCmd,
+  buildMouseButtonCmd, buildMouseMoveCmd, buildMouseWheelCmd,
   type MouseCmdPayload,
-  type WheelAccumulator,
-} from "./input";
-
-interface TrackedTouch {
-  x: number;
-  y: number;
-  startX: number;
-  startY: number;
-}
+} from "./input.ts";
+import { clamp, type CoordSpace, type Point } from "./viewport.ts";
 
 const TAP_MAX_DURATION_MS = 260;
 const TAP_MAX_DIST_PX = 12;
-const LONG_PRESS_DRAG_MS = 420;
+const TAP_DEADZONE_PX = 8;
+const DIRECT_DRAG_DELAY_MS = 120;
 const PINCH_DIST_THRESHOLD_PX = 14;
 
-/**
- * Relative laptop-style Touchpad gesture state machine for mobile & tablet touch screens.
- *
- * Supported gestures:
- * - 1-finger drag: resolution-aware relative cursor movement with velocity acceleration
- * - 1-finger tap: left click at current virtual cursor position
- * - 1-finger long-press (>420ms) & drag: left-button drag lock (releases on lift)
- * - 2-finger tap: right click at current virtual cursor position
- * - 2-finger parallel drag: smooth vertical & horizontal scroll wheel
- * - 2-finger pinch/spread: optional viewport zoom callback
- */
+export interface Gesture {
+  mode: "touchpad" | "direct" | "view";
+  space: CoordSpace;
+  mapPoint: (point: Point) => Point;
+  send: (cmd: MouseCmdPayload) => void;
+  transform: (from: Point, to: Point, factor: number) => void;
+  panWithTwo: boolean;
+  feedback: (point: Point, kind: "click" | "lock" | "unlock" | "context") => void;
+}
+
+interface Contact extends Point { start: Point }
+const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function pair(contacts: Map<number, Contact>) {
+  const [a, b] = contacts.values();
+  return { center: { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 }, distance: distance(a, b) };
+}
+
+// Both the video and the portrait pad feed this state machine. A gesture keeps
+// its initial target until all contacts lift, including after a pinch.
 export class TouchpadController {
-  private pointers = new Map<number, TrackedTouch>();
-  private cursorX = 0;
-  private cursorY = 0;
-  private initialized = false;
-  private gestureStartMs = 0;
-  private maxPointerCount = 0;
-  private maxTravelPx = 0;
-  private dragLocked = false;
-  private longPressTimer: number | null = null;
-  private wheelAccum: WheelAccumulator = { x: 0, y: 0 };
-  private lastPinchDist: number | null = null;
-  private pinchModeActive = false;
+  private contacts = new Map<number, Contact>();
+  private gesture!: Gesture;
+  private cursor: Point = { x: 0, y: 0 };
+  private startTime = 0;
+  private travel = 0;
+  private multi = false;
+  private consumed = false;
+  private dragging = false;
+  private timer?: ReturnType<typeof setTimeout>;
+  private wheel = { x: 0, y: 0 };
+  private previousPair!: ReturnType<typeof pair>;
+  private pinching = false;
+  private pairFrame: number | null = null;
 
-  public syncCursor(x: number, y: number): void {
-    this.cursorX = x;
-    this.cursorY = y;
-    this.initialized = true;
+  get dragLocked() {
+    return this.dragging && this.gesture.mode === "touchpad";
   }
 
-  public getCursorPosition(): { x: number; y: number; dragLocked: boolean } | null {
-    if (!this.initialized) return null;
-    return {
-      x: Math.round(this.cursorX),
-      y: Math.round(this.cursorY),
-      dragLocked: this.dragLocked,
-    };
+  get position(): Point {
+    return { x: Math.round(this.cursor.x), y: Math.round(this.cursor.y) };
   }
 
-  public recenter(
-    display: RemoteDisplayInfo | undefined, width: number, height: number,
-    send: (cmd: MouseCmdPayload) => void,
-  ) {
-    this.reset(send);
-    this.initialized = false;
-    this.ensureInitialized(display, width, height);
-    return this.getCursorPosition();
+  syncCursor(point: Point) {
+    this.cursor = point;
   }
 
-  public reset(send?: (cmd: MouseCmdPayload) => void): void {
-    this.clearLongPressTimer();
-    if (this.dragLocked && send) {
-      const up = buildMouseButtonCmd(
-        0,
-        false,
-        Math.round(this.cursorX),
-        Math.round(this.cursorY),
-        [],
-      );
-      if (up) send(up);
-    }
-    this.dragLocked = false;
-    this.pointers.clear();
-    this.maxPointerCount = 0;
-    this.maxTravelPx = 0;
-    this.wheelAccum = { x: 0, y: 0 };
-    this.lastPinchDist = null;
-    this.pinchModeActive = false;
+  private button(button: 0 | 2, down: boolean) {
+    const { x, y } = this.position;
+    this.gesture.send(buildMouseButtonCmd(button, down, x, y, [])!);
   }
 
-  public onPointerDown(
-    pointerId: number,
-    clientX: number,
-    clientY: number,
-    display: RemoteDisplayInfo | undefined,
-    videoWidth: number,
-    videoHeight: number,
-    send: (cmd: MouseCmdPayload) => void,
-  ): void {
-    this.ensureInitialized(display, videoWidth, videoHeight);
-    this.pointers.set(pointerId, {
-      x: clientX,
-      y: clientY,
-      startX: clientX,
-      startY: clientY,
-    });
-
-    if (this.pointers.size === 1) {
-      this.gestureStartMs = performance.now();
-      this.maxPointerCount = 1;
-      this.maxTravelPx = 0;
-      this.wheelAccum = { x: 0, y: 0 };
-      this.lastPinchDist = null;
-      this.pinchModeActive = false;
-      this.clearLongPressTimer();
-      this.longPressTimer = window.setTimeout(() => {
-        if (
-          this.pointers.size === 1 &&
-          this.maxPointerCount === 1 &&
-          this.maxTravelPx < TAP_MAX_DIST_PX
-        ) {
-          this.dragLocked = true;
-          const x = Math.round(this.cursorX);
-          const y = Math.round(this.cursorY);
-          const down = buildMouseButtonCmd(0, true, x, y, []);
-          if (down) send(down);
-        }
-      }, LONG_PRESS_DRAG_MS);
-    } else {
-      this.maxPointerCount = Math.max(this.maxPointerCount, this.pointers.size);
-      this.clearLongPressTimer();
-      if (this.pointers.size === 2) {
-        const pts = Array.from(this.pointers.values());
-        this.lastPinchDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-        this.pinchModeActive = false;
-      }
-    }
+  click(button: 0 | 2, gesture: Gesture) {
+    if (this.dragging || gesture.mode === "view") return;
+    this.gesture = gesture;
+    const { x, y } = this.position;
+    gesture.send(buildMouseMoveCmd(x, y));
+    this.button(button, true);
+    this.button(button, false);
+    gesture.feedback(this.position, button === 2 ? "context" : "click");
   }
 
-  public onPointerMove(
-    pointerId: number,
-    clientX: number,
-    clientY: number,
-    display: RemoteDisplayInfo | undefined,
-    videoWidth: number,
-    videoHeight: number,
-    send: (cmd: MouseCmdPayload) => void,
-    onPinchZoom?: (scaleFactor: number) => void,
-  ): { x: number; y: number } | null {
-    const prev = this.pointers.get(pointerId);
-    if (!prev) return null;
-    const dx = clientX - prev.x;
-    const dy = clientY - prev.y;
-    prev.x = clientX;
-    prev.y = clientY;
-
-    const travel = Math.hypot(clientX - prev.startX, clientY - prev.startY);
-    if (travel > this.maxTravelPx) {
-      this.maxTravelPx = travel;
-      if (travel >= TAP_MAX_DIST_PX) {
-        this.clearLongPressTimer();
-      }
-    }
-
-    if (this.pointers.size === 1) {
-      this.ensureInitialized(display, videoWidth, videoHeight);
-      const bounds = this.resolveBounds(display, videoWidth, videoHeight);
-      const remoteWidth = Math.max(bounds.maxX - bounds.minX + 1, 1280);
-      // Resolution-proportional base gain + smooth velocity curve for 1080p/4K screens
-      const baseGain = Math.max(1.25, Math.min(3.2, remoteWidth / 960));
-      const stepDist = Math.hypot(dx, dy);
-      const velocityBoost = 1 + Math.min(1.1, stepDist / 26);
-      const gain = baseGain * velocityBoost;
-      this.cursorX = Math.max(
-        bounds.minX,
-        Math.min(bounds.maxX, this.cursorX + dx * gain),
-      );
-      this.cursorY = Math.max(
-        bounds.minY,
-        Math.min(bounds.maxY, this.cursorY + dy * gain),
-      );
-      const rx = Math.round(this.cursorX);
-      const ry = Math.round(this.cursorY);
-      send(buildMouseMoveCmd(rx, ry));
-      return { x: rx, y: ry };
-    } else if (this.pointers.size === 2 && !this.dragLocked) {
-      const pts = Array.from(this.pointers.values());
-      const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y);
-      if (onPinchZoom && this.lastPinchDist !== null && this.lastPinchDist > 10) {
-        const distDelta = Math.abs(dist - this.lastPinchDist);
-        if (this.pinchModeActive || distDelta >= PINCH_DIST_THRESHOLD_PX) {
-          this.pinchModeActive = true;
-          const ratio = dist / this.lastPinchDist;
-          this.lastPinchDist = dist;
-          if (Math.abs(ratio - 1) > 0.005) {
-            onPinchZoom(ratio);
-          }
-          return null;
-        }
-      }
-      if (!this.pinchModeActive) {
-        // Natural two-finger scroll (inverted delta matches trackpad scroll direction)
-        const cmd = buildMouseWheelCmd(-dx * 1.6, -dy * 1.6, 0, [], this.wheelAccum);
-        if (cmd) send(cmd);
-      }
-    }
-    return null;
+  private releaseDrag() {
+    if (!this.dragging) return;
+    this.button(0, false);
+    if (this.dragLocked) this.gesture.feedback(this.position, "unlock");
+    this.dragging = false;
   }
 
-  public onPointerUpOrCancel(
-    pointerId: number,
-    cancelled: boolean,
-    send: (cmd: MouseCmdPayload) => void,
-  ): void {
-    if (!this.pointers.has(pointerId)) return;
-    this.pointers.delete(pointerId);
-    this.clearLongPressTimer();
-    if (this.pointers.size < 2) {
-      this.lastPinchDist = null;
-      this.pinchModeActive = false;
-    }
+  reset() {
+    clearTimeout(this.timer);
+    if (this.pairFrame !== null) cancelAnimationFrame(this.pairFrame);
+    this.pairFrame = null;
+    this.contacts.clear();
+    this.releaseDrag();
+  }
 
-    if (this.pointers.size > 0) return;
-
-    const x = Math.round(this.cursorX);
-    const y = Math.round(this.cursorY);
-
-    if (this.dragLocked) {
-      this.dragLocked = false;
-      const up = buildMouseButtonCmd(0, false, x, y, []);
-      if (up) send(up);
+  onPointerDown(id: number, point: Point, gesture: Gesture) {
+    this.contacts.set(id, { ...point, start: point });
+    clearTimeout(this.timer);
+    if (this.contacts.size > 1) {
+      this.releaseDrag();
+      this.multi = true;
+      if (this.contacts.size === 2) this.previousPair = pair(this.contacts);
+      else this.consumed = true;
       return;
     }
 
-    if (!cancelled) {
-      const elapsed = performance.now() - this.gestureStartMs;
-      if (elapsed <= TAP_MAX_DURATION_MS && this.maxTravelPx <= TAP_MAX_DIST_PX) {
-        const button = this.maxPointerCount >= 2 ? 2 : 0; // 2-finger tap = right click, 1-finger = left
-        send(buildMouseMoveCmd(x, y));
-        const down = buildMouseButtonCmd(button, true, x, y, []);
-        const up = buildMouseButtonCmd(button, false, x, y, []);
-        if (down) send(down);
-        if (up) send(up);
+    this.gesture = gesture;
+    this.startTime = performance.now();
+    this.travel = 0;
+    this.multi = this.consumed = this.pinching = false;
+    this.wheel = { x: 0, y: 0 };
+    if (gesture.mode === "view") return;
+    const direct = gesture.mode === "direct";
+    // Defer button-down until tap, drag or long-press is unambiguous. A
+    // second finger can then start scrolling without a stray remote click.
+    this.timer = setTimeout(() => {
+      this.consumed = true;
+      if (direct) {
+        this.cursor = gesture.mapPoint(point);
+        this.click(2, gesture);
+      } else {
+        this.dragging = true;
+        this.button(0, true);
+        gesture.feedback(this.position, "lock");
       }
-    }
-    this.maxPointerCount = 0;
-    this.maxTravelPx = 0;
+    }, direct ? 450 : 420);
   }
 
-  private clearLongPressTimer(): void {
-    if (this.longPressTimer !== null) {
-      window.clearTimeout(this.longPressTimer);
-      this.longPressTimer = null;
+  onPointerMove(id: number, point: Point) {
+    const prev = this.contacts.get(id);
+    if (!prev) return;
+    this.contacts.set(id, { ...point, start: prev.start });
+    const { mode, transform, mapPoint, send } = this.gesture;
+    const travel = distance(point, prev.start);
+    const previousTravel = this.travel;
+    this.travel = Math.max(travel, this.travel);
+    if (this.multi) {
+      // Pointer events arrive one finger at a time. Sample both together
+      // so a parallel swipe doesn't briefly look like a pinch.
+      if (this.contacts.size === 2 && this.pairFrame === null) {
+        this.pairFrame = requestAnimationFrame(() => this.updatePair());
+      }
+      return;
     }
+    if (mode === "view") return transform(prev, point, 1);
+    if (mode === "direct") {
+      if (this.consumed) return;
+      if (!this.dragging) {
+        if (travel <= 10 || previousTravel > 10) return;
+        clearTimeout(this.timer);
+        const remaining = DIRECT_DRAG_DELAY_MS - (performance.now() - this.startTime);
+        if (remaining > 0) {
+          this.timer = setTimeout(() => this.beginDirectDrag(this.contacts.get(id)!), remaining);
+          return;
+        }
+        return this.beginDirectDrag(this.contacts.get(id)!);
+      }
+      this.cursor = mapPoint(point);
+    } else {
+      if (this.travel <= TAP_DEADZONE_PX && !this.dragging) return;
+      clearTimeout(this.timer);
+      // Only apply the part of the first step beyond the deadzone.
+      const start = previousTravel <= TAP_DEADZONE_PX && !this.dragging ? {
+        x: prev.start.x + (point.x - prev.start.x) * TAP_DEADZONE_PX / travel,
+        y: prev.start.y + (point.y - prev.start.y) * TAP_DEADZONE_PX / travel,
+      } : prev;
+      this.moveRelative(point.x - start.x, point.y - start.y);
+    }
+    const { x, y } = this.position;
+    send(buildMouseMoveCmd(x, y));
   }
 
-  private resolveBounds(
-    display: RemoteDisplayInfo | undefined,
-    videoWidth: number,
-    videoHeight: number,
-  ): { minX: number; maxX: number; minY: number; maxY: number } {
-    const minX = display?.x ?? 0;
-    const minY = display?.y ?? 0;
-    const w =
-      display && display.width > 0 ? display.width : videoWidth || 1280;
-    const h =
-      display && display.height > 0 ? display.height : videoHeight || 720;
-    return {
-      minX,
-      maxX: minX + Math.max(w - 1, 0),
-      minY,
-      maxY: minY + Math.max(h - 1, 0),
+  private beginDirectDrag(contact: Contact) {
+    const { mapPoint, send } = this.gesture;
+    this.dragging = true;
+    this.cursor = mapPoint(contact.start);
+    send(buildMouseMoveCmd(this.cursor.x, this.cursor.y));
+    this.button(0, true);
+    this.cursor = mapPoint(contact);
+    send(buildMouseMoveCmd(this.cursor.x, this.cursor.y));
+  }
+
+  private moveRelative(dx: number, dy: number) {
+    const { x, y, width, height } = this.gesture.space;
+    const gain = clamp(width / 960, 1.25, 3.2) * (1 + Math.min(1.1, Math.hypot(dx, dy) / 26));
+    this.cursor = {
+      x: clamp(this.cursor.x + dx * gain, x, x + width - 1),
+      y: clamp(this.cursor.y + dy * gain, y, y + height - 1),
     };
   }
 
-  private ensureInitialized(
-    display: RemoteDisplayInfo | undefined,
-    videoWidth: number,
-    videoHeight: number,
-  ): void {
-    if (this.initialized) return;
-    const b = this.resolveBounds(display, videoWidth, videoHeight);
-    this.cursorX = Math.round((b.minX + b.maxX) / 2);
-    this.cursorY = Math.round((b.minY + b.maxY) / 2);
-    this.initialized = true;
+  private updatePair() {
+    this.pairFrame = null;
+    const next = pair(this.contacts);
+    const { center, distance: previousDistance } = this.previousPair;
+    const { panWithTwo, transform, send } = this.gesture;
+    const pinch = previousDistance > 0 &&
+      (this.pinching || Math.abs(next.distance - previousDistance) >= PINCH_DIST_THRESHOLD_PX);
+    if (pinch) {
+      this.pinching = this.consumed = true;
+      transform(center, next.center, next.distance / previousDistance);
+    } else {
+      if (panWithTwo) {
+        transform(center, next.center, 1);
+      } else {
+        const cmd = buildMouseWheelCmd(
+          (center.x - next.center.x) * 3.2, (center.y - next.center.y) * 3.2, 0, [], this.wheel,
+        );
+        if (cmd) send(cmd);
+      }
+      // Keep accumulating small changes in separation until pinch intent is clear.
+      next.distance = previousDistance;
+    }
+    this.previousPair = next;
+  }
+
+  onPointerUpOrCancel(id: number, cancelled: boolean) {
+    const contact = this.contacts.get(id);
+    if (!contact) return;
+    if (this.pairFrame !== null) {
+      cancelAnimationFrame(this.pairFrame);
+      this.updatePair();
+    }
+    this.contacts.delete(id);
+    clearTimeout(this.timer);
+    if (cancelled) this.consumed = true;
+    if (this.contacts.size) return;
+    // A quick single-finger swipe can finish before the two-finger window closes.
+    const direct = this.gesture.mode === "direct";
+    if (direct && !this.consumed && !this.multi && !this.dragging && this.travel > 10) {
+      this.beginDirectDrag(contact);
+    }
+    if (this.dragging) {
+      if (direct && !cancelled) this.cursor = this.gesture.mapPoint(contact);
+      this.releaseDrag();
+      return;
+    }
+    if (this.consumed || this.gesture.mode === "view" || this.travel > TAP_MAX_DIST_PX) return;
+    if (direct) {
+      if (this.multi) return;
+      this.cursor = this.gesture.mapPoint(contact.start);
+    } else if (performance.now() - this.startTime > TAP_MAX_DURATION_MS) return;
+    this.click(this.multi ? 2 : 0, this.gesture);
   }
 }

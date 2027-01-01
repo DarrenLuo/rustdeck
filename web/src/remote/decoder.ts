@@ -58,6 +58,7 @@ export interface ParsedCursorData {
   width: number;
   height: number;
   cssCursor: string;
+  dataUrl: string;
 }
 
 /** Matches Rust `VideoCodec` enum in `src/remote/wire.rs`. */
@@ -280,6 +281,7 @@ export function parseCursorBinaryPacket(buf: ArrayBuffer): ParsedCursorData | nu
     hoty: clampedHotY,
     width: finalW,
     height: finalH,
+    dataUrl,
     cssCursor: `url(${dataUrl}) ${clampedHotX} ${clampedHotY}, auto`,
   };
 }

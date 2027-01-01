@@ -11,10 +11,12 @@ import {
   type RemoteServerEvent,
   type RemoteTicketResponse,
 } from "../api/remote";
+import { MobileRemoteControls, useMobileViewport } from "../components/remote/MobileRemoteControls";
 import { RemoteClipboardDrawer } from "../components/remote/RemoteClipboardDrawer";
 import { RemoteFileDrawer } from "../components/remote/RemoteFileDrawer";
 import {
   RemoteHud,
+  type RemoteHudProps,
   type RemoteScaleMode,
   type RemoteSessionStage,
 } from "../components/remote/RemoteHud";
@@ -146,7 +148,10 @@ export default function RemoteSessionPage({
     if (files.isOpen) files.close();
   }, [closeMenus, clipboard.close, files.isOpen, files.close]);
 
+  const { isMobileViewport, portrait } = useMobileViewport();
+  const [deckExpanded, setDeckExpanded] = useState(true);
   const input = useRemoteInput({
+    mobile: isMobileViewport, scaleMode,
     stage, stageRef, readOnlyRef, sendWsJson, platform, currentDisplay, activeDisplayInfo,
     surface: media.surface,
     overlays: { menu, drawerOpen, closeMenus, dismiss: dismissOverlays },
@@ -680,36 +685,81 @@ export default function RemoteSessionPage({
 
   const { decoderMode, videoCanvasRef, videoElementRef, videoSize } = media.surface;
   const { zoomScale, keyInputMode, mobileBarOpen, targetPlatform } = input.hud;
-  const { virtualCursorPosition } = input;
-  const effectiveCursor = readOnly ? "default" : input.cursor;
-  const dpr = typeof window !== "undefined" ? window.devicePixelRatio || 1 : 1;
-  const surfaceStyle =
-    scaleMode === "actual" && videoSize.width > 0 && videoSize.height > 0
-      ? {
-          width: `${Math.round(videoSize.width / dpr)}px`,
-          height: `${Math.round(videoSize.height / dpr)}px`,
-          cursor: effectiveCursor,
-        }
-      : {
-          cursor: effectiveCursor,
-          ...(zoomScale > 1.01
-            ? {
-                transform: `scale(${zoomScale})`,
-                transformOrigin: "center center",
-              }
-            : {}),
-        };
-
-  const surfaceClass =
-    scaleMode === "fit"
-      ? "h-full w-full object-contain touch-none select-none"
-      : "m-auto block max-w-none touch-none select-none";
-
+  const bitmap = input.activeCursor;
+  const bitmapScale = bitmap ? Math.min(1, 22 / Math.max(bitmap.width, bitmap.height)) : 1;
+  const deckVisible = isMobileViewport && portrait && deckExpanded &&
+    stage === "ready" && input.hud.touchpadMode && !readOnly;
   const surfaceProps = {
     ...input.pointerHandlers,
-    style: surfaceStyle,
-    className: `${surfaceClass} ${stage === "ready" ? "opacity-100" : "opacity-0"}`,
+    style: { cursor: readOnly ? "default" : input.cursor },
+    className: `block h-full w-full touch-none select-none ${stage === "ready" ? "opacity-100" : "opacity-0"}`,
     onContextMenu: (event: React.MouseEvent) => event.preventDefault(),
+  };
+
+  const hud: RemoteHudProps = {
+    ...media.hud,
+    ...input.hud,
+    stage,
+    displayName,
+    normalizedId,
+    transport,
+    routeReason,
+    sasEnabled: peerInfo?.sas_enabled,
+    rttMs,
+    displays,
+    currentDisplay,
+    quality,
+    scaleMode,
+    hudPinned,
+    hudVisible,
+    shortcutMenuOpen: menu === "shortcut",
+    qualityMenuOpen: menu === "quality",
+    displayMenuOpen: menu === "display",
+    clipboardOpen: clipboard.open,
+    clipboardUnread: clipboard.unread,
+    filesOpen: files.isOpen,
+    hasActiveFileTransfer: files.hasActiveTransfer,
+    privacySupported: Boolean(peerInfo?.privacy_mode_supported),
+    privacyModeOn,
+    terminalSupported: Boolean(peerInfo?.terminal_supported),
+    readOnly,
+    allowFileTransfer,
+    expiresAt,
+    isGuest,
+    onRevealHud: revealHud,
+    onHudMouseEnter: () => {
+      cancelHudHide();
+      setHudVisible(true);
+    },
+    onHudMouseLeave: scheduleHudHide,
+    onToggleDisplayMenu: () => toggleMenu("display"),
+    onSwitchDisplay: handleSwitchDisplay,
+    onToggleQualityMenu: () => toggleMenu("quality"),
+    onQualityChange: handleQualityChange,
+    onCodecPreferenceChange: (pref) => {
+      closeMenus();
+      media.changeCodecPreference(pref);
+    },
+    onToggleScaleMode: () => {
+      input.hud.onResetZoom();
+      setScaleMode((m) => (m === "fit" ? "actual" : "fit"));
+    },
+    onToggleShortcutMenu: () => toggleMenu("shortcut"),
+    onSendShortcut: (id) => {
+      closeMenus();
+      input.sendShortcut(id);
+    },
+    onRefreshVideo: handleRefreshVideo,
+    onToggleFiles: toggleFiles,
+    onTogglePrivacyMode: () => sendWsJson({ type: "set_privacy_mode", enabled: !privacyModeOn }),
+    onOpenTerminal: () => openWebTerminalTab(normalizedId),
+    onToggleClipboard: () => {
+      if (files.isOpen) files.close();
+      clipboard.toggle();
+    },
+    onToggleHudPinned: () => setHudPinned((v) => !v),
+    onDisconnect: handleDisconnect,
+    onExitToConsole,
   };
 
   const showUacBanner = stage === "ready" && uacActive;
@@ -718,72 +768,8 @@ export default function RemoteSessionPage({
   const showMobileBar = showInputBar && mobileBarOpen;
 
   return (
-    <div className="fixed inset-0 flex flex-col overflow-hidden bg-slate-950 text-slate-100 select-none">
-      <RemoteHud
-        {...media.hud}
-        {...input.hud}
-        stage={stage}
-        displayName={displayName}
-        normalizedId={normalizedId}
-        transport={transport}
-        routeReason={routeReason}
-        sasEnabled={peerInfo?.sas_enabled}
-        rttMs={rttMs}
-        displays={displays}
-        currentDisplay={currentDisplay}
-        quality={quality}
-        scaleMode={scaleMode}
-        hudPinned={hudPinned}
-        hudVisible={hudVisible}
-        shortcutMenuOpen={menu === "shortcut"}
-        qualityMenuOpen={menu === "quality"}
-        displayMenuOpen={menu === "display"}
-        clipboardOpen={clipboard.open}
-        clipboardUnread={clipboard.unread}
-        filesOpen={files.isOpen}
-        hasActiveFileTransfer={files.hasActiveTransfer}
-        privacySupported={Boolean(peerInfo?.privacy_mode_supported)}
-        privacyModeOn={privacyModeOn}
-        terminalSupported={Boolean(peerInfo?.terminal_supported)}
-        readOnly={readOnly}
-        allowFileTransfer={allowFileTransfer}
-        expiresAt={expiresAt}
-        isGuest={isGuest}
-        onRevealHud={revealHud}
-        onHudMouseEnter={() => {
-          cancelHudHide();
-          setHudVisible(true);
-        }}
-        onHudMouseLeave={scheduleHudHide}
-        onToggleDisplayMenu={() => toggleMenu("display")}
-        onSwitchDisplay={handleSwitchDisplay}
-        onToggleQualityMenu={() => toggleMenu("quality")}
-        onQualityChange={handleQualityChange}
-        onCodecPreferenceChange={(pref) => {
-          closeMenus();
-          media.changeCodecPreference(pref);
-        }}
-        onToggleScaleMode={() => {
-          input.hud.onResetZoom();
-          setScaleMode((m) => (m === "fit" ? "actual" : "fit"));
-        }}
-        onToggleShortcutMenu={() => toggleMenu("shortcut")}
-        onSendShortcut={(id) => {
-          closeMenus();
-          input.sendShortcut(id);
-        }}
-        onRefreshVideo={handleRefreshVideo}
-        onToggleFiles={toggleFiles}
-        onTogglePrivacyMode={() => sendWsJson({ type: "set_privacy_mode", enabled: !privacyModeOn })}
-        onOpenTerminal={() => openWebTerminalTab(normalizedId)}
-        onToggleClipboard={() => {
-          if (files.isOpen) files.close();
-          clipboard.toggle();
-        }}
-        onToggleHudPinned={() => setHudPinned((v) => !v)}
-        onDisconnect={handleDisconnect}
-        onExitToConsole={onExitToConsole}
-      />
+    <div className="fixed inset-0 flex h-dvh w-dvw flex-col overflow-hidden overscroll-none bg-slate-950 text-slate-100 select-none">
+      {!isMobileViewport && <RemoteHud {...hud} />}
 
       {/* Shared bottom-center stack so UAC banner & Local IME bar never overlap */}
       {(showUacBanner || showImeBar) && (
@@ -805,7 +791,7 @@ export default function RemoteSessionPage({
                 autoCapitalize="off"
                 spellCheck={false}
                 placeholder={t("remote.hud.imeBarPlaceholder")}
-                className="w-full bg-transparent text-xs text-slate-100 placeholder-slate-400 focus:outline-none"
+                className="w-full bg-transparent text-base sm:pointer-fine:text-xs text-slate-100 placeholder-slate-400 focus:outline-none"
               />
             </div>
           )}
@@ -838,6 +824,7 @@ export default function RemoteSessionPage({
       {/* Mobile / Tablet Quick-Key Bar */}
       {showMobileBar && (
         <RemoteMobileBar
+          autoFocus={isMobileViewport}
           targetPlatform={targetPlatform}
           onSendKeyCmd={sendWsJson}
           onClose={input.closeMobileBar}
@@ -846,12 +833,12 @@ export default function RemoteSessionPage({
 
       {/* Video Render Surface */}
       <main
+        ref={input.mainRef}
         {...files.dropHandlers}
-        className={`relative flex flex-1 ${
-          scaleMode === "actual"
-            ? "overflow-auto bg-black"
-            : "items-center justify-center overflow-hidden bg-black"
-        }`}
+        style={deckVisible ? { aspectRatio: videoSize.width ? `${videoSize.width} / ${videoSize.height}` : "16/9" } : undefined}
+        className={`relative flex min-h-0 w-full bg-black ${deckVisible
+          ? "mt-[env(safe-area-inset-top)] max-h-[60%] flex-none"
+          : "flex-1"} ${input.nativeScroll ? "overflow-auto" : "overflow-hidden"}`}
       >
         {files.canvasDragging && (
           <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center bg-blue-950/60 backdrop-blur-xs">
@@ -866,62 +853,88 @@ export default function RemoteSessionPage({
             </div>
           </div>
         )}
-        {decoderMode === "webcodecs" ? (
-          <canvas ref={videoCanvasRef} {...surfaceProps} />
-        ) : (
-          <video ref={videoElementRef} autoPlay muted playsInline {...surfaceProps} />
-        )}
+        <div
+          ref={input.stageBoxRef}
+          className={`origin-top-left shrink-0 ${input.nativeScroll ? "relative m-auto" : "absolute top-0 left-0"}`}
+        >
+          {decoderMode === "webcodecs" ? (
+            <canvas ref={videoCanvasRef} {...surfaceProps} />
+          ) : (
+            <video ref={videoElementRef} autoPlay muted playsInline {...surfaceProps} />
+          )}
 
-        {/* Synced Virtual Cursor Indicator in Touchpad Mode when remote cursor isn't embedded */}
-        {virtualCursorPosition && scaleMode === "fit" && (
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute z-20 -translate-x-1/2 -translate-y-1/2"
-            style={virtualCursorPosition}
-          >
-            <div className="h-4 w-4 rounded-full border-2 border-cyan-300 bg-cyan-400/25 shadow-[0_0_10px_rgba(34,211,238,0.85)]" />
-          </div>
-        )}
+          {!readOnly && input.showCursor && (
+            <div
+              ref={input.cursorRef}
+              aria-hidden="true"
+              className="pointer-events-none absolute z-20 size-[18px] origin-top-left"
+              style={{ transform: `scale(${1 / zoomScale})` }}
+            >
+              {bitmap ? (
+                <img src={bitmap.dataUrl} alt="" draggable={false} className="absolute max-w-none"
+                  style={{
+                    width: bitmap.width * bitmapScale, height: bitmap.height * bitmapScale,
+                    marginLeft: -bitmap.hotx * bitmapScale, marginTop: -bitmap.hoty * bitmapScale,
+                  }}
+                />
+              ) : (
+                <svg width="18" height="18" viewBox="0 0 18 18" className="overflow-visible">
+                  <path d="M0 0 1 15 5 11 8 17 11 15.5 8 10 14 10Z" fill="black" stroke="white" strokeWidth="1.25" strokeLinejoin="round" />
+                </svg>
+              )}
+              {input.dragLocked && <span className="motion-safe:animate-pulse absolute -top-3 -left-3 size-6 rounded-full border-2 border-amber-300 bg-amber-400/25 shadow-[0_0_12px_rgba(251,191,36,0.65)]" />}
+            </div>
+          )}
+          <div ref={input.rippleRef} className="pointer-events-none absolute z-20 -mt-3 -ml-3 size-6 rounded-full border-2 border-cyan-200 bg-cyan-300/25 opacity-0" />
+        </div>
+
+        <RemoteOverlays
+          stage={stage}
+          displayName={displayName}
+          normalizedId={normalizedId}
+          hasVideoFrame={media.hasVideoFrame}
+          waitingFrameSlow={media.waitingFrameSlow}
+          activeDisplayInfo={activeDisplayInfo}
+          authReason={authReason}
+          authMessage={authMessage}
+          authPassword={authPassword}
+          authPasswordRef={authPasswordRef}
+          showPassword={showPassword}
+          rememberPassword={rememberPassword}
+          auth2faCode={auth2faCode}
+          auth2faMessage={auth2faMessage}
+          authSubmitting={authSubmitting}
+          endReason={endReason}
+          endReasonCode={endReasonCode}
+          reconnectAttempt={reconnectAttempt}
+          reconnectMaxAttempts={RECONNECT_DELAYS_SEC.length}
+          reconnectSecondsLeft={reconnectSecondsLeft}
+          isGuest={isGuest}
+          onAuthPasswordChange={setAuthPassword}
+          onToggleShowPassword={() => setShowPassword((v) => !v)}
+          onToggleRememberPassword={setRememberPassword}
+          onPasswordSubmit={handlePasswordSubmit}
+          onRequestApproval={handleRequestApproval}
+          onAuth2faCodeChange={setAuth2faCode}
+          on2faSubmit={handle2faSubmit}
+          onRefreshVideo={handleRefreshVideo}
+          onReconnect={handleManualReconnect}
+          onCancelReconnect={handleDisconnect}
+          onDisconnect={handleDisconnect}
+          onExitToConsole={onExitToConsole}
+        />
       </main>
-
-      {/* Fixed-viewport Watermark & Overlays (stay centered & full-screen even in 1:1 scroll mode) */}
+      {isMobileViewport && (
+        <MobileRemoteControls
+          key={stage}
+          hud={hud}
+          input={input}
+          portrait={portrait}
+          deckVisible={deckVisible}
+          toggleDeck={() => setDeckExpanded((expanded) => !expanded)}
+        />
+      )}
       {stage === "ready" && <RemoteWatermark text={watermarkText} />}
-
-      <RemoteOverlays
-        stage={stage}
-        displayName={displayName}
-        normalizedId={normalizedId}
-        hasVideoFrame={media.hasVideoFrame}
-        waitingFrameSlow={media.waitingFrameSlow}
-        activeDisplayInfo={activeDisplayInfo}
-        authReason={authReason}
-        authMessage={authMessage}
-        authPassword={authPassword}
-        authPasswordRef={authPasswordRef}
-        showPassword={showPassword}
-        rememberPassword={rememberPassword}
-        auth2faCode={auth2faCode}
-        auth2faMessage={auth2faMessage}
-        authSubmitting={authSubmitting}
-        endReason={endReason}
-        endReasonCode={endReasonCode}
-        reconnectAttempt={reconnectAttempt}
-        reconnectMaxAttempts={RECONNECT_DELAYS_SEC.length}
-        reconnectSecondsLeft={reconnectSecondsLeft}
-        isGuest={isGuest}
-        onAuthPasswordChange={setAuthPassword}
-        onToggleShowPassword={() => setShowPassword((v) => !v)}
-        onToggleRememberPassword={setRememberPassword}
-        onPasswordSubmit={handlePasswordSubmit}
-        onRequestApproval={handleRequestApproval}
-        onAuth2faCodeChange={setAuth2faCode}
-        on2faSubmit={handle2faSubmit}
-        onRefreshVideo={handleRefreshVideo}
-        onReconnect={handleManualReconnect}
-        onCancelReconnect={handleDisconnect}
-        onDisconnect={handleDisconnect}
-        onExitToConsole={onExitToConsole}
-      />
     </div>
   );
 }
