@@ -38,14 +38,19 @@ export function useMobileViewport() {
 interface ControlsProps {
   hud: RemoteHudProps;
   portrait: boolean;
+  dockVisible: boolean;
   deckVisible: boolean;
   toggleDeck: () => void;
   input: Pick<ReturnType<typeof useRemoteInput>, "pointerHandlers" | "cancelGesture" | "click" | "scroll" | "dragLocked">;
 }
 
-function FloatingPill({ hud, open }: { hud: RemoteHudProps; open: () => void }) {
+function FloatingPill({
+  hud, open, bottomInset,
+}: {
+  hud: RemoteHudProps; open: () => void; bottomInset: number;
+}) {
   const { t } = useI18n();
-  const [position, setPosition] = useState({ x: 0, y: 0.38 });
+  const [position, setPosition] = useState({ x: 0, y: 0.92 });
   const drag = useRef<{ start: Point; offset: Point; width: number; height: number } | null>(null);
   const moved = useRef(false);
 
@@ -79,13 +84,21 @@ function FloatingPill({ hud, open }: { hud: RemoteHudProps; open: () => void }) 
     setPosition(({ x, y }) => ({ x: Math.round(x), y }));
   }
 
-  // Fractions of the available travel keep both edges safe through rotation
-  // and when the zoom badge changes the width of the button.
+  // Fractions of the available travel keep both edges safe through rotation,
+  // touchpad resizing, and when the zoom badge changes the width of the button.
   const x = position.x * 100;
   const y = position.y * 100;
   const attention = hud.clipboardUnread || hud.hasActiveFileTransfer;
   return (
-    <div data-remote-controls className="pointer-events-none fixed z-40 top-[calc(env(safe-area-inset-top)+10px)] right-[calc(env(safe-area-inset-right)+10px)] bottom-[calc(env(safe-area-inset-bottom)+10px)] left-[calc(env(safe-area-inset-left)+10px)]">
+    <div
+      data-remote-controls
+      style={{
+        bottom: bottomInset > 0
+          ? `${bottomInset + 10}px`
+          : "calc(env(safe-area-inset-bottom) + 10px)",
+      }}
+      className="pointer-events-none fixed z-40 top-[calc(env(safe-area-inset-top)+10px)] right-[calc(env(safe-area-inset-right)+10px)] left-[calc(env(safe-area-inset-left)+10px)]"
+    >
       <button
         type="button"
         aria-label={t("remote.mobile.controls")}
@@ -120,55 +133,110 @@ const toolTile =
 const keycapBtn =
   "inline-flex min-h-11 items-center justify-center rounded-xl border border-white/10 bg-[#181c24] px-2.5 py-1.5 font-mono text-[12px] font-medium text-zinc-100 shadow-[inset_0_-1px_0_rgba(0,0,0,0.45),inset_0_1px_0_rgba(255,255,255,0.06)] active:bg-[#252b38] disabled:opacity-40";
 
-function TouchpadDeck({ hud, toggleDeck, input, inert }: ControlsProps & { inert: boolean }) {
+function defaultPadHeight() {
+  return clamp(Math.round(window.innerHeight * 0.22), 128, 176);
+}
+
+function TouchpadDeck({
+  hud, deckVisible, toggleDeck, input, inert, onHeightChange,
+}: ControlsProps & { inert: boolean; onHeightChange: (height: number) => void }) {
   const { t } = useI18n();
+  const dockRef = useRef<HTMLElement>(null);
   const lastY = useRef(0);
+  const [padHeight, setPadHeight] = useState(defaultPadHeight);
+  const resizeDrag = useRef<{ startY: number; startHeight: number } | null>(null);
   const zoomed = hud.zoomScale > 1.02;
-  // Rotation can remove a pad that still owns pointer capture.
-  useLayoutEffect(() => input.cancelGesture, [input.cancelGesture]);
+  // Rotation or collapsing can remove a pad that still owns pointer capture.
+  useLayoutEffect(() => input.cancelGesture, [input.cancelGesture, deckVisible]);
+
+  useLayoutEffect(() => {
+    const el = dockRef.current;
+    if (!el) return;
+    const report = () => onHeightChange(Math.ceil(el.getBoundingClientRect().height));
+    report();
+    const observer = new ResizeObserver(report);
+    observer.observe(el);
+    return () => {
+      observer.disconnect();
+      onHeightChange(0);
+    };
+  }, [onHeightChange]);
+
+  function startResize(e: PointerEvent<HTMLDivElement>) {
+    if (!e.isPrimary) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeDrag.current = { startY: e.clientY, startHeight: padHeight };
+  }
+
+  function moveResize(e: PointerEvent<HTMLDivElement>) {
+    const d = resizeDrag.current;
+    if (!d || !e.isPrimary) return;
+    const maxHeight = Math.max(200, Math.round(window.innerHeight * 0.42));
+    setPadHeight(clamp(Math.round(d.startHeight + (d.startY - e.clientY)), 110, maxHeight));
+  }
+
+  function endResize() {
+    resizeDrag.current = null;
+  }
+
   return (
     <section
+      ref={dockRef}
       data-remote-controls
       inert={inert}
       aria-label={t("remote.mobile.touchpad")}
-      className="relative z-30 flex min-h-0 flex-1 flex-col gap-2 border-t border-white/10 bg-[#090b0f] p-2.5 pb-[calc(env(safe-area-inset-bottom)+10px)] text-xs text-zinc-100"
+      className="relative z-30 flex flex-none flex-col gap-2 border-t border-white/10 bg-[#090b0f]/98 px-2.5 pt-2 pb-[calc(env(safe-area-inset-bottom)+8px)] text-xs text-zinc-100"
     >
-      <div className="flex min-h-0 flex-1 gap-2">
-        <div
-          {...input.pointerHandlers}
-          data-touchpad
-          role="group"
-          aria-label={t("remote.mobile.pad")}
-          onContextMenu={(e) => e.preventDefault()}
-          className={`remote-trackpad-surface flex flex-1 touch-none flex-col items-center justify-center gap-2 rounded-2xl border transition-[border-color,background-color] duration-150 ${
-            input.dragLocked
-              ? "border-amber-400/60 bg-amber-500/8 text-amber-200"
-              : "border-white/10 bg-[#11141c] text-zinc-400 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
-          }`}
-        >
-          <Touchpad className={`size-6 ${input.dragLocked ? "text-amber-300" : "text-zinc-500"}`} aria-hidden="true" />
-          <span className="text-[12px] tracking-wide">{t("remote.mobile.padHint")}</span>
-        </div>
-        <div
-          role="group"
-          aria-label={t("remote.mobile.scroll")}
-          className="flex w-12 touch-none flex-col items-center justify-center gap-2 rounded-2xl border border-white/10 bg-[#11141c] text-[11px] font-medium text-zinc-400 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] active:border-white/20 active:bg-[#191e29] active:text-zinc-200"
-          onPointerDown={(e) => {
-            e.currentTarget.setPointerCapture(e.pointerId);
-            lastY.current = e.clientY;
-          }}
-          onPointerMove={(e) => {
-            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
-            input.scroll(lastY.current - e.clientY);
-            lastY.current = e.clientY;
-          }}
-        >
-          <span aria-hidden="true" className="h-4 w-1 rounded-full bg-white/15" />
-          <ChevronsUpDown className="size-4 text-zinc-400" aria-hidden="true" />
-          <span>{t("remote.mobile.scroll")}</span>
-          <span aria-hidden="true" className="h-4 w-1 rounded-full bg-white/15" />
-        </div>
-      </div>
+      {deckVisible && (
+        <>
+          <div
+            aria-hidden="true"
+            onPointerDown={startResize}
+            onPointerMove={moveResize}
+            onPointerUp={endResize}
+            onPointerCancel={endResize}
+            className="mx-auto -mt-1 flex h-4 w-20 cursor-ns-resize touch-none items-center justify-center"
+          >
+            <span className="h-1 w-9 rounded-full bg-white/25" />
+          </div>
+          <div className="flex gap-2" style={{ height: `${padHeight}px` }}>
+            <div
+              {...input.pointerHandlers}
+              data-touchpad
+              role="group"
+              aria-label={t("remote.mobile.pad")}
+              onContextMenu={(e) => e.preventDefault()}
+              className={`remote-trackpad-surface flex flex-1 touch-none flex-col items-center justify-center gap-1.5 rounded-2xl border transition-[border-color,background-color] duration-150 ${
+                input.dragLocked
+                  ? "border-amber-400/60 bg-amber-500/8 text-amber-200"
+                  : "border-white/10 bg-[#11141c] text-zinc-400 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)]"
+              }`}
+            >
+              <Touchpad className={`size-5 ${input.dragLocked ? "text-amber-300" : "text-zinc-500"}`} aria-hidden="true" />
+              <span className="text-[12px] tracking-wide">{t("remote.mobile.padHint")}</span>
+            </div>
+            <div
+              role="group"
+              aria-label={t("remote.mobile.scroll")}
+              className="flex w-12 touch-none flex-col items-center justify-center gap-1.5 rounded-2xl border border-white/10 bg-[#11141c] text-[11px] font-medium text-zinc-400 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] active:border-white/20 active:bg-[#191e29] active:text-zinc-200"
+              onPointerDown={(e) => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                lastY.current = e.clientY;
+              }}
+              onPointerMove={(e) => {
+                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                input.scroll(lastY.current - e.clientY);
+                lastY.current = e.clientY;
+              }}
+            >
+              <span aria-hidden="true" className="h-3.5 w-1 rounded-full bg-white/15" />
+              <ChevronsUpDown className="size-4 text-zinc-400" aria-hidden="true" />
+              <span>{t("remote.mobile.scroll")}</span>
+              <span aria-hidden="true" className="h-3.5 w-1 rounded-full bg-white/15" />
+            </div>
+          </div>
+        </>
+      )}
       <div className="grid touch-none grid-cols-[1fr_1fr_auto_auto_auto] gap-1.5">
         <button type="button" className={padPrimaryBtn} onClick={() => input.click(0)}>
           {t("remote.mobile.left")}
@@ -193,8 +261,16 @@ function TouchpadDeck({ hud, toggleDeck, input, inert }: ControlsProps & { inert
         >
           <RotateCcw className="size-4" aria-hidden="true" />
         </button>
-        <button type="button" className={padUtilBtn} onClick={toggleDeck} aria-label={t("remote.mobile.collapse")}>
-          <ChevronDown className="size-5" aria-hidden="true" />
+        <button
+          type="button"
+          className={padUtilBtn}
+          aria-pressed={deckVisible}
+          onClick={toggleDeck}
+          aria-label={t(deckVisible ? "remote.mobile.collapse" : "remote.mobile.deck")}
+        >
+          {deckVisible
+            ? <ChevronDown className="size-5" aria-hidden="true" />
+            : <Touchpad className="size-4" aria-hidden="true" />}
         </button>
       </div>
     </section>
@@ -494,7 +570,8 @@ function ActionSheet({ hud, portrait, deckVisible, toggleDeck, close }: Controls
 export function MobileRemoteControls(props: ControlsProps) {
   const { t } = useI18n();
   const [open, setOpen] = useState(false);
-  const { hud, deckVisible } = props;
+  const [dockHeight, setDockHeight] = useState(0);
+  const { hud, dockVisible } = props;
   if (hud.stage !== "ready") {
     return (
       <header data-remote-controls className="fixed inset-x-0 top-0 z-40 flex items-center gap-2 border-b border-white/8 bg-[#0b0d12]/95 px-[max(12px,env(safe-area-inset-left))] pt-[env(safe-area-inset-top)] text-sm text-zinc-100 backdrop-blur-md">
@@ -512,8 +589,14 @@ export function MobileRemoteControls(props: ControlsProps) {
   }
   return (
     <>
-      {deckVisible && <TouchpadDeck {...props} inert={open} />}
-      {!hud.filesOpen && !hud.clipboardOpen && <FloatingPill hud={hud} open={() => setOpen(true)} />}
+      {dockVisible && <TouchpadDeck {...props} inert={open} onHeightChange={setDockHeight} />}
+      {!hud.filesOpen && !hud.clipboardOpen && (
+        <FloatingPill
+          hud={hud}
+          bottomInset={dockVisible ? dockHeight : 0}
+          open={() => setOpen(true)}
+        />
+      )}
       {open && <ActionSheet {...props} close={() => setOpen(false)} />}
     </>
   );

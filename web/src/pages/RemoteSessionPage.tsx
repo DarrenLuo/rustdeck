@@ -149,7 +149,7 @@ export default function RemoteSessionPage({
   }, [closeMenus, clipboard.close, files.isOpen, files.close]);
 
   const { isMobileViewport, portrait } = useMobileViewport();
-  const [deckExpanded, setDeckExpanded] = useState(true);
+  const [deckExpanded, setDeckExpanded] = useState(false);
   const input = useRemoteInput({
     mobile: isMobileViewport, scaleMode,
     stage, stageRef, readOnlyRef, sendWsJson, platform, currentDisplay, activeDisplayInfo,
@@ -683,12 +683,42 @@ export default function RemoteSessionPage({
     files.open();
   }
 
-  const { decoderMode, videoCanvasRef, videoElementRef, videoSize } = media.surface;
+  const { decoderMode, videoCanvasRef, videoElementRef } = media.surface;
   const { zoomScale, keyInputMode, mobileBarOpen, targetPlatform } = input.hud;
   const bitmap = input.activeCursor;
   const bitmapScale = bitmap ? Math.min(1, 22 / Math.max(bitmap.width, bitmap.height)) : 1;
-  const deckVisible = isMobileViewport && portrait && deckExpanded &&
+  const dockVisible = isMobileViewport && portrait &&
     stage === "ready" && input.hud.touchpadMode && !readOnly;
+  const deckVisible = dockVisible && deckExpanded;
+  const mainTouchHandlers = isMobileViewport && (input.hud.touchpadMode || readOnly)
+    ? {
+        onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
+          if (e.pointerType === "touch" && e.target === e.currentTarget) {
+            input.pointerHandlers.onPointerDown(e);
+          }
+        },
+        onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+          if (e.pointerType === "touch" && e.target === e.currentTarget) {
+            input.pointerHandlers.onPointerMove(e);
+          }
+        },
+        onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
+          if (e.pointerType === "touch" && e.target === e.currentTarget) {
+            input.pointerHandlers.onPointerUp(e);
+          }
+        },
+        onPointerCancel: (e: React.PointerEvent<HTMLElement>) => {
+          if (e.pointerType === "touch" && e.target === e.currentTarget) {
+            input.pointerHandlers.onPointerCancel(e);
+          }
+        },
+        onLostPointerCapture: (e: React.PointerEvent<HTMLElement>) => {
+          if (e.pointerType === "touch" && e.target === e.currentTarget) {
+            input.pointerHandlers.onLostPointerCapture(e);
+          }
+        },
+      }
+    : undefined;
   const surfaceProps = {
     ...input.pointerHandlers,
     style: { cursor: readOnly ? "default" : input.cursor },
@@ -835,10 +865,11 @@ export default function RemoteSessionPage({
       <main
         ref={input.mainRef}
         {...files.dropHandlers}
-        style={deckVisible ? { aspectRatio: videoSize.width ? `${videoSize.width} / ${videoSize.height}` : "16/9" } : undefined}
-        className={`relative flex min-h-0 w-full bg-black ${deckVisible
-          ? "mt-[env(safe-area-inset-top)] max-h-[60%] flex-none"
-          : "flex-1"} ${input.nativeScroll ? "overflow-auto" : "overflow-hidden"}`}
+        {...mainTouchHandlers}
+        onContextMenu={isMobileViewport ? (event) => event.preventDefault() : undefined}
+        className={`relative flex min-h-0 w-full flex-1 bg-black ${
+          isMobileViewport ? "touch-none" : ""
+        } ${input.nativeScroll ? "overflow-auto" : "overflow-hidden"}`}
       >
         {files.canvasDragging && (
           <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center bg-blue-950/60 backdrop-blur-xs">
@@ -930,6 +961,7 @@ export default function RemoteSessionPage({
           hud={hud}
           input={input}
           portrait={portrait}
+          dockVisible={dockVisible}
           deckVisible={deckVisible}
           toggleDeck={() => setDeckExpanded((expanded) => !expanded)}
         />

@@ -796,17 +796,16 @@ async function mobilePeer(t, viewport = portraitPhone, { platform = "Linux", rea
 
 test("mobile portrait deck shares the stage, real cursor hotspot, tap deadzone and pinch focus", async (t) => {
   const { page, send, messages, button, surface, touch } = await mobilePeer(t);
+  const main = page.locator("main");
   const pad = page.getByRole("group", { name: "Move pointer" });
-  await expect(pad).toBeVisible();
-  const screen = await surface.boundingBox();
-  expect(screen.y).toBeCloseTo(0, 1);
-  expect(screen.width).toBeCloseTo(390, 1);
-  expect(screen.height).toBeCloseTo(390 * 9 / 16, 1);
-  expect((await pad.boundingBox()).y).toBeGreaterThanOrEqual(screen.height);
-  for (const label of ["Left click", "Right click", "Keyboard", "Collapse touchpad"]) {
+  // Portrait starts with a compact bottom dock so the video stage gets almost the whole screen.
+  await expect(pad).toHaveCount(0);
+  expect((await main.boundingBox()).height).toBeGreaterThan(750);
+  for (const label of ["Left click", "Right click", "Keyboard", "Show touchpad"]) {
     expect((await button(label).boundingBox()).height).toBeGreaterThanOrEqual(44);
   }
 
+  // Touching the empty letterbox space below the 16:9 video in <main> drives the touchpad cleanly.
   const cursor = page.locator('main [aria-hidden="true"][style*="left"]');
   await expect(cursor.locator("svg")).toBeVisible();
   const packet = Buffer.alloc(17 + 32 * 32 * 4, 255);
@@ -829,32 +828,52 @@ test("mobile portrait deck shares the stage, real cursor hotspot, tap deadzone a
   await expect(image).toBeVisible();
 
   const mouse = () => messages.filter((m) => m.type === "mouse");
-  await touch("touchStart", [110, 460]);
-  await touch("touchMove", [114, 465]);
+  await touch("touchStart", [180, 620]);
+  await touch("touchMove", [184, 625]);
   await touch("touchEnd");
   await expect.poll(() => mouse().map(({ mask, x, y }) => [mask, x, y]))
     .toEqual([[0, 640, 360], [9, 640, 360], [10, 640, 360]]);
+
+  // Expanding the dedicated touchpad stays compact (~176px) while <main> keeps >540px of room
+  // and the floating pill stays strictly above the expanded touchpad without overlapping it.
+  await button("Show touchpad").tap();
+  await expect(pad).toBeVisible();
+  const mainExpanded = await main.boundingBox();
+  const padBox = await pad.boundingBox();
+  const pillExpanded = await page.getByRole("button", { name: "Remote controls" }).boundingBox();
+  expect(mainExpanded.height).toBeGreaterThan(540);
+  expect(padBox.height).toBeLessThan(210);
+  expect(pillExpanded.y + pillExpanded.height).toBeLessThanOrEqual(mainExpanded.height);
+  const screen = await surface.boundingBox();
+  expect(screen.width).toBeCloseTo(390, 1);
+  expect(screen.height).toBeCloseTo(390 * 9 / 16, 1);
+  expect(padBox.y).toBeGreaterThanOrEqual(mainExpanded.height);
+
   await button("Left click").tap();
   await button("Right click").tap();
   await expect.poll(() => mouse().filter((m) => m.mask).map((m) => m.mask)).toEqual([9, 10, 9, 10, 17, 18]);
 
-  await touch("touchStart", [100, 100], [200, 100]);
-  await touch("touchMove", [80, 110], [280, 110]);
+  const pinchY = screen.y + screen.height / 2;
+  await touch("touchStart", [100, pinchY], [200, pinchY]);
+  await touch("touchMove", [80, pinchY + 10], [280, pinchY + 10]);
   await expect.poll(async () => (await surface.boundingBox()).width).toBeCloseTo(780, 0);
   const first = await surface.boundingBox();
   expect(first.x).toBeCloseTo(-120, 0);
-  await touch("touchMove", [120, 120], [320, 120]);
+  // Zoomed height expands freely inside the full flex-1 viewport instead of a 219px slit.
+  expect(first.height).toBeGreaterThan(430);
+  await touch("touchMove", [120, pinchY + 20], [320, pinchY + 20]);
   await touch("touchEnd");
   await expect.poll(async () => (await surface.boundingBox()).x).toBeCloseTo(-80, 0);
   expect((await image.boundingBox()).width).toBeCloseTo(22, 1);
   expect((await image.boundingBox()).x).toBeCloseTo(-80 + 780 * 640 / 1279 - 2.75, 0);
-  await touch("touchStart", [65, 490]);
-  await touch("touchMove", [320, 490]);
+  const padMidY = padBox.y + padBox.height / 2;
+  await touch("touchStart", [65, padMidY]);
+  await touch("touchMove", [320, padMidY]);
   await touch("touchEnd");
   await expect.poll(async () => (await surface.boundingBox()).x).toBeLessThan(-260);
   expect((await cursor.boundingBox()).x).toBeLessThanOrEqual(390);
   await expect.poll(() => mouse().at(-1).x).toBe(1279);
-  await touch("touchStart", [160, 460]);
+  await touch("touchStart", [160, padMidY]);
   await expect(cursor.locator("span")).toBeVisible();
   await expect.poll(() => mouse().at(-1).mask).toBe(9);
   await touch("touchEnd");
@@ -968,9 +987,12 @@ test("mobile landscape stays immersive across rotation and direct touch supports
   await expect(page.getByRole("textbox")).toHaveCount(0);
   await expect.poll(async () => (await surface.boundingBox()).height).toBeCloseTo(390, 1);
   await page.setViewportSize(portraitPhone);
+  await expect(button("Show touchpad")).toBeVisible();
+  await button("Show touchpad").tap();
   await expect(pad).toBeVisible();
   await page.setViewportSize(landscapePhone);
   await expect(pad).toHaveCount(0);
+  await expect(button("Show touchpad")).toHaveCount(0);
   await pill.tap();
   for (const name of ["Cmd+Space", "Cmd+Tab", "Cmd+Opt+Esc", "Lock screen"]) await expect(button(name)).toBeVisible();
   expect(await sheet.evaluate((el) => el.scrollWidth <= el.clientWidth)).toBe(true);
