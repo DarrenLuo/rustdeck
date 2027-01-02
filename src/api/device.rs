@@ -547,7 +547,7 @@ async fn record_audit_event(
         } else {
             &notify_ip
         };
-        crate::notify::dispatch_event_with_options(
+        state.webhooks.dispatch(
             state.store.clone(),
             crate::notify::EVENT_CONN_INCOMING,
             format!("远控连入提醒: {display_dev}"),
@@ -563,7 +563,6 @@ async fn record_audit_event(
                 "conn_id": conn_id,
                 "guid": guid,
             }),
-            state.config.allow_private_outbound,
         );
     }
 

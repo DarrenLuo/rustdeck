@@ -359,6 +359,7 @@ pub struct AppState {
     pub update_checker: Arc<console::update_check::UpdateChecker>,
     pub rendezvous: Option<crate::rendezvous::RendezvousHandle>,
     pub builtin_relay: Option<crate::relay::BuiltinRelayHandle>,
+    pub webhooks: crate::notify::WebhookDispatcher,
 }
 
 #[derive(Debug, Clone, Serialize)]

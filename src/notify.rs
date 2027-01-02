@@ -2,8 +2,7 @@ use crate::error::{AppError, AppResult};
 pub(crate) use crate::net_policy::{now_ts as now_unix_ts, validate_outbound_url};
 use crate::store::{Store, WebhookConfig};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
@@ -18,9 +17,79 @@ pub const EVENT_DEVICE_OFFLINE: &str = "device_offline";
 pub const EVENT_DEVICE_ONLINE: &str = "device_online";
 pub const EVENT_TEST: &str = "test";
 
-fn dispatch_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_DISPATCHES)))
+/// Bounded asynchronous webhook dispatcher scoped to an application instance
+/// (no process-global SSRF flag or static semaphore).
+#[derive(Clone)]
+pub struct WebhookDispatcher {
+    semaphore: Arc<Semaphore>,
+    allow_private: bool,
+}
+
+impl WebhookDispatcher {
+    pub fn new(allow_private: bool) -> Self {
+        Self {
+            semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_DISPATCHES)),
+            allow_private,
+        }
+    }
+
+    /// Asynchronously dispatches an event to all enabled Webhooks subscribed to `event`
+    /// on a bounded Tokio task so callers are never blocked by outbound HTTP latency.
+    pub fn dispatch(
+        &self,
+        store: Store,
+        event: &'static str,
+        title: String,
+        message: String,
+        data: Value,
+    ) {
+        let Ok(permit) = self.semaphore.clone().try_acquire_owned() else {
+            warn!(
+                event,
+                "Skipping webhook dispatch: maximum concurrent webhook deliveries reached"
+            );
+            return;
+        };
+        let allow_private = self.allow_private;
+
+        tokio::spawn(async move {
+            let _permit = permit;
+            let webhooks = match store.list_enabled_webhooks_for_event(event).await {
+                Ok(list) => list,
+                Err(err) => {
+                    warn!(event, error = %err, "Failed to query webhooks for event");
+                    return;
+                }
+            };
+
+            for wh in webhooks {
+                match send_single_webhook(&wh, event, &title, &message, data.clone(), allow_private)
+                    .await
+                {
+                    Ok(status) => {
+                        debug!(
+                            webhook_id = wh.id,
+                            webhook_name = %wh.name,
+                            provider = %wh.provider,
+                            event,
+                            status,
+                            "Webhook notification delivered"
+                        );
+                    }
+                    Err(err) => {
+                        warn!(
+                            webhook_id = wh.id,
+                            webhook_name = %wh.name,
+                            provider = %wh.provider,
+                            event,
+                            error = %err,
+                            "Webhook notification delivery failed"
+                        );
+                    }
+                }
+            }
+        });
+    }
 }
 
 /// Builds the JSON payload tailored to each supported Webhook provider.
@@ -153,84 +222,6 @@ pub async fn send_single_webhook(
         )));
     }
     Ok(code)
-}
-
-static DEFAULT_ALLOW_PRIVATE_OUTBOUND: AtomicBool = AtomicBool::new(false);
-
-/// Configures the process-level default outbound SSRF policy for background
-/// webhook dispatchers that only hold a [`Store`].
-pub fn configure_allow_private_outbound(allow: bool) {
-    DEFAULT_ALLOW_PRIVATE_OUTBOUND.store(allow, Ordering::Relaxed);
-}
-
-/// Background and remote session callers only have a Store. Uses the policy configured
-/// by `build_app_with_events` (defaulting fail-closed to `false`).
-pub fn dispatch_event(
-    store: Store,
-    event: &'static str,
-    title: String,
-    message: String,
-    data: Value,
-) {
-    let allow_private = DEFAULT_ALLOW_PRIVATE_OUTBOUND.load(Ordering::Relaxed);
-    dispatch_event_with_options(store, event, title, message, data, allow_private);
-}
-
-/// Asynchronously dispatches an event to all enabled Webhooks subscribed to `event`
-/// on a bounded detached Tokio task so callers are never blocked by outbound HTTP latency.
-pub(crate) fn dispatch_event_with_options(
-    store: Store,
-    event: &'static str,
-    title: String,
-    message: String,
-    data: Value,
-    allow_private: bool,
-) {
-    let Ok(permit) = dispatch_semaphore().clone().try_acquire_owned() else {
-        warn!(
-            event,
-            "Skipping webhook dispatch: maximum concurrent webhook deliveries reached"
-        );
-        return;
-    };
-
-    tokio::spawn(async move {
-        let _permit = permit;
-        let webhooks = match store.list_enabled_webhooks_for_event(event).await {
-            Ok(list) => list,
-            Err(err) => {
-                warn!(event, error = %err, "Failed to query webhooks for event");
-                return;
-            }
-        };
-
-        for wh in webhooks {
-            match send_single_webhook(&wh, event, &title, &message, data.clone(), allow_private)
-                .await
-            {
-                Ok(status) => {
-                    debug!(
-                        webhook_id = wh.id,
-                        webhook_name = %wh.name,
-                        provider = %wh.provider,
-                        event,
-                        status,
-                        "Webhook notification delivered"
-                    );
-                }
-                Err(err) => {
-                    warn!(
-                        webhook_id = wh.id,
-                        webhook_name = %wh.name,
-                        provider = %wh.provider,
-                        event,
-                        error = %err,
-                        "Webhook notification delivery failed"
-                    );
-                }
-            }
-        }
-    });
 }
 
 #[cfg(test)]

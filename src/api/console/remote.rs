@@ -335,7 +335,7 @@ pub async fn remote_ws(
                 })
                 .await;
 
-            notify::dispatch_event(
+            state.webhooks.dispatch(
                 state.store.clone(),
                 notify::EVENT_CONN_INCOMING,
                 if is_terminal {

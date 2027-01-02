@@ -597,7 +597,7 @@ async fn finish_login(state: &AppState, login: VerifiedLogin) -> AppResult<(Stri
         })
         .await;
 
-    notify::dispatch_event_with_options(
+    state.webhooks.dispatch(
         state.store.clone(),
         notify::EVENT_LOGIN_SUCCESS,
         format!("SSO login: {}", user.username),
@@ -610,7 +610,6 @@ async fn finish_login(state: &AppState, login: VerifiedLogin) -> AppResult<(Stri
             "provider": provider.name,
             "ip": eff_ip,
         }),
-        state.config.allow_private_outbound,
     );
 
     info!(

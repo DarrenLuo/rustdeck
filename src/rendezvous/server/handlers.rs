@@ -5,7 +5,7 @@ use super::{
     MAX_CONN_AUDIT_REFS, MAX_IP_LIMIT_ENTRIES, MAX_PENDING_CONTROLLERS, MAX_PUNCH_GRANTS,
     PEER_REG_PK_LIMIT, PEER_REG_PK_WINDOW, PENDING_CONTROLLER_TTL, PUNCH_GRANT_TTL, PeerEntry,
     PeerTransport, PendingController, RendezvousCore, authorize_builtin_relay_uuid, can_evict_peer,
-    send_ctrl_frame, send_to_peer,
+    lock_sync, send_ctrl_frame, send_to_peer,
 };
 use crate::error::AppResult;
 use crate::protocol::{
@@ -113,7 +113,7 @@ pub(super) async fn handle_register_peer_udp(
 }
 
 async fn check_ip_reg_pk_limit(core: &RendezvousCore, ip: IpAddr) -> bool {
-    let mut limits = core.ip_reg_limits.lock().await;
+    let mut limits = lock_sync(&core.ip_reg_limits);
     let now = Instant::now();
     if limits.len() >= MAX_IP_LIMIT_ENTRIES && !limits.contains_key(&ip) {
         limits.retain(|_, (_, ts)| ts.elapsed() < IP_REG_PK_WINDOW * 2);
@@ -215,7 +215,7 @@ async fn register_pending_controller(
     addr: SocketAddr,
     entry: PendingController,
 ) {
-    let mut pending = core.pending_controllers.lock().await;
+    let mut pending = lock_sync(&core.pending_controllers);
     if pending.len() >= MAX_PENDING_CONTROLLERS {
         pending.retain(|_, p| p.created_at.elapsed() < PENDING_CONTROLLER_TTL && !p.tx.is_closed());
     }
@@ -233,7 +233,7 @@ async fn register_pending_controller(
 }
 
 async fn record_punch_grant(core: &RendezvousCore, ctrl_ip: IpAddr, peer_id: &str) {
-    let mut grants = core.punch_grants.lock().await;
+    let mut grants = lock_sync(&core.punch_grants);
     if grants.len() >= MAX_PUNCH_GRANTS {
         grants.retain(|_, ts| ts.elapsed() < PUNCH_GRANT_TTL);
     }
@@ -252,7 +252,7 @@ async fn record_punch_grant(core: &RendezvousCore, ctrl_ip: IpAddr, peer_id: &st
 }
 
 async fn has_valid_punch_grant(core: &RendezvousCore, ctrl_ip: IpAddr, peer_id: &str) -> bool {
-    let mut grants = core.punch_grants.lock().await;
+    let mut grants = lock_sync(&core.punch_grants);
     let key = (ctrl_ip.to_canonical(), peer_id.to_string());
     if let Some(ts) = grants.get(&key) {
         if ts.elapsed() < PUNCH_GRANT_TTL {
@@ -482,7 +482,7 @@ pub(super) async fn handle_punch_hole_sent(
     };
 
     let pending_info = {
-        let pending = core.pending_controllers.lock().await;
+        let pending = lock_sync(&core.pending_controllers);
         pending.get(&ctrl_addr).map(|p| {
             (
                 p.tx.clone(),
@@ -557,7 +557,7 @@ pub(super) async fn handle_local_addr(
     }
 
     let pending_info = {
-        let pending = core.pending_controllers.lock().await;
+        let pending = lock_sync(&core.pending_controllers);
         pending
             .get(&ctrl_addr)
             .map(|p| (p.tx.clone(), p.target_peer_id.clone(), p.expected_peer_ip))
@@ -827,7 +827,7 @@ pub(super) async fn handle_relay_response(
         return;
     };
     let pending_info = {
-        let pending = core.pending_controllers.lock().await;
+        let pending = lock_sync(&core.pending_controllers);
         pending.get(&ctrl_addr).map(|p| {
             (
                 p.tx.clone(),
@@ -907,7 +907,7 @@ pub(super) async fn handle_ice_candidate(
     if !ice.id.is_empty() {
         // Direction: Controller -> Controlled Peer (only allowed if controller passed ACL)
         let authorized_target = {
-            let pending = core.pending_controllers.lock().await;
+            let pending = lock_sync(&core.pending_controllers);
             pending
                 .get(&sender_addr)
                 .is_some_and(|p| p.target_peer_id == ice.id)
@@ -937,7 +937,7 @@ pub(super) async fn handle_ice_candidate(
             return;
         };
         let pending_info = {
-            let pending = core.pending_controllers.lock().await;
+            let pending = lock_sync(&core.pending_controllers);
             pending
                 .get(&ctrl_addr)
                 .filter(|p| p.is_secured)
@@ -965,7 +965,7 @@ async fn issue_conn_audit_ref(
     let mut raw = [0u8; 16];
     rand::rng().fill_bytes(&mut raw);
     let ref_id = format!("rdk_{}", hex::encode(raw));
-    let mut refs = core.conn_audit_refs.lock().await;
+    let mut refs = lock_sync(&core.conn_audit_refs);
     if refs.len() >= MAX_CONN_AUDIT_REFS {
         refs.retain(|_, ctx| ctx.created_at.elapsed() < CONN_AUDIT_REF_TTL);
     }

@@ -20,7 +20,7 @@ pub struct ConsoleEvent {
 #[derive(Debug, Clone)]
 pub struct ConsoleEventHub {
     tx: broadcast::Sender<ConsoleEvent>,
-    shutdown_tx: watch::Sender<bool>,
+    shutdown_tx: Option<watch::Sender<bool>>,
     shutdown_rx: watch::Receiver<bool>,
 }
 
@@ -36,30 +36,18 @@ impl ConsoleEventHub {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         Self {
             tx,
-            shutdown_tx,
+            shutdown_tx: Some(shutdown_tx),
             shutdown_rx,
         }
     }
 
-    pub fn with_shutdown(mut external: watch::Receiver<bool>) -> Self {
-        let hub = Self::new();
-        if *external.borrow() {
-            hub.shutdown();
-        } else {
-            // One forwarder per router. Stop when the hub and all streams are gone.
-            let tx = hub.shutdown_tx.clone();
-            tokio::spawn(async move {
-                tokio::select! {
-                    _ = tx.closed() => {}
-                    result = external.wait_for(|v| *v) => {
-                        if result.is_ok() {
-                            tx.send_replace(true);
-                        }
-                    }
-                }
-            });
+    pub fn with_shutdown(shutdown_rx: watch::Receiver<bool>) -> Self {
+        let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        Self {
+            tx,
+            shutdown_tx: None,
+            shutdown_rx,
         }
-        hub
     }
 
     pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
@@ -67,7 +55,9 @@ impl ConsoleEventHub {
     }
 
     pub fn shutdown(&self) {
-        self.shutdown_tx.send_replace(true);
+        if let Some(ref tx) = self.shutdown_tx {
+            tx.send_replace(true);
+        }
     }
 
     /// Publishes a coarse-grained topic notification to all active SSE subscribers.

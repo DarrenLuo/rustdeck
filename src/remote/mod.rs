@@ -141,14 +141,19 @@ struct ActiveSessionEntry {
     kick_tx: watch::Sender<bool>,
 }
 
+#[derive(Default)]
+struct SessionState {
+    tickets: HashMap<String, StoredTicket>,
+    active: HashMap<i32, ActiveSessionEntry>,
+}
+
 /// Manages Web Remote Control tickets, concurrency caps, and live kickable sessions.
 pub struct RemoteSessionManager {
     semaphore: Arc<Semaphore>,
     max_sessions: usize,
     next_conn_id: AtomicI32,
     total_started: AtomicU64,
-    tickets: Mutex<HashMap<String, StoredTicket>>,
-    active: Mutex<HashMap<i32, ActiveSessionEntry>>,
+    state: Mutex<SessionState>,
 }
 
 impl RemoteSessionManager {
@@ -159,9 +164,14 @@ impl RemoteSessionManager {
             max_sessions: cap,
             next_conn_id: AtomicI32::new(-1),
             total_started: AtomicU64::new(0),
-            tickets: Mutex::new(HashMap::new()),
-            active: Mutex::new(HashMap::new()),
+            state: Mutex::new(SessionState::default()),
         }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SessionState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub fn max_sessions(&self) -> usize {
@@ -169,11 +179,7 @@ impl RemoteSessionManager {
     }
 
     pub fn active_session_count(&self) -> usize {
-        let map = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.len()
+        self.lock_state().active.len()
     }
 
     pub fn total_sessions_started(&self) -> u64 {
@@ -183,15 +189,13 @@ impl RemoteSessionManager {
     /// Issues a single-use, 30-second high-entropy WebSocket ticket.
     pub fn issue_ticket(&self, payload: RemoteTicketPayload) -> Result<String, String> {
         let now = Instant::now();
-        let mut map = self
-            .tickets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.retain(|_, v| v.expires_at > now);
-        if map.len() >= MAX_PENDING_TICKETS {
+        let mut st = self.lock_state();
+        st.tickets.retain(|_, v| v.expires_at > now);
+        if st.tickets.len() >= MAX_PENDING_TICKETS {
             return Err("Too many pending remote session tickets".to_string());
         }
-        let user_pending = map
+        let user_pending = st
+            .tickets
             .values()
             .filter(|v| v.payload.user_id == payload.user_id)
             .count();
@@ -202,7 +206,7 @@ impl RemoteSessionManager {
         let mut bytes = [0u8; 24];
         rand::rng().fill_bytes(&mut bytes);
         let token = hex::encode(bytes);
-        map.insert(
+        st.tickets.insert(
             token.clone(),
             StoredTicket {
                 payload,
@@ -212,25 +216,24 @@ impl RemoteSessionManager {
         Ok(token)
     }
 
-    /// Keep the ticket locked until the kick hook is visible. Revocation takes
-    /// the same locks in ticket-then-active order.
+    /// Atomically consumes a ticket and registers the active kickable session under one lock.
     pub fn activate_ticket(
         self: &Arc<Self>,
         token: &str,
     ) -> Result<ActivatedRemoteSession, TicketActivationError> {
         let token = token.trim();
-        let mut tickets = self.tickets.lock().unwrap();
-        let ticket = tickets
+        let mut st = self.lock_state();
+        let ticket = st
+            .tickets
             .get(token)
             .ok_or(TicketActivationError::InvalidTicket)?;
         if ticket.expires_at <= Instant::now() {
-            tickets.remove(token);
+            st.tickets.remove(token);
             return Err(TicketActivationError::InvalidTicket);
         }
 
-        let mut active = self.active.lock().unwrap();
         let payload = &ticket.payload;
-        if !payload.is_admin && !Self::has_user_capacity(&active, payload.user_id) {
+        if !payload.is_admin && !Self::has_user_capacity(&st.active, payload.user_id) {
             return Err(TicketActivationError::UserLimit);
         }
         let permit = self
@@ -238,8 +241,11 @@ impl RemoteSessionManager {
             .clone()
             .try_acquire_owned()
             .map_err(|_| TicketActivationError::GlobalLimit)?;
-        let payload = tickets.remove(token).unwrap().payload;
-        let (conn_id, kick_rx) = self.insert_active(&mut active, &payload);
+        let Some(stored) = st.tickets.remove(token) else {
+            return Err(TicketActivationError::InvalidTicket);
+        };
+        let payload = stored.payload;
+        let (conn_id, kick_rx) = self.insert_active(&mut st.active, &payload);
         let guard = ActiveSessionGuard {
             manager: Arc::clone(self),
             conn_id,
@@ -250,15 +256,13 @@ impl RemoteSessionManager {
     /// Check the pending ticket limits without issuing a ticket.
     pub fn has_pending_ticket_capacity_for(&self, user_id: i64) -> bool {
         let now = Instant::now();
-        let mut map = self
-            .tickets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.retain(|_, v| v.expires_at > now);
-        if map.len() >= MAX_PENDING_TICKETS {
+        let mut st = self.lock_state();
+        st.tickets.retain(|_, v| v.expires_at > now);
+        if st.tickets.len() >= MAX_PENDING_TICKETS {
             return false;
         }
-        let user_pending = map
+        let user_pending = st
+            .tickets
             .values()
             .filter(|v| v.payload.user_id == user_id)
             .count();
@@ -274,11 +278,8 @@ impl RemoteSessionManager {
         if is_admin {
             return true;
         }
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        Self::has_user_capacity(&active, user_id)
+        let st = self.lock_state();
+        Self::has_user_capacity(&st.active, user_id)
     }
 
     fn has_user_capacity(active: &HashMap<i32, ActiveSessionEntry>, user_id: i64) -> bool {
@@ -290,11 +291,8 @@ impl RemoteSessionManager {
     }
 
     pub fn update_session_route(&self, conn_id: i32, transport: &str, route_reason: &str) {
-        let mut map = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = map.get_mut(&conn_id) {
+        let mut st = self.lock_state();
+        if let Some(entry) = st.active.get_mut(&conn_id) {
             entry.transport = transport.to_string();
             entry.route_reason = route_reason.to_string();
         }
@@ -302,7 +300,8 @@ impl RemoteSessionManager {
 
     /// Track the session identity without retaining credentials from the ticket.
     pub fn register_active(&self, payload: &RemoteTicketPayload) -> (i32, watch::Receiver<bool>) {
-        self.insert_active(&mut self.active.lock().unwrap(), payload)
+        let mut st = self.lock_state();
+        self.insert_active(&mut st.active, payload)
     }
 
     fn insert_active(
@@ -341,30 +340,21 @@ impl RemoteSessionManager {
     }
 
     pub fn unregister_active(&self, conn_id: i32) {
-        let mut map = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.remove(&conn_id);
+        self.lock_state().active.remove(&conn_id);
     }
 
     /// Returns `true` if `user_id` is the viewer who initiated the active session `(device_id, conn_id)`.
     pub fn is_session_viewer(&self, device_id: &str, conn_id: i32, user_id: i64) -> bool {
-        let map = self
+        self.lock_state()
             .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.get(&conn_id)
+            .get(&conn_id)
             .is_some_and(|entry| entry.device_id == device_id && entry.viewer_user_id == user_id)
     }
 
     /// Immediately kicks an active Web Remote session matching `(device_id, conn_id)`.
     pub fn kick_session(&self, device_id: &str, conn_id: i32) -> bool {
-        let map = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some(entry) = map.get(&conn_id)
+        let st = self.lock_state();
+        if let Some(entry) = st.active.get(&conn_id)
             && entry.device_id == device_id
         {
             let _ = entry.kick_tx.send(true);
@@ -378,17 +368,12 @@ impl RemoteSessionManager {
         ticket_matches: impl Fn(&RemoteTicketPayload) -> bool,
         session_matches: impl Fn(&ActiveSessionEntry) -> bool,
     ) -> usize {
-        self.tickets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        let mut st = self.lock_state();
+        st.tickets
             .retain(|_, ticket| !ticket_matches(&ticket.payload));
 
-        let active = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         let mut kicked = 0;
-        for entry in active.values() {
+        for entry in st.active.values() {
             if session_matches(entry) && entry.kick_tx.send(true).is_ok() {
                 kicked += 1;
             }
@@ -460,10 +445,9 @@ impl RemoteSessionManager {
         accessible_device_ids: &std::collections::HashSet<String>,
     ) -> Vec<ActiveConnection> {
         let now = now_ts();
-        let Ok(map) = self.active.lock() else {
-            return Vec::new();
-        };
-        let mut list: Vec<ActiveConnection> = map
+        let st = self.lock_state();
+        let mut list: Vec<ActiveConnection> = st
+            .active
             .values()
             .filter(|e| {
                 is_admin

@@ -9,8 +9,10 @@ use crate::protocol::{
     encode_register_peer_response, encode_register_pk_response, encode_test_nat_response,
     is_valid_peer_id, normalize_socket_addr,
 };
+use crate::wire_transport::wait_watch_true;
 use std::net::{SocketAddr, SocketAddrV6};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::{Semaphore, watch};
 use tracing::{debug, info};
 
@@ -20,16 +22,16 @@ pub(super) async fn run_udp_loop(
 ) {
     let mut buf = vec![0u8; UDP_RECV_BUF_LEN];
     let udp_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_UDP_TASKS));
+    let mut tasks = tokio::task::JoinSet::new();
     loop {
         let recv = tokio::select! {
-            res = core.udp_socket.recv_from(&mut buf) => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("Built-in Rendezvous UDP loop shutting down");
-                    break;
-                }
-                continue;
+            biased;
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                info!("Built-in Rendezvous UDP loop shutting down");
+                break;
             }
+            Some(_) = tasks.join_next(), if !tasks.is_empty() => continue,
+            res = core.udp_socket.recv_from(&mut buf) => res,
         };
 
         let (len, raw_addr) = match recv {
@@ -54,10 +56,17 @@ pub(super) async fn run_udp_loop(
 
         let payload = buf[..len].to_vec();
         let core_clone = core.clone();
-        tokio::spawn(async move {
+        tasks.spawn(async move {
             let _permit = permit;
             handle_udp_datagram(&core_clone, addr, &payload).await;
         });
+    }
+    let drain = async { while tasks.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
+        tasks.shutdown().await;
     }
 }
 

@@ -24,14 +24,18 @@ use rand::RngCore;
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tcp::{run_nat_online_loop, run_tcp_loop};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::{Mutex, RwLock, mpsc, watch};
 use tracing::{debug, info, warn};
 use udp::{run_udp_loop, udp_send_to};
+
+pub(super) fn lock_sync<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 /// Peer registration freshness window (seconds). Official clients re-register every ~30s.
 const PEER_ONLINE_TTL: Duration = Duration::from_secs(90);
@@ -219,10 +223,10 @@ struct RendezvousCore {
     udp_socket: Arc<UdpSocket>,
     udp_is_v6: bool,
     peers: RwLock<HashMap<String, Arc<RwLock<PeerEntry>>>>,
-    pending_controllers: Mutex<HashMap<SocketAddr, PendingController>>,
-    punch_grants: Mutex<HashMap<(IpAddr, String), Instant>>,
-    conn_audit_refs: Mutex<HashMap<String, ConnAuditContext>>,
-    ip_reg_limits: Mutex<HashMap<IpAddr, (u32, Instant)>>,
+    pending_controllers: StdMutex<HashMap<SocketAddr, PendingController>>,
+    punch_grants: StdMutex<HashMap<(IpAddr, String), Instant>>,
+    conn_audit_refs: StdMutex<HashMap<String, ConnAuditContext>>,
+    ip_reg_limits: StdMutex<HashMap<IpAddr, (u32, Instant)>>,
     relay_table: RwLock<RelayRoutingTable>,
     relay_refresh_lock: Mutex<()>,
     builtin_relay: RwLock<Option<BuiltinRelayHandle>>,
@@ -293,7 +297,7 @@ impl RendezvousHandle {
         if key.is_empty() {
             return None;
         }
-        let guard = self.core.conn_audit_refs.lock().await;
+        let guard = lock_sync(&self.core.conn_audit_refs);
         guard.get(key).and_then(|ctx| {
             if ctx.created_at.elapsed() <= CONN_AUDIT_REF_TTL
                 && ctx.target_peer_id == expected_target_peer_id
@@ -336,7 +340,7 @@ impl RendezvousHandle {
                 }
             }
         }
-        let pending_controllers = self.core.pending_controllers.lock().await.len();
+        let pending_controllers = lock_sync(&self.core.pending_controllers).len();
         let c = &self.core.counters;
         RendezvousMetricsSnapshot {
             registered_peers,
@@ -395,10 +399,10 @@ pub async fn spawn_rendezvous_server(
         udp_socket: Arc::new(udp_socket),
         udp_is_v6,
         peers: RwLock::new(HashMap::new()),
-        pending_controllers: Mutex::new(HashMap::new()),
-        punch_grants: Mutex::new(HashMap::new()),
-        conn_audit_refs: Mutex::new(HashMap::new()),
-        ip_reg_limits: Mutex::new(HashMap::new()),
+        pending_controllers: StdMutex::new(HashMap::new()),
+        punch_grants: StdMutex::new(HashMap::new()),
+        conn_audit_refs: StdMutex::new(HashMap::new()),
+        ip_reg_limits: StdMutex::new(HashMap::new()),
         relay_table: RwLock::new(relay_table),
         relay_refresh_lock: Mutex::new(()),
         builtin_relay: RwLock::new(None),
@@ -480,21 +484,21 @@ async fn run_cleanup_loop(core: Arc<RendezvousCore>, mut shutdown_rx: watch::Rec
         tokio::select! {
             _ = tick.tick() => {
                 {
-                    let mut pending = core.pending_controllers.lock().await;
+                    let mut pending = lock_sync(&core.pending_controllers);
                     pending.retain(|_, p| {
                         p.created_at.elapsed() < PENDING_CONTROLLER_TTL && !p.tx.is_closed()
                     });
                 }
                 {
-                    let mut grants = core.punch_grants.lock().await;
+                    let mut grants = lock_sync(&core.punch_grants);
                     grants.retain(|_, ts| ts.elapsed() < PUNCH_GRANT_TTL);
                 }
                 {
-                    let mut refs = core.conn_audit_refs.lock().await;
+                    let mut refs = lock_sync(&core.conn_audit_refs);
                     refs.retain(|_, ctx| ctx.created_at.elapsed() < CONN_AUDIT_REF_TTL);
                 }
                 {
-                    let mut limits = core.ip_reg_limits.lock().await;
+                    let mut limits = lock_sync(&core.ip_reg_limits);
                     limits.retain(|_, (_, ts)| ts.elapsed() < IP_REG_PK_WINDOW * 2);
                 }
                 // Evict stale offline entries from the RAM peer cache without holding peers write lock across awaits

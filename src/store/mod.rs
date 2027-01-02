@@ -47,7 +47,7 @@ use sea_orm::{
 };
 use sea_orm_migration::MigratorTrait;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 /// Take a database row lock before the first consistent read for low-frequency
@@ -90,7 +90,7 @@ pub(crate) async fn snapshot_transaction(
 #[derive(Clone)]
 pub struct Store {
     db: DatabaseConnection,
-    runtime: Arc<Mutex<LiveRuntime>>,
+    live: LiveConnTracker,
     cipher: Arc<SecretCipher>,
     audit_nonce_lock: Arc<tokio::sync::Mutex<()>>,
 }
@@ -179,7 +179,7 @@ impl Store {
 
         Ok(Self {
             db,
-            runtime: Arc::new(Mutex::new(LiveRuntime::default())),
+            live: LiveConnTracker::new(),
             cipher: Arc::new(SecretCipher::disabled()),
             audit_nonce_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
@@ -211,10 +211,12 @@ impl Store {
         }
     }
 
+    pub fn live_conns(&self) -> &LiveConnTracker {
+        &self.live
+    }
+
     fn lock_runtime(&self) -> MutexGuard<'_, LiveRuntime> {
-        self.runtime
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+        self.live.lock()
     }
 
     /// Lightweight SQL `COUNT(*)` snapshot for admin console overview cards,

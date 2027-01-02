@@ -7,7 +7,7 @@ use super::handlers::{
 use super::{
     CONTROLLER_READ_TIMEOUT, MAX_CONCURRENT_TCP_CONNS, MAX_ONLINE_QUERY_PEERS, OUTBOUND_QUEUE_CAP,
     PeerTransport, RendezvousCore, TCP_PEER_KEEPALIVE_SECS, TCP_PEER_PING_INTERVAL,
-    TCP_PEER_READ_TIMEOUT, send_ctrl_frame,
+    TCP_PEER_READ_TIMEOUT, lock_sync, send_ctrl_frame,
 };
 use crate::protocol::{
     MAX_RENDEZVOUS_FRAME_BYTES, REG_PK_OK, REG_PK_UUID_MISMATCH, RendezvousMsg,
@@ -35,16 +35,16 @@ pub(super) async fn run_nat_online_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
+    let mut conns = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("Built-in Rendezvous NAT/Online TCP loop shutting down");
-                    break;
-                }
-                continue;
+            biased;
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                info!("Built-in Rendezvous NAT/Online TCP loop shutting down");
+                break;
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+            res = listener.accept() => res,
         };
 
         let (stream, raw_addr) = match accepted {
@@ -63,25 +63,41 @@ pub(super) async fn run_nat_online_loop(
 
         let addr = normalize_socket_addr(raw_addr);
         let core_clone = core.clone();
-        tokio::spawn(async move {
+        let shut = shutdown_rx.clone();
+        conns.spawn(async move {
             let _permit = permit;
             crate::net_tune::configure_tcp_stream(&stream, true);
-            handle_nat_online_conn(&core_clone, stream, addr).await;
+            handle_nat_online_conn(&core_clone, stream, addr, shut).await;
         });
+    }
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
+        conns.shutdown().await;
     }
 }
 
-async fn handle_nat_online_conn(core: &RendezvousCore, mut stream: TcpStream, addr: SocketAddr) {
+async fn handle_nat_online_conn(
+    core: &RendezvousCore,
+    mut stream: TcpStream,
+    addr: SocketAddr,
+    mut shutdown_rx: watch::Receiver<bool>,
+) {
     if !core.policy.is_ip_permitted(addr.ip()) {
         return;
     }
     let mut frame_reader = FrameReader::new(MAX_RENDEZVOUS_FRAME_BYTES);
-    let Ok(Ok(Some(frame))) = tokio::time::timeout(
-        Duration::from_secs(15),
-        frame_reader.next_frame(&mut stream),
-    )
-    .await
-    else {
+    let read_res = tokio::select! {
+        biased;
+        _ = wait_watch_true(&mut shutdown_rx) => return,
+        res = tokio::time::timeout(
+            Duration::from_secs(15),
+            frame_reader.next_frame(&mut stream),
+        ) => res,
+    };
+    let Ok(Ok(Some(frame))) = read_res else {
         return;
     };
 
@@ -152,16 +168,16 @@ pub(super) async fn run_tcp_loop(
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_TCP_CONNS));
+    let mut conns = tokio::task::JoinSet::new();
     loop {
         let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("Built-in Rendezvous TCP loop shutting down");
-                    break;
-                }
-                continue;
+            biased;
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                info!("Built-in Rendezvous TCP loop shutting down");
+                break;
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+            res = listener.accept() => res,
         };
 
         let (stream, raw_addr) = match accepted {
@@ -182,12 +198,19 @@ pub(super) async fn run_tcp_loop(
         let addr = normalize_socket_addr(raw_addr);
         let core_clone = core.clone();
         let shut = shutdown_rx.clone();
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let _permit = permit;
             if let Err(err) = handle_tcp_connection(core_clone, stream, addr, shut).await {
                 debug!(peer = %addr, error = %err, "rendezvous TCP connection ended");
             }
         });
+    }
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
+        conns.shutdown().await;
     }
 }
 
@@ -432,7 +455,7 @@ async fn handle_tcp_connection(
 
     // Cleanup pending controller slot if owned by this connection
     {
-        let mut pending = core.pending_controllers.lock().await;
+        let mut pending = lock_sync(&core.pending_controllers);
         if pending.get(&addr).is_some_and(|p| p.conn_id == conn_id) {
             pending.remove(&addr);
         }

@@ -6,6 +6,7 @@ use crate::store::{Store, clean_device_id, now_ts};
 use sea_orm::{ColumnTrait, DatabaseBackend, EntityTrait, QueryFilter, QuerySelect, Statement};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 const MAX_CONNS_PER_DEVICE: usize = 64;
@@ -49,6 +50,26 @@ pub(super) struct LiveRuntime {
     pub(super) active_conns: HashMap<String, LiveDeviceConns>,
     pub(super) conn_meta: HashMap<(String, i32), LiveConnMeta>,
     pub(super) pending_disconnects: HashMap<String, PendingDisconnects>,
+}
+
+/// Thread-safe ephemeral in-memory tracker for live device connections, controller
+/// attribution metadata, and pending disconnect commands, cleanly separated from
+/// durable SQL storage.
+#[derive(Debug, Clone, Default)]
+pub struct LiveConnTracker {
+    inner: Arc<Mutex<LiveRuntime>>,
+}
+
+impl LiveConnTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub(super) fn lock(&self) -> MutexGuard<'_, LiveRuntime> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

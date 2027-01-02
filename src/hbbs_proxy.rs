@@ -62,17 +62,17 @@ pub async fn run_proxy(
     let upstream_addr = Arc::new(upstream_addr);
     let signing_key = Arc::new(signing_key);
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNS));
+    let mut conns = tokio::task::JoinSet::new();
 
     loop {
         let accepted = tokio::select! {
-            res = listener.accept() => res,
-            _ = shutdown_rx.changed() => {
-                if *shutdown_rx.borrow() {
-                    info!("hbbs KeyExchange proxy shutting down");
-                    break;
-                }
-                continue;
+            biased;
+            _ = wait_watch_true(&mut shutdown_rx) => {
+                info!("hbbs KeyExchange proxy shutting down");
+                break;
             }
+            Some(_) = conns.join_next(), if !conns.is_empty() => continue,
+            res = listener.accept() => res,
         };
 
         let (stream, peer_addr) = match accepted {
@@ -93,12 +93,19 @@ pub async fn run_proxy(
         let upstream = upstream_addr.clone();
         let sk = signing_key.clone();
         let shut = shutdown_rx.clone();
-        tokio::spawn(async move {
+        conns.spawn(async move {
             let _permit = permit;
             if let Err(err) = handle_connection(stream, &upstream, &sk, shut).await {
                 debug!(peer = %peer_addr, error = %err, "hbbs proxy connection ended");
             }
         });
+    }
+    let drain = async { while conns.join_next().await.is_some() {} };
+    if tokio::time::timeout(Duration::from_secs(2), drain)
+        .await
+        .is_err()
+    {
+        conns.shutdown().await;
     }
 }
 

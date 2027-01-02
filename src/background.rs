@@ -94,6 +94,7 @@ pub fn spawn_background_tasks_with_rendezvous(
     rendezvous: Option<RendezvousHandle>,
     mut shutdown: watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
+    let webhooks = notify::WebhookDispatcher::new(config.allow_private_outbound);
     // Task 1: Periodic cleanup every 1 hour (first tick 30s after startup).
     let cleanup_store = store.clone();
     let retention_days = config.audit_retention_days;
@@ -260,7 +261,7 @@ pub fn spawn_background_tasks_with_rendezvous(
                                     if dev.watch_offline {
                                         if prev_online && !dev.online {
                                             alerted_offline.insert(dev_id.clone());
-                                            notify::dispatch_event(
+                                            webhooks.dispatch(
                                                 store.clone(),
                                                 notify::EVENT_DEVICE_OFFLINE,
                                                 format!("设备离线告警: {display}"),
@@ -279,7 +280,7 @@ pub fn spawn_background_tasks_with_rendezvous(
                                             && dev.online
                                             && alerted_offline.remove(&dev_id)
                                         {
-                                            notify::dispatch_event(
+                                            webhooks.dispatch(
                                                 store.clone(),
                                                 notify::EVENT_DEVICE_ONLINE,
                                                 format!("设备恢复上线: {display}"),

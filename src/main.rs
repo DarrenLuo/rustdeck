@@ -2,7 +2,7 @@ use axum::serve::ListenerExt;
 use clap::Parser;
 use rustdeck::{
     api::console::setup::SetupTokenGuard,
-    background, build_app_with_services_and_shutdown,
+    background,
     cli::{
         Cli, CliCommand, MigrateOptions, read_secret_from_cli, run_encrypt_secrets_with_options,
         run_healthcheck, run_init_admin, run_migrate_data_with_options, run_reset_2fa,
@@ -405,14 +405,16 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
     );
 
     let remote_manager = Arc::new(RemoteSessionManager::new(cfg.web_remote_max_sessions));
-    let app = build_app_with_services_and_shutdown(
+    let app = rustdeck::build_app_with(
         store,
         cfg.clone(),
-        setup_token.clone(),
-        remote_manager.clone(),
-        rendezvous_handle,
-        builtin_relay_handle,
-        shutdown_tx.subscribe(),
+        rustdeck::AppServices {
+            setup_token: setup_token.clone(),
+            remote_manager: Some(remote_manager.clone()),
+            rendezvous: rendezvous_handle,
+            builtin_relay: builtin_relay_handle,
+            shutdown_rx: Some(shutdown_tx.subscribe()),
+        },
     );
     info!("Listening on http://{local_addr}");
 

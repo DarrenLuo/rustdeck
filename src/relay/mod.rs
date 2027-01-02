@@ -19,14 +19,18 @@ use crate::wire_transport::{read_frame_with_limit, wait_watch_true};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, OwnedSemaphorePermit, Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 use tokio::task::AbortHandle;
 use tracing::{debug, info, warn};
+
+fn lock_sync<T>(m: &StdMutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 
 const HANDSHAKE_READ_TIMEOUT: Duration = Duration::from_secs(15);
 const PAIR_WAIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -97,10 +101,10 @@ struct RelayCore {
     require_key: bool,
     expected_public_key: String,
     policy: BuiltinRelayPolicy,
-    waiting: Mutex<HashMap<String, WaitingLeg>>,
-    active: Mutex<HashMap<String, ActiveStreamEntry>>,
-    per_ip_conns: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
-    authorized_uuids: Mutex<HashMap<String, (Instant, u8)>>,
+    waiting: StdMutex<HashMap<String, WaitingLeg>>,
+    active: StdMutex<HashMap<String, ActiveStreamEntry>>,
+    per_ip_conns: Arc<StdMutex<HashMap<IpAddr, usize>>>,
+    authorized_uuids: StdMutex<HashMap<String, (Instant, u8)>>,
     next_gen: AtomicU64,
     total_streams_paired: AtomicU64,
     total_bytes_forwarded: AtomicU64,
@@ -123,17 +127,18 @@ impl RelayCore {
 }
 
 struct PerIpGuard {
-    counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
+    counts: Arc<StdMutex<HashMap<IpAddr, usize>>>,
     ip: IpAddr,
 }
 
 impl Drop for PerIpGuard {
     fn drop(&mut self) {
-        let mut counts = self.counts.lock().unwrap();
-        let count = counts.get_mut(&self.ip).unwrap();
-        *count -= 1;
-        if *count == 0 {
-            counts.remove(&self.ip);
+        let mut counts = lock_sync(&self.counts);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
         }
     }
 }
@@ -163,7 +168,7 @@ impl BuiltinRelayHandle {
         if !self.core.policy.require_authorized_uuid || uuid.is_empty() {
             return;
         }
-        let mut map = self.core.authorized_uuids.lock().await;
+        let mut map = lock_sync(&self.core.authorized_uuids);
         if map.len() >= MAX_AUTHORIZED_UUIDS {
             map.retain(|_, (ts, rem)| ts.elapsed() < AUTHORIZED_UUID_TTL && *rem > 0);
         }
@@ -179,11 +184,7 @@ impl BuiltinRelayHandle {
     }
 
     pub async fn list_active_streams(&self) -> Vec<ActiveRelayStreamInfo> {
-        let mut list: Vec<ActiveRelayStreamInfo> = self
-            .core
-            .active
-            .lock()
-            .await
+        let mut list: Vec<ActiveRelayStreamInfo> = lock_sync(&self.core.active)
             .values()
             .map(|e| ActiveRelayStreamInfo {
                 uuid: e.uuid.clone(),
@@ -205,7 +206,7 @@ impl BuiltinRelayHandle {
     /// Immediately terminates an active relayed TCP session by its pairing UUID,
     /// returning its metadata snapshot for audit logging.
     pub async fn kick_stream(&self, uuid: &str) -> Option<ActiveRelayStreamInfo> {
-        let guard = self.core.active.lock().await;
+        let guard = lock_sync(&self.core.active);
         if let Some(entry) = guard.get(uuid) {
             let info = ActiveRelayStreamInfo {
                 uuid: entry.uuid.clone(),
@@ -223,8 +224,8 @@ impl BuiltinRelayHandle {
     }
 
     pub async fn metrics_snapshot(&self) -> BuiltinRelayMetricsSnapshot {
-        let active_streams = self.core.active.lock().await.len();
-        let waiting_peers = self.core.waiting.lock().await.len();
+        let active_streams = lock_sync(&self.core.active).len();
+        let waiting_peers = lock_sync(&self.core.waiting).len();
         BuiltinRelayMetricsSnapshot {
             active_streams,
             waiting_peers,
@@ -280,10 +281,10 @@ pub fn spawn_builtin_relay_server_with_policy(
         require_key,
         expected_public_key: trimmed_key,
         policy,
-        waiting: Mutex::new(HashMap::new()),
-        active: Mutex::new(HashMap::new()),
+        waiting: StdMutex::new(HashMap::new()),
+        active: StdMutex::new(HashMap::new()),
         per_ip_conns: Arc::default(),
-        authorized_uuids: Mutex::new(HashMap::new()),
+        authorized_uuids: StdMutex::new(HashMap::new()),
         next_gen: AtomicU64::new(1),
         total_streams_paired: AtomicU64::new(0),
         total_bytes_forwarded: AtomicU64::new(0),
@@ -346,7 +347,7 @@ async fn run_accept_loop(
         // Count both legs until teardown. Local Web Remote is exempt from the cap.
         let ip = addr.ip().to_canonical();
         let ip_guard = {
-            let mut map = core.per_ip_conns.lock().unwrap();
+            let mut map = lock_sync(&core.per_ip_conns);
             let count = map.entry(ip).or_default();
             if !ip.is_loopback() && *count >= MAX_ACTIVE_CONNS_PER_IP {
                 continue;
@@ -369,17 +370,17 @@ async fn run_accept_loop(
     // Each task owns its socket from the first handshake byte through pairing
     // and forwarding. No task can insert a new waiting leg after this join.
     legs.shutdown().await;
-    core.active.lock().await.clear();
-    for (_, leg) in core.waiting.lock().await.drain() {
+    lock_sync(&core.active).clear();
+    for (_, leg) in lock_sync(&core.waiting).drain() {
         leg.expire_handle.abort();
     }
 }
 
-async fn consume_authorized_uuid(core: &RelayCore, uuid: &str) -> bool {
+fn consume_authorized_uuid(core: &RelayCore, uuid: &str) -> bool {
     if !core.policy.require_authorized_uuid {
         return true;
     }
-    let mut map = core.authorized_uuids.lock().await;
+    let mut map = lock_sync(&core.authorized_uuids);
     let Some((ts, rem)) = map.get_mut(uuid) else {
         return false;
     };
@@ -440,19 +441,19 @@ async fn handle_relay_leg(
 
     // Reject collisions with an already-active paired stream so attackers/retries cannot
     // overwrite or kill live sessions.
-    if core.active.lock().await.contains_key(&uuid) {
+    if lock_sync(&core.active).contains_key(&uuid) {
         warn!(peer = %addr, uuid = %uuid, "built-in relay rejected duplicate active UUID");
         return;
     }
 
-    if !consume_authorized_uuid(&core, &uuid).await {
+    if !consume_authorized_uuid(&core, &uuid) {
         core.key_rejections.fetch_add(1, Ordering::Relaxed);
         warn!(peer = %addr, "built-in relay rejected unauthorized UUID under strict signaling policy");
         return;
     }
 
     let partner = {
-        let mut waiting = core.waiting.lock().await;
+        let mut waiting = lock_sync(&core.waiting);
         if let Some(first) = waiting.remove(&uuid) {
             first.expire_handle.abort();
             Some(first)
@@ -476,7 +477,7 @@ async fn handle_relay_leg(
             let uuid_exp = uuid.clone();
             let expire_task = tokio::spawn(async move {
                 tokio::time::sleep(PAIR_WAIT_TIMEOUT).await;
-                let mut guard = core_exp.waiting.lock().await;
+                let mut guard = lock_sync(&core_exp.waiting);
                 if guard
                     .get(&uuid_exp)
                     .is_some_and(|w| w.generation == generation)
@@ -519,7 +520,7 @@ async fn handle_relay_leg(
     let (cancel_tx, cancel_rx) = watch::channel(false);
 
     {
-        let mut active = core.active.lock().await;
+        let mut active = lock_sync(&core.active);
         if active.contains_key(&uuid) {
             warn!(peer = %addr, uuid = %uuid, "built-in relay rejected race duplicate active UUID");
             return;
@@ -559,7 +560,7 @@ async fn handle_relay_leg(
     .await;
 
     {
-        let mut active = core.active.lock().await;
+        let mut active = lock_sync(&core.active);
         if active
             .get(&uuid)
             .is_some_and(|e| e.generation == active_gen)

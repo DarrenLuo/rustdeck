@@ -306,7 +306,7 @@ pub async fn login(
         } else {
             &client_ip
         };
-        crate::notify::dispatch_event_with_options(
+        state.webhooks.dispatch(
             state.store.clone(),
             crate::notify::EVENT_LOGIN_RATE_LIMITED,
             format!("登录防爆破限流告警: {display_user}"),
@@ -318,7 +318,6 @@ pub async fn login(
                 "ip": client_ip,
                 "retry_after": retry_after,
             }),
-            state.config.allow_private_outbound,
         );
         return Ok((
             StatusCode::TOO_MANY_REQUESTS,
@@ -475,7 +474,7 @@ async fn finish_login(
     } else {
         &ctx.ip
     };
-    crate::notify::dispatch_event_with_options(
+    state.webhooks.dispatch(
         state.store.clone(),
         crate::notify::EVENT_LOGIN_SUCCESS,
         format!("账号登录通知: {}", user.username),
@@ -491,7 +490,6 @@ async fn finish_login(
             "ip": ctx.ip,
             "action": audit_action,
         }),
-        state.config.allow_private_outbound,
     );
 
     state.metrics.record_login_success();
