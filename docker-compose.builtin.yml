@@ -8,13 +8,15 @@
 #   docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile postgres up -d
 #   docker compose -f docker-compose.yml -f docker-compose.builtin.yml --profile mysql up -d
 #
-# TrueNAS SCALE 零权限折腾提示：
-#   在 .env 中设置 RUSTDESK_UID=568 与 RUSTDESK_GID=568（TrueNAS 内置 apps 用户），
-#   并将主机数据目录挂载到 /data 即可非 root 直接运行。
+# TrueNAS SCALE 使用 apps 用户时，在 .env 中同时设置以下三项：
+#   RUSTDESK_UID=568
+#   RUSTDESK_GID=568
+#   RUSTDESK_DATA_VOLUME=/mnt/tank/rustdeck-data
+#   启动前创建该专用目录并执行 chown -R 568:568 /mnt/tank/rustdeck-data。
 #
 # 零重配从旧版 hbbs 平滑迁移：
-#   启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 rustdeck_data 卷的根目录（容器内 /data），
-#   所有客户端无需修改任何配置！
+#   启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 rustdeck_data 卷根目录
+#   或 RUSTDESK_DATA_VOLUME 指定的宿主机目录（容器内均为 /data），并确保容器用户可读。
 # =============================================================================
 
 services:
@@ -25,9 +27,8 @@ services:
       - "${RUSTDESK_RENDEZVOUS_HOST_PORT:-21116}:21116/udp"  # UDP: ID 注册、心跳保活与验证防反射 UDP 打洞
       - "${RUSTDESK_RELAY_HOST_PORT:-21117}:21117"           # TCP: 内置轻量中继转发引擎（也可在 Web 控制台挂载多台外部 hbbr 节点池）
     volumes:
-      # 如需改用 ./data:/data，请在两份 Compose 文件中同步修改，并确保该目录不包含数据库服务的数据。
-      # mkdir -p ./data && chown -R 10001:10001 ./data
-      - rustdeck_data:/data
+      # 默认卷按 10001:10001 初始化。自定义 UID/GID 时使用该用户可写的宿主机目录。
+      - "${RUSTDESK_DATA_VOLUME:-rustdeck_data}:/data"
     environment:
       RUSTDESK_UPDATE_CHECK: ${RUSTDESK_UPDATE_CHECK:-true}
       RUSTDESK_PUBLIC_URL: ${RUSTDESK_PUBLIC_URL:-}

@@ -47,6 +47,10 @@ jobs:
           npm ci
           npm run build
 
+      - name: Run frontend unit tests
+        working-directory: web
+        run: npm run test:unit
+
       - name: Upload web/dist artifact
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -124,7 +128,7 @@ jobs:
             bin: rustdeck
             cross_linux_arm64: false
           - asset_suffix: macos-amd64
-            os: macos-latest
+            os: macos-15-intel
             target: x86_64-apple-darwin
             archive: tar.gz
             bin: rustdeck
@@ -171,6 +175,11 @@ jobs:
       - name: Build release binary
         shell: bash
         run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Smoke test native release binary
+        if: ${{ !matrix.cross_linux_arm64 }}
+        shell: bash
+        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --help
 
       - name: Package release archive (Unix)
         if: ${{ matrix.archive == 'tar.gz' }}

@@ -60,7 +60,7 @@ The official open-source `hbbs` / `hbbr` servers handle **ID registration, NAT h
 | **🎛️ Policy Delivery (24 Options) & Live Session Kick** | Built-in **24-option** client policy templates (including RustDesk 1.5.4+ Linux DRM capture `allow-drm-capture` and configurable idle API heartbeat `api-idle-heartbeat-interval-seconds` with live server timeout conflict warnings) delivered incrementally over heartbeats via `modified_at`, bindable per device or per device group (device-level overrides group-level) with automatic filtering of client-protected keys; heartbeats report live remote connections (`conns`) in real time so admins/owners can inspect sessions and issue one-click `disconnect` commands. |
 | **🔔 6-Channel Real-Time Webhooks** | Supports **Generic JSON (`generic`)**, **Bark**, **Telegram**, **Feishu (Lark)**, **DingTalk**, and **WeCom** across 5 event types (incoming remote connection, user login, brute-force rate limit, watched device offline, and device back online), with one-click test notifications in the console. |
 | **⚡ Wake-on-LAN (WOL) & Offline Watch** | Pure-Rust 102-byte standard UDP Magic Packet sender with automatic MAC normalization and customizable directed broadcast addresses to wake sleeping or powered-off hosts directly from the device list; enable **Offline Watch** on critical machines for 30-second background health polling and status-change alerts. |
-| **📦 JSON Backup/Restore & CSV Audit Export** | Admins can export and import full JSON configuration snapshots (relay pool nodes, policies, groups with member roles & watermark flags, devices & WOL settings, address books/tags, webhooks—**never user password hashes, TOTP secrets, or tokens**; secrets are redacted by default unless explicitly opted in, and imports use idempotent transactional upsert); audit logs capture logins, remote connections, file transfers, and security alarms with database-level pagination, filtering, and **UTF-8 BOM CSV** export (opens cleanly in Excel without garbled characters). |
+| **📦 JSON Backup/Restore & CSV Audit Export** | Admins can export and import JSON snapshots of relay nodes, policies, groups with member roles and watermark settings, devices and WOL settings, address books, tags, and webhooks. Exports redact address book credentials, webhook URLs, and webhook secrets by default unless explicitly requested with `?include_secrets=true`. **User password hashes, TOTP secrets, and tokens are always excluded.** Imports use idempotent transactional upserts. Audit logs capture logins, remote connections, file transfers, and security alarms with database-level pagination, filtering, and **UTF-8 BOM CSV** export for Excel. |
 | **📲 Multi-Platform Setup Wizard, Provisioning Scripts & QR Import** | Built-in interactive **Client Setup** wizard instantly generates Windows / macOS / Linux one-click config strings, zero-config `rustdesk--<config>.exe` installer filenames, `--config` CLI commands, **silent fleet provisioning scripts (Windows `.ps1` / macOS `.sh` / Linux `.sh` with auto-install & local-only unattended password)**, and server-rendered offline high-contrast **`config=` SVG QR codes** for Android / iOS scanning. |
 | **🎨 Modern Offline Web Console & SSE Live Push** | Compile-time embedded React 19 SPA via `rust-embed` (zero CDN dependencies, instant loading on air-gapped networks); includes **real-time SSE event streaming (`/api/console/events`)**, **deterministic online-first A–Z sorting**, **direct vs. relay route diagnostics**, running version display & optional **GitHub Releases update checker (`RUSTDESK_UPDATE_CHECK`)**, **Multilingual UI (`简体中文 / English`)**, zero-flash **Light / Dark / System** theming, and a **`Ctrl+K` / `⌘K` Command Palette**. |
 | **🗄️ Multi-Database & Single-Binary / Multi-Arch Docker** | Async SeaORM storage layer with zero-config embedded **SQLite (WAL)** by default and native **PostgreSQL** & **MySQL / MariaDB** support; automatic schema creation and cross-dialect migrations on startup, lossless auto-upgrade for legacy SQLite databases, built-in `migrate-data` cross-DB migration CLI, plus prebuilt single binaries and multi-arch (`amd64`/`arm64`) Docker images on GHCR. |
@@ -193,7 +193,7 @@ Runs everything inside a single `rustdeck` container: `21114` (API / Web Console
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
 
-# View the auto-generated Ed25519 public key (stored in the named `rustdeck_data` volume at /data)
+# View the auto-generated Ed25519 public key (stored in the rustdeck_data volume by default)
 docker exec rustdeck cat /data/id_ed25519.pub
 
 # Combine with bundled PostgreSQL or MySQL if needed:
@@ -201,12 +201,12 @@ docker exec rustdeck cat /data/id_ed25519.pub
 ```
 
 > [!TIP]
-> **Zero-Reconfiguration Migration from Existing `hbbs`**: Copy your existing `hbbs` `id_ed25519` and `id_ed25519.pub` into `/data/` inside the `rustdeck_data` volume (or switch to a dedicated host directory and point `RUSTDESK_RENDEZVOUS_KEY_FILE` to them) before starting. Every existing desktop and mobile client continues working with **zero client-side changes**, while immediately gaining true-source-IP P2P hole-punching, native v0/v1 `KeyExchange` for 1.4.x/1.5.x+ signed-in clients, and signaling-level zero-trust ACLs.
->
+> **Migrating from `hbbs`** requires **no client-side changes**. Before the first start, copy `id_ed25519` and `id_ed25519.pub` from `hbbs` to the root of the `rustdeck_data` volume or the host directory specified by `RUSTDESK_DATA_VOLUME`. Both mount at `/data` in the container. Make sure the container user can read the keys.
+
 > [!NOTE]
 > **Non-Root Security & Named Volume Migration**: The container runs as non-root **`10001:10001`** by default (with `no-new-privileges:true`), and `docker-compose.yml` uses the named volume **`rustdeck_data:/data`** by default so fresh Linux installs never fail on root-owned bind-mount directories.
-> - **Upgrading from an older `./data:/data` bind mount**: Migrate your existing `rustdesk.db*` and `id_ed25519*` into the `rustdeck_data` volume before upgrading, or switch back to `./data:/data` in `docker-compose.yml` (keep Postgres/MySQL data outside that directory and run `chown -R 10001:10001 ./data` once).
-> - **TrueNAS SCALE users**: Simply set `RUSTDESK_UID=568` and `RUSTDESK_GID=568` in `.env` (matching TrueNAS's built-in `apps` user) and ensure your host dataset is owned by `apps:apps` (if upgrading from an older root container, run `chown -R 568:568 /mnt/<pool>/<dataset>` once).
+> - **Upgrading from an older `./data:/data` bind mount** requires stopping the service before migrating `rustdesk.db*` and `id_ed25519*` to the new volume or directory. To keep a dedicated RustDeck directory, set `RUSTDESK_DATA_VOLUME=./data` in `.env` and ensure the container user has read and write access. Keep PostgreSQL and MySQL data separate.
+> - **Changing the UID/GID** leaves the default volume owned by `10001:10001`. On TrueNAS SCALE, create a dedicated dataset and run `chown -R 568:568 /mnt/tank/rustdeck-data` for the `apps` user. Set `RUSTDESK_UID=568`, `RUSTDESK_GID=568`, and `RUSTDESK_DATA_VOLUME=/mnt/tank/rustdeck-data` together in `.env`. Replace `tank` with your pool name.
 
 #### 2. Standalone Control Plane (Default SQLite)
 
@@ -351,7 +351,7 @@ Copy-Item .env.example .env
 ### Option 3: Build from Source (React 19 + Rust Single Binary)
 
 Prerequisites:
-- **Node.js >= 20.19 / 22.12** (Node 22 LTS recommended, required by Vite 8)
+- Vite 8 builds support Node.js 20.19+ (20.x) or 22.12+. Use **Node.js >= 22.12** for `npm run test:unit`, which uses `--experimental-strip-types`.
 - **Rust >= 1.94** (uses Rust `edition = "2024"` and SeaORM 2.0). SQLite is bundled, and PostgreSQL/MySQL drivers use pure-Rust async TLS—no system database development libraries required.
 
 #### Build Production Single Binary (Frontend First, Then Rust)
@@ -385,8 +385,8 @@ cargo run
 # Terminal 2 (web/): Start Vite dev server with HMR (/api including WebSocket & /healthz proxy to 127.0.0.1:21114)
 cd web && npm run dev
 
-# Type-check & full automated test suite (unit tests + 10 domain integration suites)
-cd web && npm run typecheck && cd ..
+# From the repo root, run type checks, frontend and Rust unit tests, and 11 domain integration suites
+cd web && npm run typecheck && npm run test:unit && cd ..
 cargo test --locked
 ```
 
@@ -442,6 +442,7 @@ Set `RUSTDESK_ID_SERVER`, `RUSTDESK_RELAY_SERVER`, and `RUSTDESK_KEY` in `.env` 
 ```caddyfile
 rd.example.com {
     reverse_proxy 127.0.0.1:21114 {
+        flush_interval -1
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
     }
@@ -466,7 +467,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/rd.example.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
-    client_max_body_size 16m;
+    client_max_body_size 32m;
 
     location / {
         proxy_pass http://127.0.0.1:21114;
@@ -483,7 +484,7 @@ server {
 }
 ```
 
-> Behind a reverse proxy, bind the Compose port mapping to `127.0.0.1:21114:21114` to block direct cleartext traffic, and set **`RUSTDESK_TRUST_PROXY=true`** in `.env` so brute-force rate limiting and audit logs record true client IPs.
+> For a proxy running on the host, set `RUSTDESK_API_HOST_PORT=127.0.0.1:21114` in `.env` to bind port `21114` to loopback. Once only the trusted proxy can reach it, set **`RUSTDESK_TRUST_PROXY=true`** and `RUSTDESK_PUBLIC_URL=https://rd.example.com` using your actual public origin.
 
 ### Firewall Ports Reference
 
@@ -523,7 +524,7 @@ In **System & Integrations** (`/system`), configure multiple notification channe
 
 - **Configuration Snapshot**: Export `rustdeck-backup-YYYYMMDD.json` from **System & Integrations** (`/system`) (includes relay pool nodes, policies, groups with member roles & watermark flags, devices & WOL settings, personal/shared address books & tags, and webhooks; **never exports user password hashes, TOTP secrets, or tokens**). Restores run as an idempotent transactional upsert—ideal for migrations or disaster recovery.
   > [!WARNING]
-  > To support cross-instance and cross-master-key migrations, exported logical JSON snapshots contain decrypted **saved address-book device passwords** and **webhook secrets**. Always store snapshots encrypted offline and never commit them to public or untrusted locations.
+  > Exports redact address book credentials, webhook URLs, and webhook secrets by default. Only an explicit `GET /api/console/backup/export?include_secrets=true` includes these values, with saved device passwords and webhook secrets in plaintext. Encrypt these snapshots and store them offline.
 - **Audit CSV Export**: Filter logs by event category and keyword in **Audit Logs**, and export `rustdeck-audits.csv` with a UTF-8 BOM (up to 5,000 rows, Excel-ready with proper Unicode display).
 
 ---
@@ -601,8 +602,8 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 1. **Zero-Default First-Run Setup**: RustDeck ships with no default admin credentials. Create your initial administrator using the one-time `Setup Token` printed in startup logs (or via `rustdeck init-admin --password-stdin`) with a strong password.
 2. **Enable TOTP 2FA & Store Recovery Codes Offline**: Bind an authenticator app via **Security & 2FA** or the top-bar status pill, and keep the 8 single-use recovery codes in a safe offline location.
 3. **Terminate TLS on Port 443 & Harden Exposure**: Always place Caddy/Nginx in front on port `443`, set `RUSTDESK_TRUST_PROXY=true` (keep `false` if exposed directly) and `RUSTDESK_PUBLIC_URL=https://rd.example.com` (pins the canonical OIDC `redirect_uri`), and consider `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` to block internet scanners from inserting unknown devices. `RUSTDESK_CORS_ORIGIN` defaults to same-origin only, and outbound Webhook/OIDC requests block loopback, link-local, and cloud metadata IPs by default while allowing LAN RFC1918 services and honoring `HTTP_PROXY`/`HTTPS_PROXY` (set `RUSTDESK_ALLOW_PRIVATE_OUTBOUND=true` only when integrating with co-located `localhost` IdPs/webhooks).
-4. **Back Up Configurations, Databases & Signaling Keys Regularly**: Export logical JSON snapshots from **System & Integrations** (secrets are redacted by default; encrypt any export where plaintext credentials are explicitly included), and back up your database file (or `pg_dump`/`mysqldump`) along with Ed25519 signaling keys (`/data/id_ed25519*` inside the `rustdeck_data` volume for built-in mode, or `./data/hbbs/id_ed25519*` for external `hbbs`).
-5. **Run Non-Root**: Containers default to UID/GID `10001:10001`. On TrueNAS SCALE, set `RUSTDESK_UID=568` and `RUSTDESK_GID=568` to align cleanly with the built-in `apps` user without running as root.
+4. **Back up configurations, databases, and signaling keys regularly**. JSON snapshots from **System & Integrations** redact secrets by default. Encrypt any export that explicitly requests credentials with `?include_secrets=true`. Back up your database file (or use `pg_dump`/`mysqldump`) along with Ed25519 signaling keys (`/data/id_ed25519*` in the container for built-in mode, or `./data/hbbs/id_ed25519*` for external `hbbs`).
+5. **Run as a non-root user**. The container defaults to UID/GID `10001:10001`. When overriding `RUSTDESK_UID` and `RUSTDESK_GID`, set `RUSTDESK_DATA_VOLUME` to a dedicated host directory writable by that user.
 
 ---
 
@@ -664,6 +665,7 @@ All core settings support **CLI flags**, **OS environment variables**, and **`.e
 | --- | --- | --- | --- |
 | `RUST_LOG` | Global Runtime | `info` | Log verbosity level (`error` / `warn` / `info` / `debug` / `trace`) |
 | `RUSTDESK_UID` / `RUSTDESK_GID` | Docker Compose | `10001` | Non-root container UID / GID (set to `568` on TrueNAS SCALE to match the built-in `apps` user) |
+| `RUSTDESK_DATA_VOLUME` | Docker Compose (default, built-in, Caddy) | `rustdeck_data` | Named volume or host directory mounted at `/data`. For a custom UID/GID, specify a directory writable by that user. |
 | `RUSTDESK_API_HOST_PORT` | Docker Compose | `21114` | Published host port for the RustDeck API & Web Console |
 | `RUSTDESK_NAT_HOST_PORT` | Docker Compose (`builtin`) | `21115` | Published host port for built-in NAT test & online green dots |
 | `RUSTDESK_RENDEZVOUS_HOST_PORT` | Docker Compose (`builtin`) | `21116` | Published host port (TCP + UDP) for built-in signaling |
@@ -717,7 +719,7 @@ rustdeck/
 │   ├── store/                  # SeaORM multi-database storage layer (SQLite / PostgreSQL / MySQL)
 │   │   ├── mod.rs              # Pool management, URL normalization & auto-migration
 │   │   ├── entities/           # 20 core table entity definitions (including rendezvous_peers, relay_nodes, etc.)
-│   │   ├── migration/          # Cross-dialect schema migrations (v1–v5) & lossless legacy SQLite upgrade
+│   │   ├── migration/          # Cross-dialect schema migrations (v1–v7) & lossless legacy SQLite upgrade
 │   │   ├── users.rs            # User management & bcrypt authentication
 │   │   ├── sessions.rs         # Token issuance & multi-device revocation
 │   │   ├── two_fa.rs           # TOTP secret enrollment, challenge tokens & recovery codes

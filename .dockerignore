@@ -2,7 +2,6 @@
 .github
 .env
 .env.*
-!.env.example
 web/.env*
 assets
 deploy
@@ -12,6 +11,11 @@ target
 tests
 web/node_modules
 web/dist
+web/test
+web/e2e
+web/playwright.config.ts
+web/test-results
+web/playwright-report
 README*.md
 docker-compose.yml
 docker-compose.builtin.yml

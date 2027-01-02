@@ -303,7 +303,7 @@ cp .env.example .env
 docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d
 
 # 查看自动生成的 Ed25519 公钥与首次初始化 Setup Token
-cat ./data/id_ed25519.pub
+docker exec rustdeck cat /data/id_ed25519.pub
 docker logs rustdeck</code></pre>
             </div>
           </div>
@@ -332,18 +332,19 @@ docker logs rustdeck</code></pre>
           <div id="dp-truenas" role="tabpanel" hidden>
             <div class="code-box">
               <div class="code-bar">
-                <span class="mono">TrueNAS SCALE (apps 568:568) / Non-Root</span>
+                <span class="mono">TrueNAS SCALE (apps 568:568) / .env</span>
                 <button type="button" class="copy-btn" data-copy-target="code-truenas"><span data-i18n="common.copy">复制</span></button>
               </div>
-              <pre><code id="code-truenas"># 1. 在 .env 中匹配 TrueNAS SCALE 内置 apps 用户（默认镜像为 10001:10001）
+              <pre><code id="code-truenas"><span data-i18n="deploy.truenasEnv"># 在 .env 中设置以下三项，将 &lt;pool&gt; 换成实际存储池名</span>
 RUSTDESK_UID=568
 RUSTDESK_GID=568
-
-# 2. 若需公网 HTTPS 反代（Nginx Proxy Manager / Caddy），开启信任代理头
-RUSTDESK_TRUST_PROXY=true
-
-# 3. 确保宿主机数据集归属 apps:apps 后启动全栈
-chown -R 568:568 /mnt/&lt;pool&gt;/rustdeck-data
+RUSTDESK_DATA_VOLUME=/mnt/&lt;pool&gt;/rustdeck-data</code></pre>
+              <div class="code-bar">
+                <span class="mono">TrueNAS SCALE / Shell</span>
+                <button type="button" class="copy-btn" data-copy-target="code-truenas-start"><span data-i18n="common.copy">复制</span></button>
+              </div>
+              <pre><code id="code-truenas-start"><span data-i18n="deploy.truenasStart"># 先创建 RustDeck 专用数据集，将 &lt;pool&gt; 换成与 .env 相同的存储池名</span>
+sudo chown -R 568:568 '/mnt/&lt;pool&gt;/rustdeck-data' &amp;&amp;
 docker compose -f docker-compose.yml -f docker-compose.builtin.yml up -d</code></pre>
             </div>
           </div>
@@ -485,7 +486,7 @@ RUSTDESK_BUILTIN_RELAY_ENABLED=true \
           <div class="faq-dialog-list">
             <details class="faq-dialog-item" open>
               <summary data-i18n="faq.q1">从现有开源 hbbs 迁移到 RustDeck 内置信令，客户端需要重配吗？</summary>
-              <p data-i18n="faq.a1">不需要。启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 ./data/ 目录，现有桌面与移动端客户端无需修改 Key 或任何设置即可直接切入。</p>
+              <p data-i18n="faq.a1">不需要。首次启动前，将旧 hbbs 的 id_ed25519 和 id_ed25519.pub 复制到命名卷 rustdeck_data 的根目录（容器内 /data）。自定义 UID/GID 时，请复制到 RUSTDESK_DATA_VOLUME 指定的宿主机目录，确保容器用户可读写。</p>
             </details>
             <details class="faq-dialog-item">
               <summary data-i18n="faq.q2">内网只有 HTTP 时，浏览器 Web 远控能正常使用吗？</summary>

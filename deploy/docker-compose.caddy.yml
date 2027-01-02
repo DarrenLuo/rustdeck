@@ -4,7 +4,9 @@
 # Usage:
 #   1. Copy deploy/Caddyfile.example -> deploy/Caddyfile and replace remote.example.com
 #   2. Point DNS A/AAAA record for remote.example.com to your server
-#   3. Run: docker compose -f deploy/docker-compose.caddy.yml up -d
+#   3. In .env, set RUSTDESK_PUBLIC_URL to your HTTPS origin (e.g. https://remote.example.com)
+#      and RUSTDESK_ID_SERVER / RUSTDESK_RELAY_SERVER to your public hostname.
+#   4. Run: docker compose -f deploy/docker-compose.caddy.yml up -d
 # =============================================================================
 
 services:
@@ -15,6 +17,11 @@ services:
     user: "${RUSTDESK_UID:-10001}:${RUSTDESK_GID:-10001}"
     security_opt:
       - no-new-privileges:true
+    logging: &logging
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     expose:
       - "21114"
     ports:
@@ -24,14 +31,14 @@ services:
       - "21116:21116/udp"
       - "21117:21117"
     volumes:
-      # For ./data:/data run mkdir -p ./data && chown -R 10001:10001 ./data from deploy/.
-      # Existing installs using ../data:/data should keep that mount or migrate data first.
-      - rustdeck_data:/data
+      # The default volume starts as 10001:10001. For a custom UID/GID, use a dedicated
+      # host directory owned by that user. Keep existing mounts or migrate data first.
+      - "${RUSTDESK_DATA_VOLUME:-rustdeck_data}:/data"
     environment:
       RUSTDESK_API_ADDR: "0.0.0.0:21114"
       RUSTDESK_API_DB: "/data/rustdesk.db"
-      RUSTDESK_ID_SERVER: "${RUSTDESK_ID_SERVER:-remote.example.com}"
-      RUSTDESK_RELAY_SERVER: "${RUSTDESK_RELAY_SERVER:-remote.example.com}"
+      RUSTDESK_ID_SERVER: "${RUSTDESK_ID_SERVER:-}"
+      RUSTDESK_RELAY_SERVER: "${RUSTDESK_RELAY_SERVER:-}"
       RUSTDESK_RENDEZVOUS_ENABLED: "true"
       RUSTDESK_RENDEZVOUS_ADDR: "0.0.0.0:21116"
       RUSTDESK_RENDEZVOUS_KEY_FILE: "/data/id_ed25519"
@@ -39,17 +46,23 @@ services:
       RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
       RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
       RUSTDESK_TRUST_PROXY: "true"
+      RUSTDESK_PUBLIC_URL: "${RUSTDESK_PUBLIC_URL:-}"
+      RUSTDESK_MASTER_KEY: "${RUSTDESK_MASTER_KEY:-}"
+      RUSTDESK_ALLOW_UNBOUND_REGISTER: "${RUSTDESK_ALLOW_UNBOUND_REGISTER:-true}"
       RUSTDESK_WEB_REMOTE_ENABLED: "true"
     healthcheck:
       test: ["CMD", "/usr/local/bin/rustdeck", "healthcheck"]
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 10s
 
   caddy:
     image: caddy:2-alpine
     container_name: rustdeck-caddy
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
     depends_on:
       rustdeck:
         condition: service_healthy

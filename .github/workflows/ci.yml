@@ -6,7 +6,6 @@ on:
     paths-ignore:
       - "docs/**"
       - "assets/**"
-      - "deploy/**"
       - "README.md"
       - "README_EN.md"
       - ".github/workflows/pages.yml"
@@ -15,7 +14,6 @@ on:
     paths-ignore:
       - "docs/**"
       - "assets/**"
-      - "deploy/**"
       - "README.md"
       - "README_EN.md"
       - ".github/workflows/pages.yml"
