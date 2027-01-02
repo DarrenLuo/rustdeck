@@ -1,29 +1,38 @@
 //! Ordered keyboard and pointer input, coalesced movement and bounded clipboard transfers.
 
 use super::PeerWriter;
-use super::protocol::{BrowserCmd, now_millis};
+use super::protocol::BrowserCmd;
 use crate::remote::wire::{
     CLIPBOARD_FORMAT_IMAGE_PNG, CLIPBOARD_FORMAT_TEXT, ClipboardPayload, PeerKeyEvent,
     PeerKeyUnion, decompress_zstd_bounded, encode_clipboard_image_png, encode_clipboard_text,
     encode_key_event, encode_mouse_event, encode_test_delay, looks_like_zstd,
 };
+use crate::wire_transport::now_millis;
 use axum::extract::ws::Message as WsMessage;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use serde_json::json;
-use tokio::sync::{mpsc, watch};
+use std::sync::{Arc, Mutex};
+use tokio::sync::{Notify, mpsc};
 use tokio::time::Interval;
 
 const MAX_CLIPBOARD_DECOMPRESSED: usize = 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
+#[derive(Default)]
+pub(super) struct PendingMove {
+    frame: Mutex<Option<Vec<u8>>>,
+    ready: Notify,
+}
+
 /// Only pointer motion can be coalesced. Buttons, wheel and key events must
 /// keep their order on the control channel.
-pub(super) fn ordered_input(
+pub(super) fn enqueue_input(
     cmd: BrowserCmd,
-    mouse: &watch::Sender<Option<Vec<u8>>>,
-) -> Option<Vec<u8>> {
-    match cmd {
+    mouse: &PendingMove,
+    ctrl: &mpsc::Sender<Vec<u8>>,
+) -> Result<(), mpsc::error::TrySendError<Vec<u8>>> {
+    let frame = match cmd {
         BrowserCmd::Mouse {
             mask,
             x,
@@ -32,11 +41,11 @@ pub(super) fn ordered_input(
         } => {
             let payload = encode_mouse_event(mask, x, y, &modifiers);
             if mask == 0 {
-                mouse.send_replace(Some(payload));
-                None
-            } else {
-                Some(payload)
+                *mouse.frame.lock().unwrap() = Some(payload);
+                mouse.ready.notify_one();
+                return Ok(());
             }
+            payload
         }
         BrowserCmd::Key {
             down,
@@ -57,25 +66,30 @@ pub(super) fn ordered_input(
             } else {
                 seq.map(PeerKeyUnion::Seq)
             };
-            Some(encode_key_event(&PeerKeyEvent {
+            let Some(union) = union else { return Ok(()) };
+            encode_key_event(&PeerKeyEvent {
                 down,
                 press,
-                union: union?,
+                union,
                 modifiers,
                 mode,
-            }))
+            })
         }
-        _ => None,
+        _ => unreachable!("only mouse and key commands are routed here"),
+    };
+    if let Some(pending) = mouse.frame.lock().unwrap().take() {
+        ctrl.try_send(pending)?;
     }
+    ctrl.try_send(frame)
 }
 
 pub(super) async fn write_peer(
     mut writer: PeerWriter,
     mut ctrl: mpsc::Receiver<Vec<u8>>,
-    mut mouse: watch::Receiver<Option<Vec<u8>>>,
+    mouse: Arc<PendingMove>,
     mut ping: Interval,
 ) -> Result<(), String> {
-    while let Some(frame) = next_peer_frame(&mut ctrl, &mut mouse, &mut ping).await {
+    while let Some(frame) = next_peer_frame(&mut ctrl, &mouse, &mut ping).await {
         writer.send_raw(&frame).await?;
     }
     Ok(())
@@ -83,14 +97,27 @@ pub(super) async fn write_peer(
 
 async fn next_peer_frame(
     ctrl: &mut mpsc::Receiver<Vec<u8>>,
-    mouse: &mut watch::Receiver<Option<Vec<u8>>>,
+    mouse: &PendingMove,
     ping: &mut Interval,
 ) -> Option<Vec<u8>> {
-    tokio::select! {
-        biased;
-        frame = ctrl.recv() => frame,
-        Ok(()) = mouse.changed() => mouse.borrow_and_update().clone(),
-        _ = ping.tick() => Some(encode_test_delay(now_millis(), true)),
+    loop {
+        tokio::select! {
+            biased;
+            frame = ctrl.recv() => return frame,
+            _ = mouse.ready.notified() => {
+                // The producer may have flushed an earlier move and queued a
+                // button between the first poll of ctrl and this notification.
+                let mut pending = mouse.frame.lock().unwrap();
+                if let Ok(frame) = ctrl.try_recv() {
+                    mouse.ready.notify_one();
+                    return Some(frame);
+                }
+                if let Some(frame) = pending.take() {
+                    return Some(frame);
+                }
+            }
+            _ = ping.tick() => return Some(encode_test_delay(now_millis(), true)),
+        }
     }
 }
 
@@ -191,24 +218,51 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn ordered_inputs_precede_one_latest_mouse_move() {
-        let (ctrl_tx, mut ctrl) = mpsc::channel(PEER_CTRL_QUEUE);
-        let (mouse_tx, mut mouse) = watch::channel(None);
-        let mut ping = tokio::time::interval(RTT_PING_INTERVAL);
-        for x in 0..100 {
-            mouse_tx.send_replace(Some(encode_mouse_event(0, x, 0, &[])));
+    async fn moves_coalesce_only_between_ordered_events() {
+        for events in [
+            vec![(0, 1), (0, 2), (9, 0), (10, 0), (0, 99)],
+            vec![(0, 1), (0, 2), (9, 0), (0, 99)],
+            vec![(0, 1), (0, 2), (3, 0), (0, 99)],
+        ] {
+            let (tx, mut ctrl) = mpsc::channel(PEER_CTRL_QUEUE);
+            let mouse = PendingMove::default();
+            let mut ping = tokio::time::interval(RTT_PING_INTERVAL);
+            for &(mask, x) in &events {
+                enqueue_input(
+                    BrowserCmd::Mouse {
+                        mask,
+                        x,
+                        y: 0,
+                        modifiers: vec![],
+                    },
+                    &mouse,
+                    &tx,
+                )
+                .unwrap();
+            }
+            for &(mask, x) in &events[1..] {
+                assert_eq!(
+                    next_peer_frame(&mut ctrl, &mouse, &mut ping).await,
+                    Some(encode_mouse_event(mask, x, 0, &[]))
+                );
+            }
+            assert!(mouse.frame.lock().unwrap().is_none());
         }
-        let down = encode_mouse_event(9, 0, 0, &[]);
-        let up = encode_mouse_event(10, 0, 0, &[]);
-        ctrl_tx.try_send(down.clone()).unwrap();
-        ctrl_tx.try_send(up.clone()).unwrap();
-        for frame in [down, up, encode_mouse_event(0, 99, 0, &[])] {
-            assert_eq!(
-                next_peer_frame(&mut ctrl, &mut mouse, &mut ping).await,
-                Some(frame)
-            );
+    }
+
+    #[test]
+    fn keyboard_input_flushes_the_pending_pointer_position() {
+        let (tx, mut ctrl) = mpsc::channel(PEER_CTRL_QUEUE);
+        let mouse = PendingMove::default();
+        for cmd in [
+            json!({"type": "mouse", "mask": 0, "x": 4, "y": 5}),
+            json!({"type": "key", "down": true, "chr": 97}),
+        ] {
+            enqueue_input(serde_json::from_value(cmd).unwrap(), &mouse, &tx).unwrap();
         }
-        assert!(!mouse.has_changed().unwrap());
+        assert_eq!(ctrl.try_recv().unwrap(), encode_mouse_event(0, 4, 5, &[]));
+        assert!(ctrl.try_recv().is_ok());
+        assert!(mouse.frame.lock().unwrap().is_none());
     }
 
     #[test]

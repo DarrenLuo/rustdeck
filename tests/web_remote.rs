@@ -13,7 +13,9 @@ use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey}
 use ed25519_dalek::{Signer, SigningKey};
 use rand::RngCore;
 use rustdeck::remote::wire::{PeerMessage, decode_peer_message, hash_peer_password};
-use rustdeck::remote::{RemoteSessionManager, RemoteSessionMode, RemoteTicketPayload};
+use rustdeck::remote::{
+    RemoteSessionManager, RemoteSessionMode, RemoteTicketPayload, TicketActivationError,
+};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -428,13 +430,17 @@ async fn active_console_sse_stops_on_shutdown() {
     drop(app);
 }
 
+fn test_relay_response(relay: &TcpListener) -> Vec<u8> {
+    use rustdeck::rendezvous::wire::{RelayResponseMsg, encode_relay_response};
+    encode_relay_response(&RelayResponseMsg {
+        uuid: "test-relay".to_owned(),
+        relay_server: relay.local_addr().unwrap().to_string(),
+        ..Default::default()
+    })
+}
+
 async fn connect_test_relay(signaling: &mut TcpStream, relay: &TcpListener) -> TcpStream {
-    let mut response = Vec::new();
-    pb_str(2, "test-relay", &mut response);
-    pb_str(4, &relay.local_addr().unwrap().to_string(), &mut response);
-    let mut message = Vec::new();
-    pb_bytes(19, &response, &mut message);
-    write_hbb_frame(signaling, &message).await;
+    write_hbb_frame(signaling, &test_relay_response(relay)).await;
 
     let (mut peer, _) = relay.accept().await.unwrap();
     read_hbb_frame(&mut peer).await; // relay registration
@@ -450,45 +456,94 @@ struct BridgeSetup {
     server: tokio::task::JoinHandle<()>,
 }
 
-async fn start_bridge(session_mode: RemoteSessionMode, expires_at: Option<i64>) -> BridgeSetup {
+fn bridge_payload(session_mode: RemoteSessionMode) -> RemoteTicketPayload {
+    RemoteTicketPayload {
+        user_id: 1,
+        auth_session_id: Some(10),
+        username: "admin".into(),
+        display_name: "Admin".into(),
+        is_admin: true,
+        device_id: "200002".into(),
+        device_hostname: "test-peer".into(),
+        saved_password: None,
+        client_ip: "127.0.0.1".into(),
+        read_only: false,
+        allow_file_transfer: false,
+        watermark_text: None,
+        expires_at: None,
+        share_id: None,
+        share_creator_user_id: None,
+        session_mode,
+    }
+}
+
+#[test]
+fn activation_caps_simultaneous_upgrades_and_registers_kick_before_socket_start() {
+    let manager = Arc::new(RemoteSessionManager::new(5));
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut payload = bridge_payload(RemoteSessionMode::Desktop);
+    payload.is_admin = false;
+    let workers: Vec<_> = (0..8)
+        .map(|_| {
+            let manager = manager.clone();
+            let barrier = barrier.clone();
+            let token = manager.issue_ticket(payload.clone()).unwrap();
+            std::thread::spawn(move || {
+                barrier.wait();
+                manager.activate_ticket(&token)
+            })
+        })
+        .collect();
+
+    let mut held = Vec::new();
+    for worker in workers {
+        match worker.join().unwrap() {
+            Ok(session) => held.push(session),
+            Err(err) => assert_eq!(err, TicketActivationError::UserLimit),
+        }
+    }
+    assert_eq!(held.len(), 4);
+    assert_eq!(manager.active_session_count(), 4);
+    let admin = bridge_payload(RemoteSessionMode::Terminal);
+    let extra = manager.issue_ticket(admin.clone()).unwrap();
+    held.push(manager.activate_ticket(&extra).unwrap());
+    let full = manager.issue_ticket(admin).unwrap();
+    assert!(matches!(
+        manager.activate_ticket(&full),
+        Err(TicketActivationError::GlobalLimit)
+    ));
+    assert_eq!(manager.kick_sessions_by_session(10), held.len());
+    assert!(held.iter().all(|(_, _, _, kick)| *kick.borrow()));
+    drop(held);
+    assert_eq!(manager.active_session_count(), 0);
+    assert!(manager.has_available_slot_for(1, false));
+}
+
+async fn start_bridge(payload: RemoteTicketPayload, relay_override: bool) -> BridgeSetup {
     let hbbs = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let mut cfg = test_config();
     cfg.key.clear();
     cfg.hbbs_upstream = hbbs.local_addr().unwrap().to_string();
-    cfg.hbbs_relay_upstream = relay.local_addr().unwrap().to_string();
-    let (_, store) = setup_app_with_config(cfg.clone()).await;
+    if relay_override {
+        cfg.hbbs_relay_upstream = relay.local_addr().unwrap().to_string();
+    }
+    let store = rustdeck::store::Store::open(":memory:").await.unwrap();
     let manager = Arc::new(RemoteSessionManager::new(1));
     let app = rustdeck::build_app_with_remote_manager(store, cfg, None, manager.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let ticket = manager
-        .issue_ticket(RemoteTicketPayload {
-            user_id: 1,
-            auth_session_id: Some(10),
-            username: "admin".into(),
-            display_name: "Admin".into(),
-            is_admin: true,
-            device_id: "200002".into(),
-            device_hostname: "test-peer".into(),
-            saved_password: None,
-            client_ip: "127.0.0.1".into(),
-            read_only: false,
-            allow_file_transfer: false,
-            watermark_text: None,
-            expires_at,
-            share_id: None,
-            share_creator_user_id: None,
-            session_mode,
-        })
-        .unwrap();
+    let ticket = manager.issue_ticket(payload).unwrap();
     let path = format!("/api/console/remote/ws?ticket={ticket}");
     let mut ws = TestWsClient::connect(addr, &path).await.unwrap();
     ws.send_text(r#"{"type":"hello","request_approval":true}"#)
         .await;
-    let (mut signaling, _) = hbbs.accept().await.unwrap();
+    let (mut signaling, _) = tokio::time::timeout(Duration::from_secs(5), hbbs.accept())
+        .await
+        .expect("bridge did not contact signaling")
+        .unwrap();
     read_hbb_frame(&mut signaling).await;
     BridgeSetup {
         manager,
@@ -497,6 +552,111 @@ async fn start_bridge(session_mode: RemoteSessionMode, expires_at: Option<i64>) 
         relay,
         server,
     }
+}
+
+#[tokio::test]
+async fn loopback_signaling_does_not_authorize_peer_supplied_loopback_relay() {
+    let BridgeSetup {
+        mut ws,
+        mut signaling,
+        relay,
+        server,
+        ..
+    } = start_bridge(bridge_payload(RemoteSessionMode::Desktop), false).await;
+    write_hbb_frame(&mut signaling, &test_relay_response(&relay)).await;
+    tokio::select! {
+        biased;
+        _ = relay.accept() => panic!("untrusted relay was dialed"),
+        event = ws.recv_after_status() => {
+            assert_eq!(event["type"], "error", "{event}");
+            assert!(event["message"].as_str().unwrap().contains("unsafe relay address"), "{event}");
+        }
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn desktop_expiry_distinguishes_viewer_session_and_guest_share() {
+    for (is_share, reason, code) in [
+        (false, "Session expired", "session_expired"),
+        (true, "Share link expired", "share_expired"),
+    ] {
+        let mut payload = bridge_payload(RemoteSessionMode::Desktop);
+        let expires_at = common::now_unix_secs() as i64 + 2;
+        payload.expires_at = Some(expires_at);
+        if is_share {
+            payload.share_id = Some(1);
+            payload.auth_session_id = None;
+            payload.user_id = 0;
+            payload.is_admin = false;
+        }
+        let BridgeSetup {
+            mut ws,
+            mut signaling,
+            relay,
+            server,
+            ..
+        } = start_bridge(payload, true).await;
+        let mut peer = connect_test_relay(&mut signaling, &relay).await;
+        write_hbb_frame(&mut peer, &[0x4a, 0]).await;
+        read_hbb_frame(&mut peer).await;
+        write_hbb_frame(&mut peer, &[0x42, 2, 0x12, 0]).await;
+        assert_eq!(ws.recv_after_status().await["type"], "auth_waiting_accept");
+        let ready = ws.recv_json().await;
+        assert_eq!(ready["type"], "ready", "{ready}");
+        assert_eq!(ready["is_share"], is_share);
+        assert_eq!(ready["expires_at"], expires_at);
+        let closed = ws.recv_json().await;
+        assert_eq!(closed["type"], "closed", "{closed}");
+        assert_eq!(closed["reason"], reason);
+        assert_eq!(closed["reason_code"], code);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn expiry_interrupts_stalled_desktop_and_terminal_setup() {
+    for mode in [RemoteSessionMode::Desktop, RemoteSessionMode::Terminal] {
+        let mut payload = bridge_payload(mode);
+        payload.expires_at = Some(common::now_unix_secs() as i64 + 2);
+        let BridgeSetup {
+            mut ws,
+            mut signaling,
+            server,
+            ..
+        } = start_bridge(payload, true).await;
+        let closed = ws.recv_after_status().await;
+        assert_eq!(closed["reason_code"], "session_expired", "{closed}");
+        assert_eq!(signaling.read(&mut [0]).await.unwrap(), 0);
+        server.abort();
+    }
+}
+
+#[tokio::test]
+async fn terminal_listens_for_fatal_peer_errors_while_awaiting_password() {
+    let BridgeSetup {
+        mut ws,
+        mut signaling,
+        relay,
+        server,
+        ..
+    } = start_bridge(bridge_payload(RemoteSessionMode::Terminal), true).await;
+    let mut peer = connect_test_relay(&mut signaling, &relay).await;
+    write_hbb_frame(&mut peer, &[0x4a, 0]).await;
+    read_hbb_frame(&mut peer).await;
+    for (message, expected) in [
+        ("Wrong password", "auth_required"),
+        ("Terminal disabled", "error"),
+    ] {
+        let mut error = Vec::new();
+        pb_str(1, message, &mut error);
+        let mut frame = Vec::new();
+        pb_bytes(8, &error, &mut frame);
+        write_hbb_frame(&mut peer, &frame).await;
+        let event = ws.recv_after_status().await;
+        assert_eq!(event["type"], expected, "{event}");
+    }
+    server.abort();
 }
 
 #[tokio::test]
@@ -509,9 +669,12 @@ async fn kick_interrupts_stalled_desktop_and_terminal_setup() {
                 mut signaling,
                 relay,
                 server,
-            } = tokio::time::timeout(Duration::from_secs(10), start_bridge(session_mode, None))
-                .await
-                .expect("bridge did not contact the ID server");
+            } = tokio::time::timeout(
+                Duration::from_secs(10),
+                start_bridge(bridge_payload(session_mode), true),
+            )
+            .await
+            .expect("bridge did not contact the ID server");
             let mut upstream = if wait_for_hash {
                 tokio::time::timeout(
                     Duration::from_secs(5),
@@ -549,8 +712,11 @@ async fn terminal_closes_at_expiry_after_login() {
             server,
             ..
         } = start_bridge(
-            RemoteSessionMode::Terminal,
-            Some(common::now_unix_secs() as i64 + 2),
+            RemoteTicketPayload {
+                expires_at: Some(common::now_unix_secs() as i64 + 2),
+                ..bridge_payload(RemoteSessionMode::Terminal)
+            },
+            true,
         )
         .await;
         let mut peer = connect_test_relay(&mut signaling, &relay).await;
@@ -1051,7 +1217,7 @@ async fn test_web_remote_e2e_relay_v1_crypto_stream_and_admin_kick() {
         let (mut s2, _) = hbbs_listener.accept().await.unwrap();
         let _req2 = read_hbb_frame(&mut s2).await;
         let mut rr = Vec::new();
-        pb_str(4, &hbbr_addr_str, &mut rr);
+        pb_str(3, &hbbr_addr_str, &mut rr);
         pb_bytes(5, &signed_for_hbbs, &mut rr);
         let mut rmsg2 = Vec::new();
         pb_bytes(19, &rr, &mut rmsg2); // RelayResponse = field 19
@@ -1327,7 +1493,7 @@ async fn test_web_remote_v05_audio_privacy_prehash_and_streaming_files() {
                 let _ = read_hbb_frame(&mut sock).await;
                 let mut rr = Vec::new();
                 pb_str(2, "v05-relay-uuid", &mut rr);
-                pb_str(4, &relay, &mut rr);
+                pb_str(3, &relay, &mut rr);
                 pb_bytes(5, &signed, &mut rr);
                 let mut rmsg = Vec::new();
                 pb_bytes(19, &rr, &mut rmsg);
@@ -1516,6 +1682,10 @@ async fn test_web_remote_v05_audio_privacy_prehash_and_streaming_files() {
                                 }
                                 9 => {
                                     // SendConfirm received -> stream Block + Done!
+                                    assert!(
+                                        !saw_confirm,
+                                        "unexpected second download confirm for upload digest"
+                                    );
                                     saw_confirm = true;
                                     let blk =
                                         encode_file_response_block(1, 0, b"hello world", false, 0);
@@ -1524,7 +1694,15 @@ async fn test_web_remote_v05_audio_privacy_prehash_and_streaming_files() {
                                     write_hbb_frame(&mut sock, &send_c.encrypt(&done)).await;
                                 }
                                 3 => {
-                                    // Receive (upload start) -> wait for FileResponse::Block & Done
+                                    // The peer may send an upload digest before accepting blocks.
+                                    let mut digest = Vec::new();
+                                    pb_u64(1, 2, &mut digest);
+                                    pb_u64(5, 1, &mut digest); // is_upload
+                                    let mut response = Vec::new();
+                                    pb_bytes(5, &digest, &mut response);
+                                    let mut msg = Vec::new();
+                                    pb_bytes(18, &response, &mut msg);
+                                    write_hbb_frame(&mut sock, &send_c.encrypt(&msg)).await;
                                 }
                                 _ => {}
                             }
@@ -1726,7 +1904,10 @@ async fn test_web_remote_v05_audio_privacy_prehash_and_streaming_files() {
     ws.send_text(&json!({ "type": "file_upload_finish", "job_id": 2 }).to_string())
         .await;
     let up_done = ws.recv_json().await;
-    assert_eq!(up_done["type"], "file_done");
+    assert_eq!(
+        up_done["type"], "file_done",
+        "upload digest must not emit file_download_meta: {up_done}"
+    );
     assert_eq!(up_done["job_id"], 2);
 
     let (saw_confirm, uploaded_bytes) =
@@ -1928,7 +2109,7 @@ async fn test_web_remote_e2ee_fails_closed_on_forged_peer_signature() {
             let _ = read_hbb_frame(&mut sock).await;
             let mut rr = Vec::new();
             pb_str(2, "forged-uuid", &mut rr);
-            pb_str(4, &hbbr_addr_str, &mut rr);
+            pb_str(3, &hbbr_addr_str, &mut rr);
             pb_bytes(5, &hbbs_signed, &mut rr);
             let mut rmsg = Vec::new();
             pb_bytes(19, &rr, &mut rmsg); // RelayResponse = field 19
@@ -2162,7 +2343,7 @@ async fn test_web_remote_guest_share_read_only_watermark_and_live_revoke_kick() 
         let _ = read_hbb_frame(&mut s2).await;
         let mut rr = Vec::new();
         pb_str(2, "share-relay-uuid", &mut rr);
-        pb_str(4, &hbbr_addr_str, &mut rr);
+        pb_str(3, &hbbr_addr_str, &mut rr);
         pb_bytes(5, &signed_for_hbbs, &mut rr);
         let mut rmsg2 = Vec::new();
         pb_bytes(19, &rr, &mut rmsg2);
@@ -2454,13 +2635,10 @@ async fn revocation_endpoints_kick_bound_web_remote_sessions_and_tickets() {
         .unwrap()
         .to_string();
 
-    let p1 = manager.consume_ticket(&t1_active).unwrap();
+    let (p1, _permit1, _g1, kick1) = manager.activate_ticket(&t1_active).unwrap();
     assert_eq!(p1.auth_session_id, Some(alice_sid_1));
     assert!(p1.expires_at.is_some());
-    let (_g1, kick1) = manager.register_active_guard(&p1);
-
-    let p2 = manager.consume_ticket(&t2_active).unwrap();
-    let (_g2, kick2) = manager.register_active_guard(&p2);
+    let (_, _permit2, _g2, kick2) = manager.activate_ticket(&t2_active).unwrap();
 
     expect_ok_json(
         &app,
@@ -2475,7 +2653,10 @@ async fn revocation_endpoints_kick_bound_web_remote_sessions_and_tickets() {
         "revoked login session must kick its remote session"
     );
     assert!(
-        manager.consume_ticket(&t1_pending).is_none(),
+        matches!(
+            manager.activate_ticket(&t1_pending),
+            Err(TicketActivationError::InvalidTicket)
+        ),
         "revoked login session must purge pending tickets"
     );
     assert!(
@@ -2501,7 +2682,7 @@ async fn revocation_endpoints_kick_bound_web_remote_sessions_and_tickets() {
         .as_str()
         .unwrap()
         .to_string();
-    let (_g3, kick3) = manager.register_active_guard(&manager.consume_ticket(&t3).unwrap());
+    let (_, _permit3, _g3, kick3) = manager.activate_ticket(&t3).unwrap();
     expect_ok_json(
         &app,
         Method::PUT,
@@ -2538,8 +2719,8 @@ async fn revocation_endpoints_kick_bound_web_remote_sessions_and_tickets() {
         .as_str()
         .unwrap()
         .to_string();
-    let (_gd1, kick_d1) = manager.register_active_guard(&manager.consume_ticket(&t_dev1).unwrap());
-    let (_gd2, kick_d2) = manager.register_active_guard(&manager.consume_ticket(&t_dev2).unwrap());
+    let (_, _permitd1, _gd1, kick_d1) = manager.activate_ticket(&t_dev1).unwrap();
+    let (_, _permitd2, _gd2, kick_d2) = manager.activate_ticket(&t_dev2).unwrap();
 
     expect_ok_json(
         &app,

@@ -11,7 +11,7 @@ use futures_util::stream::SplitSink;
 use serde::Deserialize;
 use std::fmt;
 use std::net::SocketAddr;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
@@ -70,6 +70,7 @@ pub struct BridgeSessionParams {
     pub allow_file_transfer: bool,
     pub watermark_text: Option<String>,
     pub expires_at: Option<i64>,
+    pub is_share: bool,
     pub network: RemoteNetworkTarget,
     pub store: Option<Store>,
     pub manager: Option<std::sync::Arc<crate::remote::RemoteSessionManager>>,
@@ -91,6 +92,7 @@ impl fmt::Debug for BridgeSessionParams {
             .field("read_only", &self.read_only)
             .field("allow_file_transfer", &self.allow_file_transfer)
             .field("expires_at", &self.expires_at)
+            .field("is_share", &self.is_share)
             .field("network", &self.network)
             .finish()
     }
@@ -381,13 +383,6 @@ impl fmt::Debug for BrowserCmd {
             Self::Disconnect => f.write_str("Disconnect"),
         }
     }
-}
-
-pub(super) fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
 }
 
 pub(super) fn quality_to_proto(q: &str) -> i32 {

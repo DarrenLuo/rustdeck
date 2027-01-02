@@ -1,12 +1,13 @@
 //! Desktop media queues, per-display recovery, adaptive FPS and peer-to-browser forwarding.
 
 use super::input::forward_clipboard_to_browser;
-use super::protocol::{audio_packet, cursor_packet, now_millis, video_packet};
+use super::protocol::{audio_packet, cursor_packet, video_packet};
 use super::{PeerReader, write_ws_batch};
 use crate::remote::wire::{
     OptionConfig, PeerMessage, PeerMisc, encode_misc_option, encode_misc_refresh_video,
     encode_test_delay,
 };
+use crate::wire_transport::now_millis;
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use futures_util::SinkExt;
 use futures_util::stream::SplitSink;

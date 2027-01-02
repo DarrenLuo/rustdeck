@@ -1,10 +1,11 @@
 use crate::config::Config;
 use crate::notify;
 use crate::rendezvous::RendezvousHandle;
-use crate::store::{Store, relay_probe_target, unmap_ipv4};
+use crate::store::Store;
+use crate::wire_transport::{is_forbidden_ip, normalize_host_for_match};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::net::TcpStream;
@@ -52,27 +53,15 @@ fn relay_probe_semaphore() -> &'static Arc<Semaphore> {
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_RELAY_PROBES)))
 }
 
-fn is_forbidden_probe_ip(ip: IpAddr) -> bool {
-    match unmap_ipv4(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() // 169.254.0.0/16 (includes cloud IMDS 169.254.169.254)
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_aws_imds = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254);
-            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds
-        }
-    }
-}
-
 /// Probes TCP reachability and connect RTT (ms) for a managed `hbbr` relay host,
 /// validating resolved IPs against cloud metadata / link-local / special ranges.
 pub async fn probe_relay_host(host: &str) -> (bool, Option<i32>) {
     let Ok(_permit) = relay_probe_semaphore().clone().acquire_owned().await else {
         return (false, None);
     };
-    let target = relay_probe_target(host);
+    let Some(target) = normalize_host_for_match(host) else {
+        return (false, None);
+    };
     let resolved: Vec<SocketAddr> =
         match tokio::time::timeout(RELAY_PROBE_TIMEOUT, tokio::net::lookup_host(&target)).await {
             Ok(Ok(iter)) => iter.collect(),
@@ -90,7 +79,7 @@ pub async fn probe_relay_host(host: &str) -> (bool, Option<i32>) {
     }
     let mut safe_addrs = Vec::with_capacity(resolved.len());
     for sa in resolved {
-        if sa.port() == 0 || is_forbidden_probe_ip(sa.ip()) {
+        if sa.port() == 0 || is_forbidden_ip(sa.ip()) {
             warn!(target = %target, addr = %sa, "refusing to probe unsafe/link-local relay address");
             return (false, None);
         }
@@ -260,8 +249,10 @@ pub fn spawn_background_tasks_with_rendezvous(
                     while !probe_tasks.is_empty() {
                         tokio::select! {
                             Some(result) = probe_tasks.join_next() => {
-                                let (id, state) = result.expect("relay probe task failed");
-                                states.insert(id, state);
+                                match result {
+                                    Ok((id, state)) => { states.insert(id, state); }
+                                    Err(err) => warn!(%err, "Relay probe task failed"),
+                                }
                             }
                             changed = probe_shutdown.changed() => {
                                 if changed.is_err() || *probe_shutdown.borrow() {

@@ -6,8 +6,8 @@
 //!   on fresh installs, ensuring the Base64 public key never contains `/` or `:` characters
 //!   (preserving compatibility with RustDesk config strings and filename-embedded configs).
 
-use crate::hbbs_proxy::{parse_ed25519_secret_key, public_key_base64, resolve_key_file_path};
 use crate::rendezvous::wire::encode_id_pk;
+use crate::wire_transport::{parse_ed25519_secret_key, public_key_base64, resolve_key_file_path};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use ed25519_dalek::{Signer, SigningKey};

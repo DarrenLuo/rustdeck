@@ -9,15 +9,15 @@ use super::{
     PeerTransport, RendezvousCore, TCP_PEER_KEEPALIVE_SECS, TCP_PEER_PING_INTERVAL,
     TCP_PEER_READ_TIMEOUT, send_ctrl_frame,
 };
-use crate::hbbs_proxy::{
-    DirectionCipher, FRAME_WRITE_TIMEOUT, FrameReader, NegotiatedStream,
-    accept_key_exchange_or_plaintext, write_frame_with_timeout,
-};
 use crate::rendezvous::wire::{
     MAX_RENDEZVOUS_FRAME_BYTES, REG_PK_OK, REG_PK_UUID_MISMATCH, RendezvousMsg,
     decode_rendezvous_message, encode_online_bitmap, encode_online_response,
-    encode_register_pk_response, encode_test_nat_response, normalize_socket_addr,
+    encode_register_pk_response, encode_test_nat_response, is_valid_peer_id, normalize_socket_addr,
     validate_relay_uuid,
+};
+use crate::wire_transport::{
+    DirectionCipher, FRAME_WRITE_TIMEOUT, FrameReader, NegotiatedStream,
+    accept_key_exchange_or_plaintext, wait_watch_true, write_frame_with_timeout,
 };
 use std::collections::HashSet;
 use std::net::SocketAddr;
@@ -109,6 +109,7 @@ async fn handle_nat_online_conn(core: &RendezvousCore, mut stream: TcpStream, ad
 }
 
 async fn compute_online_states(core: &RendezvousCore, peer_ids: &[String]) -> Vec<u8> {
+    const MAX_SQL_FALLBACK_IDS: usize = 500;
     if peer_ids.is_empty() {
         return Vec::new();
     }
@@ -126,7 +127,7 @@ async fn compute_online_states(core: &RendezvousCore, peer_ids: &[String]) -> Ve
             None => false,
         };
         flags.push(online);
-        if !online {
+        if !online && unresolved.len() < MAX_SQL_FALLBACK_IDS && is_valid_peer_id(id) {
             unresolved.insert(id);
         }
     }
@@ -200,10 +201,6 @@ async fn clear_tcp_peer_transport(core: &RendezvousCore, peer_id: &str, conn_id:
     }
 }
 
-async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&v| v).await;
-}
-
 async fn handle_tcp_connection(
     core: Arc<RendezvousCore>,
     mut stream: TcpStream,
@@ -239,7 +236,7 @@ async fn handle_tcp_connection(
             NegotiatedStream::Plaintext {
                 first_frame,
                 frame_reader,
-            } => (None, None, Some(first_frame), frame_reader, false),
+            } => (None, None, Some(first_frame.freeze()), frame_reader, false),
         };
 
     let (mut reader, mut writer) = stream.into_split();
@@ -304,6 +301,7 @@ async fn handle_tcp_connection(
                         continue;
                     }
                 }
+                _ = out_tx.closed() => break,
                 _ = wait_watch_true(&mut shutdown_rx) => Ok(None),
             }
         } else {
@@ -322,6 +320,7 @@ async fn handle_tcp_connection(
                         Err(_) => Ok(None),
                     }
                 }
+                _ = out_tx.closed() => break,
                 _ = wait_watch_true(&mut shutdown_rx) => Ok(None),
             }
         };
@@ -337,19 +336,18 @@ async fn handle_tcp_connection(
 
         if plain_frame.is_empty() {
             // Persistent TCP peer heartbeat echo — verify this socket still owns the peer transport
-            if let Some(ref peer_id) = registered_tcp_peer_id {
-                let entry_opt = core.peers.read().await.get(peer_id).cloned();
-                if let Some(entry) = entry_opt {
-                    let mut w = entry.write().await;
-                    if matches!(w.transport, Some(PeerTransport::Tcp { conn_id: cid, .. }) if cid == conn_id)
-                    {
-                        w.mark_seen(&core, peer_id);
-                    } else {
-                        // Connection was superseded; close cleanly
-                        break;
-                    }
-                }
+            let Some(ref peer_id) = registered_tcp_peer_id else {
+                break;
+            };
+            let Some(entry) = core.peers.read().await.get(peer_id).cloned() else {
+                break;
+            };
+            let mut w = entry.write().await;
+            if !matches!(w.transport, Some(PeerTransport::Tcp { conn_id: cid, .. }) if cid == conn_id)
+            {
+                break;
             }
+            w.mark_seen(&core, peer_id);
             continue;
         }
 
@@ -415,6 +413,9 @@ async fn handle_tcp_connection(
                 break;
             }
             RendezvousMsg::IceCandidate(ice) => {
+                if !is_secured {
+                    break;
+                }
                 handle_ice_candidate(&core, addr, ice, is_secured).await;
                 // Keep socket open for trickled ICE candidates!
             }
@@ -456,12 +457,12 @@ async fn handle_tcp_connection(
 
 fn decrypt_incoming(
     recv_cipher: &mut Option<DirectionCipher>,
-    raw: Vec<u8>,
-) -> Result<Vec<u8>, String> {
+    raw: bytes::BytesMut,
+) -> Result<bytes::Bytes, String> {
     if let Some(cipher) = recv_cipher.as_mut() {
-        cipher.decrypt(&raw)
+        cipher.decrypt(&raw).map(bytes::Bytes::from)
     } else {
-        Ok(raw)
+        Ok(raw.freeze())
     }
 }
 
@@ -471,6 +472,23 @@ mod tests {
     use super::*;
     use crate::store::Store;
     use tokio::sync::RwLock;
+
+    #[test]
+    fn closed_tcp_writer_immediately_marks_a_recent_peer_offline() {
+        let (tx, rx) = mpsc::channel(1);
+        let peer = PeerEntry {
+            transport: Some(PeerTransport::Tcp {
+                addr: "127.0.0.1:9999".parse().unwrap(),
+                tx,
+                conn_id: 1,
+            }),
+            last_seen: Some(Instant::now()),
+            ..PeerEntry::default()
+        };
+        assert!(peer.is_online());
+        drop(rx);
+        assert!(!peer.is_online());
+    }
 
     #[tokio::test]
     async fn online_states_skip_sql_for_live_peers_and_fall_back_to_heartbeats() {
@@ -498,8 +516,17 @@ mod tests {
         assert_eq!(states, [0b1100_0000]);
         tx.rollback().await.unwrap();
 
-        store.record_heartbeat("222", "", "", true).await.unwrap();
-        let mixed = ["111", "333", "222", "222", "111"].map(String::from);
+        store
+            .record_heartbeat("222222", "", "", true)
+            .await
+            .unwrap();
+        store.record_heartbeat("333", "", "", true).await.unwrap();
+        let mixed = ["111", "333", "222222", "222222", "111"].map(String::from);
         assert_eq!(compute_online_states(core, &mixed).await, [0b1011_1000]);
+
+        let mut capped: Vec<_> = (100000..100500).map(|id| id.to_string()).collect();
+        capped.extend(["222222".to_owned(), "111".to_owned()]);
+        let bitmap = compute_online_states(core, &capped).await;
+        assert_eq!(bitmap.last(), Some(&0b0000_0100));
     }
 }

@@ -6,26 +6,26 @@
 
 use crate::remote::RemoteSessionManager;
 use crate::remote::peer_session::{
-    RemoteNetworkTarget, SessionOutcome, SessionTasks, VerifiedCredential, WsHeartbeat,
-    close_kicked_setup, establish_and_handshake_peer, is_two_factor_challenge, send_ws_json,
-    send_ws_message, wait_for_expiry, wait_for_kick, wait_for_peer_hash, write_ws_batch,
+    KICKED, RemoteNetworkTarget, SessionOutcome, SessionTasks, WsHeartbeat, close_setup,
+    decode_saved_prehash, establish_and_handshake_peer, expiry_reason, is_two_factor_challenge,
+    save_password, send_ws_json, send_ws_message, wait_for_expiry, wait_for_peer_hash,
+    write_ws_batch,
 };
 use crate::remote::wire::{
-    OptionConfig, PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc, PeerTerminalResponse,
-    compute_peer_prehash, decompress_zstd_bounded, encode_auth_2fa, encode_login_request,
-    encode_terminal_close, encode_terminal_data, encode_terminal_open, encode_terminal_resize,
-    encode_test_delay, hash_peer_password, hash_prehashed_password, looks_like_zstd,
+    PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc, PeerTerminalResponse,
+    decompress_zstd_bounded, encode_auth_2fa, encode_terminal_close, encode_terminal_data,
+    encode_terminal_open, encode_terminal_resize, encode_test_delay, hash_peer_password,
+    hash_prehashed_password, looks_like_zstd,
 };
 use crate::store::Store;
+use crate::wire_transport::{now_millis, wait_watch_true};
 use axum::extract::ws::{Message as WsMessage, WebSocket};
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use futures_util::{SinkExt, StreamExt};
-use rand::RngCore;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::{mpsc, watch};
 use tracing::{info, warn};
 
@@ -116,13 +116,6 @@ fn default_cols() -> u32 {
     80
 }
 
-fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 async fn recv_term_cmd(ws: &mut WebSocket) -> Result<Option<TerminalBrowserCmd>, String> {
     while let Some(item) = ws.recv().await {
         match item {
@@ -147,9 +140,13 @@ pub async fn run_web_terminal_bridge(
     params: TerminalSessionParams,
     mut kick_rx: watch::Receiver<bool>,
 ) -> Result<SessionOutcome, String> {
+    let expiry = wait_for_expiry(params.expires_at);
+    tokio::pin!(expiry);
+    let expired = expiry_reason(false);
     let hello = tokio::select! {
         biased;
-        _ = wait_for_kick(&mut kick_rx) => return Ok(close_kicked_setup(&mut ws, "none", "").await),
+        _ = &mut expiry => return Ok(close_setup(&mut ws, "none", "", expired).await),
+        _ = wait_watch_true(&mut kick_rx) => return Ok(close_setup(&mut ws, "none", "", KICKED).await),
         hello = tokio::time::timeout(TERM_HANDSHAKE_TIMEOUT, recv_term_cmd(&mut ws)) => hello,
     };
     let (
@@ -203,7 +200,8 @@ pub async fn run_web_terminal_bridge(
 
     let (mut peer_reader, mut peer_writer, transport, route_reason) = tokio::select! {
         biased;
-        _ = wait_for_kick(&mut kick_rx) => return Ok(close_kicked_setup(&mut ws, "none", "").await),
+        _ = &mut expiry => return Ok(close_setup(&mut ws, "none", "", expired).await),
+        _ = wait_watch_true(&mut kick_rx) => return Ok(close_setup(&mut ws, "none", "", KICKED).await),
         result = establish_and_handshake_peer(&params.peer_id, &params.network, &mut ws) => match result {
             Ok(peer) => peer,
             Err(err) => {
@@ -218,8 +216,9 @@ pub async fn run_web_terminal_bridge(
 
     let (salt, challenge) = tokio::select! {
         biased;
-        _ = wait_for_kick(&mut kick_rx) => {
-            return Ok(close_kicked_setup(&mut ws, transport, route_reason).await);
+        _ = &mut expiry => return Ok(close_setup(&mut ws, transport, route_reason, expired).await),
+        _ = wait_watch_true(&mut kick_rx) => {
+            return Ok(close_setup(&mut ws, transport, route_reason, KICKED).await);
         }
         result = wait_for_peer_hash(&mut peer_reader, &mut peer_writer) => match result {
             Ok(hash) => hash,
@@ -230,41 +229,20 @@ pub async fn run_web_terminal_bridge(
         }
     };
 
-    let session_id = {
-        let mut b = [0u8; 8];
-        rand::rng().fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    };
-
-    let build_login = |pw_bytes: Vec<u8>| -> Vec<u8> {
-        encode_login_request(&PeerLoginRequest {
-            username: params.peer_id.clone(),
-            password: pw_bytes,
-            my_id: "rustdeck-term".to_string(),
-            my_name: if params.viewer_display_name.trim().is_empty() {
-                params.viewer_username.clone()
-            } else {
-                params.viewer_display_name.clone()
-            },
-            my_platform: "Web".to_string(),
-            version: "1.4.0".to_string(),
-            session_id,
-            option: OptionConfig {
-                disable_audio: 2,
-                disable_clipboard: 2,
-                ..Default::default()
-            },
-            file_transfer: None,
-            terminal: Some(String::new()),
-        })
-    };
+    let mut login = PeerLoginRequest::web(
+        &params.peer_id,
+        &params.viewer_username,
+        &params.viewer_display_name,
+    );
+    login.my_id = "rustdeck-term".to_owned();
+    login.terminal = Some(String::new());
 
     let has_saved = params
         .saved_password
         .as_deref()
         .is_some_and(|p| !p.trim().is_empty());
 
-    let mut pending_auto_attempts: Vec<(Vec<u8>, VerifiedCredential)> = Vec::new();
+    let mut pending_auto_attempts = VecDeque::new();
     let mut pending_manual_password: Option<String> = None;
     let mut want_remember_password = false;
 
@@ -273,35 +251,20 @@ pub async fn run_web_terminal_bridge(
     {
         pending_manual_password = Some(pw.clone());
         want_remember_password = initial_remember;
-        pending_auto_attempts.push((
-            hash_peer_password(pw, &salt, &challenge),
-            VerifiedCredential::Plaintext(pw.clone()),
-        ));
+        pending_auto_attempts.push_back(hash_peer_password(pw, &salt, &challenge));
     } else if initial_approval {
-        pending_auto_attempts.push((Vec::new(), VerifiedCredential::ClickToAccept));
+        pending_auto_attempts.push_back(Vec::new());
     } else if use_saved_password
         && let Some(ref saved) = params.saved_password
         && !saved.trim().is_empty()
     {
-        if let Ok(raw) = BASE64_STANDARD.decode(saved.trim())
-            && raw.len() == 32
-        {
-            let mut prehash = [0u8; 32];
-            prehash.copy_from_slice(&raw);
-            pending_auto_attempts.push((
-                hash_prehashed_password(&prehash, &challenge),
-                VerifiedCredential::Prehash(prehash),
-            ));
+        if let Some(prehash) = decode_saved_prehash(saved) {
+            pending_auto_attempts.push_back(hash_prehashed_password(&prehash, &challenge));
         }
-        pending_auto_attempts.push((
-            hash_peer_password(saved, &salt, &challenge),
-            VerifiedCredential::Plaintext(saved.clone()),
-        ));
+        pending_auto_attempts.push_back(hash_peer_password(saved, &salt, &challenge));
     }
 
-    let mut awaiting_login_response = false;
-    if let Some((pw_bytes, _cred)) = pending_auto_attempts.first().cloned() {
-        pending_auto_attempts.remove(0);
+    if let Some(pw_bytes) = pending_auto_attempts.pop_front() {
         send_ws_json(
             &mut ws,
             json!({
@@ -312,11 +275,10 @@ pub async fn run_web_terminal_bridge(
             }),
         )
         .await;
-        if let Err(e) = peer_writer.send_raw(&build_login(pw_bytes)).await {
+        if let Err(e) = peer_writer.send_raw(&login.encode_password(pw_bytes)).await {
             send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
             return Err(e);
         }
-        awaiting_login_response = true;
     } else {
         send_ws_json(
             &mut ws,
@@ -331,15 +293,16 @@ pub async fn run_web_terminal_bridge(
         .await;
     }
 
-    let mut auth_deadline = tokio::time::Instant::now() + AUTH_WAIT_TIMEOUT;
+    let auth_deadline = tokio::time::Instant::now() + AUTH_WAIT_TIMEOUT;
     let mut auth_ping = tokio::time::interval(AUTH_WS_PING_INTERVAL);
     auth_ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     auth_ping.tick().await;
 
     let peer_info = loop {
         tokio::select! {
-            _ = wait_for_kick(&mut kick_rx) => {
-                return Ok(close_kicked_setup(&mut ws, transport, route_reason).await);
+            _ = &mut expiry => return Ok(close_setup(&mut ws, transport, route_reason, expired).await),
+            _ = wait_watch_true(&mut kick_rx) => {
+                return Ok(close_setup(&mut ws, transport, route_reason, KICKED).await);
             }
             _ = tokio::time::sleep_until(auth_deadline) => {
                 let err = "Authentication timed out".to_string();
@@ -367,7 +330,7 @@ pub async fn run_web_terminal_bridge(
                         });
                     }
                     Ok(Some(TerminalBrowserCmd::Auth { password, request_approval, remember_password })) => {
-                        auth_deadline = tokio::time::Instant::now() + AUTH_WAIT_TIMEOUT;
+                        pending_auto_attempts.clear();
                         let pw_bytes = if request_approval {
                             pending_manual_password = None;
                             want_remember_password = false;
@@ -387,19 +350,18 @@ pub async fn run_web_terminal_bridge(
                                 "route_reason": route_reason,
                             }),
                         ).await;
-                        if let Err(e) = peer_writer.send_raw(&build_login(pw_bytes)).await {
+                        if let Err(e) = peer_writer.send_raw(&login.encode_password(pw_bytes)).await {
                             send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
                             return Err(e);
                         }
-                        awaiting_login_response = true;
+
                     }
                     Ok(Some(TerminalBrowserCmd::Auth2fa { code })) => {
-                        auth_deadline = tokio::time::Instant::now() + AUTH_WAIT_TIMEOUT;
                         if let Err(e) = peer_writer.send_raw(&encode_auth_2fa(code.trim())).await {
                             send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
                             return Err(e);
                         }
-                        awaiting_login_response = true;
+
                     }
                     Ok(Some(_)) => {}
                     Err(e) => {
@@ -408,7 +370,7 @@ pub async fn run_web_terminal_bridge(
                     }
                 }
             }
-            peer_res = peer_reader.next_message(), if awaiting_login_response => {
+            peer_res = peer_reader.next_message() => {
                 match peer_res {
                     Ok(Some(PeerMessage::LoginResponse(PeerLoginOutcome::PeerInfo(pi)))) => {
                         break pi;
@@ -416,21 +378,25 @@ pub async fn run_web_terminal_bridge(
                     Ok(Some(PeerMessage::LoginResponse(PeerLoginOutcome::Error(err_msg)))) => {
                         if is_two_factor_challenge(&err_msg) {
                             pending_auto_attempts.clear();
-                            awaiting_login_response = false;
                             send_ws_json(&mut ws, json!({
                                 "type": "auth_2fa_required", "message": err_msg,
                             })).await;
                             continue;
                         }
-                        if let Some((next_pw, _)) = pending_auto_attempts.first().cloned() {
-                            pending_auto_attempts.remove(0);
-                            if let Err(e) = peer_writer.send_raw(&build_login(next_pw)).await {
+                        let lower = err_msg.to_ascii_lowercase();
+                        let wrong_password = lower.contains("wrong password");
+                        if !wrong_password && !lower.contains("empty password") && !lower.contains("no password") {
+                            send_ws_json(&mut ws, json!({ "type": "error", "message": err_msg })).await;
+                            return Err(err_msg);
+                        }
+                        if wrong_password && let Some(next_pw) = pending_auto_attempts.pop_front() {
+                            if let Err(e) = peer_writer.send_raw(&login.encode_password(next_pw)).await {
                                 send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
                                 return Err(e);
                             }
                             continue;
                         }
-                        awaiting_login_response = false;
+
                         pending_manual_password = None;
                         want_remember_password = false;
                         send_ws_json(&mut ws, json!({
@@ -468,27 +434,17 @@ pub async fn run_web_terminal_bridge(
         }
     };
 
-    let mut password_saved = false;
-    if want_remember_password
-        && params.viewer_user_id > 0
-        && let (Some(store), Some(raw_pw)) = (&params.store, &pending_manual_password)
-    {
-        let prehash_b64 = BASE64_STANDARD.encode(compute_peer_prehash(raw_pw, &salt));
-        if store
-            .save_personal_peer_prehash(
-                params.viewer_user_id,
-                &params.peer_id,
-                &prehash_b64,
-                &peer_info.hostname,
-                &peer_info.platform,
-                &peer_info.username,
-            )
-            .await
-            .is_ok()
-        {
-            password_saved = true;
-        }
-    }
+    let password_saved = save_password(
+        params.store.as_ref(),
+        params.viewer_user_id,
+        &params.peer_id,
+        &peer_info,
+        &salt,
+        pending_manual_password
+            .as_deref()
+            .filter(|_| want_remember_password),
+    )
+    .await;
 
     let peer_hostname = peer_info.hostname.clone();
     info!(
@@ -514,10 +470,13 @@ pub async fn run_web_terminal_bridge(
     .await;
 
     // Immediately request terminal 0 open with browser dimensions.
-    if let Err(e) = peer_writer
-        .send_raw(&encode_terminal_open(0, init_rows, init_cols))
-        .await
-    {
+    let opened = tokio::select! {
+        biased;
+        _ = &mut expiry => return Ok(close_setup(&mut ws, transport, route_reason, expired).await),
+        _ = wait_watch_true(&mut kick_rx) => return Ok(close_setup(&mut ws, transport, route_reason, KICKED).await),
+        result = async { peer_writer.send_raw(&encode_terminal_open(0, init_rows, init_cols)).await } => result,
+    };
+    if let Err(e) = opened {
         send_ws_json(&mut ws, json!({ "type": "error", "message": e })).await;
         return Err(e);
     }
@@ -701,8 +660,6 @@ pub async fn run_web_terminal_bridge(
 
     let mut heartbeat = WsHeartbeat::new();
     let mut final_reason = "Browser disconnected".to_string();
-    let expiry = wait_for_expiry(params.expires_at);
-    tokio::pin!(expiry);
 
     loop {
         tokio::select! {
@@ -716,7 +673,7 @@ pub async fn run_web_terminal_bridge(
                 ));
                 break;
             }
-            _ = wait_for_kick(&mut kick_rx) => {
+            _ = wait_watch_true(&mut kick_rx) => {
                 final_reason = "Disconnected by administrator".to_string();
                 let _ = ws_out_tx
                     .try_send(WsMessage::Text(

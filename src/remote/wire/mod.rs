@@ -181,15 +181,6 @@ pub fn decompress_zstd_bounded(data: &[u8], max_bytes: usize) -> Result<Vec<u8>,
 // RendezvousMessage encoders & decoder
 // =============================================================================
 
-pub fn encode_punch_hole_request(
-    peer_id: &str,
-    licence_key: &str,
-    version: &str,
-    force_relay: bool,
-) -> Vec<u8> {
-    encode_punch_hole_request_with_token(peer_id, licence_key, version, force_relay, "")
-}
-
 pub fn encode_punch_hole_request_with_token(
     peer_id: &str,
     licence_key: &str,

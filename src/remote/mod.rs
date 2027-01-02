@@ -102,6 +102,20 @@ impl Drop for ActiveSessionGuard {
     }
 }
 
+pub type ActivatedRemoteSession = (
+    RemoteTicketPayload,
+    OwnedSemaphorePermit,
+    ActiveSessionGuard,
+    watch::Receiver<bool>,
+);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum TicketActivationError {
+    InvalidTicket,
+    UserLimit,
+    GlobalLimit,
+}
+
 struct StoredTicket {
     payload: RemoteTicketPayload,
     expires_at: Instant,
@@ -196,25 +210,42 @@ impl RemoteSessionManager {
         Ok(token)
     }
 
-    /// Atomically consumes a one-time ticket, returning `None` if unknown or expired.
-    pub fn consume_ticket(&self, token: &str) -> Option<RemoteTicketPayload> {
-        let trimmed = token.trim();
-        if trimmed.is_empty() {
-            return None;
+    /// Keep the ticket locked until the kick hook is visible. Revocation takes
+    /// the same locks in ticket-then-active order.
+    pub fn activate_ticket(
+        self: &Arc<Self>,
+        token: &str,
+    ) -> Result<ActivatedRemoteSession, TicketActivationError> {
+        let token = token.trim();
+        let mut tickets = self.tickets.lock().unwrap();
+        let ticket = tickets
+            .get(token)
+            .ok_or(TicketActivationError::InvalidTicket)?;
+        if ticket.expires_at <= Instant::now() {
+            tickets.remove(token);
+            return Err(TicketActivationError::InvalidTicket);
         }
-        let now = Instant::now();
-        let mut map = self
-            .tickets
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        map.retain(|_, v| v.expires_at > now);
-        map.remove(trimmed)
-            .filter(|t| t.expires_at > now)
-            .map(|t| t.payload)
+
+        let mut active = self.active.lock().unwrap();
+        let payload = &ticket.payload;
+        if !payload.is_admin && !Self::has_user_capacity(&active, payload.user_id) {
+            return Err(TicketActivationError::UserLimit);
+        }
+        let permit = self
+            .semaphore
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| TicketActivationError::GlobalLimit)?;
+        let payload = tickets.remove(token).unwrap().payload;
+        let (conn_id, kick_rx) = self.insert_active(&mut active, &payload);
+        let guard = ActiveSessionGuard {
+            manager: Arc::clone(self),
+            conn_id,
+        };
+        Ok((payload, permit, guard, kick_rx))
     }
 
-    /// Returns whether pending ticket queues currently have capacity for `user_id`
-    /// without allocating or mutating ticket state.
+    /// Check the pending ticket limits without issuing a ticket.
     pub fn has_pending_ticket_capacity_for(&self, user_id: i64) -> bool {
         let now = Instant::now();
         let mut map = self
@@ -245,57 +276,15 @@ impl RemoteSessionManager {
             .active
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let user_count = active
+        Self::has_user_capacity(&active, user_id)
+    }
+
+    fn has_user_capacity(active: &HashMap<i32, ActiveSessionEntry>, user_id: i64) -> bool {
+        active
             .values()
-            .filter(|e| e.viewer_user_id == user_id)
-            .count();
-        user_count < MAX_SESSIONS_PER_NON_ADMIN.min(self.max_sessions)
-    }
-
-    /// Acquires a concurrency slot for a new live Web Remote session.
-    pub fn try_acquire_slot(&self) -> Option<OwnedSemaphorePermit> {
-        self.semaphore.clone().try_acquire_owned().ok()
-    }
-
-    /// Acquires a concurrency slot enforcing both global and per-user limits.
-    pub fn try_acquire_slot_for(
-        &self,
-        user_id: i64,
-        is_admin: bool,
-    ) -> Result<OwnedSemaphorePermit, &'static str> {
-        if !is_admin {
-            let active = self
-                .active
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            let user_count = active
-                .values()
-                .filter(|e| e.viewer_user_id == user_id)
-                .count();
-            if user_count >= MAX_SESSIONS_PER_NON_ADMIN.min(self.max_sessions) {
-                return Err("Maximum concurrent Web Remote sessions per user reached");
-            }
-        }
-        self.semaphore
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| "Maximum concurrent Web Remote Control sessions reached")
-    }
-
-    /// Registers an active Web Remote session wrapped in an RAII [`ActiveSessionGuard`]
-    /// so cleanup always occurs on drop.
-    pub fn register_active_guard(
-        self: &Arc<Self>,
-        payload: &RemoteTicketPayload,
-    ) -> (ActiveSessionGuard, watch::Receiver<bool>) {
-        let (conn_id, kick_rx) = self.register_active(payload);
-        (
-            ActiveSessionGuard {
-                manager: Arc::clone(self),
-                conn_id,
-            },
-            kick_rx,
-        )
+            .filter(|entry| entry.viewer_user_id == user_id)
+            .count()
+            < MAX_SESSIONS_PER_NON_ADMIN
     }
 
     pub fn update_session_route(&self, conn_id: i32, transport: &str, route_reason: &str) {
@@ -311,6 +300,14 @@ impl RemoteSessionManager {
 
     /// Track the session identity without retaining credentials from the ticket.
     pub fn register_active(&self, payload: &RemoteTicketPayload) -> (i32, watch::Receiver<bool>) {
+        self.insert_active(&mut self.active.lock().unwrap(), payload)
+    }
+
+    fn insert_active(
+        &self,
+        map: &mut HashMap<i32, ActiveSessionEntry>,
+        payload: &RemoteTicketPayload,
+    ) -> (i32, watch::Receiver<bool>) {
         let mut conn_id = self.next_conn_id.fetch_sub(1, Ordering::Relaxed);
         self.total_started.fetch_add(1, Ordering::Relaxed);
         if conn_id >= 0 {
@@ -318,10 +315,6 @@ impl RemoteSessionManager {
             conn_id = -1;
         }
         let (kick_tx, kick_rx) = watch::channel(false);
-        let mut map = self
-            .active
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
         map.insert(
             conn_id,
             ActiveSessionEntry {
@@ -550,18 +543,20 @@ mod tests {
 
     #[test]
     fn ticket_is_single_use_and_rejects_replay() {
-        let mgr = RemoteSessionManager::new(4);
+        let mgr = Arc::new(RemoteSessionManager::new(4));
         let token = mgr.issue_ticket(sample_payload()).unwrap();
-        let first = mgr.consume_ticket(&token);
-        assert!(first.is_some());
-        assert_eq!(first.unwrap().device_id, "123456789");
-        assert!(mgr.consume_ticket(&token).is_none());
+        let (payload, _permit, _guard, _) = mgr.activate_ticket(&token).unwrap();
+        assert_eq!(payload.device_id, "123456789");
+        assert!(matches!(
+            mgr.activate_ticket(&token),
+            Err(TicketActivationError::InvalidTicket)
+        ));
     }
 
     #[test]
     fn kicks_invalidate_matching_tickets_and_signal_only_matching_sessions() {
         fn check(kick: impl Fn(&RemoteSessionManager) -> usize, expected: [bool; 4]) {
-            let manager = RemoteSessionManager::new(4);
+            let manager = Arc::new(RemoteSessionManager::new(4));
             let sessions = [
                 (1, Some(10), "a"),
                 (1, Some(11), "b"),
@@ -582,7 +577,7 @@ mod tests {
             assert_eq!(kick(&manager), expected.iter().filter(|&&k| k).count());
             for ((ticket, kick_rx), kicked) in sessions.into_iter().zip(expected) {
                 assert_eq!(*kick_rx.borrow(), kicked);
-                assert_eq!(manager.consume_ticket(&ticket).is_none(), kicked);
+                assert_eq!(manager.activate_ticket(&ticket).is_err(), kicked);
             }
         }
 
