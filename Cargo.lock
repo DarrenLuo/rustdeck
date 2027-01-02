@@ -2765,7 +2765,7 @@ dependencies = [
 
 [[package]]
 name = "rustdeck"
-version = "1.0.10"
+version = "1.0.11"
 dependencies = [
  "axum",
  "base64 0.22.1",
