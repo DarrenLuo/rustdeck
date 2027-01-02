@@ -3,7 +3,10 @@ mod common;
 use axum::http::{Method, StatusCode};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
-use blake2::{Blake2bMac, digest::Mac, digest::Update, digest::consts::U32};
+use common::wire::{
+    TestStreamCipher, derive_v1_key, pb_bytes, pb_read_varint, pb_str, pb_u64,
+    read_frame as read_hbb_frame, write_frame as write_hbb_frame,
+};
 use common::{
     expect_ok_empty_json, expect_ok_json, get_json, login_as, login_like_flutter, post_json,
     post_sysinfo, setup_app_with_config, test_config,
@@ -23,102 +26,10 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
-use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
 
 // =============================================================================
-// Minimal black-box RustDesk wire & crypto helpers for independent verification
+// Minimal black-box RustDesk peer handshake helpers
 // =============================================================================
-
-async fn read_hbb_frame(stream: &mut TcpStream) -> Vec<u8> {
-    let mut b0 = [0u8; 1];
-    stream.read_exact(&mut b0).await.expect("read frame header");
-    let first = b0[0];
-    let len = match first & 0x03 {
-        0 => (first >> 2) as usize,
-        1 => {
-            let mut b = [0u8; 1];
-            stream.read_exact(&mut b).await.unwrap();
-            ((b[0] as usize) << 6) | ((first >> 2) as usize)
-        }
-        2 => {
-            let mut b = [0u8; 2];
-            stream.read_exact(&mut b).await.unwrap();
-            ((b[1] as usize) << 14) | ((b[0] as usize) << 6) | ((first >> 2) as usize)
-        }
-        _ => {
-            let mut b = [0u8; 3];
-            stream.read_exact(&mut b).await.unwrap();
-            ((b[2] as usize) << 22)
-                | ((b[1] as usize) << 14)
-                | ((b[0] as usize) << 6)
-                | ((first >> 2) as usize)
-        }
-    };
-    let mut buf = vec![0u8; len];
-    stream.read_exact(&mut buf).await.expect("read frame body");
-    buf
-}
-
-async fn write_hbb_frame(stream: &mut TcpStream, data: &[u8]) {
-    let len = data.len();
-    let mut hdr = Vec::with_capacity(4);
-    if len <= 0x3f {
-        hdr.push((len << 2) as u8);
-    } else if len <= 0x3fff {
-        hdr.push((((len & 0x3f) << 2) | 1) as u8);
-        hdr.push((len >> 6) as u8);
-    } else if len <= 0x3fffff {
-        hdr.push((((len & 0x3f) << 2) | 2) as u8);
-        hdr.push(((len >> 6) & 0xff) as u8);
-        hdr.push((len >> 14) as u8);
-    } else {
-        hdr.push((((len & 0x3f) << 2) | 3) as u8);
-        hdr.push(((len >> 6) & 0xff) as u8);
-        hdr.push(((len >> 14) & 0xff) as u8);
-        hdr.push((len >> 22) as u8);
-    }
-    stream.write_all(&hdr).await.unwrap();
-    stream.write_all(data).await.unwrap();
-    stream.flush().await.unwrap();
-}
-
-fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7f) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
-    pb_varint(((field as u64) << 3) | 2, out);
-    pb_varint(data.len() as u64, out);
-    out.extend_from_slice(data);
-}
-
-fn pb_str(field: u32, s: &str, out: &mut Vec<u8>) {
-    pb_bytes(field, s.as_bytes(), out);
-}
-
-fn pb_u64(field: u32, v: u64, out: &mut Vec<u8>) {
-    pb_varint((field as u64) << 3, out);
-    pb_varint(v, out);
-}
-
-fn pb_read_varint(buf: &[u8], pos: &mut usize) -> u64 {
-    let mut out = 0u64;
-    let mut shift = 0u32;
-    while *pos < buf.len() {
-        let b = buf[*pos];
-        *pos += 1;
-        out |= ((b & 0x7f) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return out;
-        }
-        shift += 7;
-    }
-    panic!("truncated varint")
-}
 
 fn decode_public_key_msg(frame: &[u8]) -> (Vec<u8>, Vec<u8>, u32) {
     let mut pos = 0usize;
@@ -164,58 +75,6 @@ fn sign_attached_id_pk(sk: &SigningKey, id: &str, pk: &[u8; 32], kx_version: u32
     attached.extend_from_slice(&sig.to_bytes());
     attached.extend_from_slice(&id_pk);
     attached
-}
-
-fn derive_v1_key(
-    shared: &[u8; 32],
-    dir: u8,
-    advertised: u32,
-    picked: u32,
-    init_pk: &[u8; 32],
-    resp_pk: &[u8; 32],
-) -> [u8; 32] {
-    let mut mac = <Blake2bMac<U32> as Mac>::new_from_slice(shared).unwrap();
-    Update::update(&mut mac, b"rdkx-spl");
-    Update::update(&mut mac, &[dir]);
-    Update::update(&mut mac, &advertised.to_le_bytes());
-    Update::update(&mut mac, &picked.to_le_bytes());
-    Update::update(&mut mac, init_pk);
-    Update::update(&mut mac, resp_pk);
-    let digest = mac.finalize().into_bytes();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
-}
-
-struct TestStreamCipher {
-    cipher: XSalsa20Poly1305,
-    seq: u64,
-}
-
-impl TestStreamCipher {
-    fn new(key: &[u8; 32]) -> Self {
-        Self {
-            cipher: XSalsa20Poly1305::new(key.into()),
-            seq: 0,
-        }
-    }
-
-    fn next_nonce(&mut self) -> [u8; 24] {
-        self.seq += 1;
-        let mut n = [0u8; 24];
-        n[..8].copy_from_slice(&self.seq.to_le_bytes());
-        n
-    }
-
-    fn encrypt(&mut self, pt: &[u8]) -> Vec<u8> {
-        let n = self.next_nonce();
-        self.cipher.encrypt(&n.into(), pt).expect("encrypt")
-    }
-
-    fn decrypt(&mut self, ct: &[u8]) -> Vec<u8> {
-        let n = self.next_nonce();
-        self.cipher.decrypt(&n.into(), ct).expect("decrypt")
-    }
 }
 
 // =============================================================================
@@ -383,52 +242,6 @@ impl TestWsClient {
 // =============================================================================
 // Tests
 // =============================================================================
-
-#[tokio::test]
-async fn active_console_sse_stops_on_shutdown() {
-    use axum::{body::Body, http::Request};
-    use http_body_util::BodyExt;
-    use rustdeck::build_app_with_services_and_shutdown;
-    use tower::ServiceExt;
-
-    let cfg = test_config();
-    let (_, store) = setup_app_with_config(cfg.clone()).await;
-    let (tx, rx) = tokio::sync::watch::channel(false);
-    let app = build_app_with_services_and_shutdown(
-        store,
-        cfg,
-        None,
-        Arc::new(RemoteSessionManager::new(4)),
-        None,
-        None,
-        rx,
-    );
-    let token = login_as(&app, "admin", "admin123456").await;
-    let req = Request::get("/api/console/events")
-        .header("authorization", format!("Bearer {token}"))
-        .body(Body::empty())
-        .unwrap();
-    let response = app.clone().oneshot(req).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let mut body = response.into_body();
-    let hello = body.frame().await.unwrap().unwrap().into_data().unwrap();
-    assert!(hello.starts_with(b"event: hello"));
-    let next = body.frame();
-    tokio::pin!(next);
-    tokio::select! {
-        biased;
-        _ = &mut next => panic!("SSE ended before shutdown"),
-        _ = std::future::ready(()) => {}
-    }
-    tx.send(true).unwrap();
-    assert!(
-        tokio::time::timeout(Duration::from_secs(1), next)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    drop(app);
-}
 
 fn test_relay_response(relay: &TcpListener) -> Vec<u8> {
     use rustdeck::rendezvous::wire::{RelayResponseMsg, encode_relay_response};

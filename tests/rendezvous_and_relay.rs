@@ -1,9 +1,10 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use blake2::Blake2bMac;
-use blake2::digest::consts::U32;
-use blake2::digest::{Mac, Update};
+use common::wire::{
+    TestStreamCipher, derive_v1_key as derive_v1_test_key, pb_bytes, pb_read_varint, pb_varint,
+    read_frame_opt as read_rd_frame, write_frame as write_rd_frame,
+};
 use common::{login_as, send_json, send_raw, test_config};
 use crypto_box::aead::Aead;
 use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
@@ -41,7 +42,6 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::watch;
-use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
 
 #[tokio::test]
 async fn tuned_tcp_stream_preserves_kernel_buffers_and_enables_keepalive_and_nodelay() {
@@ -79,46 +79,8 @@ async fn tuned_udp_binds_loopback_and_receives_datagrams() {
 }
 
 // =============================================================================
-// Local wire-framing & client v1 KeyExchange helpers for E2E tests
+// Client v1 KeyExchange helper for E2E tests
 // =============================================================================
-
-async fn write_rd_frame(stream: &mut TcpStream, payload: &[u8]) {
-    let len = payload.len();
-    let mut hdr = Vec::with_capacity(4);
-    if len <= 0x3F {
-        hdr.push((len as u8) << 2);
-    } else if len <= 0x3FFF {
-        let v = ((len as u16) << 2) | 0x01;
-        hdr.extend_from_slice(&v.to_le_bytes());
-    } else if len <= 0x3F_FFFF {
-        let v = ((len as u32) << 2) | 0x02;
-        hdr.extend_from_slice(&v.to_le_bytes()[..3]);
-    } else {
-        let v = ((len as u32) << 2) | 0x03;
-        hdr.extend_from_slice(&v.to_le_bytes());
-    }
-    stream.write_all(&hdr).await.unwrap();
-    stream.write_all(payload).await.unwrap();
-}
-
-async fn read_rd_frame(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut first = [0u8; 1];
-    if stream.read_exact(&mut first).await.is_err() {
-        return None;
-    }
-    let head_len = ((first[0] & 0x03) + 1) as usize;
-    let mut hdr = [0u8; 4];
-    hdr[0] = first[0];
-    if head_len > 1 && stream.read_exact(&mut hdr[1..head_len]).await.is_err() {
-        return None;
-    }
-    let len = (u32::from_le_bytes(hdr) >> 2) as usize;
-    let mut buf = vec![0u8; len];
-    if len > 0 && stream.read_exact(&mut buf).await.is_err() {
-        return None;
-    }
-    Some(buf)
-}
 
 async fn read_non_kx_msg(stream: &mut TcpStream) -> RendezvousMsg {
     loop {
@@ -130,86 +92,6 @@ async fn read_non_kx_msg(stream: &mut TcpStream) -> RendezvousMsg {
         if !matches!(msg, RendezvousMsg::KeyExchange) {
             return msg;
         }
-    }
-}
-
-struct TestStreamCipher {
-    cipher: XSalsa20Poly1305,
-    seq: u64,
-}
-
-impl TestStreamCipher {
-    fn new(key: &[u8; 32]) -> Self {
-        Self {
-            cipher: XSalsa20Poly1305::new(key.into()),
-            seq: 0,
-        }
-    }
-    fn encrypt(&mut self, pt: &[u8]) -> Vec<u8> {
-        if pt.is_empty() {
-            return Vec::new();
-        }
-        self.seq += 1;
-        let mut nonce = [0u8; 24];
-        nonce[..8].copy_from_slice(&self.seq.to_le_bytes());
-        self.cipher.encrypt(&nonce.into(), pt).unwrap()
-    }
-    fn decrypt(&mut self, ct: &[u8]) -> Vec<u8> {
-        if ct.len() <= 1 {
-            return ct.to_vec();
-        }
-        self.seq += 1;
-        let mut nonce = [0u8; 24];
-        nonce[..8].copy_from_slice(&self.seq.to_le_bytes());
-        self.cipher.decrypt(&nonce.into(), ct).unwrap()
-    }
-}
-
-fn derive_v1_test_key(
-    master: &[u8; 32],
-    dir: u8,
-    advertised: u32,
-    picked: u32,
-    client_pk: &[u8; 32],
-    server_pk: &[u8; 32],
-) -> [u8; 32] {
-    let mut mac = <Blake2bMac<U32> as Mac>::new_from_slice(master).unwrap();
-    Update::update(&mut mac, b"rdkx-spl");
-    Update::update(&mut mac, &[dir]);
-    Update::update(&mut mac, &advertised.to_le_bytes());
-    Update::update(&mut mac, &picked.to_le_bytes());
-    Update::update(&mut mac, client_pk);
-    Update::update(&mut mac, server_pk);
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&mac.finalize().into_bytes());
-    out
-}
-
-fn pb_varint(mut v: u64, out: &mut Vec<u8>) {
-    while v >= 0x80 {
-        out.push(((v as u8) & 0x7F) | 0x80);
-        v >>= 7;
-    }
-    out.push(v as u8);
-}
-
-fn pb_bytes(field: u32, data: &[u8], out: &mut Vec<u8>) {
-    pb_varint(((field as u64) << 3) | 2, out);
-    pb_varint(data.len() as u64, out);
-    out.extend_from_slice(data);
-}
-
-fn pb_read_varint(data: &[u8], pos: &mut usize) -> u64 {
-    let mut val = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let b = data[*pos];
-        *pos += 1;
-        val |= ((b & 0x7F) as u64) << shift;
-        if (b & 0x80) == 0 {
-            return val;
-        }
-        shift += 7;
     }
 }
 

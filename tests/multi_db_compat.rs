@@ -23,6 +23,20 @@ use tower::ServiceExt;
 #[tokio::test]
 async fn test_multi_db_compat_and_v100_features() {
     let mut cfg = test_config();
+    let _sqlite_guard = if std::env::var("RUSTDESK_TEST_DATABASE_URL")
+        .ok()
+        .is_none_or(|v| v.trim().is_empty())
+    {
+        let p = std::env::temp_dir().join(format!(
+            "rd_multi_db_{}_{}.db",
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        ));
+        cfg.db = p.to_string_lossy().into_owned();
+        Some(common::TempSqliteCleanup(p))
+    } else {
+        None
+    };
     let expected_backend = if let Ok(url) = std::env::var("RUSTDESK_TEST_DATABASE_URL") {
         let trimmed = url.trim().to_string();
         if !trimmed.is_empty() {
@@ -428,7 +442,93 @@ async fn test_multi_db_compat_and_v100_features() {
     let report = store.import_backup(backup, admin.id).await.unwrap();
     assert_eq!(report.devices, 2);
     assert_eq!(store.get_webhook(hook.id).await.unwrap().secret, secret);
-    store.cleanup_expired_records(30).await.unwrap();
+
+    // Exercise live_conns ROW_NUMBER() + tuple IN enrichment across SQLite / Postgres / MySQL
+    store
+        .record_audit(rustdeck::store::CreateAuditInput {
+            audit_type: "conn".into(),
+            device_id: "880000001".into(),
+            conn_id: 777,
+            peer_id: "990000001".into(),
+            action: "new".into(),
+            ip: "198.51.100.7".into(),
+            info: json!({
+                "peer": ["990000001", "OpsLaptop"],
+                "controller_user": "admin",
+                "transport": "relay",
+                "route_reason": "multi_db_check"
+            }),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let active_conns = store
+        .list_active_connections(&admin, Duration::from_secs(90))
+        .await
+        .unwrap();
+    let conn = active_conns
+        .iter()
+        .find(|c| c.device_id == "880000001" && c.conn_id == 777)
+        .expect("enriched active connection");
+    assert_eq!(conn.peer_id, "990000001");
+    assert_eq!(conn.peer_name, "OpsLaptop");
+    assert_eq!(conn.peer_user_name, "admin");
+    assert_eq!(conn.transport, "relay");
+
+    // Exercise concurrent store_guards strategy revisions on the live dialect
+    let opts_a = std::collections::BTreeMap::from([("enable-clipboard".into(), "Y".into())]);
+    let opts_b = std::collections::BTreeMap::from([("enable-clipboard".into(), "N".into())]);
+    let (up_a, up_b) = tokio::join!(
+        store.update_strategy(strat_id, "MultiDB-Policy", "rev-a", &opts_a),
+        store.update_strategy(strat_id, "MultiDB-Policy", "rev-b", &opts_b)
+    );
+    let rev_a = up_a.unwrap().revision;
+    let rev_b = up_b.unwrap().revision;
+    assert_ne!(
+        rev_a, rev_b,
+        "guarded concurrent updates must get distinct revisions"
+    );
+
+    // Exercise derived-table device_status_events pruning across SQLite / Postgres / MySQL
+    {
+        use rustdeck::store::entities::device_status_event;
+        use sea_orm::{
+            ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectOptions, Database,
+            EntityTrait, QueryFilter, Set,
+        };
+        let mut opts = ConnectOptions::new(rustdeck::config::normalize_database_url(&db_url));
+        opts.max_connections(1);
+        let raw_db = Database::connect(opts).await.unwrap();
+        let now = rustdeck::store::now_ts();
+        let old_timestamps = [now - 60 * 86_400, now - 50 * 86_400, now - 40 * 86_400];
+        for ts in old_timestamps {
+            device_status_event::ActiveModel {
+                id: NotSet,
+                device_id: Set("880000001".into()),
+                status: Set("online".into()),
+                ip: Set("198.51.100.1".into()),
+                recorded_at: Set(ts),
+            }
+            .insert(&raw_db)
+            .await
+            .unwrap();
+        }
+        store.cleanup_expired_records(30).await.unwrap();
+        let remaining = device_status_event::Entity::find()
+            .filter(device_status_event::Column::DeviceId.eq("880000001"))
+            .filter(device_status_event::Column::RecordedAt.lt(now - 30 * 86_400))
+            .all(&raw_db)
+            .await
+            .unwrap();
+        assert_eq!(
+            remaining.len(),
+            1,
+            "expected exactly 1 retained baseline row"
+        );
+        assert_eq!(remaining[0].recorded_at, now - 40 * 86_400);
+        raw_db.close().await.unwrap();
+    }
+
     let next = rustdeck::crypto::SecretCipher::from_master_key_str(&"34".repeat(32)).unwrap();
     let rotated = store
         .reencrypt_all_secrets_with_options(store.cipher(), &next, false)
@@ -663,4 +763,53 @@ async fn security_migration_backfills_link_identity_and_timestamps() {
     );
     assert_eq!(row.try_get::<i64>("", "revision").unwrap(), 8);
     assert_eq!(row.try_get::<i64>("", "last_seen_at").unwrap(), 9);
+}
+
+#[tokio::test]
+async fn migrate_data_preserves_store_guards_revisions() {
+    use common::{TempSqliteCleanup, sqlite_url_for};
+    use rustdeck::{cli::run_migrate_data, store::Store};
+    use std::collections::BTreeMap;
+
+    let dir = std::env::temp_dir();
+    let suffix = format!("{}_{}", std::process::id(), uuid::Uuid::new_v4());
+    let src_path = dir.join(format!("rd_guards_src_{suffix}.db"));
+    let dst_path = dir.join(format!("rd_guards_dst_{suffix}.db"));
+    let _src_guard = TempSqliteCleanup(src_path.clone());
+    let _dst_guard = TempSqliteCleanup(dst_path.clone());
+
+    let src_url = sqlite_url_for(&src_path);
+    let dst_url = sqlite_url_for(&dst_path);
+
+    let src_store = Store::open(&src_url).await.unwrap();
+    src_store
+        .ensure_seed_admin("admin", "admin123456", "Admin")
+        .await
+        .unwrap();
+    let mut opts = BTreeMap::new();
+    opts.insert("enable-clipboard".into(), "Y".into());
+    let strat = src_store
+        .create_strategy("GuardStrat", "", &opts)
+        .await
+        .unwrap();
+    let updated = src_store
+        .update_strategy(strat.id, "GuardStrat", "v2", &opts)
+        .await
+        .unwrap();
+    let high_rev = updated.revision;
+    src_store.delete_strategy(strat.id).await.unwrap();
+    drop(src_store);
+
+    run_migrate_data(&src_url, &dst_url, false).await.unwrap();
+
+    let dst_store = Store::open(&dst_url).await.unwrap();
+    let recreated = dst_store
+        .create_strategy("AfterMigrate", "", &opts)
+        .await
+        .unwrap();
+    assert!(
+        recreated.revision > high_rev,
+        "post-migration strategy revision ({}) must stay strictly above pre-migration high-water mark ({high_rev})",
+        recreated.revision
+    );
 }

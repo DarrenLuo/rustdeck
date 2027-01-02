@@ -1,0 +1,401 @@
+// Remote video/audio/file/clipboard/terminal/input unit tests.
+import assert from "node:assert/strict";
+import test from "node:test";
+import { setImmediate } from "node:timers/promises";
+import { RemoteAudioPlayer, scheduleAudioStart } from "../src/remote/audio.ts";
+import { clipboardFrame } from "../src/remote/clipboard.ts";
+import { applyCodecPreference, coalesceUint8Arrays, isCodecPreference, RemoteVideoEngine } from "../src/remote/decoder.ts";
+import {
+  FILE_UPLOAD_CHUNK_SIZE as chunkSize, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_WS_BUFFERED_BYTES,
+  SESSION_UPLOAD_CREDITS, UploadCreditPool, UploadWindow,
+  droppedFiles, joinRemotePath, parentRemotePath, splitPathBreadcrumbs, validDownloadSize,
+} from "../src/remote/fileTransfer.ts";
+import { containedVideoRect, mapClientPointToRemote, releaseKey } from "../src/remote/input.ts";
+import { buildWebmFrameCluster, buildWebmInitSegment } from "../src/remote/webmMuxer.ts";
+import { terminalFrames } from "../src/remote/terminal.ts";
+
+test("WebCodecs preferences use negotiation IDs and fall back to auto without changing MSE", () => {
+  const decoding = Object.freeze({ vp9: 1, h264: 1, h265: 1, vp8: 1, av1: 1, prefer: 1 });
+  const probe = { mode: "webcodecs", decoding, supportedCodecs: ["vp9", "h264", "h265", "vp8", "av1"] };
+  for (const [pref, prefer] of Object.entries({ auto: 0, vp9: 1, h264: 2, h265: 3, vp8: 4, av1: 5 })) {
+    assert.equal(isCodecPreference(pref), true);
+    assert.deepEqual(applyCodecPreference(probe, pref), { ...decoding, prefer });
+  }
+  for (const stored of [null, ["vp9"], "toString", "H.264", "invalid"]) {
+    assert.equal(isCodecPreference(stored), false);
+  }
+  const limited = {
+    ...probe, supportedCodecs: ["vp9", "vp8"],
+    decoding: Object.freeze({ ...decoding, h264: 0, h265: 0, av1: 0 }),
+  };
+  assert.deepEqual(applyCodecPreference(limited, "h264"), { ...limited.decoding, prefer: 0 });
+  const mse = { ...limited, mode: "mse" };
+  for (const pref of ["auto", "vp8", "h264"]) {
+    assert.deepEqual(applyCodecPreference(mse, pref), limited.decoding);
+  }
+});
+
+test("both file drop targets skip directories and retain ordinary files", () => {
+  const file = new File(["text"], "example.txt");
+  const items = [
+    { kind: "string" },
+    { kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }) },
+    { kind: "file", getAsFile: () => file },
+  ];
+  assert.deepEqual(droppedFiles({ items }), { files: [file], skippedDir: true });
+  assert.deepEqual(droppedFiles({ items: [], files: [file] }), { files: [file], skippedDir: false });
+});
+
+test("WebM init advertises a streaming segment, millisecond timebase and VP8/VP9 geometry", () => {
+  for (const codec of ["vp8", "vp9"]) {
+    const init = Buffer.from(buildWebmInitSegment(codec, 1920, 1080));
+    assert.equal(init.readUInt32BE(), 0x1a45dfa3);
+    const segment = 5 + (init[4] & 0x7f);
+    assert.ok(init.subarray(5, segment).includes("webm"));
+    assert.equal(init.subarray(segment, segment + 12).toString("hex"), "1853806701ffffffffffffff");
+    assert.ok(init.includes(Buffer.from("2ad7b1830f4240", "hex")));
+    assert.ok(init.includes("V_" + codec.toUpperCase()));
+    assert.ok(init.includes(Buffer.from("b0820780ba820438", "hex")));
+  }
+});
+
+test("WebM clusters carry absolute timestamps and a zero-offset SimpleBlock with key flag", () => {
+  const frame = Uint8Array.of(0xab, 0xcd);
+  const key = buildWebmFrameCluster(0x1234 + 0.9, true, frame);
+  assert.equal(Buffer.from(key).toString("hex"), "1f43b6758ce7821234a38681000080abcd");
+  const delta = buildWebmFrameCluster(-1, false, frame);
+  assert.equal(Buffer.from(delta).toString("hex"), "1f43b6758be78100a38681000000abcd");
+  const large = Buffer.from(buildWebmFrameCluster(2 ** 32 + 42, false, new Uint8Array(128)));
+  assert.equal(large.readUInt16BE(4) & 0x3fff, large.length - 6);
+  assert.equal(large.readBigUInt64BE(8), 2n ** 32n + 42n);
+  assert.equal(large.readUInt16BE(17) & 0x3fff, 132);
+});
+
+test("MSE requests a new keyframe once when the first packet predates the video element", (t) => {
+  globalThis.window = { setInterval, clearInterval, MediaSource: class {} };
+  const request = t.mock.fn();
+  const engine = new RemoteVideoEngine("mse", { onRequestKeyframe: request });
+  t.after(() => { engine.destroy(); delete globalThis.window; });
+  const key = Uint8Array.of(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  engine.feedVideoPacket(key.buffer);
+  assert.equal(engine.waitingForKey, true);
+  assert.equal(engine.takeQosSnapshot().backlog, 0);
+  const video = { removeAttribute() {}, load() {} };
+  engine.attachVideo(video);
+  engine.attachVideo(video);
+  assert.equal(request.mock.callCount(), 1);
+});
+
+test("MSE batches copy single chunks and preserve exact byte ranges in order", () => {
+  const init = Uint8Array.of(0, 26, 69, 223, 163, 0).subarray(1, 5);
+  const copy = coalesceUint8Arrays([init]);
+  assert.notEqual(copy.buffer, init.buffer);
+  assert.deepEqual([...copy], [26, 69, 223, 163]);
+  const batch = coalesceUint8Arrays([init, Uint8Array.of(31, 67), Uint8Array.of(0, 255, 1)]);
+  assert.deepEqual([...batch], [26, 69, 223, 163, 31, 67, 0, 255, 1]);
+});
+
+test("video QoS reports live backlog and counts only drops since the last snapshot", (t) => {
+  globalThis.window = { setInterval, clearInterval };
+  const wc = new RemoteVideoEngine("webcodecs", {});
+  const mse = new RemoteVideoEngine("mse", {});
+  t.after(() => { wc.destroy(); mse.destroy(); delete globalThis.window; });
+  wc.wcDecoder = { state: "configured", decodeQueueSize: 11, close() {} };
+  wc.wcCodecId = 1;
+  wc.waitingForKey = false;
+  const delta = Uint8Array.of(1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  wc.feedVideoPacket(delta.buffer);
+  wc.feedVideoPacket(delta.buffer);
+  assert.deepEqual(wc.takeQosSnapshot(), { backlog: 11, dropped: 2 });
+  wc.wcDecoder.decodeQueueSize = 0;
+  assert.deepEqual(wc.takeQosSnapshot(), { backlog: 0, dropped: 0 });
+
+  mse.mediaSource = { readyState: "closed" };
+  mse.mseCodec = "vp9";
+  mse.sourceBuffer = { updating: true };
+  mse.mseQueue = Array.from({ length: 26 }, () => new Uint8Array(1));
+  mse.waitingForKey = false;
+  mse.feedVideoPacket(delta.buffer);
+  assert.deepEqual(mse.takeQosSnapshot(), { backlog: 26, dropped: 1 });
+  const key = delta.slice();
+  key[2] = 1;
+  mse.feedVideoPacket(key.buffer);
+  assert.deepEqual(mse.takeQosSnapshot(), { backlog: 2, dropped: 25 });
+  assert.deepEqual(mse.takeQosSnapshot(), { backlog: 2, dropped: 0 });
+});
+
+test("hidden tabs skip both video pipelines and request one keyframe on resume", (t) => {
+  globalThis.window = { setInterval, clearInterval };
+  const key = Uint8Array.of(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  for (const mode of ["webcodecs", "mse"]) {
+    const request = t.mock.fn();
+    const engine = new RemoteVideoEngine(mode, { onRequestKeyframe: request });
+    t.after(() => engine.destroy());
+    const decode = t.mock.method(engine, mode === "webcodecs" ? "decodeWebCodecs" : "decodeMse", () => {});
+    engine.waitingForKey = false;
+    engine.setTabHidden(false);
+    engine.setTabHidden(true);
+    engine.feedVideoPacket(key.buffer);
+    assert.equal(engine.waitingForKey, true);
+    assert.equal(decode.mock.callCount(), 0);
+    assert.equal(request.mock.callCount(), 0);
+    engine.setTabHidden(false);
+    engine.setTabHidden(false);
+    assert.equal(request.mock.callCount(), 1);
+    engine.feedVideoPacket(key.buffer);
+    assert.equal(decode.mock.callCount(), 1);
+  }
+  t.after(() => { delete globalThis.window; });
+});
+
+test("muting and destroying audio retire scheduled sources before suspending playback", () => {
+  const player = new RemoteAudioPlayer();
+  const events = [];
+  const sources = [];
+  player.ctx = {
+    state: "running", currentTime: 1,
+    createBuffer: () => ({ duration: 0.02, getChannelData: () => new Float32Array(1) }),
+    createBufferSource() {
+      const id = sources.length;
+      const source = {
+        connect() {}, start() {},
+        stop() { events.push("stop" + id); },
+        disconnect() { events.push("disconnect" + id); },
+      };
+      sources.push(source);
+      return source;
+    },
+    async suspend() { events.push("suspend"); },
+    async close() { events.push("close"); },
+  };
+  player.gain = {};
+  player.active = true;
+  const frame = { numberOfFrames: 1, numberOfChannels: 1, format: "f32-planar", copyTo() {}, close() {} };
+  player.handleDecodedAudio(frame);
+  player.handleDecodedAudio(frame);
+  sources[0].onended();
+  player.stop();
+  assert.deepEqual(events, ["stop1", "disconnect1", "suspend"]);
+  player.active = true;
+  player.handleDecodedAudio(frame);
+  player.destroy();
+  assert.deepEqual(events.slice(3), ["stop2", "disconnect2", "suspend", "close"]);
+});
+
+test("stopping audio cancels decoder recovery even if playback is restarted immediately", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.window = { setTimeout, clearTimeout };
+  const decoders = [];
+  globalThis.AudioDecoder = class {
+    constructor(callbacks) { decoders.push(callbacks); }
+    configure() {}
+    close() {}
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.AudioDecoder; });
+  const player = new RemoteAudioPlayer();
+  player.active = true;
+  player.reconfigureDecoder();
+  decoders[0].error();
+  assert.notEqual(player.reconfigTimer, null);
+  player.stop();
+  assert.equal(player.reconfigTimer, null);
+  player.active = true;
+  player.reconfigureDecoder();
+  t.mock.timers.tick(150);
+  assert.equal(decoders.length, 2);
+  player.destroy();
+});
+
+test("an audio burst drops excess packets without overlapping scheduled playback", () => {
+  let next = 0;
+  let dropped = 0;
+  for (let i = 0; i < 10; i++) {
+    const start = scheduleAudioStart(1, next);
+    if (start === null) {
+      dropped++;
+      continue;
+    }
+    assert.equal(start, i === 0 ? 1.04 : next);
+    next = start + 0.02;
+  }
+  assert.ok(dropped > 0);
+  assert.equal(scheduleAudioStart(1.1, next), next);
+  assert.equal(scheduleAudioStart(2, next), 2.04);
+});
+
+test("remote paths retain exact POSIX bytes and Windows drive and UNC prefixes", () => {
+  const dir = "/home/ real \\dir\\ ";
+  const name = " file \\ ";
+  const path = joinRemotePath(dir, name, "Linux");
+  assert.equal(path, dir + "/" + name);
+  assert.equal(parentRemotePath(path, "Linux"), dir);
+  assert.equal(joinRemotePath("/a\\", " b ", "Linux"), "/a\\/ b ");
+  assert.equal(splitPathBreadcrumbs(path, "Linux").at(-1).path, path);
+  assert.equal(joinRemotePath("C:\\ dir ", " file ", "Windows"), "C:\\ dir \\ file ");
+  assert.equal(parentRemotePath("C:\\ dir ", "Windows"), "C:\\");
+  assert.equal(parentRemotePath("C:\\", "Windows"), "");
+  const unc = "\\\\server\\share\\ folder ";
+  assert.equal(splitPathBreadcrumbs(unc, "Windows").at(-1).path, unc);
+});
+
+test("uploads stay ordered under reentry, count exact lengths and finish only after all unique ACKs", async () => {
+  assert.equal(SESSION_UPLOAD_CREDITS, 16);
+  const upload = new UploadWindow(new Blob([new Uint8Array(16 * chunkSize + 13)]));
+  const sent = [];
+  let finished = 0;
+  const pump = () => upload.pump((id, data) => sent.push([id, data.byteLength]), () => ++finished);
+  await Promise.all([pump(), pump()]);
+  assert.deepEqual(sent.map(([id]) => id), Array.from({ length: 16 }, (_, id) => id));
+  assert.equal(upload.acknowledge(16), false);
+  assert.equal(upload.acknowledge(2), true);
+  assert.equal(upload.acknowledge(2), false);
+  await pump();
+  assert.deepEqual(sent[16], [16, 13]);
+  assert.equal(upload.acknowledge(16), true);
+  assert.equal(upload.ackedBytes, chunkSize + 13);
+  for (const [id] of sent) {
+    if (id === 1 || id === 2 || id === 16) continue;
+    upload.acknowledge(id);
+    await pump();
+    assert.equal(finished, 0);
+  }
+  upload.acknowledge(1);
+  await pump();
+  await pump();
+  assert.equal(finished, 1);
+  assert.equal(upload.ackedBytes, upload.file.size);
+});
+
+test("nine uploads rotate through one 16-block budget and cancellation returns all credits", async () => {
+  const pool = new UploadCreditPool();
+  const file = new Blob([new Uint8Array(32 * chunkSize)]);
+  const jobs = Array.from({ length: 9 }, () => new UploadWindow(file, pool));
+  const pending = new Set();
+  const order = [];
+  const pump = (job, index) => job.pump((id) => {
+    order.push(index);
+    pending.add(`${index}:${id}`);
+    assert.ok(pending.size <= 16);
+  }, assert.fail);
+  await Promise.all(jobs.map(pump));
+  assert.deepEqual(order, Array.from({ length: 16 }, (_, i) => i % 9));
+  for (let i = 0; i < 20; i++) {
+    const key = pending.values().next().value;
+    const [index, id] = key.split(":").map(Number);
+    pending.delete(key);
+    assert.equal(jobs[index].acknowledge(id), true);
+    await pump(jobs[index], index);
+    assert.equal(pending.size, 16);
+    assert.equal(order.at(-1), (16 + i) % 9);
+  }
+  for (let i = 0; i < 8; i++) {
+    jobs[i].cancelled = true;
+    for (const key of pending) if (key.startsWith(i + ":")) pending.delete(key);
+  }
+  await pump(jobs[8], 8);
+  assert.equal(pending.size, 16);
+  assert.ok([...pending].every((key) => key.startsWith("8:")));
+});
+
+test("upload backpressure pauses on a full socket, retries after 20ms and stops on cancellation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  assert.equal(MAX_UPLOAD_WS_BUFFERED_BYTES, 512 * 1024);
+  let buffered = MAX_UPLOAD_WS_BUFFERED_BYTES;
+  const sent = [];
+  const upload = new UploadWindow(new Blob([new Uint8Array(3 * chunkSize)]));
+  await upload.pump((id, data) => {
+    sent.push(id);
+    buffered += data.byteLength;
+  }, assert.fail, () => buffered <= MAX_UPLOAD_WS_BUFFERED_BYTES);
+  assert.deepEqual(sent, [0]);
+  buffered = 0;
+  t.mock.timers.tick(19);
+  await setImmediate();
+  assert.deepEqual(sent, [0]);
+  t.mock.timers.tick(1);
+  await setImmediate();
+  assert.deepEqual(sent, [0, 1, 2]);
+  const cancelled = new UploadWindow(new Blob(["a"]));
+  let checks = 0;
+  await cancelled.pump(assert.fail, assert.fail, () => { checks++; return false; });
+  cancelled.cancelled = true;
+  t.mock.timers.tick(20);
+  await setImmediate();
+  assert.equal(checks, 1);
+});
+
+test("a socket that fills during a file read blocks the pending chunk until it drains", async () => {
+  const read = Promise.withResolvers();
+  const upload = new UploadWindow({ size: 1, slice: () => ({ arrayBuffer: () => read.promise }) });
+  let writable = true;
+  const sent = [];
+  const pump = () => upload.pump((id) => sent.push(id), assert.fail, () => writable);
+  const pending = pump();
+  await Promise.resolve();
+  writable = false;
+  read.resolve(new ArrayBuffer(1));
+  await pending;
+  assert.deepEqual(sent, []);
+  writable = true;
+  await pump();
+  assert.deepEqual(sent, [0]);
+});
+
+test("failed upload sends free outstanding credits for other jobs", async () => {
+  const pool = new UploadCreditPool();
+  const file = new Blob([new Uint8Array(16 * chunkSize)]);
+  const failed = new UploadWindow(file, pool);
+  await assert.rejects(failed.pump((id) => {
+    if (id === 3) throw new Error("socket closed");
+  }, assert.fail), /socket closed/);
+  assert.equal(failed.acknowledge(0), false);
+  let sent = 0;
+  await new UploadWindow(file, pool).pump(() => sent++, assert.fail);
+  assert.equal(sent, 16);
+});
+
+test("cancelled reads never leak blocks, zero-length uploads finish once, downloads share a budget", async () => {
+  const cancelled = new UploadWindow(new Blob(["a"]));
+  const pumping = cancelled.pump(assert.fail, assert.fail);
+  await Promise.resolve();
+  cancelled.cancelled = true;
+  await pumping;
+  const empty = new UploadWindow(new Blob());
+  let finished = 0;
+  await empty.pump(assert.fail, () => ++finished);
+  assert.equal(finished, 1);
+  assert.ok(validDownloadSize(MAX_DOWNLOAD_BYTES));
+  for (const size of [MAX_DOWNLOAD_BYTES, -1, NaN, Infinity, 1.5]) assert.equal(validDownloadSize(size, 1), false);
+});
+
+test("terminal frames preserve UTF-8 and bracketed paste across 200 KiB boundaries", () => {
+  const text = "\x1b[200~" + "x".repeat(204793) + "中文🚀\r".repeat(60000) + "\x1b[201~";
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const frames = [...terminalFrames(text)];
+  assert.ok(frames.length > 2);
+  assert.equal(frames.map((frame) => {
+    assert.ok(frame.length <= 204802);
+    assert.deepEqual([...frame.slice(0, 2)], [0x54, 0]);
+    return decoder.decode(frame.subarray(2));
+  }).join(""), text);
+});
+
+test("clipboard limits account for Unicode and JSON escaping", () => {
+  const frame = (text) => clipboardFrame({ type: "clipboard", text });
+  assert.ok(frame("🚀".repeat(262144)));
+  assert.equal(frame("🚀".repeat(262144) + "x"), null);
+  assert.equal(frame("\0".repeat(1048576)), null);
+  assert.ok(clipboardFrame({ type: "clipboard_image", png_b64: "a".repeat(5592408) }));
+});
+
+test("letterboxed zoom projection and key release use the emitted mapping", () => {
+  const zoomed = { width: 2000, height: 2000, left: -500, top: -500 };
+  const rect = containedVideoRect(zoomed, 1920, 1080);
+  assert.ok(Math.abs(rect.width - 2000) < 1e-6 && Math.abs(rect.left + 500) < 1e-6);
+  assert.equal(rect.height, 1125);
+  assert.equal(rect.top, -62.5);
+  assert.deepEqual(mapClientPointToRemote(500, 500, zoomed, 1920, 1080,
+    { width: 1920, height: 1080, x: -1920, y: 0 }), { x: -960, y: 540 });
+  const cmd = { type: "key", chr: 93, down: true, mode: 1, modifiers: [1] };
+  assert.deepEqual(releaseKey(cmd), { ...cmd, down: false });
+});

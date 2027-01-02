@@ -1,5 +1,7 @@
 #![allow(dead_code)]
 
+pub mod wire;
+
 use axum::{
     Router,
     body::Body,
@@ -366,4 +368,20 @@ pub fn different_six_digit_code(valid: &str) -> String {
     } else {
         "000000".to_string()
     }
+}
+
+pub struct TempSqliteCleanup(pub std::path::PathBuf);
+
+impl Drop for TempSqliteCleanup {
+    fn drop(&mut self) {
+        let base = self.0.to_string_lossy().into_owned();
+        let _ = std::fs::remove_file(&self.0);
+        let _ = std::fs::remove_file(format!("{base}-wal"));
+        let _ = std::fs::remove_file(format!("{base}-shm"));
+    }
+}
+
+pub fn sqlite_url_for(path: &std::path::Path) -> String {
+    let slash = path.to_string_lossy().replace('\\', "/");
+    format!("sqlite://{slash}?mode=rwc")
 }
