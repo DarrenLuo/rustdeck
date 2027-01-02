@@ -98,41 +98,39 @@ jobs:
   build:
     name: Build (${{ matrix.asset_suffix }})
     needs: [frontend, verify]
-    timeout-minutes: 30
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
           - asset_suffix: linux-amd64
             os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
+            targets: x86_64-unknown-linux-gnu
             archive: tar.gz
             bin: rustdeck
             cross_linux_arm64: false
+            dual_macos: false
           - asset_suffix: linux-arm64
             os: ubuntu-22.04
-            target: aarch64-unknown-linux-gnu
+            targets: aarch64-unknown-linux-gnu
             archive: tar.gz
             bin: rustdeck
             cross_linux_arm64: true
+            dual_macos: false
           - asset_suffix: windows-amd64
             os: windows-latest
-            target: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             archive: zip
             bin: rustdeck.exe
             cross_linux_arm64: false
-          - asset_suffix: macos-arm64
+            dual_macos: false
+          - asset_suffix: macos
             os: macos-latest
-            target: aarch64-apple-darwin
+            targets: aarch64-apple-darwin, x86_64-apple-darwin
             archive: tar.gz
             bin: rustdeck
             cross_linux_arm64: false
-          - asset_suffix: macos-amd64
-            os: macos-latest
-            target: x86_64-apple-darwin
-            archive: tar.gz
-            bin: rustdeck
-            cross_linux_arm64: false
+            dual_macos: true
 
     runs-on: ${{ matrix.os }}
     env:
@@ -165,32 +163,53 @@ jobs:
       - name: Setup Rust stable toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
-          key: release-${{ matrix.target }}
+          key: release-${{ matrix.asset_suffix }}
 
       - name: Build release binary
         shell: bash
-        run: cargo build --release --locked --target ${{ matrix.target }}
+        run: |
+          if [ "${{ matrix.dual_macos }}" = "true" ]; then
+            cargo build --release --locked --target aarch64-apple-darwin
+            cargo build --release --locked --target x86_64-apple-darwin
+          else
+            cargo build --release --locked --target ${{ matrix.targets }}
+          fi
 
       - name: Smoke test native release binary
-        if: ${{ !matrix.cross_linux_arm64 && matrix.asset_suffix != 'macos-amd64' }}
+        if: ${{ !matrix.cross_linux_arm64 }}
         shell: bash
-        run: ./target/${{ matrix.target }}/release/${{ matrix.bin }} --help
+        run: |
+          if [ "${{ matrix.dual_macos }}" = "true" ]; then
+            ./target/aarch64-apple-darwin/release/${{ matrix.bin }} --help
+          else
+            ./target/${{ matrix.targets }}/release/${{ matrix.bin }} --help
+          fi
 
       - name: Package release archive (Unix)
         if: ${{ matrix.archive == 'tar.gz' }}
         shell: bash
         run: |
-          VERSION="${GITHUB_REF_NAME}"
-          STAGE="rustdeck-${VERSION}-${{ matrix.asset_suffix }}"
-          mkdir -p "dist" "${STAGE}"
-          cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "${STAGE}/"
-          cp LICENSE README.md README_EN.md .env.example "${STAGE}/"
-          tar -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          package_unix() {
+            local target="$1"
+            local suffix="$2"
+            local stage="rustdeck-${GITHUB_REF_NAME}-${suffix}"
+            rm -rf "${stage}"
+            mkdir -p "dist" "${stage}"
+            cp "target/${target}/release/${{ matrix.bin }}" "${stage}/"
+            cp LICENSE README.md README_EN.md .env.example "${stage}/"
+            tar -czf "dist/${stage}.tar.gz" "${stage}"
+          }
+          if [ "${{ matrix.dual_macos }}" = "true" ]; then
+            package_unix aarch64-apple-darwin macos-arm64
+            package_unix x86_64-apple-darwin macos-amd64
+          else
+            package_unix "${{ matrix.targets }}" "${{ matrix.asset_suffix }}"
+          fi
 
       - name: Package release archive (Windows)
         if: ${{ matrix.archive == 'zip' }}
@@ -199,7 +218,7 @@ jobs:
           $version = $env:GITHUB_REF_NAME
           $stage = "rustdeck-$version-${{ matrix.asset_suffix }}"
           New-Item -ItemType Directory -Force -Path "dist", $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
+          Copy-Item "target/${{ matrix.targets }}/release/${{ matrix.bin }}" "$stage/"
           Copy-Item "LICENSE", "README.md", "README_EN.md", ".env.example" "$stage/"
           Compress-Archive -Path $stage -DestinationPath "dist/$stage.zip" -Force
 
