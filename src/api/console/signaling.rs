@@ -1,9 +1,8 @@
 //! Console admin endpoints for Built-in Signaling status, Multi-`hbbr` Relay Pool CRUD,
 //! on-demand TCP latency probing, and Built-in Relay active stream termination.
 
-use super::require_admin;
 use crate::{
-    api::{AppState, AuthSession, ClientIp, parse_json_body},
+    api::{AdminSession, AppState, ClientIp, parse_json_body},
     error::{AppError, AppResult},
     net_policy::probe_relay_host,
     store::{CreateAuditInput, RelayNode, RelayNodeInput},
@@ -17,10 +16,8 @@ use serde_json::{Value, json};
 
 pub async fn signaling_status(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
-
     let rendezvous = if let Some(ref rz) = state.rendezvous {
         let snap = rz.metrics_snapshot().await;
         json!({
@@ -73,9 +70,8 @@ pub async fn signaling_status(
 
 pub async fn list_relays(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let data = state.store.list_relay_nodes().await?;
     Ok(Json(json!({ "data": data })))
 }
@@ -93,11 +89,10 @@ async fn refresh_after_change(state: &AppState) -> AppResult<()> {
 
 pub async fn create_relay(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(session): AdminSession,
     ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> AppResult<Json<RelayNode>> {
-    require_admin(&session)?;
     let input: RelayNodeInput = parse_json_body(&body)?;
     let created = state.store.create_relay_node(input).await?;
     let refresh = refresh_after_change(&state).await;
@@ -128,12 +123,11 @@ pub async fn create_relay(
 
 pub async fn update_relay(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(session): AdminSession,
     ClientIp(client_ip): ClientIp,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> AppResult<Json<RelayNode>> {
-    require_admin(&session)?;
     let input: RelayNodeInput = parse_json_body(&body)?;
     let updated = state.store.update_relay_node(id, input).await?;
     let refresh = refresh_after_change(&state).await;
@@ -165,11 +159,10 @@ pub async fn update_relay(
 
 pub async fn delete_relay(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(session): AdminSession,
     ClientIp(client_ip): ClientIp,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let existing = state.store.get_relay_node(id).await?;
     state.store.delete_relay_node(id).await?;
     let refresh = refresh_after_change(&state).await;
@@ -199,11 +192,10 @@ pub async fn delete_relay(
 
 pub async fn probe_relay(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(session): AdminSession,
     ClientIp(client_ip): ClientIp,
     Path(id): Path<i64>,
 ) -> AppResult<Json<RelayNode>> {
-    require_admin(&session)?;
     let node = state.store.get_relay_node(id).await?;
     let (healthy, latency_ms) = probe_relay_host(&node.host).await;
     let updated = state
@@ -240,11 +232,10 @@ pub async fn probe_relay(
 
 pub async fn kick_relay_stream(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(session): AdminSession,
     ClientIp(client_ip): ClientIp,
     Path(uuid): Path<String>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let Some(ref relay) = state.builtin_relay else {
         return Err(AppError::bad_request(
             "Built-in relay engine is not enabled",

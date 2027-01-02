@@ -1,6 +1,5 @@
-use super::require_admin;
 use crate::{
-    api::{AppState, AuthSession, parse_json_body},
+    api::{AdminSession, AppState, AuthSession, parse_json_body},
     error::{AppError, AppResult},
     store::{DeviceGroup, DeviceGroupMember, GROUP_ROLE_CONTROL},
 };
@@ -66,10 +65,9 @@ pub async fn list_groups(
 
 pub async fn create_group(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     body: Bytes,
 ) -> AppResult<Json<DeviceGroup>> {
-    require_admin(&session)?;
     let req: GroupUpsertRequest = parse_json_body(&body)?;
     let name = req.name.trim();
     if name.is_empty() {
@@ -101,11 +99,10 @@ fn role_rank(role: &str) -> u8 {
 
 pub async fn update_group(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> AppResult<Json<DeviceGroup>> {
-    require_admin(&session)?;
     let req: GroupUpsertRequest = parse_json_body(&body)?;
     let name = req.name.trim();
     if name.is_empty() {
@@ -143,10 +140,9 @@ pub async fn update_group(
 
 pub async fn delete_group(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let removed_members = state.store.delete_device_group(id).await?;
     for user_id in removed_members {
         state.remote_manager.kick_sessions_by_user(user_id);

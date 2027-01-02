@@ -143,6 +143,16 @@ pub async fn update_address_book(
         )
         .await?;
 
+    if shares_vec.is_some() {
+        let kept: std::collections::HashSet<i64> =
+            updated.shares.iter().map(|s| s.user_id).collect();
+        for prev in &existing.shares {
+            if !kept.contains(&prev.user_id) {
+                state.remote_manager.kick_sessions_by_user(prev.user_id);
+            }
+        }
+    }
+
     Ok(Json(updated))
 }
 
@@ -162,6 +172,9 @@ pub async fn delete_address_book(
     }
 
     state.store.delete_shared_address_book(&guid).await?;
+    for share in &existing.shares {
+        state.remote_manager.kick_sessions_by_user(share.user_id);
+    }
     Ok(Json(json!({ "ok": true })))
 }
 

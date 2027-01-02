@@ -5,7 +5,7 @@
 
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{device, device_group_access, remote_share, user};
-use crate::store::groups::{GROUP_ROLE_MANAGE, normalize_group_role};
+use crate::store::groups::GROUP_ROLE_MANAGE;
 use crate::store::users::User;
 use crate::store::{Store, clean_device_id, now_ts};
 use base64::Engine;
@@ -129,41 +129,6 @@ pub(super) async fn revoke_creator_shares<C: ConnectionTrait>(db: &C, id: i64) -
 }
 
 impl Store {
-    /// Returns true if `viewer` is allowed to manage `device_id` (admin, owner, or group manager).
-    pub async fn can_user_manage_device(&self, viewer: &User, device_id: &str) -> AppResult<bool> {
-        if viewer.is_admin {
-            return Ok(true);
-        }
-        let clean_id = clean_device_id(device_id);
-        if clean_id.is_empty() {
-            return Ok(false);
-        }
-        let Some(dev) = device::Entity::find()
-            .filter(device::Column::DeviceId.eq(&clean_id))
-            .one(self.db())
-            .await?
-        else {
-            return Ok(false);
-        };
-        if dev.status != 1 {
-            return Ok(false);
-        }
-        if dev.user_id == Some(viewer.id) {
-            return Ok(true);
-        }
-        if let Some(gid) = dev.device_group_id
-            && let Some(row) = device_group_access::Entity::find()
-                .filter(device_group_access::Column::GroupId.eq(gid))
-                .filter(device_group_access::Column::UserId.eq(viewer.id))
-                .one(self.db())
-                .await?
-            && normalize_group_role(&row.role) == GROUP_ROLE_MANAGE
-        {
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     pub async fn create_remote_share(
         &self,
         creator: &User,
@@ -416,6 +381,9 @@ impl Store {
             .resolve_web_remote_access_conn(&tx, &creator, &device_id)
             .await?
             .ok_or_else(denied)?;
+        if !access.can_manage {
+            return Err(denied());
+        }
         let read_only =
             access.read_only || normalize_share_permission(&share.permission) != SHARE_PERM_CONTROL;
         let allow_file_transfer = !read_only && share.allow_file_transfer != 0;

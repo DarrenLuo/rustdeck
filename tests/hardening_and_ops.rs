@@ -1940,3 +1940,147 @@ async fn permission_changes_kick_affected_web_remote_sessions() {
     .await;
     assert!(*unaffected.borrow());
 }
+
+#[tokio::test]
+async fn shared_ab_and_admin_demotion_kick_delegated_sessions() {
+    use rustdeck::{build_app_with_remote_manager, remote::RemoteSessionManager};
+    use std::sync::Arc;
+
+    let (_, store) = setup_app_with_config(test_config()).await;
+    let admin = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let owner_admin = store
+        .create_user("owner_admin", "password", "", "", "", true)
+        .await
+        .unwrap();
+    let viewer = store
+        .create_user("ab_viewer", "password", "", "", "", false)
+        .await
+        .unwrap();
+    let admin_token = store.create_token(admin.id, "", "", 1).await.unwrap();
+    let owner_token = store.create_token(owner_admin.id, "", "", 1).await.unwrap();
+    let remote = Arc::new(RemoteSessionManager::new(16));
+    let app = build_app_with_remote_manager(store.clone(), test_config(), None, remote.clone());
+
+    // Create shared address book owned by owner_admin, shared with viewer
+    let ab = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/address-books",
+        Some(&owner_token),
+        Some(json!({
+            "name": "Ops Shared AB",
+            "shares": [{ "user_id": viewer.id, "rule": 1 }]
+        })),
+    )
+    .await;
+    let guid = ab["guid"].as_str().unwrap().to_string();
+
+    // Add peers 700001 and 700002 to the shared AB
+    for peer_id in ["700001", "700002"] {
+        let (st, _, _) = post_json(
+            &app,
+            &format!("/api/ab/peer/add/{guid}"),
+            Some(&owner_token),
+            Some(json!({ "id": peer_id, "hostname": format!("H-{peer_id}") })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. Deleting a peer from shared AB kicks active session on that peer
+    let (_, peer_del_rx) = remote.register_active(&test_remote_ticket(&viewer, "700001"));
+    let (st, _, _) = common::send_raw(
+        &app,
+        Method::DELETE,
+        &format!("/api/ab/peer/{guid}"),
+        Some(&owner_token),
+        Some("application/json"),
+        json!(["700001"]).to_string(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(*peer_del_rx.borrow());
+
+    // 2. Removing a recipient from shared AB shares kicks that recipient's active session
+    let (_, share_rm_rx) = remote.register_active(&test_remote_ticket(&viewer, "700002"));
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/address-books/{guid}"),
+        Some(&owner_token),
+        Some(json!({ "name": "Ops Shared AB", "shares": [] })),
+    )
+    .await;
+    assert!(*share_rm_rx.borrow());
+
+    // Re-share with viewer so we can test admin demotion + shared AB deletion
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/address-books/{guid}"),
+        Some(&owner_token),
+        Some(json!({
+            "name": "Ops Shared AB",
+            "shares": [{ "user_id": viewer.id, "rule": 1 }]
+        })),
+    )
+    .await;
+
+    // 3. Demoting owner_admin kicks:
+    //    (a) their own active session, (b) guest shares they created,
+    //    (c) viewer's delegated session on peer 700002 from owner_admin's shared AB
+    let (_, own_rx) = remote.register_active(&test_remote_ticket(&owner_admin, "700002"));
+    let (_, delegated_rx) = remote.register_active(&test_remote_ticket(&viewer, "700002"));
+    let mut guest = test_remote_ticket(&owner_admin, "700002");
+    guest.user_id = -1;
+    guest.share_id = Some(99);
+    guest.share_creator_user_id = Some(owner_admin.id);
+    let (_, guest_rx) = remote.register_active(&guest);
+
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/users/{}", owner_admin.id),
+        Some(&admin_token),
+        Some(json!({ "is_admin": false })),
+    )
+    .await;
+    assert!(*own_rx.borrow());
+    assert!(*guest_rx.borrow());
+    assert!(*delegated_rx.borrow());
+
+    // 4. Deleting the shared AB kicks remaining recipients
+    let (_, ab_del_rx) = remote.register_active(&test_remote_ticket(&viewer, "700002"));
+    expect_ok_json(
+        &app,
+        Method::DELETE,
+        &format!("/api/console/address-books/{guid}"),
+        Some(&admin_token),
+        None,
+    )
+    .await;
+    assert!(*ab_del_rx.borrow());
+
+    // 5. Device ownership transfer on client login kicks existing session on that device
+    let (_, owner_xfer_rx) = remote.register_active(&test_remote_ticket(&viewer, "700099"));
+    store
+        .record_heartbeat("700099", "uuid-700099", "", true)
+        .await
+        .unwrap();
+    let (st, _, _) = post_json(
+        &app,
+        "/api/login",
+        None,
+        Some(json!({
+            "username": "ab_viewer",
+            "password": "password",
+            "id": "700099",
+            "uuid": "uuid-700099",
+            "type": "access",
+            "deviceInfo": { "name": "BOX", "os": "Linux", "type": "client" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(*owner_xfer_rx.borrow());
+}

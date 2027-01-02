@@ -427,13 +427,16 @@ async fn finish_login(
             })
             .await?;
 
-        if state.config.auto_add_ab
-            && let Some(dev) = upserted
-        {
-            state
-                .store
-                .ensure_device_in_personal_ab(user.id, &dev)
-                .await?;
+        if let Some((dev, owner_changed)) = upserted {
+            if owner_changed {
+                state.remote_manager.kick_sessions_by_device(&dev.id);
+            }
+            if state.config.auto_add_ab {
+                state
+                    .store
+                    .ensure_device_in_personal_ab(user.id, &dev)
+                    .await?;
+            }
         }
     }
 
@@ -547,7 +550,7 @@ pub async fn current_user(
     let device_id = clean_device_id(req.id.as_deref().unwrap_or(""));
     if !device_id.is_empty() {
         let uuid = req.uuid.unwrap_or_default();
-        state
+        if state
             .store
             .touch_device_user_if_unbound(
                 &device_id,
@@ -556,7 +559,10 @@ pub async fn current_user(
                 session.user.is_admin,
                 &client_ip,
             )
-            .await?;
+            .await?
+        {
+            state.remote_manager.kick_sessions_by_device(&device_id);
+        }
     }
 
     Ok(Json(UserPayload::from(session.user)))

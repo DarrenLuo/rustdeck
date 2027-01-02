@@ -1462,3 +1462,91 @@ async fn test_oidc_full_web_pkce_native_poll_and_collision_safety() {
     .await;
     assert_eq!(st, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn group_manager_demoted_to_control_cannot_keep_active_share() {
+    let (app, _store) = setup_app_with_config(test_config()).await;
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+
+    let manager = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/users",
+        Some(&admin_token),
+        Some(json!({ "username": "mgr_share", "password": "Password123!", "is_admin": false })),
+    )
+    .await;
+    let manager_id = manager["id"].as_i64().unwrap();
+
+    let group = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/groups",
+        Some(&admin_token),
+        Some(json!({
+            "name": "Share-Demote-Group",
+            "members": [{ "user_id": manager_id, "role": "manage" }]
+        })),
+    )
+    .await;
+    let group_id = group["id"].as_i64().unwrap();
+
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices",
+        Some(&admin_token),
+        Some(json!({ "id": "400099", "device_group_id": group_id })),
+    )
+    .await;
+
+    let manager_token = login_as(&app, "mgr_share", "Password123!").await;
+    let created = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/400099/shares",
+        Some(&manager_token),
+        Some(json!({
+            "label": "Manager Delegated Share",
+            "permission": "view_only",
+            "expires_in_secs": 900,
+            "max_uses": 3
+        })),
+    )
+    .await;
+    let share_token = created["token"].as_str().unwrap().to_string();
+
+    // Active while creator still holds `manage`
+    let first = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/public/share/ticket",
+        None,
+        Some(json!({ "token": share_token, "guest_name": "BeforeDemote" })),
+    )
+    .await;
+    assert!(first["ticket"].as_str().unwrap().len() >= 24);
+
+    // Admin demotes creator from `manage` -> `control`
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &format!("/api/console/groups/{group_id}"),
+        Some(&admin_token),
+        Some(json!({
+            "name": "Share-Demote-Group",
+            "members": [{ "user_id": manager_id, "role": "control" }]
+        })),
+    )
+    .await;
+
+    // Previously issued guest share must now be rejected (creator no longer has `manage`)
+    let (st, _, _) = post_json(
+        &app,
+        "/api/public/share/ticket",
+        None,
+        Some(json!({ "token": share_token, "guest_name": "AfterDemote" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}

@@ -4,9 +4,8 @@
 //! `connect-src 'self'` CSP), caches results for 6 hours, honors `RUSTDESK_UPDATE_CHECK=false`
 //! for air-gapped environments, and fails silently when offline.
 
-use super::require_admin;
 use crate::{
-    api::{AppState, AuthSession},
+    api::{AdminSession, AppState},
     error::AppResult,
     store::now_ts,
 };
@@ -199,10 +198,9 @@ pub struct UpdateCheckQuery {
 
 pub async fn check_update(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Query(query): Query<UpdateCheckQuery>,
 ) -> AppResult<Json<UpdateCheckResponse>> {
-    require_admin(&session)?;
     let force = query
         .force
         .as_deref()

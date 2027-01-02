@@ -1,6 +1,5 @@
-use super::require_admin;
 use crate::{
-    api::{AppState, AuthSession, parse_json_body},
+    api::{AdminSession, AppState, AuthSession, parse_json_body},
     error::{AppError, AppResult},
     store::{UpdateUserInput, User},
 };
@@ -71,10 +70,9 @@ pub async fn list_users(
 
 pub async fn create_user(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     body: Bytes,
 ) -> AppResult<Json<User>> {
-    require_admin(&session)?;
     let req: CreateUserRequest = parse_json_body(&body)?;
     let username = req.username.trim();
     if username.is_empty() {
@@ -96,11 +94,10 @@ pub async fn create_user(
 
 pub async fn update_user(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> AppResult<Json<User>> {
-    require_admin(&session)?;
     let req: UpdateUserRequest = parse_json_body(&body)?;
     let new_password = req.password.filter(|p| !p.is_empty());
     let password_changed = new_password.is_some();
@@ -119,10 +116,16 @@ pub async fn update_user(
             },
         )
         .await?;
-    if user.status != 1 {
+    let demoted = was_admin && !user.is_admin;
+    if user.status != 1 || demoted {
         state.remote_manager.kick_sessions_by_share_creator(user.id);
     }
-    if user.status != 1 || password_changed || (was_admin && !user.is_admin) {
+    if demoted && let Ok(peer_ids) = state.store.list_owned_shared_ab_peer_ids(user.id).await {
+        for peer_id in peer_ids {
+            state.remote_manager.kick_sessions_by_device(&peer_id);
+        }
+    }
+    if user.status != 1 || password_changed || demoted {
         state.remote_manager.kick_sessions_by_user(user.id);
     }
     Ok(Json(user))
@@ -130,10 +133,9 @@ pub async fn update_user(
 
 pub async fn delete_user(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(session): AdminSession,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     if id == session.user.id {
         return Err(AppError::bad_request("Cannot delete current user"));
     }
@@ -145,10 +147,9 @@ pub async fn delete_user(
 
 pub async fn reset_user_2fa(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let _ = state.store.get_user_by_id(id).await?;
     state.store.disable_totp(id).await?;
     Ok(Json(json!({ "ok": true })))

@@ -410,120 +410,73 @@ impl From<&User> for UserPayload {
 #[derive(Debug, Clone)]
 pub struct AuthSession(pub TokenSession);
 
-fn enforce_pat_route_scope(
-    session: &TokenSession,
-    method: &axum::http::Method,
-    path: &str,
-) -> AppResult<()> {
+/// Authenticated administrator session extracted from `Authorization: Bearer <token>`.
+/// Replaces manual `require_admin(&session)?` calls with a compile-time typed boundary.
+#[derive(Debug, Clone)]
+pub struct AdminSession(pub TokenSession);
+
+/// Route-attached Personal Access Token permission policy.
+/// Defaults to [`PatPolicy::Never`] (fail-closed) when not explicitly attached to a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PatPolicy {
+    /// PATs can never access this route (even with `admin` scope).
+    Never,
+    /// Only admin PATs holding `admin` scope.
+    AdminOnly,
+    DevicesRead,
+    DevicesWrite,
+    DevicesWol,
+    DevicesBatch,
+    SharesWrite,
+    AuditsRead,
+}
+
+pub(crate) fn check_pat_policy(session: &TokenSession, policy: PatPolicy) -> AppResult<()> {
     if !session.is_pat() {
         return Ok(());
     }
-
-    // PATs can NEVER modify passwords, 2FA settings, active sessions, or mint/revoke PATs
-    if path == "/api/logout"
-        || path == "/api/console/change-password"
-        || path.starts_with("/api/console/2fa")
-        || path.starts_with("/api/console/tokens")
-        || path.starts_with("/api/console/sessions")
-    {
+    if policy == PatPolicy::Never {
         return Err(AppError::forbidden(
             "Personal Access Tokens cannot access account security or credential endpoints",
         ));
     }
-
     if session.user.is_admin && session.has_pat_scope(SCOPE_ADMIN) {
         return Ok(());
     }
-
-    let is_get = *method == axum::http::Method::GET;
-    let is_post = *method == axum::http::Method::POST;
-    let is_put = *method == axum::http::Method::PUT;
-    let is_delete = *method == axum::http::Method::DELETE;
-
-    // 1. Read-only fleet & overview inspection
-    if is_get
-        && (path == "/api/console/overview"
-            || path == "/api/console/events"
-            || path == "/api/console/devices"
-            || path == "/api/console/devices/active-conns"
-            || path.ends_with("/timeline") && path.starts_with("/api/console/devices/")
-            || path == "/api/console/groups"
-            || path == "/api/console/strategies"
-            || path == "/api/peers"
-            || path == "/api/device-group/accessible"
-            || path == "/api/users")
-    {
-        if session.has_pat_scope(SCOPE_DEVICES_READ) || session.has_pat_scope(SCOPE_DEVICES_WRITE) {
-            return Ok(());
+    let allowed = match policy {
+        PatPolicy::Never | PatPolicy::AdminOnly => false,
+        PatPolicy::DevicesRead => {
+            session.has_pat_scope(SCOPE_DEVICES_READ) || session.has_pat_scope(SCOPE_DEVICES_WRITE)
         }
-        return Err(AppError::forbidden(
-            "Personal Access Token requires 'devices:read' scope",
-        ));
-    }
-
-    // 2. Wake-on-LAN
-    if is_post && path.starts_with("/api/console/devices/") && path.ends_with("/wol") {
-        if session.has_pat_scope(SCOPE_DEVICES_WOL) || session.has_pat_scope(SCOPE_DEVICES_WRITE) {
-            return Ok(());
+        PatPolicy::DevicesWrite => session.has_pat_scope(SCOPE_DEVICES_WRITE),
+        PatPolicy::DevicesWol => {
+            session.has_pat_scope(SCOPE_DEVICES_WOL) || session.has_pat_scope(SCOPE_DEVICES_WRITE)
         }
-        return Err(AppError::forbidden(
-            "Personal Access Token requires 'devices:wol' or 'devices:write' scope",
-        ));
-    }
-
-    // 3. Batch operations (handler enforces finer check when only devices:wol is held)
-    if is_post && path == "/api/console/devices/batch" {
-        if session.has_pat_scope(SCOPE_DEVICES_WRITE) || session.has_pat_scope(SCOPE_DEVICES_WOL) {
-            return Ok(());
+        PatPolicy::DevicesBatch => {
+            session.has_pat_scope(SCOPE_DEVICES_WRITE) || session.has_pat_scope(SCOPE_DEVICES_WOL)
         }
-        return Err(AppError::forbidden(
-            "Personal Access Token requires 'devices:write' (or 'devices:wol' for wake) scope",
-        ));
+        PatPolicy::SharesWrite => session.has_pat_scope(SCOPE_SHARES_WRITE),
+        PatPolicy::AuditsRead => session.has_pat_scope(SCOPE_AUDITS_READ),
+    };
+    if allowed {
+        return Ok(());
     }
-
-    // 4. Guest share links
-    if (is_get && path == "/api/console/shares")
-        || (is_post && path.starts_with("/api/console/devices/") && path.ends_with("/shares"))
-        || (is_delete && path.starts_with("/api/console/shares/"))
-    {
-        if session.has_pat_scope(SCOPE_SHARES_WRITE) {
-            return Ok(());
+    let msg = match policy {
+        PatPolicy::DevicesRead => "Personal Access Token requires 'devices:read' scope",
+        PatPolicy::DevicesWrite => "Personal Access Token requires 'devices:write' scope",
+        PatPolicy::DevicesWol => {
+            "Personal Access Token requires 'devices:wol' or 'devices:write' scope"
         }
-        return Err(AppError::forbidden(
-            "Personal Access Token requires 'shares:write' scope",
-        ));
-    }
-
-    // 5. Device mutations & live disconnect
-    if (is_put && path == "/api/audit")
-        || (is_post && path == "/api/console/devices")
-        || ((is_put || is_delete) && path.starts_with("/api/console/devices/"))
-        || (is_post
-            && path.starts_with("/api/console/devices/")
-            && (path.ends_with("/claim") || path.ends_with("/disconnect")))
-    {
-        if session.has_pat_scope(SCOPE_DEVICES_WRITE) {
-            return Ok(());
+        PatPolicy::DevicesBatch => {
+            "Personal Access Token requires 'devices:write' (or 'devices:wol' for wake) scope"
         }
-        return Err(AppError::forbidden(
-            "Personal Access Token requires 'devices:write' scope",
-        ));
-    }
-
-    // 6. Audit logs read / CSV export
-    if is_get && (path == "/api/console/audits" || path == "/api/console/audits/export") {
-        if session.has_pat_scope(SCOPE_AUDITS_READ) {
-            return Ok(());
+        PatPolicy::SharesWrite => "Personal Access Token requires 'shares:write' scope",
+        PatPolicy::AuditsRead => "Personal Access Token requires 'audits:read' scope",
+        PatPolicy::AdminOnly | PatPolicy::Never => {
+            "Personal Access Token lacks required permission scope for this endpoint"
         }
-        return Err(AppError::forbidden(
-            "Personal Access Token requires 'audits:read' scope",
-        ));
-    }
-
-    // Fail-closed for all other endpoints (address books, admin CRUD, Web Remote, etc.)
-    Err(AppError::forbidden(
-        "Personal Access Token lacks required permission scope for this endpoint",
-    ))
+    };
+    Err(AppError::forbidden(msg))
 }
 
 impl FromRequestParts<AppState> for AuthSession {
@@ -543,7 +496,12 @@ impl FromRequestParts<AppState> for AuthSession {
                 Err(AppError::Internal(msg)) => return Err(AppError::Internal(msg)),
                 Err(_) => return Err(AppError::unauthorized("Unauthorized")),
             };
-            enforce_pat_route_scope(&session, &parts.method, parts.uri.path())?;
+            let policy = parts
+                .extensions
+                .get::<PatPolicy>()
+                .copied()
+                .unwrap_or(PatPolicy::Never);
+            check_pat_policy(&session, policy)?;
             return Ok(AuthSession(session));
         }
 
@@ -553,6 +511,21 @@ impl FromRequestParts<AppState> for AuthSession {
             Err(_) => return Err(AppError::unauthorized("Unauthorized")),
         };
         Ok(AuthSession(session))
+    }
+}
+
+impl FromRequestParts<AppState> for AdminSession {
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        let AuthSession(session) = AuthSession::from_request_parts(parts, state).await?;
+        if !session.user.is_admin {
+            return Err(AppError::forbidden("Admin permission required"));
+        }
+        Ok(AdminSession(session))
     }
 }
 
@@ -843,7 +816,10 @@ pub fn router(state: AppState) -> Router {
         // RustDesk Auth & OIDC SSO (Web + Native RustDesk clients)
         .route("/api/login-options", get(auth::login_options))
         .route("/api/login", post(auth::login))
-        .route("/api/currentUser", post(auth::current_user))
+        .route(
+            "/api/currentUser",
+            post(auth::current_user).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
         .route("/api/logout", post(auth::logout))
         .route("/api/public/oidc/providers", get(oidc::public_providers))
         .route("/api/oidc/web/start/{name}", get(oidc::web_start))
@@ -888,24 +864,71 @@ pub fn router(state: AppState) -> Router {
         // RustDesk Accessible Groups / Users / Peers
         .route(
             "/api/device-group/accessible",
-            get(group::accessible_device_groups),
+            get(group::accessible_device_groups).layer(axum::Extension(PatPolicy::DevicesRead)),
         )
-        .route("/api/users", get(group::list_users))
-        .route("/api/peers", get(group::list_peers))
+        .route(
+            "/api/users",
+            get(group::list_users).layer(axum::Extension(PatPolicy::DevicesRead)),
+        )
+        .route(
+            "/api/peers",
+            get(group::list_peers).layer(axum::Extension(PatPolicy::DevicesRead)),
+        )
         // RustDesk Address Book v2 & Legacy v1
-        .route("/api/ab/personal", post(ab::personal))
-        .route("/api/ab/settings", post(ab::settings))
-        .route("/api/ab/shared/profiles", post(ab::shared_profiles))
-        .route("/api/ab/peers", post(ab::list_peers))
-        .route("/api/ab/tags/{guid}", post(ab::list_tags))
-        .route("/api/ab/peer/add/{guid}", post(ab::add_peer))
-        .route("/api/ab/peer/update/{guid}", put(ab::update_peer))
-        .route("/api/ab/peer/{guid}", delete(ab::delete_peers))
-        .route("/api/ab/tag/add/{guid}", post(ab::add_tag))
-        .route("/api/ab/tag/rename/{guid}", put(ab::rename_tag))
-        .route("/api/ab/tag/update/{guid}", put(ab::update_tag))
-        .route("/api/ab/tag/{guid}", delete(ab::delete_tags))
-        .route("/api/ab", get(ab::legacy_get).post(ab::legacy_post))
+        .route(
+            "/api/ab/personal",
+            post(ab::personal).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/settings",
+            post(ab::settings).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/shared/profiles",
+            post(ab::shared_profiles).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/peers",
+            post(ab::list_peers).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/tags/{guid}",
+            post(ab::list_tags).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/peer/add/{guid}",
+            post(ab::add_peer).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/peer/update/{guid}",
+            put(ab::update_peer).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/peer/{guid}",
+            delete(ab::delete_peers).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/tag/add/{guid}",
+            post(ab::add_tag).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/tag/rename/{guid}",
+            put(ab::rename_tag).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/tag/update/{guid}",
+            put(ab::update_tag).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab/tag/{guid}",
+            delete(ab::delete_tags).layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
+        .route(
+            "/api/ab",
+            get(ab::legacy_get)
+                .post(ab::legacy_post)
+                .layer(axum::Extension(PatPolicy::AdminOnly)),
+        )
         // Web Management Console API
         .merge(console::router(state.config.max_body_bytes))
         .fallback(serve_spa)

@@ -244,7 +244,7 @@ pub async fn delete_peers(
     Path(guid): Path<String>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
-    let (_ab, rule) = state
+    let (ab, rule) = state
         .store
         .check_ab_permission(&guid, &session.user)
         .await?;
@@ -261,6 +261,11 @@ pub async fn delete_peers(
 
     if !ids.is_empty() {
         state.store.delete_ab_peers(&guid, &ids).await?;
+        if !ab.is_personal {
+            for id in &ids {
+                state.remote_manager.kick_sessions_by_device(id);
+            }
+        }
     }
 
     Ok((StatusCode::OK, ""))

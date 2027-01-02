@@ -604,6 +604,26 @@ impl Store {
             .await?;
         Ok(())
     }
+
+    pub async fn list_owned_shared_ab_peer_ids(
+        &self,
+        owner_user_id: i64,
+    ) -> AppResult<Vec<String>> {
+        let shared_guids = address_book::Entity::find()
+            .select_only()
+            .column(address_book::Column::Guid)
+            .filter(address_book::Column::OwnerUserId.eq(owner_user_id))
+            .filter(address_book::Column::IsPersonal.eq(0))
+            .into_query();
+        let ids: Vec<String> = ab_peer::Entity::find()
+            .select_only()
+            .column(ab_peer::Column::PeerId)
+            .filter(ab_peer::Column::AbGuid.in_subquery(shared_guids))
+            .into_tuple::<String>()
+            .all(self.db())
+            .await?;
+        Ok(ids)
+    }
 }
 
 #[tokio::test]

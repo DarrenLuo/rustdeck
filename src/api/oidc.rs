@@ -4,7 +4,7 @@
 //! - Admin Console OIDC Provider CRUD (`/api/console/oidc/providers`)
 
 use crate::{
-    api::{AppState, AuthSession, ClientIp, UserPayload, console::require_admin, parse_json_body},
+    api::{AdminSession, AppState, ClientIp, UserPayload, parse_json_body},
     error::{AppError, AppResult},
     notify,
     oidc::{OidcFlowKind, VerifiedLogin, build_authorization_url, percent_encode},
@@ -457,6 +457,12 @@ pub async fn callback(
 
     if was_admin && !user.is_admin {
         state.remote_manager.kick_sessions_by_user(user.id);
+        state.remote_manager.kick_sessions_by_share_creator(user.id);
+        if let Ok(peer_ids) = state.store.list_owned_shared_ab_peer_ids(user.id).await {
+            for peer_id in peer_ids {
+                state.remote_manager.kick_sessions_by_device(&peer_id);
+            }
+        }
     }
     let login = VerifiedLogin {
         user_id: user.id,
@@ -545,7 +551,7 @@ async fn finish_login(state: &AppState, login: VerifiedLogin) -> AppResult<(Stri
         .await?;
 
     if !eff_device_id.is_empty()
-        && let Ok(Some(dev)) = state
+        && let Ok(Some((dev, owner_changed))) = state
             .store
             .upsert_device_on_login(LoginDeviceUpsert {
                 device_id: eff_device_id.clone(),
@@ -557,12 +563,16 @@ async fn finish_login(state: &AppState, login: VerifiedLogin) -> AppResult<(Stri
                 ip: eff_ip.clone(),
             })
             .await
-        && state.config.auto_add_ab
     {
-        let _ = state
-            .store
-            .ensure_device_in_personal_ab(user.id, &dev)
-            .await;
+        if owner_changed {
+            state.remote_manager.kick_sessions_by_device(&dev.id);
+        }
+        if state.config.auto_add_ab {
+            let _ = state
+                .store
+                .ensure_device_in_personal_ab(user.id, &dev)
+                .await;
+        }
     }
 
     let _ = state
@@ -664,19 +674,17 @@ pub async fn native_auth_query(
 
 pub async fn admin_list_providers(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let list = state.store.list_oidc_providers().await?;
     Ok(Json(json!({ "data": list })))
 }
 
 pub async fn admin_create_provider(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     body: Bytes,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let req: UpsertOidcProviderInput = parse_json_body(&body)?;
     let created = state.store.create_oidc_provider(req).await?;
     Ok(Json(json!(created)))
@@ -684,11 +692,10 @@ pub async fn admin_create_provider(
 
 pub async fn admin_update_provider(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let req: UpsertOidcProviderInput = parse_json_body(&body)?;
     let (updated, previous_issuer) = state.store.update_oidc_provider(id, req).await?;
     state
@@ -702,10 +709,9 @@ pub async fn admin_update_provider(
 
 pub async fn admin_delete_provider(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     let issuer = state.store.delete_oidc_provider(id).await?;
     state.oidc_flows.invalidate_provider_caches(&issuer);
     Ok(Json(json!({ "ok": true })))

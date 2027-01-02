@@ -16,7 +16,7 @@ impl Store {
     pub async fn upsert_device_on_login(
         &self,
         input: LoginDeviceUpsert,
-    ) -> AppResult<Option<Device>> {
+    ) -> AppResult<Option<(Device, bool)>> {
         let clean_id = clean_device_id(&input.device_id);
         if clean_id.is_empty() {
             return Ok(None);
@@ -36,6 +36,7 @@ impl Store {
             .one(&tx)
             .await?;
 
+        let mut owner_changed = false;
         let saved = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
             // Reject explicit UUID mismatches unconditionally; for older/minimal clients that
@@ -107,6 +108,7 @@ impl Store {
             if active.user_id.as_ref() != &Some(input.user_id) {
                 crate::store::shares::revoke_device_shares(&tx, &clean_id).await?;
                 active.user_id = Set(Some(input.user_id));
+                owner_changed = true;
             }
             active.hostname = Set(hostname);
             active.os = Set(os);
@@ -154,7 +156,7 @@ impl Store {
             now,
             DEFAULT_ONLINE_TIMEOUT,
         );
-        Ok(Some(dev))
+        Ok(Some((dev, owner_changed)))
     }
 
     /// Live metadata is overlaid on peers at read time, after checking viewer access.
@@ -361,6 +363,7 @@ impl Store {
 
     /// Touches a device on `/api/currentUser`, binding `user_id` only if the device
     /// is currently unbound (and not in an unauthorized group) or does not yet exist.
+    /// Returns `Ok(true)` if an unbound device was claimed (changing ownership).
     pub async fn touch_device_user_if_unbound(
         &self,
         device_id: &str,
@@ -368,10 +371,10 @@ impl Store {
         user_id: i64,
         is_admin: bool,
         ip: &str,
-    ) -> AppResult<()> {
+    ) -> AppResult<bool> {
         let clean_id = clean_device_id(device_id);
         if clean_id.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let now = now_ts();
@@ -385,10 +388,11 @@ impl Store {
             .one(&tx)
             .await?;
 
+        let mut owner_changed = false;
         if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
             if !ex_uuid.is_empty() && ex_uuid != in_uuid {
-                return Ok(());
+                return Ok(false);
             }
             let can_claim_unbound = if ex.user_id.is_some() || ex.status != 1 {
                 false
@@ -413,6 +417,7 @@ impl Store {
             if can_claim_unbound {
                 crate::store::shares::revoke_device_shares(&tx, &clean_id).await?;
                 active.user_id = Set(Some(user_id));
+                owner_changed = true;
             }
             active.uuid = Set(final_uuid);
             active.ip = Set(final_ip);
@@ -448,7 +453,7 @@ impl Store {
         }
 
         tx.commit().await?;
-        Ok(())
+        Ok(owner_changed)
     }
 }
 

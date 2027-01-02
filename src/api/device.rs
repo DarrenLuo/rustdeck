@@ -227,20 +227,12 @@ pub async fn update_audit(
     headers: HeaderMap,
     body: Bytes,
 ) -> AppResult<Response> {
-    use crate::store::entities::{
-        audit_log::{Column, Entity},
-        device, device_group_access,
-    };
-    use sea_orm::{
-        ColumnTrait, Condition, EntityTrait, QueryFilter, QuerySelect, QueryTrait, sea_query::Expr,
-    };
-
     let session = if headers.contains_key(header::AUTHORIZATION) {
         let token =
             extract_bearer_token(&headers).ok_or_else(|| AppError::unauthorized("Unauthorized"))?;
         let session = if token.starts_with(crate::store::PAT_PREFIX) {
             let session = state.store.validate_api_token(token, &client_ip).await?;
-            super::enforce_pat_route_scope(&session, &axum::http::Method::PUT, "/api/audit")?;
+            super::check_pat_policy(&session, super::PatPolicy::DevicesWrite)?;
             session
         } else {
             state.store.validate_token(token).await?
@@ -260,44 +252,11 @@ pub async fn update_audit(
         return Err(AppError::bad_request("Missing guid"));
     }
     let note = req.note.unwrap_or_default();
-    let note = if session.is_none() {
-        crate::store::truncate_chars(note.trim(), 2048)
-    } else {
-        note.trim()
-    };
-    // Apply authorization on the UPDATE itself so concurrent changes in group
-    // membership, device ownership or the note cannot invalidate a prior read.
-    let mut update = Entity::update_many()
-        .col_expr(Column::Note, Expr::value(note))
-        .filter(Column::Guid.eq(guid));
-    if let Some(session) = session {
-        if !session.user.is_admin {
-            let groups = device_group_access::Entity::find()
-                .select_only()
-                .column(device_group_access::Column::GroupId)
-                .filter(device_group_access::Column::UserId.eq(session.user.id))
-                .into_query();
-            let devices = device::Entity::find()
-                .select_only()
-                .column(device::Column::DeviceId)
-                .filter(
-                    Condition::any()
-                        .add(device::Column::UserId.eq(session.user.id))
-                        .add(device::Column::DeviceGroupId.in_subquery(groups)),
-                )
-                .into_query();
-            update = update
-                .filter(Column::AuditType.ne("login"))
-                .filter(Column::DeviceId.in_subquery(devices));
-        }
-    } else {
-        let now = crate::store::now_ts();
-        update = update
-            .filter(Column::AuditType.is_in(["conn", "file"]))
-            .filter(Column::Note.eq(""))
-            .filter(Column::CreatedAt.between(now - 86_400, now));
-    }
-    if update.exec(state.store.db()).await?.rows_affected == 0 {
+    let updated = state
+        .store
+        .update_audit_note_scoped(session.as_ref().map(|s| &s.user), guid, &note)
+        .await?;
+    if !updated {
         return Err(AppError::forbidden("Audit note cannot be updated"));
     }
 

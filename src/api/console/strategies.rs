@@ -1,6 +1,5 @@
-use super::require_admin;
 use crate::{
-    api::{AppState, AuthSession, parse_json_body},
+    api::{AdminSession, AppState, AuthSession, parse_json_body},
     error::{AppError, AppResult},
     store::Strategy,
 };
@@ -33,10 +32,9 @@ pub async fn list_strategies(
 
 pub async fn create_strategy(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     body: Bytes,
 ) -> AppResult<Json<Strategy>> {
-    require_admin(&session)?;
     let req: StrategyUpsertRequest = parse_json_body(&body)?;
     let name = req.name.trim();
     if name.is_empty() {
@@ -52,11 +50,10 @@ pub async fn create_strategy(
 
 pub async fn update_strategy(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
     body: Bytes,
 ) -> AppResult<Json<Strategy>> {
-    require_admin(&session)?;
     let req: StrategyUpsertRequest = parse_json_body(&body)?;
     let name = req.name.trim();
     if name.is_empty() {
@@ -72,10 +69,9 @@ pub async fn update_strategy(
 
 pub async fn delete_strategy(
     State(state): State<AppState>,
-    AuthSession(session): AuthSession,
+    AdminSession(_session): AdminSession,
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
-    require_admin(&session)?;
     state.store.delete_strategy(id).await?;
     Ok(Json(json!({ "ok": true })))
 }

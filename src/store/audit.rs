@@ -1,7 +1,8 @@
+use super::fleet_scope;
 use super::truncate_chars;
 use crate::error::AppResult;
-use crate::store::entities::{audit_log, device, device_group_access};
-use crate::store::{Store, clean_device_id, now_ts};
+use crate::store::entities::{audit_log, device};
+use crate::store::{Store, User, clean_device_id, now_ts};
 use sea_orm::sea_query::{Expr, Func, LikeExpr, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
@@ -141,6 +142,44 @@ impl Store {
         Ok((guid, true))
     }
 
+    /// Updates an audit entry note under viewer RBAC (or the 24h unauthenticated daemon window).
+    /// Returns `Ok(true)` if the row was updated.
+    pub async fn update_audit_note_scoped(
+        &self,
+        viewer: Option<&User>,
+        guid: &str,
+        note: &str,
+    ) -> AppResult<bool> {
+        use audit_log::{Column, Entity};
+        let note = if viewer.is_none() {
+            truncate_chars(note.trim(), 2048)
+        } else {
+            note.trim()
+        };
+        let mut update = Entity::update_many()
+            .col_expr(Column::Note, Expr::value(note))
+            .filter(Column::Guid.eq(guid));
+        if let Some(user) = viewer {
+            if !user.is_admin {
+                let devices = device::Entity::find()
+                    .select_only()
+                    .column(device::Column::DeviceId)
+                    .filter(fleet_scope(user.id))
+                    .into_query();
+                update = update
+                    .filter(Column::AuditType.ne("login"))
+                    .filter(Column::DeviceId.in_subquery(devices));
+            }
+        } else {
+            let now = now_ts();
+            update = update
+                .filter(Column::AuditType.is_in(["conn", "file"]))
+                .filter(Column::Note.eq(""))
+                .filter(Column::CreatedAt.between(now - 86_400, now));
+        }
+        Ok(update.exec(self.db()).await?.rows_affected > 0)
+    }
+
     /// Lists recent audit logs (newest first).
     pub async fn list_audit_logs(&self, limit: usize) -> AppResult<Vec<AuditLog>> {
         let limit = limit.clamp(1, 2000) as u64;
@@ -187,21 +226,13 @@ impl Store {
             let mut has_clause = false;
 
             if let Some(uid) = query.allowed_user_id {
-                let user_groups = device_group_access::Entity::find()
-                    .select_only()
-                    .column(device_group_access::Column::GroupId)
-                    .filter(device_group_access::Column::UserId.eq(uid))
-                    .into_query();
-                let accessible_devices =
-                    || {
-                        device::Entity::find()
-                            .select_only()
-                            .column(device::Column::DeviceId)
-                            .filter(Condition::any().add(device::Column::UserId.eq(uid)).add(
-                                device::Column::DeviceGroupId.in_subquery(user_groups.clone()),
-                            ))
-                            .into_query()
-                    };
+                let accessible_devices = || {
+                    device::Entity::find()
+                        .select_only()
+                        .column(device::Column::DeviceId)
+                        .filter(fleet_scope(uid))
+                        .into_query()
+                };
                 scope = scope.add(
                     Condition::all()
                         .add(audit_log::Column::AuditType.ne("login"))
