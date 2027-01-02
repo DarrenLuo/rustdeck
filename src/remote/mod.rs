@@ -4,6 +4,8 @@
 //! (supporting instant administrator kick), and delegates wire protocol handling to
 //! [`peer_session`] and [`wire`].
 
+pub(crate) mod auth;
+pub(crate) mod dial;
 pub mod file_channel;
 pub mod peer_session;
 pub mod terminal_session;

@@ -7,9 +7,9 @@
 //! the active session's verified in-memory credential (zero extra password prompts)
 //! and streaming chunks strictly in memory with bounded queues (zero server disk staging).
 
-use crate::remote::peer_session::{
-    RemoteNetworkTarget, VerifiedCredential, establish_and_handshake_peer_quiet, wait_for_peer_hash,
-};
+use crate::remote::auth::VerifiedCredential;
+use crate::remote::dial::{establish_and_handshake_peer_quiet, wait_for_peer_hash};
+use crate::remote::peer_session::RemoteNetworkTarget;
 use crate::remote::wire::{
     FileEntryInfo, FileTransferInit, PeerFileResponse, PeerLoginOutcome, PeerLoginRequest,
     PeerMessage, PeerMisc, decompress_zstd_bounded, encode_file_cancel, encode_file_create_dir,

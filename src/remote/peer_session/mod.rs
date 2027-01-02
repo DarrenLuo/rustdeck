@@ -9,13 +9,7 @@ mod input;
 mod media;
 mod protocol;
 
-pub(crate) use connect::{
-    PeerReader, PeerWriter, VerifiedCredential, establish_and_handshake_peer,
-    establish_and_handshake_peer_quiet,
-};
-pub(super) use connect::{
-    decode_saved_prehash, is_two_factor_challenge, save_password, wait_for_peer_hash,
-};
+pub(crate) use crate::remote::dial::{PeerReader, PeerWriter};
 pub(crate) use protocol::send_ws_json;
 pub use protocol::{BridgeSessionParams, RemoteNetworkTarget, SessionOutcome};
 pub(super) use protocol::{WsHeartbeat, send_ws_message, write_ws_batch};
