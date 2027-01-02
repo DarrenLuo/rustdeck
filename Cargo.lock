@@ -2778,8 +2778,10 @@ dependencies = [
  "futures-util",
  "hex",
  "http-body-util",
+ "ipnet",
  "jsonwebtoken",
  "mime_guess",
+ "percent-encoding",
  "prost",
  "qrcode",
  "rand 0.9.5",
@@ -2788,10 +2790,12 @@ dependencies = [
  "ruzstd",
  "sea-orm",
  "sea-orm-migration",
+ "semver",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "socket2",
+ "subtle",
  "tokio",
  "totp-rs",
  "tower",
@@ -2801,6 +2805,7 @@ dependencies = [
  "url",
  "uuid",
  "xsalsa20poly1305",
+ "zeroize",
 ]
 
 [[package]]

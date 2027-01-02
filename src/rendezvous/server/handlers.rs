@@ -8,9 +8,7 @@ use super::{
     send_ctrl_frame, send_to_peer,
 };
 use crate::error::AppResult;
-use crate::rendezvous::acl::{AclDecision, evaluate_signaling_acl};
-use crate::rendezvous::keys::sign_id_pk;
-use crate::rendezvous::wire::{
+use crate::protocol::{
     FAILURE_ID_NOT_EXIST, FAILURE_LICENSE_MISMATCH, FAILURE_OFFLINE, FetchLocalAddrMsg,
     IceCandidateMsg, LocalAddrMsg, MAX_PEER_UUID_LEN, NAT_SYMMETRIC, PEER_PUBLIC_KEY_LEN,
     PunchHoleMsg, PunchHoleRequestMsg, PunchHoleResponseMsg, PunchHoleSentMsg,
@@ -20,7 +18,8 @@ use crate::rendezvous::wire::{
     encode_punch_hole, encode_punch_hole_response, encode_relay_response, is_valid_peer_id,
     normalize_socket_addr, validate_relay_uuid,
 };
-use crate::store::unmap_ipv4;
+use crate::rendezvous::acl::{AclDecision, evaluate_signaling_acl};
+use crate::rendezvous::keys::sign_id_pk;
 use rand::RngCore;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -136,7 +135,7 @@ async fn check_ip_reg_pk_limit(core: &RendezvousCore, ip: IpAddr) -> bool {
 
 pub(super) async fn handle_register_pk(
     core: &RendezvousCore,
-    rk: &crate::rendezvous::wire::RegisterPkMsg,
+    rk: &crate::protocol::RegisterPkMsg,
     transport: PeerTransport,
 ) -> i32 {
     // Official client "Change ID" probe sends `RegisterPk { old_id, id, uuid, pk: [] }`
@@ -246,12 +245,15 @@ async fn record_punch_grant(core: &RendezvousCore, ctrl_ip: IpAddr, peer_id: &st
     {
         grants.remove(&oldest);
     }
-    grants.insert((unmap_ipv4(ctrl_ip), peer_id.to_string()), Instant::now());
+    grants.insert(
+        (ctrl_ip.to_canonical(), peer_id.to_string()),
+        Instant::now(),
+    );
 }
 
 async fn has_valid_punch_grant(core: &RendezvousCore, ctrl_ip: IpAddr, peer_id: &str) -> bool {
     let mut grants = core.punch_grants.lock().await;
-    let key = (unmap_ipv4(ctrl_ip), peer_id.to_string());
+    let key = (ctrl_ip.to_canonical(), peer_id.to_string());
     if let Some(ts) = grants.get(&key) {
         if ts.elapsed() < PUNCH_GRANT_TTL {
             return true;
@@ -362,7 +364,7 @@ pub(super) async fn handle_punch_hole_request(
         PendingController {
             tx: ctrl_tx.clone(),
             target_peer_id: req.id.clone(),
-            expected_peer_ip: unmap_ipv4(peer_addr.ip()),
+            expected_peer_ip: peer_addr.ip().to_canonical(),
             is_secured,
             created_at: Instant::now(),
             conn_id,
@@ -496,7 +498,7 @@ pub(super) async fn handle_punch_hole_sent(
 
     // Strict peer identity & source IP verification on BOTH UDP and TCP to prevent spoofing,
     // reflection amplification, and relay redirection.
-    if phs.id != expected_peer_id || unmap_ipv4(peer_observed_addr.ip()) != expected_peer_ip {
+    if phs.id != expected_peer_id || peer_observed_addr.ip().to_canonical() != expected_peer_ip {
         debug!(
             peer_id = %phs.id,
             expected_id = %expected_peer_id,
@@ -564,7 +566,7 @@ pub(super) async fn handle_local_addr(
         return;
     };
 
-    if la.id != expected_peer_id || unmap_ipv4(peer_observed_addr.ip()) != expected_peer_ip {
+    if la.id != expected_peer_id || peer_observed_addr.ip().to_canonical() != expected_peer_ip {
         debug!(
             peer_id = %la.id,
             expected_id = %expected_peer_id,
@@ -760,7 +762,7 @@ pub(super) async fn handle_request_relay(
         PendingController {
             tx: ctrl_tx.clone(),
             target_peer_id: req.id.clone(),
-            expected_peer_ip: unmap_ipv4(peer_transport.addr().ip()),
+            expected_peer_ip: peer_transport.addr().ip().to_canonical(),
             is_secured,
             created_at: Instant::now(),
             conn_id,
@@ -791,7 +793,7 @@ pub(super) async fn handle_request_relay(
 
     core.counters.relay_ok.fetch_add(1, Ordering::Relaxed);
     // Strip untrusted client token / control_permissions / controlled_context before forwarding
-    let forwarded = crate::rendezvous::wire::encode_request_relay_full(&RequestRelayMsg {
+    let forwarded = crate::protocol::encode_request_relay_full(&RequestRelayMsg {
         id: req.id,
         uuid: req.uuid,
         socket_addr: encode_addr_mangle(ctrl_addr),
@@ -840,7 +842,7 @@ pub(super) async fn handle_relay_response(
     };
 
     // Enforce source IP verification against the registered target peer
-    if unmap_ipv4(peer_observed_addr.ip()) != expected_peer_ip {
+    if peer_observed_addr.ip().to_canonical() != expected_peer_ip {
         debug!(
             expected_id = %expected_peer_id,
             expected_ip = %expected_peer_ip,
@@ -942,7 +944,7 @@ pub(super) async fn handle_ice_candidate(
                 .map(|p| (p.tx.clone(), p.expected_peer_ip))
         };
         if let Some((tx, expected_peer_ip)) = pending_info
-            && unmap_ipv4(sender_addr.ip()) == expected_peer_ip
+            && sender_addr.ip().to_canonical() == expected_peer_ip
         {
             ice.socket_addr.clear();
             let frame = encode_ice_candidate(&ice);
@@ -980,7 +982,7 @@ async fn issue_conn_audit_ref(
         ConnAuditContext {
             target_peer_id: target_peer_id.to_string(),
             controller_username,
-            controller_ip: unmap_ipv4(controller_ip).to_string(),
+            controller_ip: controller_ip.to_canonical().to_string(),
             transport: transport.to_string(),
             route_reason: route_reason.to_string(),
             read_only,
@@ -1008,7 +1010,7 @@ async fn build_signed_peer_pk(core: &RendezvousCore, version: &str, peer_id: &st
 mod tests {
     use super::super::tests::isolated_handle;
     use super::*;
-    use crate::rendezvous::wire::RegisterPkMsg;
+    use crate::protocol::RegisterPkMsg;
     use crate::store::Store;
     use std::time::Duration;
 

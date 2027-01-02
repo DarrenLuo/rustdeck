@@ -1,6 +1,8 @@
-//! Shared RustDesk framing, key exchange and network address handling.
+//! Shared RustDesk framing, key exchange, and prost bounded-repeated helper.
 
-use crate::rendezvous::wire::BoundedRepeated;
+pub(crate) use crate::net_policy::{
+    is_forbidden_ip, normalize_host_for_match, now_millis, parse_host_port,
+};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
 use blake2::Blake2bMac;
@@ -10,18 +12,70 @@ use bytes::{Buf, BytesMut};
 use crypto_box::aead::Aead;
 use crypto_box::{PublicKey as BoxPublicKey, SalsaBox, SecretKey as BoxSecretKey};
 use ed25519_dalek::{Signer, SigningKey, VerifyingKey};
-use prost::Message;
+use prost::bytes::{Buf as ProstBuf, BufMut as ProstBufMut};
+use prost::encoding::{DecodeContext, WireType};
+use prost::{DecodeError, Message};
 use rand::RngCore;
 use std::io;
-use std::net::{IpAddr, Ipv6Addr};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tracing::info;
-use url::{Host, Url};
 use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305};
+use zeroize::Zeroizing;
+
+/// Bound a repeated protobuf field during decoding so excess entries are skipped
+/// without growing the vector; callers check [`Self::exceeded_limit`] afterwards.
+#[derive(Debug, Default)]
+pub(crate) struct BoundedRepeated<M, const TAG: u32, const LIMIT: usize> {
+    pub message: M,
+    count: usize,
+}
+
+impl<M, const TAG: u32, const LIMIT: usize> From<M> for BoundedRepeated<M, TAG, LIMIT> {
+    fn from(message: M) -> Self {
+        Self { message, count: 0 }
+    }
+}
+
+impl<M, const TAG: u32, const LIMIT: usize> BoundedRepeated<M, TAG, LIMIT> {
+    pub(crate) fn exceeded_limit(&self) -> bool {
+        self.count > LIMIT
+    }
+}
+
+impl<M: Message, const TAG: u32, const LIMIT: usize> Message for BoundedRepeated<M, TAG, LIMIT> {
+    fn merge_field(
+        &mut self,
+        tag: u32,
+        wire_type: WireType,
+        buf: &mut impl ProstBuf,
+        ctx: DecodeContext,
+    ) -> Result<(), DecodeError> {
+        if tag == TAG {
+            self.count += 1;
+            if self.exceeded_limit() {
+                return prost::encoding::skip_field(wire_type, tag, buf, ctx);
+            }
+        }
+        self.message.merge_field(tag, wire_type, buf, ctx)
+    }
+
+    fn encode_raw(&self, buf: &mut impl ProstBufMut) {
+        self.message.encode_raw(buf);
+    }
+
+    fn encoded_len(&self) -> usize {
+        self.message.encoded_len()
+    }
+
+    fn clear(&mut self) {
+        self.message.clear();
+        self.count = 0;
+    }
+}
 
 /// Highest key-exchange protocol version advertised by this proxy.
 pub const KX_VERSION_LATEST: u32 = 1;
@@ -168,51 +222,6 @@ pub(crate) async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
     let _ = rx.wait_for(|&v| v).await;
 }
 
-pub(crate) fn now_millis() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
-pub(crate) fn is_forbidden_ip(ip: IpAddr) -> bool {
-    match crate::store::unmap_ipv4(ip) {
-        IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() // 169.254.0.0/16 (includes cloud IMDS 169.254.169.254)
-        }
-        IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_aws_imds = v6 == Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254);
-            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds
-        }
-    }
-}
-
-/// Parse an authority, preserving explicit ports (including 80 and 443) even
-/// for a configured HTTP or WebSocket URL. Bare IPv6 has no explicit port.
-pub(crate) fn parse_host_port(raw: &str) -> Option<(Host<String>, Option<u16>)> {
-    let raw = raw.trim();
-    if let Ok(v6) = raw.parse::<Ipv6Addr>() {
-        return Some((Host::Ipv6(v6), None));
-    }
-    let authority = match raw.split_once("://") {
-        Some(("http" | "https" | "ws" | "wss", rest)) => rest,
-        Some(_) => return None,
-        None => raw,
-    };
-    let url = Url::parse(&format!("tcp://{authority}")).ok()?;
-    if !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
-        return None;
-    }
-    Some((Host::parse(url.host_str()?).ok()?, url.port()))
-}
-
-pub(crate) fn normalize_host_for_match(raw: &str) -> Option<String> {
-    let (host, port) = parse_host_port(raw)?;
-    Some(format!("{host}:{}", port.unwrap_or(21117)))
-}
-
 /// Outcome of running a proactive server-side `KeyExchange` (v0/v1) handshake on an accepted TCP stream.
 pub(crate) enum NegotiatedStream {
     /// Client completed `KeyExchange`; all subsequent frames on this connection are encrypted.
@@ -241,9 +250,9 @@ pub(crate) async fn accept_key_exchange_or_plaintext(
     signing_key: &SigningKey,
     max_frame_len: usize,
 ) -> Result<NegotiatedStream, String> {
-    let mut eph_sk_bytes = [0u8; 32];
-    rand::rng().fill_bytes(&mut eph_sk_bytes);
-    let eph_sk = BoxSecretKey::from(eph_sk_bytes);
+    let mut eph_sk_bytes = Zeroizing::new([0u8; 32]);
+    rand::rng().fill_bytes(&mut *eph_sk_bytes);
+    let eph_sk = BoxSecretKey::from(*eph_sk_bytes);
     let mut advertised_pk = *eph_sk.public_key().as_bytes();
     advertised_pk[31] |= 0x80;
 

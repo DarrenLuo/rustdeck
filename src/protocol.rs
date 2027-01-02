@@ -4,7 +4,7 @@
 //! encoding/decoding for all `RendezvousMessage` variants exchanged on ports
 //! `21115/tcp`, `21116/tcp+udp`, and `21117/tcp`.
 
-use crate::store::relays::unmap_ipv4;
+use crate::wire_transport::BoundedRepeated;
 use prost::bytes::{Buf, BufMut};
 use prost::encoding::{DecodeContext, WireType};
 use prost::{DecodeError, Message, Oneof};
@@ -98,7 +98,7 @@ pub fn build_view_only_permissions_mask() -> u64 {
 
 /// Normalizes IPv4-mapped IPv6 socket addresses (`::ffff:a.b.c.d:port`) to plain IPv4.
 pub fn normalize_socket_addr(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(unmap_ipv4(addr.ip()), addr.port())
+    SocketAddr::new(addr.ip().to_canonical(), addr.port())
 }
 
 /// Validates a relay pairing UUID (strict ASCII `[A-Za-z0-9_-]`, 1..=128 chars).
@@ -403,58 +403,6 @@ pub struct OnlineRequestMsg {
     pub id: String,
     #[prost(string, repeated, tag = "2")]
     pub peers: Vec<String>,
-}
-
-/// Bound a repeated field during decoding. Even a small frame can fit tens
-/// of thousands of empty entries. Let prost consume excess entries without
-/// growing the vector, then let the caller decide whether to reject the frame.
-#[derive(Debug, Default)]
-pub(crate) struct BoundedRepeated<M, const TAG: u32, const LIMIT: usize> {
-    pub message: M,
-    count: usize,
-}
-
-impl<M, const TAG: u32, const LIMIT: usize> From<M> for BoundedRepeated<M, TAG, LIMIT> {
-    fn from(message: M) -> Self {
-        Self { message, count: 0 }
-    }
-}
-
-impl<M, const TAG: u32, const LIMIT: usize> BoundedRepeated<M, TAG, LIMIT> {
-    pub(crate) fn exceeded_limit(&self) -> bool {
-        self.count > LIMIT
-    }
-}
-
-impl<M: Message, const TAG: u32, const LIMIT: usize> Message for BoundedRepeated<M, TAG, LIMIT> {
-    fn merge_field(
-        &mut self,
-        tag: u32,
-        wire_type: WireType,
-        buf: &mut impl Buf,
-        ctx: DecodeContext,
-    ) -> Result<(), DecodeError> {
-        if tag == TAG {
-            self.count += 1;
-            if self.exceeded_limit() {
-                return prost::encoding::skip_field(wire_type, tag, buf, ctx);
-            }
-        }
-        self.message.merge_field(tag, wire_type, buf, ctx)
-    }
-
-    fn encode_raw(&self, buf: &mut impl BufMut) {
-        self.message.encode_raw(buf);
-    }
-
-    fn encoded_len(&self) -> usize {
-        self.message.encoded_len()
-    }
-
-    fn clear(&mut self) {
-        self.message.clear();
-        self.count = 0;
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

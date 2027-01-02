@@ -12,7 +12,7 @@ mod terminal;
 #[cfg(test)]
 mod tests;
 
-use crate::rendezvous::wire as rendezvous;
+use crate::protocol as rendezvous;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use prost::{Message, Oneof};
 use sha2::{Digest, Sha256};

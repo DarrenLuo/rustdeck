@@ -9,7 +9,7 @@ use super::{
     PeerTransport, RendezvousCore, TCP_PEER_KEEPALIVE_SECS, TCP_PEER_PING_INTERVAL,
     TCP_PEER_READ_TIMEOUT, send_ctrl_frame,
 };
-use crate::rendezvous::wire::{
+use crate::protocol::{
     MAX_RENDEZVOUS_FRAME_BYTES, REG_PK_OK, REG_PK_UUID_MISMATCH, RendezvousMsg,
     decode_rendezvous_message, encode_online_bitmap, encode_online_response,
     encode_register_pk_response, encode_test_nat_response, is_valid_peer_id, normalize_socket_addr,

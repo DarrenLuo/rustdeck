@@ -2,25 +2,10 @@
 
 use crate::relay::BuiltinRelayMetricsSnapshot;
 use crate::rendezvous::RendezvousMetricsSnapshot;
+pub use crate::store::DbMetricsSnapshot;
 use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
-
-#[derive(Debug, Default)]
-pub struct DbMetricsSnapshot {
-    pub devices_total: u64,
-    pub devices_online: u64,
-    pub devices_watched: u64,
-    pub users_total: u64,
-    pub users_2fa_enabled: u64,
-    pub device_groups_total: u64,
-    pub active_shares_total: u64,
-    pub oidc_providers_enabled: u64,
-    pub active_pat_tokens: u64,
-    pub active_native_connections: u64,
-    pub relay_nodes_total: u64,
-    pub relay_nodes_healthy: u64,
-}
 
 #[derive(Debug)]
 pub struct MetricsRegistry {

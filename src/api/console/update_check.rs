@@ -89,76 +89,17 @@ struct GithubLatestRelease {
     html_url: String,
 }
 
-// SemVer ordering: numbers precede text, shorter equal-prefix lists
-// sort first, and a stable release beats any prerelease.
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-enum Identifier<'a> {
-    Numeric(usize, &'a str),
-    Text(&'a str),
-}
-
-#[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct Version<'a> {
-    core: [Identifier<'a>; 3],
-    stable: bool,
-    prerelease: Vec<Identifier<'a>>,
-}
-
-fn parse_version(raw: &str) -> Option<Version<'_>> {
-    fn valid(id: &str) -> bool {
-        !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    }
-    fn numeric(id: &str) -> Option<Identifier<'_>> {
-        // Compare by length then lexicographically so very long numbers cannot overflow.
-        (!id.is_empty()
-            && (id == "0" || !id.starts_with('0'))
-            && id.bytes().all(|b| b.is_ascii_digit()))
-        .then_some(Identifier::Numeric(id.len(), id))
-    }
-    let raw = raw.trim();
-    let raw = raw.strip_prefix(['v', 'V']).unwrap_or(raw);
-    let raw = if let Some((version, build)) = raw.split_once('+') {
-        if !build.split('.').all(valid) {
-            return None;
-        }
-        version
-    } else {
-        raw
-    };
-    let (core, pre) = raw
-        .split_once('-')
-        .map_or((raw, None), |(c, p)| (c, Some(p)));
-    let mut parts = core.split('.');
-    let core = [
-        numeric(parts.next()?)?,
-        numeric(parts.next()?)?,
-        numeric(parts.next()?)?,
-    ];
-    if parts.next().is_some() {
-        return None;
-    }
-    let mut prerelease = Vec::new();
-    if let Some(pre) = pre {
-        for id in pre.split('.') {
-            if !valid(id) {
-                return None;
-            }
-            prerelease.push(if id.bytes().all(|b| b.is_ascii_digit()) {
-                numeric(id)?
-            } else {
-                Identifier::Text(id)
-            });
-        }
-    }
-    Some(Version {
-        core,
-        stable: pre.is_none(),
-        prerelease,
-    })
+fn parse_version(raw: &str) -> Option<semver::Version> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed.strip_prefix(['v', 'V']).unwrap_or(trimmed);
+    semver::Version::parse(trimmed).ok()
 }
 
 pub(crate) fn is_newer_version(current: &str, candidate: &str) -> bool {
-    matches!((parse_version(current), parse_version(candidate)), (Some(cur), Some(cand)) if cand > cur)
+    matches!(
+        (parse_version(current), parse_version(candidate)),
+        (Some(cur), Some(cand)) if cand.cmp_precedence(&cur).is_gt()
+    )
 }
 
 async fn fetch_latest_release(current: &str, fallback_url: &str) -> UpdateCheckResponse {

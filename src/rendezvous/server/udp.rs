@@ -4,7 +4,7 @@ use super::handlers::{handle_punch_hole_sent, handle_register_peer_udp, handle_r
 use super::{
     MAX_CONCURRENT_UDP_TASKS, MAX_UDP_PAYLOAD, PeerTransport, RendezvousCore, UDP_RECV_BUF_LEN,
 };
-use crate::rendezvous::wire::{
+use crate::protocol::{
     MAX_RENDEZVOUS_FRAME_BYTES, RendezvousMsg, decode_rendezvous_message,
     encode_register_peer_response, encode_register_pk_response, encode_test_nat_response,
     is_valid_peer_id, normalize_socket_addr,

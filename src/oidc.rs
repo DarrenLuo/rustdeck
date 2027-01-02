@@ -1,6 +1,7 @@
 //! OIDC / OAuth2 SSO with PKCE S256, discovery, signed ID tokens, and native RustDesk polling.
 
-use crate::{notify::validate_outbound_url, store::OidcProviderRecord};
+pub use crate::net_policy::percent_encode;
+use crate::{net_policy::validate_outbound_url, store::OidcProviderRecord};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{
@@ -768,14 +769,6 @@ pub fn random_url_token(byte_len: usize) -> String {
     let mut bytes = vec![0u8; byte_len];
     rand::rng().fill_bytes(&mut bytes);
     URL_SAFE_NO_PAD.encode(bytes)
-}
-
-pub fn percent_encode(input: &str) -> String {
-    url::form_urlencoded::byte_serialize(input.as_bytes())
-        .collect::<String>()
-        .replace('+', "%20")
-        .replace('*', "%2A")
-        .replace("%7E", "~")
 }
 
 pub fn build_authorization_url(

@@ -1,21 +1,16 @@
 use crate::config::Config;
+pub use crate::net_policy::probe_relay_host;
 use crate::notify;
 use crate::rendezvous::RendezvousHandle;
 use crate::store::Store;
-use crate::wire_transport::{is_forbidden_ip, normalize_host_for_match};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddr;
-use std::sync::{Arc, OnceLock};
 use std::time::Duration;
-use tokio::net::TcpStream;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, MissedTickBehavior, interval, interval_at};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
-const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const MAX_CONCURRENT_RELAY_PROBES: usize = 8;
 const RELAY_UNHEALTHY_THRESHOLD: u8 = 3;
 
 #[derive(Default)]
@@ -45,67 +40,6 @@ impl RelayProbeState {
             (0.3 * f64::from(sample) + 0.7 * f64::from(prev)).round() as i32
         }));
         (true, self.ewma_ms)
-    }
-}
-
-fn relay_probe_semaphore() -> &'static Arc<Semaphore> {
-    static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
-    SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_RELAY_PROBES)))
-}
-
-/// Probes TCP reachability and connect RTT (ms) for a managed `hbbr` relay host,
-/// validating resolved IPs against cloud metadata / link-local / special ranges.
-pub async fn probe_relay_host(host: &str) -> (bool, Option<i32>) {
-    let Ok(_permit) = relay_probe_semaphore().clone().acquire_owned().await else {
-        return (false, None);
-    };
-    let Some(target) = normalize_host_for_match(host) else {
-        return (false, None);
-    };
-    let resolved: Vec<SocketAddr> =
-        match tokio::time::timeout(RELAY_PROBE_TIMEOUT, tokio::net::lookup_host(&target)).await {
-            Ok(Ok(iter)) => iter.collect(),
-            Ok(Err(err)) => {
-                debug!(target = %target, error = %err, "relay probe DNS lookup failed");
-                return (false, None);
-            }
-            Err(_) => {
-                debug!(target = %target, "relay probe DNS lookup timed out");
-                return (false, None);
-            }
-        };
-    if resolved.is_empty() {
-        return (false, None);
-    }
-    let mut safe_addrs = Vec::with_capacity(resolved.len());
-    for sa in resolved {
-        if sa.port() == 0 || is_forbidden_ip(sa.ip()) {
-            warn!(target = %target, addr = %sa, "refusing to probe unsafe/link-local relay address");
-            return (false, None);
-        }
-        safe_addrs.push(sa);
-    }
-
-    let started = Instant::now();
-    match tokio::time::timeout(
-        RELAY_PROBE_TIMEOUT,
-        TcpStream::connect(safe_addrs.as_slice()),
-    )
-    .await
-    {
-        Ok(Ok(stream)) => {
-            drop(stream);
-            let ms = started.elapsed().as_millis().min(i32::MAX as u128) as i32;
-            (true, Some(ms.max(1)))
-        }
-        Ok(Err(err)) => {
-            debug!(target = %target, error = %err, "relay TCP health probe failed");
-            (false, None)
-        }
-        Err(_) => {
-            debug!(target = %target, "relay TCP health probe timed out");
-            (false, None)
-        }
     }
 }
 

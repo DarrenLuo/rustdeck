@@ -1,7 +1,6 @@
 //! Device online/offline availability timeline persistence & Prometheus database metric snapshots.
 
 use crate::error::AppResult;
-use crate::metrics::DbMetricsSnapshot;
 use crate::store::entities::{
     api_token, device, device_group, device_status_event, oidc_provider, remote_share, user,
 };
@@ -13,6 +12,22 @@ use sea_orm::{
 use serde::Serialize;
 use std::collections::HashMap;
 use std::time::Duration;
+
+#[derive(Debug, Default)]
+pub struct DbMetricsSnapshot {
+    pub devices_total: u64,
+    pub devices_online: u64,
+    pub devices_watched: u64,
+    pub users_total: u64,
+    pub users_2fa_enabled: u64,
+    pub device_groups_total: u64,
+    pub active_shares_total: u64,
+    pub oidc_providers_enabled: u64,
+    pub active_pat_tokens: u64,
+    pub active_native_connections: u64,
+    pub relay_nodes_total: u64,
+    pub relay_nodes_healthy: u64,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct DeviceStatusEventView {

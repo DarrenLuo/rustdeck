@@ -3,8 +3,9 @@
 use crate::config::RendezvousAclMode;
 use crate::crypto::constant_time_eq;
 use crate::error::AppResult;
-use crate::rendezvous::wire::build_view_only_permissions_mask;
-use crate::store::{IpCidr, RelayNode, Store, parse_cidr_list, unmap_ipv4};
+use crate::net_policy::{IpCidr, normalize_relay_host, parse_cidr_list};
+use crate::protocol::build_view_only_permissions_mask;
+use crate::store::{RelayNode, Store};
 use crate::wire_transport::{is_forbidden_ip, normalize_host_for_match, parse_host_port};
 use std::collections::HashMap;
 use std::net::IpAddr;
@@ -98,7 +99,7 @@ impl RelayRoutingTable {
         if raw.trim().is_empty() {
             return Some(String::new());
         }
-        let relay = crate::store::normalize_relay_host(raw).ok()?;
+        let relay = normalize_relay_host(raw).ok()?;
         if self.has_configured_relays(fallback) {
             return self
                 .is_authorized_relay_host(&relay, fallback)
@@ -112,7 +113,7 @@ impl RelayRoutingTable {
             url::Host::Ipv4(ip) => IpAddr::V4(ip),
             url::Host::Ipv6(ip) => IpAddr::V6(ip),
         };
-        (!unmap_ipv4(ip).is_loopback() && !is_forbidden_ip(ip)).then_some(relay)
+        (!ip.to_canonical().is_loopback() && !is_forbidden_ip(ip)).then_some(relay)
     }
 
     /// Deterministically selects the best relay host for `(controller_ip, peer_ip, target_group_id, target_peer_id)`.
@@ -127,8 +128,8 @@ impl RelayRoutingTable {
         target_peer_id: &str,
         fallback_relay: &str,
     ) -> String {
-        let ctrl_ip = unmap_ipv4(controller_ip);
-        let peer_ip = unmap_ipv4(peer_ip);
+        let ctrl_ip = controller_ip.to_canonical();
+        let peer_ip = peer_ip.to_canonical();
         let fallback = fallback_relay.trim();
 
         // 1. Group-pinned relay node (if enabled & healthy)
@@ -261,7 +262,7 @@ pub struct SignalingPolicy {
 
 impl SignalingPolicy {
     pub fn is_ip_permitted(&self, ip: IpAddr) -> bool {
-        let ip = unmap_ipv4(ip);
+        let ip = ip.to_canonical();
         if self.ip_denylist.iter().any(|c| c.contains(ip)) {
             return false;
         }
@@ -272,7 +273,7 @@ impl SignalingPolicy {
     }
 
     pub fn is_lan(&self, ip: IpAddr) -> bool {
-        let ip = unmap_ipv4(ip);
+        let ip = ip.to_canonical();
         self.lan_cidrs.iter().any(|c| c.contains(ip))
     }
 
@@ -291,8 +292,8 @@ impl SignalingPolicy {
     }
 
     pub fn is_internal_web_request(&self, ip: IpAddr, token: &str, listen_ip: IpAddr) -> bool {
-        let ip = unmap_ipv4(ip);
-        let listen_ip = unmap_ipv4(listen_ip);
+        let ip = ip.to_canonical();
+        let listen_ip = listen_ip.to_canonical();
         let origin_ok = ip.is_loopback() || (!listen_ip.is_unspecified() && ip == listen_ip);
         origin_ok
             && !self.internal_web_token.is_empty()

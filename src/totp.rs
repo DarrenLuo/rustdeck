@@ -1,6 +1,6 @@
 //! RFC 6238 TOTP generation, verification, and recovery codes.
 
-use crate::oidc::percent_encode;
+use crate::net_policy::percent_encode;
 use rand::RngCore;
 use std::time::{SystemTime, UNIX_EPOCH};
 use totp_rs::{Algorithm, Builder, Secret, Totp};

@@ -10,11 +10,11 @@
 //!   idle timeout, real-time byte counters, Prometheus metrics, and live admin stream kick.
 
 use crate::crypto::constant_time_eq;
-use crate::rendezvous::wire::{
+use crate::net_policy::{IpCidr, now_ts};
+use crate::protocol::{
     MAX_RELAY_HANDSHAKE_BYTES, RendezvousMsg, decode_rendezvous_message, normalize_socket_addr,
     validate_relay_uuid,
 };
-use crate::store::{IpCidr, now_ts, unmap_ipv4};
 use crate::wire_transport::{read_frame_with_limit, wait_watch_true};
 use serde::Serialize;
 use std::collections::HashMap;
@@ -109,7 +109,7 @@ struct RelayCore {
 
 impl RelayCore {
     fn is_ip_permitted(&self, ip: IpAddr) -> bool {
-        let ip = unmap_ipv4(ip);
+        let ip = ip.to_canonical();
         if self.policy.ip_denylist.iter().any(|c| c.contains(ip)) {
             return false;
         }
@@ -344,7 +344,7 @@ async fn run_accept_loop(
         };
 
         // Count both legs until teardown. Local Web Remote is exempt from the cap.
-        let ip = unmap_ipv4(addr.ip());
+        let ip = addr.ip().to_canonical();
         let ip_guard = {
             let mut map = core.per_ip_conns.lock().unwrap();
             let count = map.entry(ip).or_default();
@@ -461,7 +461,7 @@ async fn handle_relay_leg(
                 warn!(peer = %addr, "built-in relay waiting table full");
                 return;
             }
-            if !unmap_ipv4(addr.ip()).is_loopback() {
+            if !addr.ip().to_canonical().is_loopback() {
                 let ip_waiting = waiting
                     .values()
                     .filter(|w| w.addr.ip() == addr.ip())
@@ -669,7 +669,7 @@ async fn pump_bidirectional(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::rendezvous::wire::{RequestRelayMsg, encode_request_relay_full};
+    use crate::protocol::{RequestRelayMsg, encode_request_relay_full};
     use crate::wire_transport::write_frame;
 
     #[tokio::test]

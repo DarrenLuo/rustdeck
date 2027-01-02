@@ -1,10 +1,10 @@
 use crate::error::{AppError, AppResult};
+pub(crate) use crate::net_policy::{now_ts as now_unix_ts, validate_outbound_url};
 use crate::store::{Store, WebhookConfig};
 use serde_json::{Value, json};
-use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use tracing::{debug, warn};
 
@@ -18,113 +18,9 @@ pub const EVENT_DEVICE_OFFLINE: &str = "device_offline";
 pub const EVENT_DEVICE_ONLINE: &str = "device_online";
 pub const EVENT_TEST: &str = "test";
 
-fn restricted_address(ip: IpAddr) -> bool {
-    match ip.to_canonical() {
-        IpAddr::V4(ip) => {
-            let [a, b, ..] = ip.octets();
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_link_local()
-                || ip.is_multicast()
-                || ip.is_documentation()
-                || a == 0
-                || a >= 240
-                || (a == 198 && (18..=19).contains(&b))
-        }
-        IpAddr::V6(ip) => {
-            let [a, b, ..] = ip.segments();
-            let is_aws_imds_v6 = ip.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
-            ip.is_loopback()
-                || ip.is_unspecified()
-                || ip.is_multicast()
-                || ip.is_unicast_link_local()
-                || is_aws_imds_v6
-                || (a == 0x2001 && b == 0xdb8)
-                || (a & 0xfff0 == 0x3ff0)
-                || ip.to_ipv4().is_some()
-        }
-    }
-}
-
-fn has_configured_outbound_proxy() -> bool {
-    [
-        "HTTP_PROXY",
-        "http_proxy",
-        "HTTPS_PROXY",
-        "https_proxy",
-        "ALL_PROXY",
-        "all_proxy",
-    ]
-    .iter()
-    .any(|k| std::env::var(k).is_ok_and(|v| !v.trim().is_empty()))
-}
-
-pub(crate) struct OutboundTarget {
-    url: reqwest::Url,
-    addresses: Vec<SocketAddr>,
-}
-
-impl OutboundTarget {
-    /// Pin checked DNS answers for direct connections while still honoring operator-configured
-    /// system proxies (`HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY`).
-    pub(crate) fn client(
-        &self,
-        builder: reqwest::ClientBuilder,
-    ) -> Result<reqwest::Client, String> {
-        let mut builder = builder.redirect(reqwest::redirect::Policy::none());
-        if !has_configured_outbound_proxy()
-            && let Some(domain) = self.url.domain()
-            && !self.addresses.is_empty()
-        {
-            builder = builder.resolve_to_addrs(domain, &self.addresses);
-        }
-        builder
-            .build()
-            .map_err(|_| "Failed to initialize outbound HTTP client".to_owned())
-    }
-}
-
-pub(crate) async fn validate_outbound_url(
-    raw: &str,
-    allow_private: bool,
-) -> Result<OutboundTarget, String> {
-    let url = reqwest::Url::parse(raw.trim()).map_err(|_| "Invalid outbound URL")?;
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-    {
-        return Err("Expected an HTTP(S) URL without embedded credentials".into());
-    }
-    let host = url.host_str().ok_or("Missing outbound host")?;
-    let port = url.port_or_known_default().ok_or("Missing outbound port")?;
-    let mut addresses = Vec::new();
-    if !allow_private {
-        let host = host.trim_start_matches('[').trim_end_matches(']');
-        addresses = tokio::time::timeout(
-            Duration::from_secs(5),
-            tokio::net::lookup_host((host, port)),
-        )
-        .await
-        .map_err(|_| "Outbound DNS lookup timed out")?
-        .map_err(|_| "Failed to resolve outbound host")?
-        .collect();
-        if addresses.is_empty() || addresses.iter().any(|addr| restricted_address(addr.ip())) {
-            return Err("Outbound address is not allowed by server policy".into());
-        }
-    }
-    Ok(OutboundTarget { url, addresses })
-}
-
 fn dispatch_semaphore() -> &'static Arc<Semaphore> {
     static SEM: OnceLock<Arc<Semaphore>> = OnceLock::new();
     SEM.get_or_init(|| Arc::new(Semaphore::new(MAX_CONCURRENT_WEBHOOK_DISPATCHES)))
-}
-
-fn now_unix_ts() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 /// Builds the JSON payload tailored to each supported Webhook provider.

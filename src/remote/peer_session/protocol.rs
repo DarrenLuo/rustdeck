@@ -403,23 +403,29 @@ pub(super) fn quality_to_fps(q: &str) -> i32 {
 
 pub(super) fn peer_version_at_least(
     version: &str,
-    min_major: u32,
-    min_minor: u32,
-    min_patch: u32,
+    min_major: u64,
+    min_minor: u64,
+    min_patch: u64,
 ) -> bool {
-    let trimmed = version.trim();
+    let trimmed = version.trim().trim_start_matches(['v', 'V']);
     if trimmed.is_empty() {
         return true;
     }
-    let mut parts = trimmed
-        .split(['.', '-', '+'])
-        .filter_map(|p| p.parse::<u32>().ok());
-    let Some(major) = parts.next() else {
-        return true;
-    };
-    let minor = parts.next().unwrap_or(0);
-    let patch = parts.next().unwrap_or(0);
-    (major, minor, patch) >= (min_major, min_minor, min_patch)
+    let parsed = semver::Version::parse(trimmed).or_else(|_| {
+        let mut parts = trimmed
+            .split(['.', '-', '+'])
+            .filter_map(|p| p.parse::<u64>().ok());
+        let major = parts.next().ok_or(())?;
+        Ok(semver::Version::new(
+            major,
+            parts.next().unwrap_or(0),
+            parts.next().unwrap_or(0),
+        ))
+    });
+    match parsed {
+        Ok(v) => (v.major, v.minor, v.patch) >= (min_major, min_minor, min_patch),
+        Err(()) => true,
+    }
 }
 
 pub(super) async fn recv_browser_cmd(ws: &mut WebSocket) -> Result<Option<BrowserCmd>, String> {

@@ -4,8 +4,8 @@
 use super::require_admin;
 use crate::{
     api::{AppState, AuthSession, ClientIp, parse_json_body},
-    background::probe_relay_host,
     error::{AppError, AppResult},
+    net_policy::probe_relay_host,
     store::{CreateAuditInput, RelayNode, RelayNodeInput},
 };
 use axum::{

@@ -560,78 +560,7 @@ impl Config {
     }
 }
 
-/// Normalizes a database URL or local SQLite file path into a SeaORM-compatible URL:
-/// - `postgresql://...` -> `postgres://...`
-/// - `mariadb://...` -> `mysql://...`
-/// - `:memory:` / `sqlite::memory:` / `sqlite://:memory:` -> `sqlite::memory:`
-/// - `sqlite://...` -> slash-normalized, ensuring `?mode=rwc` if no `mode=` parameter is present
-/// - Plain file path (e.g. `./data/rustdesk.db`, `C:\data\rd.db`) -> `sqlite://<slash-path>?mode=rwc`
-pub fn normalize_database_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return "sqlite://./data/rustdesk.db?mode=rwc".into();
-    }
-    if trimmed == ":memory:"
-        || trimmed.eq_ignore_ascii_case("sqlite::memory:")
-        || trimmed.eq_ignore_ascii_case("sqlite://:memory:")
-    {
-        return "sqlite::memory:".to_string();
-    }
-
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "postgresql://") {
-        return format!("postgres://{rest}");
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "postgres://") {
-        return format!("postgres://{rest}");
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "mariadb://") {
-        return format!("mysql://{rest}");
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "mysql://") {
-        return format!("mysql://{rest}");
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "sqlite://") {
-        return normalize_sqlite_rest(rest, true);
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "sqlite:") {
-        if rest.eq_ignore_ascii_case(":memory:") {
-            return "sqlite::memory:".to_string();
-        }
-        return normalize_sqlite_rest(rest, false);
-    }
-    if let Some(rest) = strip_prefix_ignore_ascii_case(trimmed, "file:") {
-        return format!("sqlite:file:{}", rest.replace('\\', "/"));
-    }
-
-    let normalized_path = trimmed.replace('\\', "/").replace(' ', "%20");
-    format!("sqlite://{normalized_path}?mode=rwc")
-}
-
-fn strip_prefix_ignore_ascii_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    s.get(..prefix.len())
-        .filter(|head| head.eq_ignore_ascii_case(prefix))
-        .map(|_| &s[prefix.len()..])
-}
-
-fn normalize_sqlite_rest(rest: &str, had_double_slash: bool) -> String {
-    let (path_part, query_part) = match rest.split_once('?') {
-        Some((p, q)) => (p.replace('\\', "/").replace(' ', "%20"), Some(q)),
-        None => (rest.replace('\\', "/").replace(' ', "%20"), None),
-    };
-    let prefix = if had_double_slash {
-        "sqlite://"
-    } else {
-        "sqlite:"
-    };
-    if path_part.eq_ignore_ascii_case(":memory:") {
-        return "sqlite::memory:".to_string();
-    }
-    match query_part {
-        Some(q) if has_mode_param(q) => format!("{prefix}{path_part}?{q}"),
-        Some(q) if !q.is_empty() => format!("{prefix}{path_part}?{q}&mode=rwc"),
-        _ => format!("{prefix}{path_part}?mode=rwc"),
-    }
-}
+pub use crate::net_policy::normalize_database_url;
 
 fn strip_host_port(raw: &str) -> String {
     let mut trimmed = raw.trim();
@@ -673,14 +602,6 @@ pub(crate) fn loopback_target_for(addr: SocketAddr) -> String {
         }
         _ => addr.to_string(),
     }
-}
-
-fn has_mode_param(query: &str) -> bool {
-    query.split('&').any(|kv| {
-        kv.split('=')
-            .next()
-            .is_some_and(|k| k.eq_ignore_ascii_case("mode"))
-    })
 }
 
 #[cfg(test)]

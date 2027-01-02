@@ -5,7 +5,7 @@
 //! guaranteeing zero cross-tenant information leakage over SSE while giving authenticated
 //! browsers sub-second live UI updates.
 
-use crate::store::now_ts;
+use crate::net_policy::now_ts;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};
 

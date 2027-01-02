@@ -15,7 +15,9 @@ use blake2::digest::consts::U32;
 use blake2::{Blake2bMac, digest::Mac, digest::Update};
 use rand::RngCore;
 use std::fmt;
+use subtle::ConstantTimeEq;
 use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305, aead::Aead};
+use zeroize::Zeroizing;
 
 pub const ENC_V1_PREFIX: &str = "enc:v1:";
 pub const PURPOSE_AB_PASSWORD: &str = "ab_password";
@@ -25,19 +27,12 @@ pub const PURPOSE_OIDC_CLIENT_SECRET: &str = "oidc_client_secret";
 
 /// Constant-time byte slice comparison for tokens, secrets, and bearer headers.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    a.ct_eq(b).into()
 }
 
 #[derive(Clone, Default)]
 pub struct SecretCipher {
-    key: Option<[u8; 32]>,
+    key: Option<Zeroizing<[u8; 32]>>,
 }
 
 impl fmt::Debug for SecretCipher {
@@ -73,7 +68,7 @@ impl SecretCipher {
             && let Ok(bytes) = hex::decode(trimmed)
             && bytes.len() == 32
         {
-            let mut key = [0u8; 32];
+            let mut key = Zeroizing::new([0u8; 32]);
             key.copy_from_slice(&bytes);
             return Ok(Self { key: Some(key) });
         }
@@ -87,7 +82,7 @@ impl SecretCipher {
             if let Ok(bytes) = decoded
                 && bytes.len() == 32
             {
-                let mut key = [0u8; 32];
+                let mut key = Zeroizing::new([0u8; 32]);
                 key.copy_from_slice(&bytes);
                 return Ok(Self { key: Some(key) });
             }
@@ -103,13 +98,13 @@ impl SecretCipher {
         value.starts_with(ENC_V1_PREFIX)
     }
 
-    fn derive_subkey(master: &[u8; 32], purpose: &str) -> [u8; 32] {
+    fn derive_subkey(master: &[u8; 32], purpose: &str) -> Zeroizing<[u8; 32]> {
         let mut mac = <Blake2bMac<U32> as Mac>::new_from_slice(master)
             .expect("32-byte master key is valid for Blake2b-256 MAC");
         Update::update(&mut mac, b"rustdeck-enc-v1:");
         Update::update(&mut mac, purpose.as_bytes());
         let digest = mac.finalize().into_bytes();
-        let mut out = [0u8; 32];
+        let mut out = Zeroizing::new([0u8; 32]);
         out.copy_from_slice(&digest);
         out
     }
@@ -134,7 +129,7 @@ impl SecretCipher {
         };
 
         let subkey = Self::derive_subkey(master, purpose);
-        let cipher = XSalsa20Poly1305::new((&subkey).into());
+        let cipher = XSalsa20Poly1305::new(subkey.as_ref().into());
         let mut nonce = [0u8; 24];
         rand::rng().fill_bytes(&mut nonce);
 
@@ -180,7 +175,7 @@ impl SecretCipher {
         nonce.copy_from_slice(nonce_bytes);
 
         let subkey = Self::derive_subkey(master, purpose);
-        let cipher = XSalsa20Poly1305::new((&subkey).into());
+        let cipher = XSalsa20Poly1305::new(subkey.as_ref().into());
         let pt = cipher.decrypt((&nonce).into(), ct).map_err(|_| {
             AppError::internal(
                 "Failed to decrypt secret: invalid RUSTDESK_MASTER_KEY or tampered ciphertext",

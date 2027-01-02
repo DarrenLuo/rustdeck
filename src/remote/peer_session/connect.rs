@@ -629,7 +629,7 @@ fn is_safe_lan_addr(addr: SocketAddr) -> bool {
     if addr.port() == 0 {
         return false;
     }
-    let ip = crate::store::unmap_ipv4(addr.ip());
+    let ip = addr.ip().to_canonical();
     !ip.is_loopback() && !is_forbidden_ip(ip)
 }
 
@@ -801,7 +801,7 @@ async fn dial_hbbr(
     }
     let mut validated: Vec<SocketAddr> = Vec::with_capacity(resolved.len());
     for sa in resolved {
-        let ip = crate::store::unmap_ipv4(sa.ip());
+        let ip = sa.ip().to_canonical();
         if sa.port() == 0 || is_forbidden_ip(ip) || (!allow_loopback && ip.is_loopback()) {
             return Err(format!(
                 "Refusing to connect to unsafe relay address ({relay_addr} -> {sa})"
@@ -833,8 +833,8 @@ fn internal_token_for_peer<'a>(hbbs: &TcpStream, network: &'a RemoteNetworkTarge
     let Ok(peer) = hbbs.peer_addr() else {
         return "";
     };
-    let peer_ip = crate::store::unmap_ipv4(peer.ip());
-    let expected_ip = crate::store::unmap_ipv4(expected.ip());
+    let peer_ip = peer.ip().to_canonical();
+    let expected_ip = expected.ip().to_canonical();
     let ip_matches = if expected_ip.is_unspecified() {
         peer_ip.is_loopback()
     } else {

@@ -35,9 +35,10 @@ pub use two_fa::*;
 pub use users::*;
 pub use webhooks::*;
 
-use crate::config::normalize_database_url;
 use crate::crypto::SecretCipher;
 use crate::error::{AppError, AppResult};
+use crate::net_policy::normalize_database_url;
+pub use crate::net_policy::now_ts;
 use live_conns::LiveRuntime;
 use migration::Migrator;
 use sea_orm::{
@@ -47,7 +48,7 @@ use sea_orm::{
 use sea_orm_migration::MigratorTrait;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// Take a database row lock before the first consistent read for low-frequency
 /// invariant-critical mutations, including when the protected table is still empty.
@@ -321,13 +322,6 @@ pub(crate) fn truncate_chars(value: &str, limit: usize) -> &str {
         Some((end, _)) => &value[..end],
         None => value,
     }
-}
-
-pub(crate) fn now_ts() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs() as i64)
-        .unwrap_or(0)
 }
 
 pub(crate) fn non_empty_or(primary: &str, fallback: &str) -> String {

@@ -199,7 +199,7 @@ pub async fn run_udp_proxy(
                     session.upstream.clone()
                 } else {
                     // Reject non-Rendezvous garbage before allocating any ephemeral socket FD
-                    if crate::rendezvous::wire::decode_rendezvous_message(&recv_buf[..len]).is_err() {
+                    if crate::protocol::decode_rendezvous_message(&recv_buf[..len]).is_err() {
                         continue;
                     }
                     if let Some(old) = sessions.remove(&peer_addr) {
@@ -545,8 +545,8 @@ mod tests {
             .await
             .unwrap();
 
-        let msg_a = crate::rendezvous::wire::encode_register_peer("111222333", 0);
-        let msg_b = crate::rendezvous::wire::encode_online_request(
+        let msg_a = crate::protocol::encode_register_peer("111222333", 0);
+        let msg_b = crate::protocol::encode_online_request(
             "444555666",
             &vec!["777888999".to_owned(); 1000],
         );

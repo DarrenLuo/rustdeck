@@ -2,7 +2,7 @@ use super::require_admin;
 use crate::{
     api::{AppState, AuthSession, parse_json_body},
     error::{AppError, AppResult},
-    notify::validate_outbound_url,
+    net_policy::validate_outbound_url,
     store::{UpsertWebhookInput, WebhookPublicView},
 };
 use axum::{
