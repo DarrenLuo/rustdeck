@@ -24,6 +24,7 @@ pub use backup::*;
 pub use devices::*;
 pub use groups::*;
 pub use live_conns::*;
+pub use maintenance::{CleanupReport, ReencryptReport};
 pub use oidc::*;
 pub use pat::*;
 pub use relays::*;

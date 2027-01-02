@@ -2,7 +2,7 @@ use super::entities::{
     ab_peer, address_book, api_token, audit_log, oidc_provider, remote_share, rendezvous_peer,
     tfa_challenge, token, user, webhook_config,
 };
-use super::{CleanupReport, ReencryptReport, Store, now_ts};
+use super::{Store, now_ts};
 use crate::crypto::{
     PURPOSE_AB_PASSWORD, PURPOSE_OIDC_CLIENT_SECRET, PURPOSE_TOTP_SECRET, PURPOSE_WEBHOOK_SECRET,
     SecretCipher,
@@ -11,6 +11,29 @@ use crate::error::{AppError, AppResult};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Set, TransactionTrait,
 };
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CleanupReport {
+    pub expired_tokens: u64,
+    pub expired_challenges: u64,
+    pub old_audits: u64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReencryptReport {
+    pub users_totp: usize,
+    pub webhooks: usize,
+    pub oidc_providers: usize,
+    pub address_books: usize,
+    pub ab_peers: usize,
+}
+
+impl ReencryptReport {
+    pub fn total(&self) -> usize {
+        self.users_totp + self.webhooks + self.oidc_providers + self.address_books + self.ab_peers
+    }
+}
 
 impl Store {
     /// Deletes expired auth tokens, expired 2FA challenges, and (when

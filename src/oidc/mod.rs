@@ -1,16 +1,17 @@
 //! OIDC / OAuth2 SSO with PKCE S256, discovery, signed ID tokens, and native RustDesk polling.
 
+mod client;
+mod verify;
+
 pub use crate::net_policy::percent_encode;
-use crate::{net_policy::validate_outbound_url, store::OidcProviderRecord};
+pub use verify::extract_identity_from_claims;
+
+use crate::net_policy::BoundedTtlMap;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use jsonwebtoken::{
-    Algorithm, DecodingKey, Header, Validation, decode, decode_header,
-    jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyOperations, PublicKeyUse},
-};
+use jsonwebtoken::jwk::JwkSet;
 use rand::RngCore;
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::Value;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -23,8 +24,6 @@ const FLOW_TTL: Duration = Duration::from_secs(300);
 const MAX_JWKS_ENTRIES: usize = 128;
 const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(600);
 const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
-const MAX_JSON_BYTES: usize = 256 * 1024;
-const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
 pub struct ResolvedOidcEndpoints {
@@ -91,55 +90,45 @@ struct WebExchange {
 }
 
 #[derive(Clone, Default, Deserialize)]
-struct DiscoveryDoc {
+pub(super) struct DiscoveryDoc {
     #[serde(default)]
-    issuer: String,
+    pub(super) issuer: String,
     #[serde(default)]
-    jwks_uri: String,
-    authorization_endpoint: String,
-    token_endpoint: String,
+    pub(super) jwks_uri: String,
+    pub(super) authorization_endpoint: String,
+    pub(super) token_endpoint: String,
     #[serde(default)]
-    userinfo_endpoint: String,
+    pub(super) userinfo_endpoint: String,
 }
 
-struct CachedDiscovery {
-    doc: DiscoveryDoc,
-    fetched_at: Instant,
+pub(super) struct CachedJwks {
+    pub(super) keys: JwkSet,
+    pub(super) last_refresh: Option<Instant>,
 }
 
-struct CachedJwks {
-    keys: JwkSet,
-    last_refresh: Option<Instant>,
-    fetched_at: Instant,
-}
-
-#[derive(Default)]
-struct OidcRuntimeState {
+pub(super) struct OidcRuntimeState {
     by_state: HashMap<String, PendingOidcFlow>,
     web_exchanges: HashMap<String, WebExchange>,
     native_polls: HashMap<String, NativePollEntry>,
-    discovery_cache: HashMap<String, CachedDiscovery>,
-    jwks_cache: HashMap<String, CachedJwks>,
+    pub(super) discovery_cache: BoundedTtlMap<String, DiscoveryDoc>,
+    pub(super) jwks_cache: BoundedTtlMap<String, CachedJwks>,
+}
+
+impl Default for OidcRuntimeState {
+    fn default() -> Self {
+        Self {
+            by_state: HashMap::new(),
+            web_exchanges: HashMap::new(),
+            native_polls: HashMap::new(),
+            discovery_cache: BoundedTtlMap::new(MAX_JWKS_ENTRIES, PROVIDER_CACHE_TTL),
+            jwks_cache: BoundedTtlMap::new(MAX_JWKS_ENTRIES, PROVIDER_CACHE_TTL),
+        }
+    }
 }
 
 /// Manages bounded in-memory PKCE states, native client poll codes, and provider metadata caches.
 pub struct OidcFlowManager {
-    inner: Mutex<OidcRuntimeState>,
-}
-
-async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, String> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|_| "Failed to read OIDC response")?
-    {
-        if body.len() + chunk.len() > MAX_JSON_BYTES {
-            return Err("OIDC response exceeds 256 KiB".into());
-        }
-        body.extend_from_slice(&chunk);
-    }
-    serde_json::from_slice(&body).map_err(|_| "Invalid OIDC JSON response".into())
+    pub(super) inner: Mutex<OidcRuntimeState>,
 }
 
 impl Default for OidcFlowManager {
@@ -157,36 +146,22 @@ impl OidcFlowManager {
 
     pub fn invalidate_provider_caches(&self, issuer: &str) {
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(cached) = state
+        if let Some(doc) = state
             .discovery_cache
             .remove(issuer.trim().trim_end_matches('/'))
         {
-            state.jwks_cache.remove(cached.doc.jwks_uri.trim());
+            state.jwks_cache.remove(doc.jwks_uri.trim());
         }
     }
 
-    async fn http(&self, url: &str, allow_private: bool) -> Result<reqwest::Client, String> {
-        let target = validate_outbound_url(url, allow_private).await?;
-        target.client(
-            reqwest::Client::builder()
-                .timeout(HTTP_TIMEOUT)
-                .redirect(reqwest::redirect::Policy::none())
-                .user_agent("RustDeck-OIDC/0.6"),
-        )
-    }
-
-    fn prune(state: &mut OidcRuntimeState, now: Instant) {
+    pub(super) fn prune(state: &mut OidcRuntimeState, now: Instant) {
         state
             .by_state
             .retain(|_, v| now.saturating_duration_since(v.created_at) < FLOW_TTL);
         state.native_polls.retain(|_, entry| now < entry.deadline);
         state.web_exchanges.retain(|_, entry| now < entry.deadline);
-        state
-            .discovery_cache
-            .retain(|_, v| now.saturating_duration_since(v.fetched_at) < PROVIDER_CACHE_TTL);
-        state
-            .jwks_cache
-            .retain(|_, v| now.saturating_duration_since(v.fetched_at) < PROVIDER_CACHE_TTL);
+        state.discovery_cache.prune_at(now);
+        state.jwks_cache.prune_at(now);
     }
 
     /// Creates and stores a new Web Console PKCE flow, returning `(state, code_challenge, nonce)`.
@@ -378,384 +353,6 @@ impl OidcFlowManager {
             .unwrap_or_else(|| Err("OIDC login state lost".to_string()));
         finished.map(Some)
     }
-
-    /// Explicit endpoint overrides never replace the issuer's signing key discovery.
-    pub async fn resolve_endpoints(
-        &self,
-        provider: &OidcProviderRecord,
-        allow_private: bool,
-    ) -> Result<ResolvedOidcEndpoints, String> {
-        let issuer = provider.issuer.trim().trim_end_matches('/');
-        let doc = if issuer.is_empty() {
-            if provider.auth_url.trim().is_empty() || provider.token_url.trim().is_empty() {
-                return Err("OIDC provider missing both issuer and explicit endpoints".into());
-            }
-            DiscoveryDoc::default()
-        } else {
-            self.discover(issuer, allow_private).await?
-        };
-
-        let endpoint = |configured: &str, discovered: String| match configured.trim() {
-            "" => discovered,
-            value => value.to_owned(),
-        };
-        let auth_url = endpoint(&provider.auth_url, doc.authorization_endpoint);
-        let url = Url::parse(&auth_url).map_err(|_| "Invalid OIDC authorization URL")?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err("Expected an HTTP(S) OIDC authorization URL".into());
-        }
-
-        Ok(ResolvedOidcEndpoints {
-            auth_url,
-            token_url: endpoint(&provider.token_url, doc.token_endpoint),
-            userinfo_url: endpoint(&provider.userinfo_url, doc.userinfo_endpoint),
-            jwks_uri: doc.jwks_uri.trim().to_owned(),
-        })
-    }
-
-    async fn discover(&self, issuer: &str, allow_private: bool) -> Result<DiscoveryDoc, String> {
-        let cached = {
-            let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            Self::prune(&mut guard, Instant::now());
-            guard
-                .discovery_cache
-                .get(issuer)
-                .map(|cached| cached.doc.clone())
-        };
-        if let Some(doc) = cached {
-            return Ok(doc);
-        }
-
-        let mut current_url = format!("{issuer}/.well-known/openid-configuration");
-        let mut resp = None;
-        for _ in 0..=3 {
-            let r = self
-                .http(&current_url, allow_private)
-                .await?
-                .get(&current_url)
-                .send()
-                .await
-                .map_err(|_| "Failed to fetch OIDC discovery document")?;
-            if r.status().is_redirection()
-                && let Some(loc) = r
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-            {
-                let base = Url::parse(&current_url).map_err(|_| "Invalid OIDC discovery URL")?;
-                let next = base
-                    .join(loc.trim())
-                    .map_err(|_| "Invalid OIDC discovery redirect URL")?;
-                current_url = next.to_string();
-                continue;
-            }
-            resp = Some(r);
-            break;
-        }
-        let resp = resp.ok_or("OIDC discovery exceeded maximum redirects")?;
-        if !resp.status().is_success() {
-            return Err(format!(
-                "OIDC discovery returned HTTP {}",
-                resp.status().as_u16()
-            ));
-        }
-        let doc: DiscoveryDoc = read_json(resp).await?;
-        if !doc.issuer.is_empty() && doc.issuer.trim_end_matches('/') != issuer {
-            return Err("OIDC discovery issuer mismatch".into());
-        }
-        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if guard.discovery_cache.len() >= MAX_JWKS_ENTRIES
-            && !guard.discovery_cache.contains_key(issuer)
-            && let Some((oldest, _)) = guard
-                .discovery_cache
-                .iter()
-                .min_by_key(|(_, entry)| entry.fetched_at)
-        {
-            let oldest = oldest.clone();
-            let evicted = guard.discovery_cache.remove(&oldest).unwrap();
-            guard.jwks_cache.remove(evicted.doc.jwks_uri.trim());
-        }
-        guard.discovery_cache.insert(
-            issuer.to_owned(),
-            CachedDiscovery {
-                doc: doc.clone(),
-                fetched_at: Instant::now(),
-            },
-        );
-        Ok(doc)
-    }
-
-    async fn signing_key(
-        &self,
-        jwks_uri: &str,
-        header: &Header,
-        allow_private: bool,
-    ) -> Result<Jwk, String> {
-        if jwks_uri.is_empty() {
-            return Err("Cannot verify OIDC id_token without a JWKS URI".into());
-        }
-        let refresh = {
-            let now = Instant::now();
-            let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            Self::prune(&mut state, now);
-            if let Some(cached) = state.jwks_cache.get_mut(jwks_uri) {
-                if let Some(key) = matching_jwk(&cached.keys, header) {
-                    return Ok(key.clone());
-                }
-                if cached
-                    .last_refresh
-                    .is_some_and(|last| now.duration_since(last) < JWKS_REFRESH_COOLDOWN)
-                {
-                    return Err("No matching OIDC signing key".into());
-                }
-                // Reserve the refresh before I/O so concurrent unknown kids share the cooldown.
-                cached.last_refresh = Some(now);
-                Some(now)
-            } else {
-                None
-            }
-        };
-
-        let response = self
-            .http(jwks_uri, allow_private)
-            .await?
-            .get(jwks_uri)
-            .send()
-            .await
-            .map_err(|_| "Failed to fetch OIDC JWKS")?;
-        if !response.status().is_success() {
-            return Err(format!(
-                "OIDC JWKS returned HTTP {}",
-                response.status().as_u16()
-            ));
-        }
-        let keys: JwkSet = read_json(response).await?;
-        let key = matching_jwk(&keys, header).cloned();
-        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        let cache = &mut state.jwks_cache;
-        if cache.len() >= MAX_JWKS_ENTRIES
-            && !cache.contains_key(jwks_uri)
-            && let Some((oldest, _)) = cache.iter().min_by_key(|(_, entry)| entry.fetched_at)
-        {
-            cache.remove(&oldest.clone());
-        }
-        cache.insert(
-            jwks_uri.to_owned(),
-            CachedJwks {
-                keys,
-                last_refresh: refresh.or_else(|| key.is_none().then(Instant::now)),
-                fetched_at: Instant::now(),
-            },
-        );
-        key.ok_or_else(|| "No matching OIDC signing key".into())
-    }
-
-    async fn verify_id_token(
-        &self,
-        jwt: &str,
-        jwks_uri: &str,
-        provider: &OidcProviderRecord,
-        nonce: &str,
-        allow_private: bool,
-    ) -> Result<serde_json::Map<String, Value>, String> {
-        let header = decode_header(jwt).map_err(|_| "Malformed OIDC id_token")?;
-        if !matches!(
-            header.alg,
-            Algorithm::RS256
-                | Algorithm::RS384
-                | Algorithm::RS512
-                | Algorithm::PS256
-                | Algorithm::PS384
-                | Algorithm::PS512
-                | Algorithm::ES256
-                | Algorithm::ES384
-                | Algorithm::EdDSA
-        ) {
-            return Err("Unsupported OIDC signing algorithm".into());
-        }
-        let jwk = self.signing_key(jwks_uri, &header, allow_private).await?;
-        let key = DecodingKey::from_jwk(&jwk).map_err(|_| "Invalid OIDC signing key")?;
-        // jsonwebtoken 12's RustCrypto verifier reads the first 32 bytes unconditionally.
-        if header.alg == Algorithm::EdDSA
-            && !key.try_get_as_bytes().is_ok_and(|bytes| bytes.len() == 32)
-        {
-            return Err("Invalid OIDC Ed25519 key length".into());
-        }
-
-        let mut validation = Validation::new(header.alg);
-        validation.leeway = 60;
-        validation.validate_nbf = true;
-        validation.set_required_spec_claims(&["exp", "aud"]);
-        validation.set_audience(&[provider.client_id.trim()]);
-        let token = decode::<Value>(jwt, &key, &validation).map_err(|_| "Invalid OIDC id_token")?;
-        validate_id_claims(&token.claims, provider, nonce)?;
-        let Value::Object(claims) = token.claims else {
-            return Err("Invalid OIDC claims".into());
-        };
-        Ok(claims)
-    }
-
-    /// Exchanges an authorization `code` for tokens and extracts the normalized [`OidcIdentity`].
-    pub async fn exchange_code_and_fetch_identity(
-        &self,
-        provider: &OidcProviderRecord,
-        endpoints: &ResolvedOidcEndpoints,
-        code: &str,
-        flow: &PendingOidcFlow,
-        allow_private: bool,
-    ) -> Result<OidcIdentity, String> {
-        let mut form: Vec<(&str, &str)> = vec![
-            ("grant_type", "authorization_code"),
-            ("code", code),
-            ("redirect_uri", &flow.redirect_uri),
-            ("client_id", provider.client_id.trim()),
-            ("code_verifier", &flow.code_verifier),
-        ];
-        if !provider.client_secret.trim().is_empty() {
-            form.push(("client_secret", provider.client_secret.trim()));
-        }
-
-        let token_resp = self
-            .http(&endpoints.token_url, allow_private)
-            .await?
-            .post(&endpoints.token_url)
-            .header("Accept", "application/json")
-            .form(&form)
-            .send()
-            .await
-            .map_err(|_| "OIDC token request failed")?;
-
-        if !token_resp.status().is_success() {
-            return Err(format!(
-                "OIDC token exchange failed (HTTP {})",
-                token_resp.status().as_u16()
-            ));
-        }
-
-        let token_json: Value = read_json(token_resp).await?;
-
-        if let Some(err) = token_json.get("error").and_then(|v| v.as_str()) {
-            let desc = token_json
-                .get("error_description")
-                .and_then(|v| v.as_str())
-                .unwrap_or(err);
-            return Err(format!("OIDC provider error: {desc}"));
-        }
-
-        let access_token = token_json
-            .get("access_token")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        // Reject invalid ID tokens before considering any claims (including userinfo).
-        let mut merged_claims = match token_json.get("id_token") {
-            None => serde_json::Map::new(),
-            Some(value) => {
-                let jwt = value.as_str().ok_or("Invalid OIDC id_token")?;
-                self.verify_id_token(
-                    jwt,
-                    &endpoints.jwks_uri,
-                    provider,
-                    &flow.nonce,
-                    allow_private,
-                )
-                .await?
-            }
-        };
-
-        if !endpoints.userinfo_url.trim().is_empty() && !access_token.is_empty() {
-            let ui_resp = self
-                .http(&endpoints.userinfo_url, allow_private)
-                .await?
-                .get(&endpoints.userinfo_url)
-                .header("Accept", "application/json")
-                .bearer_auth(&access_token)
-                .send()
-                .await
-                .map_err(|_| "OIDC userinfo request failed")?;
-            if ui_resp.status().is_success() {
-                let obj: serde_json::Map<String, Value> = read_json(ui_resp).await?;
-                if let (Some(subject), Some(ui_sub)) = (merged_claims.get("sub"), obj.get("sub"))
-                    && ui_sub != subject
-                {
-                    return Err("OIDC userinfo subject mismatch".into());
-                }
-                merged_claims.extend(obj);
-            } else if merged_claims.is_empty()
-                || (!provider.admin_group.trim().is_empty()
-                    && !merged_claims.contains_key(groups_key(&provider.groups_claim)))
-            {
-                return Err(format!(
-                    "OIDC userinfo endpoint failed with HTTP {}",
-                    ui_resp.status().as_u16()
-                ));
-            }
-        }
-
-        extract_identity_from_claims(
-            &Value::Object(merged_claims),
-            &provider.username_claim,
-            &provider.groups_claim,
-        )
-    }
-}
-
-fn matching_jwk<'a>(set: &'a JwkSet, header: &Header) -> Option<&'a Jwk> {
-    use Algorithm::{ES256, ES384, EdDSA, PS256, PS384, PS512, RS256, RS384, RS512};
-    use AlgorithmParameters::{EllipticCurve as Ec, OctetKeyPair, RSA};
-
-    let mut candidates = set.keys.iter().filter(|key| {
-        let common = &key.common;
-        if header.kid.is_some() && header.kid != common.key_id
-            || common
-                .key_algorithm
-                .is_some_and(|alg| alg != header.alg.into())
-            || !matches!(common.public_key_use, None | Some(PublicKeyUse::Signature))
-            || common
-                .key_operations
-                .as_ref()
-                .is_some_and(|ops| !ops.contains(&KeyOperations::Verify))
-        {
-            return false;
-        }
-        match (&key.algorithm, header.alg) {
-            (RSA(_), RS256 | RS384 | RS512 | PS256 | PS384 | PS512) => true,
-            (Ec(ec), ES256) => ec.curve == EllipticCurve::P256,
-            (Ec(ec), ES384) => ec.curve == EllipticCurve::P384,
-            (OctetKeyPair(ed), EdDSA) => ed.curve == EllipticCurve::Ed25519,
-            _ => false,
-        }
-    });
-    let key = candidates.next()?;
-    candidates.next().is_none().then_some(key)
-}
-
-fn validate_id_claims(
-    claims: &Value,
-    provider: &OidcProviderRecord,
-    nonce: &str,
-) -> Result<(), String> {
-    let issuer = provider.issuer.trim().trim_end_matches('/');
-    if !issuer.is_empty() && claims["iss"].as_str().map(|s| s.trim_end_matches('/')) != Some(issuer)
-    {
-        return Err("OIDC issuer mismatch".into());
-    }
-    if claims
-        .get("azp")
-        .is_some_and(|v| v != provider.client_id.trim())
-    {
-        return Err("OIDC authorized party mismatch".into());
-    }
-    if let Some(tok_nonce) = claims.get("nonce")
-        && tok_nonce.as_str() != Some(nonce)
-    {
-        return Err("OIDC nonce mismatch".into());
-    }
-    if claims["sub"].as_str().is_none_or(|s| s.trim().is_empty()) {
-        return Err("OIDC ID token missing subject".into());
-    }
-    Ok(())
 }
 
 pub fn generate_pkce_pair() -> (String, String) {
@@ -797,92 +394,14 @@ pub fn build_authorization_url(
     url.into()
 }
 
-fn claim_as_string(claims: &Value, key: &str) -> Option<String> {
-    let val = claims.get(key)?;
-    match val {
-        Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
-        Value::Number(n) => Some(n.to_string()),
-        _ => None,
-    }
-}
-
-fn groups_key(claim: &str) -> &str {
-    match claim.trim() {
-        "" => "groups",
-        key => key,
-    }
-}
-
-pub fn extract_identity_from_claims(
-    claims: &Value,
-    username_claim: &str,
-    groups_claim: &str,
-) -> Result<OidcIdentity, String> {
-    let subject = claim_as_string(claims, "sub")
-        .or_else(|| claim_as_string(claims, "id"))
-        .ok_or_else(|| "OIDC claims missing 'sub' / 'id' subject identifier".to_string())?;
-
-    let email = claim_as_string(claims, "email").unwrap_or_default();
-
-    let preferred_claim = username_claim.trim();
-    let username = if !preferred_claim.is_empty() {
-        claim_as_string(claims, preferred_claim)
-    } else {
-        None
-    }
-    .or_else(|| claim_as_string(claims, "preferred_username"))
-    .or_else(|| claim_as_string(claims, "login"))
-    .or_else(|| claim_as_string(claims, "nickname"))
-    .or_else(|| {
-        email
-            .split('@')
-            .next()
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-    })
-    .unwrap_or_else(|| subject.clone());
-
-    let display_name = claim_as_string(claims, "name").unwrap_or_else(|| username.clone());
-
-    let groups = if let Some(raw_groups) = claims.get(groups_key(groups_claim)) {
-        let mut groups = Vec::new();
-        match raw_groups {
-            Value::Array(arr) => {
-                for item in arr {
-                    if let Some(s) = item.as_str()
-                        && !s.trim().is_empty()
-                    {
-                        groups.push(s.trim().to_string());
-                    }
-                }
-            }
-            Value::String(s) => {
-                for part in s.split([',', ' ']) {
-                    if !part.trim().is_empty() {
-                        groups.push(part.trim().to_string());
-                    }
-                }
-            }
-            _ => return Err("Invalid OIDC groups claim".into()),
-        }
-        Some(groups)
-    } else {
-        None
-    };
-
-    Ok(OidcIdentity {
-        subject,
-        username,
-        display_name,
-        email,
-        groups,
-    })
-}
-
 #[cfg(test)]
 mod tests {
+    use super::client::{MAX_JSON_BYTES, read_json};
+    use super::verify::{matching_jwk, validate_id_claims};
     use super::*;
-    use serde_json::json;
+    use crate::store::OidcProviderRecord;
+    use jsonwebtoken::{Algorithm, Header};
+    use serde_json::{Value, json};
 
     fn provider() -> OidcProviderRecord {
         OidcProviderRecord {
@@ -973,7 +492,6 @@ mod tests {
             uri.into(),
             CachedJwks {
                 keys,
-                fetched_at: Instant::now(),
                 last_refresh: None,
             },
         );
@@ -997,13 +515,13 @@ mod tests {
         let now = Instant::now();
         {
             let mut state = manager.inner.lock().unwrap();
-            state.jwks_cache.insert(
+            state.jwks_cache.insert_at(
                 uri.into(),
                 CachedJwks {
                     keys: JwkSet::default(),
                     last_refresh: None,
-                    fetched_at: now,
                 },
+                now,
             );
             OidcFlowManager::prune(&mut state, now + Duration::from_secs(599));
             assert!(state.jwks_cache.contains_key(uri));
@@ -1023,15 +541,12 @@ mod tests {
         let mut provider = provider();
         manager.inner.lock().unwrap().discovery_cache.insert(
             "https://idp.example.org".into(),
-            CachedDiscovery {
-                doc: DiscoveryDoc {
-                    issuer: provider.issuer.clone(),
-                    jwks_uri: "https://idp.example.org/keys".into(),
-                    authorization_endpoint: "https://idp.example.org/auth".into(),
-                    token_endpoint: "token".into(),
-                    userinfo_endpoint: "user".into(),
-                },
-                fetched_at: Instant::now(),
+            DiscoveryDoc {
+                issuer: provider.issuer.clone(),
+                jwks_uri: "https://idp.example.org/keys".into(),
+                authorization_endpoint: "https://idp.example.org/auth".into(),
+                token_endpoint: "token".into(),
+                userinfo_endpoint: "user".into(),
             },
         );
         provider.auth_url = "https://idp.example.org/override".into();
@@ -1066,19 +581,15 @@ mod tests {
             let mut state = manager.inner.lock().unwrap();
             state.discovery_cache.insert(
                 issuer.to_owned(),
-                CachedDiscovery {
-                    doc: DiscoveryDoc {
-                        jwks_uri: uri.clone(),
-                        ..Default::default()
-                    },
-                    fetched_at: Instant::now(),
+                DiscoveryDoc {
+                    jwks_uri: uri.clone(),
+                    ..Default::default()
                 },
             );
             state.jwks_cache.insert(
                 uri,
                 CachedJwks {
                     keys: JwkSet::default(),
-                    fetched_at: Instant::now(),
                     last_refresh: None,
                 },
             );

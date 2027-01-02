@@ -10,7 +10,7 @@
 //!   idle timeout, real-time byte counters, Prometheus metrics, and live admin stream kick.
 
 use crate::crypto::constant_time_eq;
-use crate::net_policy::{IpCidr, now_ts};
+use crate::net_policy::{BoundedTtlMap, IpCidr, now_ts};
 use crate::protocol::{
     MAX_RELAY_HANDSHAKE_BYTES, RendezvousMsg, decode_rendezvous_message, normalize_socket_addr,
     validate_relay_uuid,
@@ -21,7 +21,7 @@ use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
@@ -104,7 +104,7 @@ struct RelayCore {
     waiting: StdMutex<HashMap<String, WaitingLeg>>,
     active: StdMutex<HashMap<String, ActiveStreamEntry>>,
     per_ip_conns: Arc<StdMutex<HashMap<IpAddr, usize>>>,
-    authorized_uuids: StdMutex<HashMap<String, (Instant, u8)>>,
+    authorized_uuids: StdMutex<BoundedTtlMap<String, u8>>,
     next_gen: AtomicU64,
     total_streams_paired: AtomicU64,
     total_bytes_forwarded: AtomicU64,
@@ -168,19 +168,7 @@ impl BuiltinRelayHandle {
         if !self.core.policy.require_authorized_uuid || uuid.is_empty() {
             return;
         }
-        let mut map = lock_sync(&self.core.authorized_uuids);
-        if map.len() >= MAX_AUTHORIZED_UUIDS {
-            map.retain(|_, (ts, rem)| ts.elapsed() < AUTHORIZED_UUID_TTL && *rem > 0);
-        }
-        if map.len() >= MAX_AUTHORIZED_UUIDS
-            && let Some(oldest) = map
-                .iter()
-                .min_by_key(|(_, (ts, _))| *ts)
-                .map(|(k, _)| k.clone())
-        {
-            map.remove(&oldest);
-        }
-        map.insert(uuid.to_string(), (Instant::now(), 2));
+        lock_sync(&self.core.authorized_uuids).insert(uuid.to_string(), 2);
     }
 
     pub async fn list_active_streams(&self) -> Vec<ActiveRelayStreamInfo> {
@@ -284,7 +272,10 @@ pub fn spawn_builtin_relay_server_with_policy(
         waiting: StdMutex::new(HashMap::new()),
         active: StdMutex::new(HashMap::new()),
         per_ip_conns: Arc::default(),
-        authorized_uuids: StdMutex::new(HashMap::new()),
+        authorized_uuids: StdMutex::new(BoundedTtlMap::new(
+            MAX_AUTHORIZED_UUIDS,
+            AUTHORIZED_UUID_TTL,
+        )),
         next_gen: AtomicU64::new(1),
         total_streams_paired: AtomicU64::new(0),
         total_bytes_forwarded: AtomicU64::new(0),
@@ -381,17 +372,15 @@ fn consume_authorized_uuid(core: &RelayCore, uuid: &str) -> bool {
         return true;
     }
     let mut map = lock_sync(&core.authorized_uuids);
-    let Some((ts, rem)) = map.get_mut(uuid) else {
+    let Some(rem) = map.get_mut(uuid) else {
         return false;
     };
-    if ts.elapsed() >= AUTHORIZED_UUID_TTL || *rem == 0 {
+    if *rem <= 1 {
+        let ok = *rem == 1;
         map.remove(uuid);
-        return false;
+        return ok;
     }
     *rem -= 1;
-    if *rem == 0 {
-        map.remove(uuid);
-    }
     true
 }
 

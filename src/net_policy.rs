@@ -7,6 +7,9 @@
 use crate::error::{AppError, AppResult};
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -495,9 +498,164 @@ fn normalize_sqlite_rest(rest: &str, had_double_slash: bool) -> String {
     }
 }
 
+/// Bounded-capacity map whose entries expire after a fixed TTL.
+///
+/// Inserting a new key at capacity first prunes expired entries and, if still full,
+/// evicts the oldest entry so memory remains strictly bounded.
+#[derive(Debug)]
+pub(crate) struct BoundedTtlMap<K, V> {
+    entries: HashMap<K, (V, Instant)>,
+    max_entries: usize,
+    ttl: Duration,
+}
+
+impl<K, V> BoundedTtlMap<K, V>
+where
+    K: Eq + Hash,
+{
+    pub(crate) fn new(max_entries: usize, ttl: Duration) -> Self {
+        assert!(max_entries > 0, "BoundedTtlMap capacity must be > 0");
+        Self {
+            entries: HashMap::new(),
+            max_entries,
+            ttl,
+        }
+    }
+
+    pub(crate) fn prune(&mut self) {
+        self.prune_at(Instant::now());
+    }
+
+    pub(crate) fn prune_at(&mut self, now: Instant) {
+        let ttl = self.ttl;
+        self.entries
+            .retain(|_, (_, inserted_at)| now.saturating_duration_since(*inserted_at) < ttl);
+    }
+
+    pub(crate) fn get<Q>(&self, key: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.get_at(key, Instant::now())
+    }
+
+    pub(crate) fn get_at<Q>(&self, key: &Q, now: Instant) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries
+            .get(key)
+            .filter(|(_, ts)| now.saturating_duration_since(*ts) < self.ttl)
+            .map(|(v, _)| v)
+    }
+
+    pub(crate) fn get_mut<Q>(&mut self, key: &Q) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.get_mut_at(key, Instant::now())
+    }
+
+    pub(crate) fn get_mut_at<Q>(&mut self, key: &Q, now: Instant) -> Option<&mut V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        let expired = self
+            .entries
+            .get(key)
+            .is_some_and(|(_, ts)| now.saturating_duration_since(*ts) >= self.ttl);
+        if expired {
+            self.entries.remove(key);
+            return None;
+        }
+        self.entries.get_mut(key).map(|(v, _)| v)
+    }
+
+    pub(crate) fn remove<Q>(&mut self, key: &Q) -> Option<V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.remove(key).map(|(v, _)| v)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains_key<Q>(&self, key: &Q) -> bool
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.entries.contains_key(key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+}
+
+impl<K, V> BoundedTtlMap<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    /// Inserts `(key, value)` at `now`, returning any oldest entry evicted due to capacity.
+    pub(crate) fn insert_at(&mut self, key: K, value: V, now: Instant) -> Option<(K, V)> {
+        let mut evicted = None;
+        if !self.entries.contains_key(&key) && self.entries.len() >= self.max_entries {
+            self.prune_at(now);
+            if self.entries.len() >= self.max_entries
+                && let Some(oldest_key) = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, (_, ts))| *ts)
+                    .map(|(k, _)| k.clone())
+            {
+                evicted = self
+                    .entries
+                    .remove(&oldest_key)
+                    .map(|(v, _)| (oldest_key, v));
+            }
+        }
+        self.entries.insert(key, (value, now));
+        evicted
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) -> Option<(K, V)> {
+        self.insert_at(key, value, Instant::now())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bounded_ttl_map_expires_and_evicts_oldest() {
+        let mut map = BoundedTtlMap::new(2, Duration::from_secs(60));
+        let t0 = Instant::now();
+        assert!(map.insert_at("a".to_string(), 1u8, t0).is_none());
+        assert!(
+            map.insert_at("b".to_string(), 2u8, t0 + Duration::from_secs(10))
+                .is_none()
+        );
+        // At capacity with both live: oldest ("a") is evicted.
+        let evicted = map.insert_at("c".to_string(), 3u8, t0 + Duration::from_secs(20));
+        assert_eq!(evicted, Some(("a".to_string(), 1u8)));
+        assert!(map.get_at("a", t0 + Duration::from_secs(20)).is_none());
+        assert_eq!(map.get_at("b", t0 + Duration::from_secs(69)), Some(&2u8));
+        // "b" expires at t0 + 70s, freeing room without evicting "c".
+        let evicted_after_ttl = map.insert_at("d".to_string(), 4u8, t0 + Duration::from_secs(70));
+        assert!(evicted_after_ttl.is_none());
+        assert_eq!(map.get_at("c", t0 + Duration::from_secs(70)), Some(&3u8));
+        assert_eq!(map.get_at("d", t0 + Duration::from_secs(70)), Some(&4u8));
+        // get_mut_at lazily removes expired keys.
+        assert!(map.get_mut_at("c", t0 + Duration::from_secs(80)).is_none());
+        assert!(!map.contains_key("c"));
+    }
 
     #[test]
     fn ip_cidr_matches_v4_v6_and_mapped_v4() {

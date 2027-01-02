@@ -16,6 +16,7 @@ mod udp;
 
 use crate::config::RendezvousAclMode;
 use crate::error::AppResult;
+use crate::net_policy::BoundedTtlMap;
 use crate::relay::BuiltinRelayHandle;
 use crate::rendezvous::acl::{RelayRoutingTable, SignalingPolicy};
 use crate::store::Store;
@@ -213,7 +214,6 @@ pub struct ConnAuditContext {
     pub transport: String,
     pub route_reason: String,
     pub read_only: bool,
-    pub created_at: Instant,
 }
 
 struct RendezvousCore {
@@ -224,8 +224,8 @@ struct RendezvousCore {
     udp_is_v6: bool,
     peers: RwLock<HashMap<String, Arc<RwLock<PeerEntry>>>>,
     pending_controllers: StdMutex<HashMap<SocketAddr, PendingController>>,
-    punch_grants: StdMutex<HashMap<(IpAddr, String), Instant>>,
-    conn_audit_refs: StdMutex<HashMap<String, ConnAuditContext>>,
+    punch_grants: StdMutex<BoundedTtlMap<(IpAddr, String), ()>>,
+    conn_audit_refs: StdMutex<BoundedTtlMap<String, ConnAuditContext>>,
     ip_reg_limits: StdMutex<HashMap<IpAddr, (u32, Instant)>>,
     relay_table: RwLock<RelayRoutingTable>,
     relay_refresh_lock: Mutex<()>,
@@ -298,15 +298,10 @@ impl RendezvousHandle {
             return None;
         }
         let guard = lock_sync(&self.core.conn_audit_refs);
-        guard.get(key).and_then(|ctx| {
-            if ctx.created_at.elapsed() <= CONN_AUDIT_REF_TTL
-                && ctx.target_peer_id == expected_target_peer_id
-            {
-                Some(ctx.clone())
-            } else {
-                None
-            }
-        })
+        guard
+            .get(key)
+            .filter(|ctx| ctx.target_peer_id == expected_target_peer_id)
+            .cloned()
     }
 
     /// Best-effort refresh for legacy callers that have already committed their changes.
@@ -400,8 +395,8 @@ pub async fn spawn_rendezvous_server(
         udp_is_v6,
         peers: RwLock::new(HashMap::new()),
         pending_controllers: StdMutex::new(HashMap::new()),
-        punch_grants: StdMutex::new(HashMap::new()),
-        conn_audit_refs: StdMutex::new(HashMap::new()),
+        punch_grants: StdMutex::new(BoundedTtlMap::new(MAX_PUNCH_GRANTS, PUNCH_GRANT_TTL)),
+        conn_audit_refs: StdMutex::new(BoundedTtlMap::new(MAX_CONN_AUDIT_REFS, CONN_AUDIT_REF_TTL)),
         ip_reg_limits: StdMutex::new(HashMap::new()),
         relay_table: RwLock::new(relay_table),
         relay_refresh_lock: Mutex::new(()),
@@ -489,14 +484,8 @@ async fn run_cleanup_loop(core: Arc<RendezvousCore>, mut shutdown_rx: watch::Rec
                         p.created_at.elapsed() < PENDING_CONTROLLER_TTL && !p.tx.is_closed()
                     });
                 }
-                {
-                    let mut grants = lock_sync(&core.punch_grants);
-                    grants.retain(|_, ts| ts.elapsed() < PUNCH_GRANT_TTL);
-                }
-                {
-                    let mut refs = lock_sync(&core.conn_audit_refs);
-                    refs.retain(|_, ctx| ctx.created_at.elapsed() < CONN_AUDIT_REF_TTL);
-                }
+                lock_sync(&core.punch_grants).prune();
+                lock_sync(&core.conn_audit_refs).prune();
                 {
                     let mut limits = lock_sync(&core.ip_reg_limits);
                     limits.retain(|_, (_, ts)| ts.elapsed() < IP_REG_PK_WINDOW * 2);
