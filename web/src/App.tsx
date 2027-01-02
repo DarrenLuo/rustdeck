@@ -131,7 +131,7 @@ function RootRouter() {
         fallback={
           <div
             role="status"
-            className="fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300"
+            className="force-dark fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300"
           >
             <Loader2 className="h-6 w-6 animate-spin text-emerald-400" aria-hidden="true" />
             <span className="sr-only">Loading...</span>
@@ -152,7 +152,7 @@ function RootRouter() {
         fallback={
           <div
             role="status"
-            className="fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300"
+            className="force-dark fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300"
           >
             <Loader2 className="h-6 w-6 animate-spin text-blue-400" aria-hidden="true" />
             <span className="sr-only">Loading remote session...</span>

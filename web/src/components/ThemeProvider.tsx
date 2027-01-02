@@ -49,12 +49,17 @@ function getSystemTheme(): ResolvedTheme {
     : "light";
 }
 
-function applyThemeToDocument(resolved: ResolvedTheme): void {
-  const root = document.documentElement;
-  root.dataset.theme = resolved;
-  root.classList.toggle("dark", resolved === "dark");
-  root.style.colorScheme = resolved;
+let forceDarkCount = 0;
 
+function syncForcedDarkDocument(active: boolean): void {
+  const root = document.documentElement;
+  root.classList.toggle("force-dark", active);
+  const resolved: ResolvedTheme = active
+    ? "dark"
+    : root.dataset.theme === "light"
+      ? "light"
+      : "dark";
+  root.style.colorScheme = resolved;
   const themeMeta = document.querySelector('meta[name="theme-color"]');
   if (themeMeta) {
     themeMeta.setAttribute("content", THEME_COLORS[resolved]);
@@ -62,6 +67,41 @@ function applyThemeToDocument(resolved: ResolvedTheme): void {
   const schemeMeta = document.querySelector('meta[name="color-scheme"]');
   if (schemeMeta) {
     schemeMeta.setAttribute("content", resolved);
+  }
+}
+
+/**
+ * Forces the document root into dark mode for the lifetime of a full-screen
+ * remote/terminal session so body-portaled ConfirmDialog, ToastProvider, and
+ * top-layer <dialog>::backdrop inherit dark tokens even in Light Mode.
+ */
+export function useForceDarkDocument(): void {
+  useEffect(() => {
+    forceDarkCount += 1;
+    syncForcedDarkDocument(true);
+    return () => {
+      forceDarkCount = Math.max(0, forceDarkCount - 1);
+      if (forceDarkCount === 0) {
+        syncForcedDarkDocument(false);
+      }
+    };
+  }, []);
+}
+
+function applyThemeToDocument(resolved: ResolvedTheme): void {
+  const root = document.documentElement;
+  root.dataset.theme = resolved;
+  root.classList.toggle("dark", resolved === "dark");
+  const effective = forceDarkCount > 0 ? "dark" : resolved;
+  root.style.colorScheme = effective;
+
+  const themeMeta = document.querySelector('meta[name="theme-color"]');
+  if (themeMeta) {
+    themeMeta.setAttribute("content", THEME_COLORS[effective]);
+  }
+  const schemeMeta = document.querySelector('meta[name="color-scheme"]');
+  if (schemeMeta) {
+    schemeMeta.setAttribute("content", effective);
   }
 }
 

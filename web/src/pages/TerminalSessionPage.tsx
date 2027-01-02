@@ -25,6 +25,7 @@ import {
   type RemotePeerInfo,
 } from "../api/remote";
 import { PasswordInput } from "../components/PasswordInput";
+import { useForceDarkDocument } from "../components/ThemeProvider";
 import { useToast } from "../components/ToastProvider";
 import { useI18n, type TranslationKey } from "../i18n";
 import { terminalFrames, WS_BIN_TERMINAL_DATA } from "../remote/terminal";
@@ -57,6 +58,7 @@ export default function TerminalSessionPage({
   deviceId,
   onExitToConsole,
 }: TerminalSessionPageProps) {
+  useForceDarkDocument();
   const { t } = useI18n();
   const { showToast } = useToast();
   const tRef = useRef(t);

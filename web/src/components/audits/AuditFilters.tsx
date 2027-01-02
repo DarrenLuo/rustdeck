@@ -148,7 +148,7 @@ export function AuditFilters({
                 type="button"
                 onClick={onClearDevice}
                 aria-label={t("common.clearSearch")}
-                className="rounded p-0.5 text-blue-300 hover:bg-blue-500/20 hover:text-white"
+                className="rounded p-0.5 text-blue-300 hover:bg-blue-500/20 hover:text-blue-100"
               >
                 <X className="h-3 w-3" />
               </button>

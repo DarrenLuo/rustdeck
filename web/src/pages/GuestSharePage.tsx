@@ -144,7 +144,7 @@ export default function GuestSharePage({ token }: GuestSharePageProps) {
     return (
       <Suspense
         fallback={
-          <div className="fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300">
+          <div className="force-dark fixed inset-0 flex items-center justify-center bg-[#070b14] text-slate-300">
             <Loader2 className="h-6 w-6 animate-spin text-blue-400" />
           </div>
         }

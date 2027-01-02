@@ -1,5 +1,26 @@
 @import "tailwindcss";
 
+/* Register semantic architectural design tokens as first-class Tailwind v4 utilities */
+@theme inline {
+  --color-surface-0: var(--surface-0);
+  --color-surface-1: var(--surface-1);
+  --color-surface-2: var(--surface-2);
+  --color-surface-3: var(--surface-3);
+
+  --color-ink-primary: var(--ink-primary);
+  --color-ink-secondary: var(--ink-secondary);
+  --color-ink-muted: var(--ink-muted);
+
+  --color-border-subtle: var(--border-subtle);
+  --color-border-strong: var(--border-strong);
+
+  --color-accent: var(--brand-solid);
+  --color-accent-hover: var(--brand-solid-hover);
+  --color-accent-ink: var(--brand-ink);
+  --color-accent-soft: var(--brand-soft);
+  --color-accent-border: var(--brand-border);
+}
+
 /* Progressive enhancement token for perceptual oklab gradient interpolation */
 :root {
   --in-oklab: ;
@@ -92,86 +113,10 @@ html[data-theme="dark"],
   --color-emerald-600: #047857;
 }
 
-/* Remote and terminal surfaces retain Tailwind's original dark-mode inks
-   alongside the shared dark surface, slate, blue and cyan tokens above. */
-.force-dark {
-  --color-gray-50: theme(colors.gray.50);
-  --color-gray-100: theme(colors.gray.100);
-  --color-gray-200: theme(colors.gray.200);
-  --color-gray-300: theme(colors.gray.300);
-  --color-gray-400: theme(colors.gray.400);
-  --color-gray-500: theme(colors.gray.500);
-  --color-gray-600: theme(colors.gray.600);
-  --color-gray-700: theme(colors.gray.700);
-  --color-gray-800: theme(colors.gray.800);
-  --color-gray-900: theme(colors.gray.900);
-  --color-gray-950: theme(colors.gray.950);
-
-  --color-zinc-50: theme(colors.zinc.50);
-  --color-zinc-100: theme(colors.zinc.100);
-  --color-zinc-200: theme(colors.zinc.200);
-  --color-zinc-300: theme(colors.zinc.300);
-  --color-zinc-400: theme(colors.zinc.400);
-  --color-zinc-500: theme(colors.zinc.500);
-  --color-zinc-600: theme(colors.zinc.600);
-  --color-zinc-700: theme(colors.zinc.700);
-  --color-zinc-800: theme(colors.zinc.800);
-  --color-zinc-900: theme(colors.zinc.900);
-  --color-zinc-950: theme(colors.zinc.950);
-
-  --color-teal-50: theme(colors.teal.50);
-  --color-teal-100: theme(colors.teal.100);
-  --color-teal-200: theme(colors.teal.200);
-  --color-teal-300: theme(colors.teal.300);
-  --color-teal-400: theme(colors.teal.400);
-  --color-teal-500: theme(colors.teal.500);
-  --color-teal-600: theme(colors.teal.600);
-  --color-teal-700: theme(colors.teal.700);
-  --color-teal-800: theme(colors.teal.800);
-  --color-teal-900: theme(colors.teal.900);
-  --color-teal-950: theme(colors.teal.950);
-
-  --color-orange-50: theme(colors.orange.50);
-  --color-orange-100: theme(colors.orange.100);
-  --color-orange-200: theme(colors.orange.200);
-  --color-orange-300: theme(colors.orange.300);
-  --color-orange-400: theme(colors.orange.400);
-  --color-orange-500: theme(colors.orange.500);
-  --color-orange-600: theme(colors.orange.600);
-  --color-orange-700: theme(colors.orange.700);
-  --color-orange-800: theme(colors.orange.800);
-  --color-orange-900: theme(colors.orange.900);
-  --color-orange-950: theme(colors.orange.950);
-
-  --color-amber-100: theme(colors.amber.100);
-  --color-amber-200: theme(colors.amber.200);
-  --color-amber-300: theme(colors.amber.300);
-  --color-amber-400: theme(colors.amber.400);
-  --color-amber-500: theme(colors.amber.500);
-
-  --color-rose-200: theme(colors.rose.200);
-  --color-rose-300: theme(colors.rose.300);
-  --color-rose-400: theme(colors.rose.400);
-  --color-rose-500: theme(colors.rose.500);
-  --color-rose-600: theme(colors.rose.600);
-
-  --color-emerald-200: theme(colors.emerald.200);
-  --color-emerald-300: theme(colors.emerald.300);
-  --color-emerald-400: theme(colors.emerald.400);
-  --color-emerald-500: theme(colors.emerald.500);
-
-  --color-violet-200: theme(colors.violet.200);
-  --color-violet-300: theme(colors.violet.300);
-  --color-violet-400: theme(colors.violet.400);
-  --color-violet-500: theme(colors.violet.500);
-
-  --color-indigo-300: theme(colors.indigo.300);
-  --color-indigo-400: theme(colors.indigo.400);
-  --color-indigo-500: theme(colors.indigo.500);
-}
-
-/* Crisp Swiss Architectural Paper Light Palette (cool silver-chalk — never beige) */
-html[data-theme="light"] {
+/* Crisp Swiss Architectural Paper Light Palette (cool silver-chalk — never beige).
+   :not(.force-dark) lets remote/terminal sessions toggle .force-dark on <html>
+   so top-layer dialogs, ::backdrop, ConfirmDialog and Toasts stay dark. */
+html[data-theme="light"]:not(.force-dark) {
   color-scheme: light;
   accent-color: #c2410c;
 
@@ -222,12 +167,12 @@ html[data-theme="light"] {
   --color-slate-200: #1d212a;
   --color-slate-100: #111318;
 
-  /* High-contrast Signal Rust accent tokens (WCAG AA >= 4.5:1 on white) */
+  /* High-contrast Signal Rust accent tokens (WCAG AA >= 4.5:1 on white & white-on-accent) */
   --color-blue-100: #7c2d12;
   --color-blue-200: #9a3412;
   --color-blue-300: #b83a08;
   --color-blue-400: #c2410c;
-  --color-blue-500: #d9480f;
+  --color-blue-500: #a83305;
   --color-blue-600: #c2410c;
   --color-blue-700: #9a3412;
 
@@ -264,6 +209,40 @@ html[data-theme="light"] {
   --color-indigo-300: #4338ca;
   --color-indigo-400: #4f46e5;
   --color-indigo-500: #6366f1;
+}
+
+/* Isolated dark subtrees inside a light document (e.g. remote/terminal Suspense fallbacks).
+   Placed after html[data-theme="light"]:not(.force-dark) so descendants stay strictly dark. */
+.force-dark {
+  color-scheme: only dark;
+  color: var(--ink-primary);
+  accent-color: #ea580c;
+
+  --color-amber-100: theme(colors.amber.100);
+  --color-amber-200: theme(colors.amber.200);
+  --color-amber-300: theme(colors.amber.300);
+  --color-amber-400: theme(colors.amber.400);
+  --color-amber-500: theme(colors.amber.500);
+
+  --color-rose-200: theme(colors.rose.200);
+  --color-rose-300: theme(colors.rose.300);
+  --color-rose-400: theme(colors.rose.400);
+  --color-rose-500: theme(colors.rose.500);
+  --color-rose-600: theme(colors.rose.600);
+
+  --color-emerald-200: theme(colors.emerald.200);
+  --color-emerald-300: theme(colors.emerald.300);
+  --color-emerald-400: theme(colors.emerald.400);
+  --color-emerald-500: theme(colors.emerald.500);
+
+  --color-violet-200: theme(colors.violet.200);
+  --color-violet-300: theme(colors.violet.300);
+  --color-violet-400: theme(colors.violet.400);
+  --color-violet-500: theme(colors.violet.500);
+
+  --color-indigo-300: theme(colors.indigo.300);
+  --color-indigo-400: theme(colors.indigo.400);
+  --color-indigo-500: theme(colors.indigo.500);
 }
 
 html,
@@ -397,7 +376,7 @@ main div.rounded-xl.border[class*="bg-slate-900"] {
     0 12px 24px -10px rgba(234, 88, 12, 0.52);
 }
 
-html[data-theme="light"] .btn-brand-primary {
+html[data-theme="light"]:not(.force-dark) .btn-brand-primary {
   background: linear-gradient(
     to bottom var(--in-oklab),
     #c8410b,
@@ -406,11 +385,11 @@ html[data-theme="light"] .btn-brand-primary {
   border-color: #a83305;
 }
 
-html[data-theme="light"] .btn-brand-primary:hover:not(:disabled) {
+html[data-theme="light"]:not(.force-dark) .btn-brand-primary:hover:not(:disabled) {
   background: linear-gradient(
     to bottom var(--in-oklab),
-    #d64a12,
-    #be3b08
+    #a83305,
+    #932a04
   );
 }
 
@@ -568,7 +547,7 @@ dialog.rd-dialog[open]:where(:not([data-closing])) {
   }
 }
 
-html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::backdrop {
+html[data-theme="light"]:not(.force-dark) dialog.rd-dialog[open]:where(:not([data-closing]))::backdrop {
   background-color: rgba(17, 19, 24, 0.38);
 
   @starting-style {
@@ -709,7 +688,7 @@ html[data-theme="light"] dialog.rd-dialog[open]:where(:not([data-closing]))::bac
   );
 }
 
-html[data-theme="light"] .console-bg {
+html[data-theme="light"]:not(.force-dark) .console-bg {
   background-color: var(--surface-0);
   background-image: radial-gradient(
     ellipse 70% 34% at 50% 0%,
@@ -752,18 +731,18 @@ html[data-theme="light"] .auth-stage-grid {
   background-color: rgba(5, 6, 8, 0.72);
 }
 
-html[data-theme="light"] .modal-scrim {
+html[data-theme="light"]:not(.force-dark) .modal-scrim {
   background-color: rgba(17, 19, 24, 0.38);
 }
 
 /* Light-mode sidebar edge & crisp hover contrast */
-html[data-theme="light"] aside.border-r {
+html[data-theme="light"]:not(.force-dark) aside.border-r {
   box-shadow: 1px 0 0 rgba(17, 19, 24, 0.06);
 }
 
-html[data-theme="light"] .shadow-black\/60,
-html[data-theme="light"] .shadow-black\/50,
-html[data-theme="light"] .shadow-black\/40 {
+html[data-theme="light"]:not(.force-dark) .shadow-black\/60,
+html[data-theme="light"]:not(.force-dark) .shadow-black\/50,
+html[data-theme="light"]:not(.force-dark) .shadow-black\/40 {
   --tw-shadow-color: rgba(17, 19, 24, 0.14);
 }
 

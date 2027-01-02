@@ -26,6 +26,7 @@ import {
   type RemoteEndReasonCode,
 } from "../components/remote/RemoteOverlays";
 import { RemoteWatermark } from "../components/remote/RemoteWatermark";
+import { useForceDarkDocument } from "../components/ThemeProvider";
 import { useToast } from "../components/ToastProvider";
 import { useI18n, type TranslationKey } from "../i18n";
 import type { DecoderProbeResult } from "../remote/decoder";
@@ -55,6 +56,7 @@ export default function RemoteSessionPage({
   guestTicket = null,
   onExitToConsole,
 }: RemoteSessionPageProps) {
+  useForceDarkDocument();
   const { t } = useI18n();
   const { showToast } = useToast();
   const normalizedId = cleanDeviceId(deviceId);
