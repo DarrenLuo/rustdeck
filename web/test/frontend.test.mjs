@@ -11,7 +11,7 @@ import { applyCodecPreference, coalesceUint8Arrays, isCodecPreference, RemoteVid
 import {
   FILE_UPLOAD_CHUNK_SIZE as chunkSize, MAX_DOWNLOAD_BYTES, MAX_UPLOAD_WS_BUFFERED_BYTES,
   SESSION_UPLOAD_CREDITS, UploadCreditPool, UploadWindow,
-  joinRemotePath, parentRemotePath, splitPathBreadcrumbs, validDownloadSize,
+  droppedFiles, joinRemotePath, parentRemotePath, splitPathBreadcrumbs, validDownloadSize,
 } from "../src/remote/fileTransfer.ts";
 import { containedVideoRect, mapClientPointToRemote, releaseKey } from "../src/remote/input.ts";
 import { TouchpadController } from "../src/remote/touchpad.ts";
@@ -19,6 +19,7 @@ import {
   clampViewport, followCursor, initialViewport, remoteToStagePx, resolveRemoteCoordSpace,
   stageOrigin, stageSize, transformViewport,
 } from "../src/remote/viewport.ts";
+import { buildWebmFrameCluster, buildWebmInitSegment } from "../src/remote/webmMuxer.ts";
 import { terminalFrames } from "../src/remote/terminal.ts";
 import { runDeviceBatches } from "../src/utils/deviceBatch.ts";
 import { buildProvisioningScript } from "../src/utils/provisioning.ts";
@@ -56,6 +57,57 @@ test("WebCodecs preferences use negotiation IDs and fall back to auto without ch
   for (const pref of ["auto", "vp8", "h264"]) {
     assert.deepEqual(applyCodecPreference(mse, pref), limited.decoding);
   }
+});
+
+test("both file drop targets skip directories and retain ordinary files", () => {
+  const file = new File(["text"], "example.txt");
+  const items = [
+    { kind: "string" },
+    { kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }) },
+    { kind: "file", getAsFile: () => file },
+  ];
+  assert.deepEqual(droppedFiles({ items }), { files: [file], skippedDir: true });
+  assert.deepEqual(droppedFiles({ items: [], files: [file] }), { files: [file], skippedDir: false });
+});
+
+test("WebM init advertises a streaming segment, millisecond timebase and VP8/VP9 geometry", () => {
+  for (const codec of ["vp8", "vp9"]) {
+    const init = Buffer.from(buildWebmInitSegment(codec, 1920, 1080));
+    assert.equal(init.readUInt32BE(), 0x1a45dfa3);
+    const segment = 5 + (init[4] & 0x7f);
+    assert.ok(init.subarray(5, segment).includes("webm"));
+    assert.equal(init.subarray(segment, segment + 12).toString("hex"), "1853806701ffffffffffffff");
+    assert.ok(init.includes(Buffer.from("2ad7b1830f4240", "hex")));
+    assert.ok(init.includes("V_" + codec.toUpperCase()));
+    assert.ok(init.includes(Buffer.from("b0820780ba820438", "hex")));
+  }
+});
+
+test("WebM clusters carry absolute timestamps and a zero-offset SimpleBlock with key flag", () => {
+  const frame = Uint8Array.of(0xab, 0xcd);
+  const key = buildWebmFrameCluster(0x1234 + 0.9, true, frame);
+  assert.equal(Buffer.from(key).toString("hex"), "1f43b6758ce7821234a38681000080abcd");
+  const delta = buildWebmFrameCluster(-1, false, frame);
+  assert.equal(Buffer.from(delta).toString("hex"), "1f43b6758be78100a38681000000abcd");
+  const large = Buffer.from(buildWebmFrameCluster(2 ** 32 + 42, false, new Uint8Array(128)));
+  assert.equal(large.readUInt16BE(4) & 0x3fff, large.length - 6);
+  assert.equal(large.readBigUInt64BE(8), 2n ** 32n + 42n);
+  assert.equal(large.readUInt16BE(17) & 0x3fff, 132);
+});
+
+test("MSE requests a new keyframe once when the first packet predates the video element", (t) => {
+  globalThis.window = { setInterval, clearInterval, MediaSource: class {} };
+  const request = t.mock.fn();
+  const engine = new RemoteVideoEngine("mse", { onRequestKeyframe: request });
+  t.after(() => { engine.destroy(); delete globalThis.window; });
+  const key = Uint8Array.of(1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1);
+  engine.feedVideoPacket(key.buffer);
+  assert.equal(engine.waitingForKey, true);
+  assert.equal(engine.takeQosSnapshot().backlog, 0);
+  const video = { removeAttribute() {}, load() {} };
+  engine.attachVideo(video);
+  engine.attachVideo(video);
+  assert.equal(request.mock.callCount(), 1);
 });
 
 test("MSE batches copy single chunks and preserve exact byte ranges in order", () => {
@@ -152,6 +204,30 @@ test("muting and destroying audio retire scheduled sources before suspending pla
   player.handleDecodedAudio(frame);
   player.destroy();
   assert.deepEqual(events.slice(3), ["stop2", "disconnect2", "suspend", "close"]);
+});
+
+test("stopping audio cancels decoder recovery even if playback is restarted immediately", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  globalThis.window = { setTimeout, clearTimeout };
+  const decoders = [];
+  globalThis.AudioDecoder = class {
+    constructor(callbacks) { decoders.push(callbacks); }
+    configure() {}
+    close() {}
+  };
+  t.after(() => { delete globalThis.window; delete globalThis.AudioDecoder; });
+  const player = new RemoteAudioPlayer();
+  player.active = true;
+  player.reconfigureDecoder();
+  decoders[0].error();
+  assert.notEqual(player.reconfigTimer, null);
+  player.stop();
+  assert.equal(player.reconfigTimer, null);
+  player.active = true;
+  player.reconfigureDecoder();
+  t.mock.timers.tick(150);
+  assert.equal(decoders.length, 2);
+  player.destroy();
 });
 
 test("an audio burst drops excess packets without overlapping scheduled playback", () => {
@@ -582,12 +658,12 @@ function touchFixture(mode = "touchpad") {
   const gesture = {
     mode, space: { x: 0, y: 0, ...hd }, mapPoint: ({ x, y }) => ({ x, y }),
     send: (cmd) => events.push(cmd), transform: (...args) => transforms.push(args),
-    feedback: (_, kind) => feedback.push(kind), panWithTwo: mode === "view",
+    feedback: (_, kind) => feedback.push(kind), panWithTwo: () => mode === "view",
   };
   const down = (id, x, y) => pad.onPointerDown(id, { x, y }, gesture);
   const move = (id, x, y) => pad.onPointerMove(id, { x, y });
   const up = (id, cancel = false) => pad.onPointerUpOrCancel(id, cancel);
-  return { pad, down, move, up, events, transforms, feedback };
+  return { pad, gesture, down, move, up, events, transforms, feedback };
 }
 
 test("tap drift is frozen through lift-off, then relative movement starts at the deadzone boundary", () => {
@@ -652,7 +728,7 @@ test("direct touch defers left-down for right-click, drag, and cancelled gesture
   assert.equal(events.length, 7, "second finger cancels early drag before any button-down");
 });
 
-test("two fingers pan around a live pinch center or scroll both axes without an accidental left click", (t) => {
+function mockPairFrames(t) {
   const frames = new Map();
   globalThis.requestAnimationFrame = (fn) => { frames.set(1, fn); return 1; };
   globalThis.cancelAnimationFrame = (id) => frames.delete(id);
@@ -660,13 +736,77 @@ test("two fingers pan around a live pinch center or scroll both axes without an 
     delete globalThis.requestAnimationFrame;
     delete globalThis.cancelAnimationFrame;
   });
+  return () => frames.get(1)();
+}
+
+test("a short two-finger pan accumulates beyond tap slop without a right-click", (t) => {
+  const frame = mockPairFrames(t);
+  const { gesture, down, move, up, events } = touchFixture();
+  gesture.panWithTwo = () => true;
+  down(1, 10, 10);
+  down(2, 110, 10);
+  for (const y of [12, 14, 16]) {
+    move(1, 10, y);
+    move(2, 110, y);
+    frame();
+  }
+  up(1);
+  up(2);
+  assert.deepEqual(events, []);
+});
+
+test("lifting a third contact re-baselines the pair and a new contact reads live zoom", (t) => {
+  const frame = mockPairFrames(t);
+  const { gesture, down, move, up, transforms, events } = touchFixture();
+  let zoomed = false;
+  gesture.panWithTwo = () => zoomed;
+  down(1, 10, 20);
+  down(2, 110, 20);
+  move(2, 210, 20);
+  frame();
+  zoomed = true;
+  down(3, 410, 20);
+  up(1);
+  move(2, 214, 20);
+  move(3, 418, 20);
+  up(2);
+  up(3);
+  assert.deepEqual(transforms[1], [{ x: 310, y: 20 }, { x: 316, y: 20 }, 1]);
+  assert.deepEqual(events, []);
+});
+
+test("direct taps, long-press and drags tolerate missing surface geometry", (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { gesture, down, move, up, events } = touchFixture("direct");
+  gesture.mapPoint = () => null;
+  down(1, 10, 10);
+  up(1);
+  down(2, 10, 10);
+  t.mock.timers.tick(450);
+  up(2);
+  down(3, 10, 10);
+  move(3, 25, 10);
+  up(3);
+  assert.deepEqual(events, []);
+  gesture.mapPoint = ({ x, y }) => ({ x, y });
+  down(4, 10, 10);
+  move(4, 40, 10);
+  t.mock.timers.tick(130);
+  gesture.mapPoint = () => null;
+  move(4, 50, 10);
+  up(4);
+  assert.deepEqual(events.at(-1), { ...events[1], mask: 10, x: 40 });
+});
+
+test("two fingers pan around a live pinch center or scroll both axes without an accidental left click", (t) => {
+  const frame = mockPairFrames(t);
   for (const mode of ["touchpad", "direct", "view"]) {
     const { down, move, up, transforms, events } = touchFixture(mode);
     down(1, 50, 40);
     down(2, 150, 40);
     move(1, 20, 60);
     move(2, 220, 60);
-    frames.get(1)();
+    frame();
     move(1, 40, 80);
     move(2, 240, 80);
     up(2);

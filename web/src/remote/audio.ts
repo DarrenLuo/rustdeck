@@ -43,6 +43,7 @@ export class RemoteAudioPlayer {
   private ctx: AudioContext | null = null;
   private gain: GainNode | null = null;
   private decoder: AudioDecoder | null = null;
+  private reconfigTimer: number | null = null;
   private activeSources = new Set<AudioBufferSourceNode>();
   private active = false;
   private sampleRate = 48_000;
@@ -134,7 +135,14 @@ export class RemoteAudioPlayer {
     }
   }
 
+  private cancelRecovery(): void {
+    if (this.reconfigTimer === null) return;
+    window.clearTimeout(this.reconfigTimer);
+    this.reconfigTimer = null;
+  }
+
   public stop(): void {
+    this.cancelRecovery();
     this.active = false;
     this.nextPlayTime = 0;
     for (const source of this.activeSources) {
@@ -175,6 +183,7 @@ export class RemoteAudioPlayer {
   }
 
   private reconfigureDecoder(): void {
+    this.cancelRecovery();
     if (this.decoder) {
       try {
         if (this.decoder.state !== "closed") {
@@ -192,8 +201,8 @@ export class RemoteAudioPlayer {
         output: (data) => this.handleDecodedAudio(data),
         error: () => {
           // Recover silently on next key Opus packet if decoder encounters a corrupt frame
-          if (this.active) {
-            window.setTimeout(() => this.reconfigureDecoder(), 120);
+          if (this.active && this.decoder === decoder && this.reconfigTimer === null) {
+            this.reconfigTimer = window.setTimeout(() => this.reconfigureDecoder(), 120);
           }
         },
       });

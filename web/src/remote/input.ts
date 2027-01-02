@@ -670,7 +670,7 @@ export function buildMouseWheelCmd(
 }
 
 /**
- * Translates a browser `KeyboardEvent` into a RustDesk `KeyEvent` command:
+ * Translate keydown only. Keyup releases the stored command via releaseKey.
  *
  * - **`map` mode (default, `KeyboardMode::Map = 1`)**: sends native hardware scancodes
  *   for the target platform (Windows AT Set 1 / Linux X11 / macOS kVK) so typing,
@@ -680,9 +680,8 @@ export function buildMouseWheelCmd(
  *   via `seq` and translated characters via `chr`/`unicode` for remote hosts without
  *   a local IME installed.
  */
-export function buildKeyEventCmd(
+export function buildKeyDownCmd(
   e: KeyboardEvent,
-  down: boolean,
   inputMode: KeyboardInputMode,
   platform: TargetPlatform,
   swapCmdCtrl = false,
@@ -696,7 +695,7 @@ export function buildKeyEventCmd(
       if (e.getModifierState("NumLock")) lockMods.push(ControlKey.NumLock);
       return {
         type: "key",
-        down,
+        down: true,
         chr: hwCode,
         modifiers: lockMods.length > 0 ? lockMods : undefined,
         mode: 1, // KeyboardMode::Map
@@ -707,7 +706,7 @@ export function buildKeyEventCmd(
     if (fallbackCk !== undefined) {
       return {
         type: "key",
-        down,
+        down: true,
         control_key: fallbackCk,
         mode: 0,
       };
@@ -726,7 +725,7 @@ export function buildKeyEventCmd(
     const filteredMods = mods.filter((m) => m !== ck);
     return {
       type: "key",
-      down,
+      down: true,
       control_key: ck,
       modifiers: filteredMods.length > 0 ? filteredMods : undefined,
       mode: 0,
@@ -741,7 +740,7 @@ export function buildKeyEventCmd(
       const ch = mappedCode.charAt(3).toLowerCase().charCodeAt(0);
       return {
         type: "key",
-        down,
+        down: true,
         chr: ch,
         modifiers: mods.length > 0 ? mods : undefined,
         mode: 0,
@@ -751,7 +750,7 @@ export function buildKeyEventCmd(
       const ch = mappedCode.charAt(5).charCodeAt(0);
       return {
         type: "key",
-        down,
+        down: true,
         chr: ch,
         modifiers: mods.length > 0 ? mods : undefined,
         mode: 0,
@@ -762,41 +761,26 @@ export function buildKeyEventCmd(
   if (e.key && e.key.length === 1) {
     const code = e.key.charCodeAt(0);
     if (code >= 0x20 && code <= 0x7e) {
-      // In text mode on Windows/macOS, only send normal printable chars on keydown
-      // without Shift held in modifiers (the char itself already reflects Shift).
+      // The translated character already reflects Shift.
       const charMods = hasHotkey
         ? mods
         : mods.filter((m) => m !== ControlKey.Shift && m !== ControlKey.RShift);
-      if (!hasHotkey && !down) {
-        return null;
-      }
       return {
         type: "key",
-        down,
+        down: true,
         chr: code,
         modifiers: charMods.length > 0 ? charMods : undefined,
         mode: 0,
       };
     }
-    if (down) {
-      const cp = e.key.codePointAt(0);
-      if (cp !== undefined) {
-        return {
-          type: "key",
-          press: true,
-          unicode: cp,
-          mode: 0,
-        };
-      }
-    }
-    return null;
+    return { type: "key", press: true, unicode: code, mode: 0 };
   }
 
   if (mappedCode.startsWith("Key") && mappedCode.length === 4) {
     const ch = mappedCode.charAt(3).toLowerCase().charCodeAt(0);
     return {
       type: "key",
-      down,
+      down: true,
       chr: ch,
       modifiers: mods.length > 0 ? mods : undefined,
       mode: 0,
@@ -806,7 +790,7 @@ export function buildKeyEventCmd(
     const ch = mappedCode.charAt(5).charCodeAt(0);
     return {
       type: "key",
-      down,
+      down: true,
       chr: ch,
       modifiers: mods.length > 0 ? mods : undefined,
       mode: 0,

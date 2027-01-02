@@ -29,13 +29,13 @@ import {
 import type { RemoteFileEntry } from "../../api/remote";
 import { useI18n } from "../../i18n";
 import {
-  formatFileSize,
+  droppedFiles,
   joinRemotePath,
   parentRemotePath,
   splitPathBreadcrumbs,
   type FileTransferTask,
 } from "../../remote/fileTransfer";
-import { formatDuration } from "../../utils/format";
+import { formatBytes, formatDuration } from "../../utils/format";
 
 export type FileChannelState = "idle" | "connecting" | "ready" | "closed" | "error";
 
@@ -184,31 +184,7 @@ export function RemoteFileDrawer({
     setDragging(false);
     if (channelState !== "ready") return;
 
-    // Detect directory drops cleanly instead of attempting broken 0-byte reads
-    const items = e.dataTransfer.items ? Array.from(e.dataTransfer.items) : [];
-    let skippedDir = false;
-    const files: File[] = [];
-    if (items.length > 0) {
-      for (const item of items) {
-        if (item.kind !== "file") continue;
-        const webkitEntry = (
-          item as DataTransferItem & {
-            webkitGetAsEntry?: () => { isDirectory?: boolean } | null;
-          }
-        ).webkitGetAsEntry?.();
-        if (webkitEntry?.isDirectory) {
-          skippedDir = true;
-          continue;
-        }
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    } else {
-      for (const f of Array.from(e.dataTransfer.files)) {
-        files.push(f);
-      }
-    }
-
+    const { files, skippedDir } = droppedFiles(e.dataTransfer);
     if (skippedDir) {
       onNotify?.(t("remote.files.folderDropUnsupported"), "warning");
     }
@@ -663,7 +639,7 @@ export function RemoteFileDrawer({
                           {modDate && (
                             <span className="hidden sm:inline">{modDate}</span>
                           )}
-                          {!isDir && <span>{formatFileSize(entry.size)}</span>}
+                          {!isDir && <span>{formatBytes(entry.size)}</span>}
                         </div>
                       )}
 
@@ -819,13 +795,13 @@ export function RemoteFileDrawer({
                       {tr.status === "active" && (
                         <div className="mt-0.5 flex items-center justify-between font-mono text-[10px] tabular-nums text-slate-500">
                           <span>
-                            {formatFileSize(tr.transferredBytes)}
+                            {formatBytes(tr.transferredBytes)}
                             {tr.totalBytes > 0
-                              ? ` / ${formatFileSize(tr.totalBytes)}`
+                              ? ` / ${formatBytes(tr.totalBytes)}`
                               : ""}
                           </span>
                           <span>
-                            {speedBps > 0 ? `${formatFileSize(speedBps)}/s` : ""}
+                            {speedBps > 0 ? `${formatBytes(speedBps)}/s` : ""}
                             {etaSec > 0 ? ` · ~${formatDuration(etaSec)}` : ""}
                           </span>
                         </div>

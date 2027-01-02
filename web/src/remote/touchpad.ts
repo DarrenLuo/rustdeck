@@ -8,15 +8,16 @@ const TAP_MAX_DURATION_MS = 260;
 const TAP_MAX_DIST_PX = 12;
 const TAP_DEADZONE_PX = 8;
 const DIRECT_DRAG_DELAY_MS = 120;
+const PAN_DEADZONE_PX = 4;
 const PINCH_DIST_THRESHOLD_PX = 14;
 
 export interface Gesture {
   mode: "touchpad" | "direct" | "view";
   space: CoordSpace;
-  mapPoint: (point: Point) => Point;
+  mapPoint: (point: Point) => Point | null;
   send: (cmd: MouseCmdPayload) => void;
   transform: (from: Point, to: Point, factor: number) => void;
-  panWithTwo: boolean;
+  panWithTwo: () => boolean;
   feedback: (point: Point, kind: "click" | "lock" | "unlock" | "context") => void;
 }
 
@@ -42,6 +43,7 @@ export class TouchpadController {
   private timer?: ReturnType<typeof setTimeout>;
   private wheel = { x: 0, y: 0 };
   private previousPair!: ReturnType<typeof pair>;
+  private pairOrigin!: Point;
   private pinching = false;
   private pairFrame: number | null = null;
 
@@ -87,14 +89,32 @@ export class TouchpadController {
     this.releaseDrag();
   }
 
+  // Keep the original target, but use fresh coordinates after a display resize.
+  updateGesture(gesture: Gesture) {
+    if (this.contacts.size) this.gesture = { ...gesture, mode: this.gesture.mode };
+  }
+
+  private startPair() {
+    this.previousPair = pair(this.contacts);
+    this.pairOrigin = this.previousPair.center;
+    this.pinching = false;
+  }
+
   onPointerDown(id: number, point: Point, gesture: Gesture) {
     this.contacts.set(id, { ...point, start: point });
     clearTimeout(this.timer);
     if (this.contacts.size > 1) {
       this.releaseDrag();
       this.multi = true;
-      if (this.contacts.size === 2) this.previousPair = pair(this.contacts);
-      else this.consumed = true;
+      // A second finger in the letterbox makes the pair a local view gesture.
+      if (gesture.mode === "view") this.gesture = gesture;
+      if (this.contacts.size === 2) {
+        this.startPair();
+      } else {
+        this.consumed = true;
+        if (this.pairFrame !== null) cancelAnimationFrame(this.pairFrame);
+        this.pairFrame = null;
+      }
       return;
     }
 
@@ -110,8 +130,10 @@ export class TouchpadController {
     this.timer = setTimeout(() => {
       this.consumed = true;
       if (direct) {
-        this.cursor = gesture.mapPoint(point);
-        this.click(2, gesture);
+        const mapped = this.gesture.mapPoint(point);
+        if (!mapped) return;
+        this.cursor = mapped;
+        this.click(2, this.gesture);
       } else {
         this.dragging = true;
         this.button(0, true);
@@ -149,7 +171,9 @@ export class TouchpadController {
         }
         return this.beginDirectDrag(this.contacts.get(id)!);
       }
-      this.cursor = mapPoint(point);
+      const mapped = mapPoint(point);
+      if (!mapped) return;
+      this.cursor = mapped;
     } else {
       if (this.travel <= TAP_DEADZONE_PX && !this.dragging) return;
       clearTimeout(this.timer);
@@ -166,11 +190,17 @@ export class TouchpadController {
 
   private beginDirectDrag(contact: Contact) {
     const { mapPoint, send } = this.gesture;
+    const start = mapPoint(contact.start);
+    const end = mapPoint(contact);
+    if (!start || !end) {
+      this.consumed = true;
+      return;
+    }
     this.dragging = true;
-    this.cursor = mapPoint(contact.start);
+    this.cursor = start;
     send(buildMouseMoveCmd(this.cursor.x, this.cursor.y));
     this.button(0, true);
-    this.cursor = mapPoint(contact);
+    this.cursor = end;
     send(buildMouseMoveCmd(this.cursor.x, this.cursor.y));
   }
 
@@ -194,7 +224,8 @@ export class TouchpadController {
       this.pinching = this.consumed = true;
       transform(center, next.center, next.distance / previousDistance);
     } else {
-      if (panWithTwo) {
+      if (distance(this.pairOrigin, next.center) > PAN_DEADZONE_PX) this.consumed = true;
+      if (this.gesture.mode === "view" || panWithTwo()) {
         transform(center, next.center, 1);
       } else {
         const cmd = buildMouseWheelCmd(
@@ -218,6 +249,7 @@ export class TouchpadController {
     this.contacts.delete(id);
     clearTimeout(this.timer);
     if (cancelled) this.consumed = true;
+    if (this.contacts.size === 2) this.startPair();
     if (this.contacts.size) return;
     // A quick single-finger swipe can finish before the two-finger window closes.
     const direct = this.gesture.mode === "direct";
@@ -225,14 +257,16 @@ export class TouchpadController {
       this.beginDirectDrag(contact);
     }
     if (this.dragging) {
-      if (direct && !cancelled) this.cursor = this.gesture.mapPoint(contact);
+      if (direct && !cancelled) this.cursor = this.gesture.mapPoint(contact) ?? this.cursor;
       this.releaseDrag();
       return;
     }
     if (this.consumed || this.gesture.mode === "view" || this.travel > TAP_MAX_DIST_PX) return;
     if (direct) {
       if (this.multi) return;
-      this.cursor = this.gesture.mapPoint(contact.start);
+      const mapped = this.gesture.mapPoint(contact.start);
+      if (!mapped) return;
+      this.cursor = mapped;
     } else if (performance.now() - this.startTime > TAP_MAX_DURATION_MS) return;
     this.click(this.multi ? 2 : 0, this.gesture);
   }

@@ -212,6 +212,8 @@ export const remote: Record<keyof typeof zhRemote, string> = {
   "remote.hud.zoomReset": "Zoom {pct}% (tap to reset)",
   "remote.closed.adminKickedTitle": "Session Terminated by Administrator",
   "remote.closed.adminKickedDesc": "An administrator disconnected this remote session from the console.",
+  "remote.closed.sessionExpiredTitle": "Remote Session Expired",
+  "remote.closed.sessionExpiredDesc": "This remote session reached its time limit. Reconnect to start a new session.",
   "remote.closed.shareExpiredTitle": "Guest Share Session Ended",
   "remote.closed.shareExpiredDesc": "This temporary share link has expired or was revoked by its owner.",
   "remote.notice.viewOnlyClick": "View-only session — keyboard and mouse input is disabled",

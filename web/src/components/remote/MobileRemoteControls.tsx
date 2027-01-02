@@ -11,7 +11,9 @@ import { useI18n } from "../../i18n";
 import type { RemoteShortcutId } from "../../remote/input";
 import type { useRemoteInput } from "../../remote/useRemoteInput";
 import { clamp, type Point } from "../../remote/viewport";
-import { CODEC_LABELS, CODEC_ORDER, routeLabels, type RemoteHudProps } from "./RemoteHud";
+import { popOverlay, pushOverlay } from "../overlayManager";
+import { CODEC_LABELS, CODEC_ORDER, routeLabels } from "./remoteControlLabels";
+import type { RemoteHudProps } from "./RemoteHud";
 
 function viewportMode() {
   return {
@@ -70,7 +72,7 @@ function FloatingPill({
 
   function move(e: PointerEvent<HTMLButtonElement>) {
     const d = drag.current;
-    if (!d || !e.isPrimary) return;
+    if (!d || !e.isPrimary || d.width <= 0 || d.height <= 0) return;
     if (!moved.current && Math.hypot(e.clientX - d.start.x, e.clientY - d.start.y) < 6) return;
     moved.current = true;
     setPosition({
@@ -97,7 +99,7 @@ function FloatingPill({
           ? `${bottomInset + 10}px`
           : "calc(env(safe-area-inset-bottom) + 10px)",
       }}
-      className="pointer-events-none fixed z-40 top-[calc(env(safe-area-inset-top)+10px)] right-[calc(env(safe-area-inset-right)+10px)] left-[calc(env(safe-area-inset-left)+10px)]"
+      className="force-dark pointer-events-none fixed z-40 top-[calc(env(safe-area-inset-top)+10px)] right-[calc(env(safe-area-inset-right)+10px)] left-[calc(env(safe-area-inset-left)+10px)]"
     >
       <button
         type="button"
@@ -185,7 +187,7 @@ function TouchpadDeck({
       data-remote-controls
       inert={inert}
       aria-label={t("remote.mobile.touchpad")}
-      className="relative z-30 flex flex-none flex-col gap-2 border-t border-white/10 bg-[#090b0f]/98 px-2.5 pt-2 pb-[calc(env(safe-area-inset-bottom)+8px)] text-xs text-zinc-100"
+      className="force-dark relative z-30 flex flex-none flex-col gap-2 border-t border-white/10 bg-[#090b0f]/98 px-2.5 pt-2 pb-[calc(env(safe-area-inset-bottom)+8px)] text-xs text-zinc-100"
     >
       {deckVisible && (
         <>
@@ -220,11 +222,17 @@ function TouchpadDeck({
               aria-label={t("remote.mobile.scroll")}
               className="flex w-12 touch-none flex-col items-center justify-center gap-1.5 rounded-2xl border border-white/10 bg-[#11141c] text-[11px] font-medium text-zinc-400 shadow-[inset_0_1px_0_rgba(255,255,255,0.04)] active:border-white/20 active:bg-[#191e29] active:text-zinc-200"
               onPointerDown={(e) => {
-                e.currentTarget.setPointerCapture(e.pointerId);
+                if (!e.isPrimary) return;
+                try {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                } catch {
+                  // The pointer left the document before capture.
+                  return;
+                }
                 lastY.current = e.clientY;
               }}
               onPointerMove={(e) => {
-                if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+                if (!e.isPrimary || !e.currentTarget.hasPointerCapture(e.pointerId)) return;
                 input.scroll(lastY.current - e.clientY);
                 lastY.current = e.clientY;
               }}
@@ -320,8 +328,13 @@ function ActionSheet({ hud, portrait, deckVisible, toggleDeck, close }: Controls
   const dialog = useRef<HTMLDialogElement>(null);
   useLayoutEffect(() => {
     const el = dialog.current!;
+    const token = Symbol();
     el.showModal();
-    return () => el.close();
+    pushOverlay(token, el);
+    return () => {
+      popOverlay(token);
+      el.close();
+    };
   }, []);
   useEffect(() => {
     if (!confirm) return;
@@ -366,30 +379,33 @@ function ActionSheet({ hud, portrait, deckVisible, toggleDeck, close }: Controls
       aria-label={t("remote.mobile.controls")}
       onCancel={close}
       onClick={handleBackdropClick}
-      className="remote-mobile-sheet fixed inset-x-0 top-auto bottom-0 mx-auto max-h-[min(90dvh,calc(100dvh-env(safe-area-inset-top)-12px))] w-full max-w-xl overflow-y-auto overscroll-contain rounded-t-3xl border border-white/12 bg-[#11141b] text-xs text-zinc-100 shadow-[0_-18px_48px_rgba(0,0,0,0.75)] [color-scheme:dark] backdrop:bg-black/60 backdrop:backdrop-blur-xs landscape:inset-y-0 landscape:my-auto landscape:max-w-[min(38rem,92vw)] landscape:rounded-2xl"
+      className="force-dark remote-mobile-sheet fixed inset-x-0 top-auto bottom-0 mx-auto max-h-[min(90dvh,calc(100dvh-env(safe-area-inset-top)-12px))] w-full max-w-xl overflow-y-auto overscroll-contain rounded-t-3xl border border-white/12 bg-[#11141b] text-xs text-zinc-100 shadow-[0_-18px_48px_rgba(0,0,0,0.75)] backdrop:bg-black/60 backdrop:backdrop-blur-xs landscape:inset-y-0 landscape:my-auto landscape:max-w-[min(38rem,92vw)] landscape:rounded-2xl"
     >
       <div className="space-y-3.5 px-4 pb-[calc(env(safe-area-inset-bottom)+14px)]">
         <div aria-hidden="true" className="mx-auto mt-2.5 h-1 w-9 rounded-full bg-white/20 landscape:hidden" />
-        <header className="sticky top-0 z-10 flex items-center justify-between gap-3 border-b border-white/8 bg-[#11141b]/95 py-2.5 backdrop-blur-md">
-          <div className="min-w-0 flex-1">
-            <div className="flex items-center gap-2">
-              <span className="size-2 shrink-0 rounded-full bg-emerald-400" aria-hidden="true" />
-              <h2 className="truncate text-[15px] font-semibold tracking-tight text-zinc-100">{hud.displayName}</h2>
-              {hud.readOnly && <span className="shrink-0 text-[12px] font-medium text-amber-300">{t("remote.hud.readOnlyBadge")}</span>}
+        <div className="sticky top-0 z-10">
+          <header className="flex items-center justify-between gap-3 border-b border-white/8 bg-[#11141b]/95 py-2.5 backdrop-blur-md">
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2">
+                <span className="size-2 shrink-0 rounded-full bg-emerald-400" aria-hidden="true" />
+                <h2 className="truncate text-[15px] font-semibold tracking-tight text-zinc-100">{hud.displayName}</h2>
+                {hud.readOnly && <span className="shrink-0 text-[12px] font-medium text-amber-300">{t("remote.hud.readOnlyBadge")}</span>}
+              </div>
+              {summaryMeta && (
+                <p className="mt-0.5 truncate pl-4 text-[12px] tabular-nums text-zinc-400">{summaryMeta}</p>
+              )}
             </div>
-            {summaryMeta && (
-              <p className="mt-0.5 truncate pl-4 text-[12px] tabular-nums text-zinc-400">{summaryMeta}</p>
-            )}
-          </div>
-          <button
-            type="button"
-            className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#181c24] text-zinc-300 active:bg-[#232936]"
-            onClick={close}
-            aria-label={t("common.close")}
-          >
-            <X className="size-5" aria-hidden="true" />
-          </button>
-        </header>
+            <button
+              type="button"
+              className="inline-flex min-h-11 min-w-11 shrink-0 items-center justify-center rounded-xl border border-white/10 bg-[#181c24] text-zinc-300 active:bg-[#232936]"
+              onClick={close}
+              aria-label={t("common.close")}
+            >
+              <X className="size-5" aria-hidden="true" />
+            </button>
+          </header>
+          <div data-rd-notifications="" className="empty:hidden" />
+        </div>
 
         {/* Primary Input Mode Segmented Switch */}
         {!hud.readOnly && (

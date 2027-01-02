@@ -6,6 +6,7 @@ import { useToast } from "../components/ToastProvider";
 import { useI18n } from "../i18n";
 import {
   buildFileUploadPacket,
+  droppedFiles,
   MAX_UPLOAD_WS_BUFFERED_BYTES,
   UploadCreditPool,
   UploadWindow,
@@ -487,25 +488,7 @@ export function useRemoteFiles({ wsRef, sendWsJson, canTransfer, platform, onOpe
     canvasDragDepthRef.current = 0;
     setCanvasDragging(false);
 
-    const items = Array.from(e.dataTransfer.items ?? []);
-    let skippedDir = false;
-    const files: File[] = [];
-    if (items.length > 0) {
-      for (const item of items) {
-        if (item.kind !== "file") continue;
-        const entry = (
-          item as DataTransferItem & { webkitGetAsEntry?: () => { isDirectory?: boolean } | null }
-        ).webkitGetAsEntry?.();
-        if (entry?.isDirectory) {
-          skippedDir = true;
-          continue;
-        }
-        const f = item.getAsFile();
-        if (f) files.push(f);
-      }
-    } else {
-      files.push(...Array.from(e.dataTransfer.files ?? []));
-    }
+    const { files, skippedDir } = droppedFiles(e.dataTransfer);
     if (skippedDir) {
       showToast(t("remote.files.folderDropUnsupported"), "warning");
     }

@@ -316,7 +316,7 @@ export class RemoteVideoEngine {
   private wcConsecutiveErrors = 0;
   private tabHidden = false;
   private waitingForKey = true;
-  private lastKeyframeReqAt = 0;
+  private lastKeyframeReqAt = -Infinity;
 
   // MSE state
   private mediaSource: MediaSource | null = null;
@@ -382,12 +382,14 @@ export class RemoteVideoEngine {
   }
 
   attachVideo(video: HTMLVideoElement | null): void {
-    if (this.videoEl && this.videoEl !== video) {
+    if (this.videoEl === video) return;
+    if (this.videoEl) {
       this.videoEl.onresize = null;
       this.videoEl.onloadeddata = null;
     }
     this.videoEl = video;
     if (video) {
+      if (this.mseCodec && !this.mediaSource) this.requestKeyframeThrottled();
       video.onresize = () => {
         if (this.destroyed || this.videoEl !== video) return;
         if (video.videoWidth > 0 && video.videoHeight > 0) {
@@ -664,17 +666,17 @@ export class RemoteVideoEngine {
   // Track 2: Plain HTTP Live WebM MediaSource Extensions (still GPU decoded)
   // ---------------------------------------------------------------------------
 
-  private initMse(codec: WebmVideoCodec): void {
+  private initMse(codec: WebmVideoCodec): boolean {
     this.closeMse();
     const MS = getMediaSourceCtor();
     const video = this.videoEl;
-    if (!MS || !video) return;
-
+    this.waitingForKey = true;
     this.mseCodec = codec;
+    if (!MS || !video) return false;
+
     this.mseStartedAt = performance.now();
     this.mseLastTsMs = 0;
     this.mseInitAppended = false;
-    this.waitingForKey = true;
 
     const ms = new MS();
     this.mediaSource = ms;
@@ -733,6 +735,7 @@ export class RemoteVideoEngine {
         this.flushMseQueue();
       }
     }, MSE_PERIODIC_PRUNE_MS);
+    return true;
   }
 
   private decodeMse(codecId: number, isKey: boolean, payload: Uint8Array): void {
@@ -748,7 +751,7 @@ export class RemoteVideoEngine {
     }
 
     if (!this.mediaSource || this.mseCodec !== codec) {
-      this.initMse(codec);
+      if (!this.initMse(codec)) return;
     }
 
     // Drop backlog on keyframe arrival while preserving an un-appended WebM init segment at index 0

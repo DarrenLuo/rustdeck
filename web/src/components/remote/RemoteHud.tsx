@@ -1,35 +1,11 @@
 import { useEffect, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import {
-  Activity,
-  ArrowLeft,
-  Check,
-  ChevronDown,
-  Clipboard as ClipboardIcon,
-  Clock,
-  Command,
-  Eye,
-  EyeOff,
-  FolderOpen,
-  Gauge,
-  GripVertical,
-  Hand,
-  Keyboard,
-  Maximize2,
-  Minimize2,
-  Monitor,
-  Pin,
-  PinOff,
-  PowerOff,
-  RefreshCw,
-  SlidersHorizontal,
-  Terminal as TerminalIcon,
-  Volume2,
-  VolumeX,
-  Wifi,
-  ZoomIn,
+  ArrowLeft, ChevronDown, Clipboard as ClipboardIcon, Clock, Eye, EyeOff, FolderOpen,
+  GripVertical, Hand, Keyboard, Maximize2, Minimize2, Pin, PinOff, PowerOff, SlidersHorizontal,
+  Terminal as TerminalIcon, Volume2, VolumeX, ZoomIn,
 } from "lucide-react";
 import type { RemoteDisplayInfo, RemoteQuality } from "../../api/remote";
-import { useI18n, type TranslationKey } from "../../i18n";
+import { useI18n } from "../../i18n";
 import type {
   CodecPreference,
   DecodedVideoStats,
@@ -42,6 +18,8 @@ import type {
   TargetPlatform,
 } from "../../remote/input";
 import { formatRustDeskId } from "../../utils/format";
+import { RemoteDiagnostics } from "./RemoteDiagnostics";
+import { DisplayMenu, QualityMenu, ShortcutMenu } from "./RemoteHudMenus";
 
 export type RemoteSessionStage =
   | "probing"
@@ -56,21 +34,6 @@ export type RemoteSessionStage =
   | "error";
 
 export type RemoteScaleMode = "fit" | "actual";
-
-export const CODEC_ORDER = ["h264", "vp9", "h265", "av1", "vp8"] as const;
-export const CODEC_LABELS: Record<(typeof CODEC_ORDER)[number], string> = {
-  h264: "H.264",
-  vp9: "VP9",
-  h265: "H.265",
-  av1: "AV1",
-  vp8: "VP8",
-};
-
-export const routeLabels: Record<string, TranslationKey> = {
-  web_lan_direct: "dashboard.activeConns.reason.web_lan_direct",
-  web_lan_fallback: "dashboard.activeConns.reason.web_lan_fallback",
-  web_relay: "dashboard.activeConns.reason.web_relay",
-};
 
 export interface RemoteHudProps {
   stage: RemoteSessionStage;
@@ -141,107 +104,33 @@ export interface RemoteHudProps {
   onExitToConsole: () => void;
 }
 
-export function RemoteHud({
-  stage,
-  displayName,
-  normalizedId,
-  transport,
-  routeReason = "",
-  decoderMode,
-  probeInfo,
-  targetPlatform,
-  sasEnabled = true,
-  stats,
-  rttMs,
-  displays,
-  currentDisplay,
-  quality,
-  codecPreference,
-  scaleMode,
-  keyInputMode,
-  swapCmdCtrl,
-  isFullscreen,
-  hudPinned,
-  hudVisible,
-  shortcutMenuOpen,
-  qualityMenuOpen,
-  displayMenuOpen,
-  clipboardOpen,
-  clipboardUnread,
-  filesOpen,
-  hasActiveFileTransfer,
-  audioSupported,
-  audioEnabled,
-  privacySupported,
-  privacyModeOn,
-  terminalSupported = false,
-  touchpadMode,
-  zoomScale,
-  readOnly = false,
-  allowFileTransfer = true,
-  expiresAt = null,
-  isGuest = false,
-  onRevealHud,
-  onHudMouseEnter,
-  onHudMouseLeave,
-  onToggleDisplayMenu,
-  onSwitchDisplay,
-  onToggleQualityMenu,
-  onQualityChange,
-  onCodecPreferenceChange,
-  onToggleKeyInputMode,
-  onToggleSwapCmdCtrl,
-  onToggleScaleMode,
-  onToggleShortcutMenu,
-  onSendShortcut,
-  onRefreshVideo,
-  onToggleAudio,
-  onToggleFiles,
-  onTogglePrivacyMode,
-  onOpenTerminal,
-  onToggleTouchpadMode,
-  onResetZoom,
-  onToggleClipboard,
-  onToggleFullscreen,
-  onToggleHudPinned,
-  onDisconnect,
-  onExitToConsole,
-}: RemoteHudProps) {
+export function RemoteHud(props: RemoteHudProps) {
+  const {
+    stage, displayName, normalizedId, scaleMode, keyInputMode, isFullscreen, hudPinned, hudVisible,
+    clipboardOpen, clipboardUnread, filesOpen, hasActiveFileTransfer, audioSupported, audioEnabled,
+    privacySupported, privacyModeOn, terminalSupported, touchpadMode, zoomScale, readOnly,
+    allowFileTransfer = true, expiresAt, isGuest, onRevealHud, onHudMouseEnter, onHudMouseLeave,
+    onToggleKeyInputMode, onToggleScaleMode, onToggleAudio, onToggleFiles, onTogglePrivacyMode,
+    onOpenTerminal, onToggleTouchpadMode, onResetZoom, onToggleClipboard, onToggleFullscreen,
+    onToggleHudPinned, onDisconnect, onExitToConsole,
+  } = props;
   const { t } = useI18n();
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
-  const [diagOpen, setDiagOpen] = useState(false);
   const [hudOffsetX, setHudOffsetX] = useState(0);
   const dragStateRef = useRef<{ startX: number; baseOffset: number } | null>(
     null,
   );
-  const headerRef = useRef<HTMLElement | null>(null);
-
-  // Mark hidden HUD inert so Tab never focuses invisible buttons
-  useEffect(() => {
-    const el = headerRef.current as (HTMLElement & { inert?: boolean }) | null;
-    if (el) el.inert = !hudVisible;
-    if (!hudVisible) {
-      setDiagOpen(false);
-    }
-  }, [hudVisible]);
-
-  // Close popovers if another HUD menu opens
-  useEffect(() => {
-    if (shortcutMenuOpen || qualityMenuOpen || displayMenuOpen) {
-      setDiagOpen(false);
-    }
-  }, [shortcutMenuOpen, qualityMenuOpen, displayMenuOpen]);
 
   useEffect(() => {
-    if (!expiresAt) return;
+    if (!isGuest || !expiresAt) return;
     setNowSec(Math.floor(Date.now() / 1000));
     const id = window.setInterval(() => {
       setNowSec(Math.floor(Date.now() / 1000));
     }, 1000);
     return () => window.clearInterval(id);
-  }, [expiresAt]);
+  }, [isGuest, expiresAt]);
 
-  const remainingSec = expiresAt ? Math.max(0, expiresAt - nowSec) : null;
+  const remainingSec = isGuest && expiresAt ? Math.max(0, expiresAt - nowSec) : null;
   const countdownText =
     remainingSec !== null
       ? remainingSec >= 3600
@@ -259,76 +148,6 @@ export function RemoteHud({
         : stage === "closed"
           ? "bg-slate-500"
           : "animate-pulse bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.8)]";
-
-  const decoderLabel =
-    decoderMode === "mse"
-      ? t("remote.hud.decoderMse")
-      : stats.hardwareAcceleration === "software"
-        ? t("remote.hud.decoderWebCodecsSw")
-        : t("remote.hud.decoderWebCodecs");
-
-  const codecs = probeInfo?.supportedCodecs;
-  const orderedCodecs = codecs
-    ? CODEC_ORDER.filter((codec) => codecs.includes(codec))
-    : [];
-  const activeCodec: CodecPreference =
-    codecPreference === "auto" || orderedCodecs.includes(codecPreference)
-      ? codecPreference
-      : "auto";
-  const codecOptions: CodecPreference[] = ["auto", ...orderedCodecs];
-  const codecSelector =
-    qualityMenuOpen &&
-    decoderMode === "webcodecs" &&
-    orderedCodecs.length > 1 && (
-      <div className="mt-1.5 border-t border-slate-800 pt-1.5">
-        <div className="px-1.5 pb-1 text-[11px] font-medium text-slate-400">
-          {t("remote.hud.codecPreference")}
-        </div>
-        <div
-          role="radiogroup"
-          aria-label={t("remote.hud.codecPreference")}
-          className="grid grid-cols-2 gap-0.5 rounded-lg bg-slate-950/70 p-0.5 ring-1 ring-slate-800/90"
-        >
-          {codecOptions.map((option) => {
-            const selected = activeCodec === option;
-            const spanFull = option === "auto" && codecOptions.length % 2 === 1;
-            const label =
-              option === "auto"
-                ? t("remote.hud.codecAuto")
-                : CODEC_LABELS[option];
-            return (
-              <button
-                key={option}
-                type="button"
-                role="radio"
-                aria-checked={selected}
-                onClick={() => onCodecPreferenceChange(option)}
-                className={`flex items-center justify-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition-colors duration-150 focus-visible:outline-2 focus-visible:outline-offset-[-1px] focus-visible:outline-blue-400 ${
-                  spanFull ? "col-span-2" : ""
-                } ${
-                  selected
-                    ? "bg-blue-600/30 text-blue-100 ring-1 ring-blue-500/40"
-                    : "text-slate-300 hover:bg-slate-800/80 hover:text-slate-100"
-                }`}
-              >
-                <span>{label}</span>
-                {selected && <Check className="h-3 w-3 shrink-0 text-blue-300" />}
-              </button>
-            );
-          })}
-        </div>
-      </div>
-    );
-
-  const secureContext = probeInfo?.secureContext ?? Boolean(window.isSecureContext);
-  const clipboardApiReady =
-    secureContext &&
-    typeof navigator !== "undefined" &&
-    Boolean(navigator.clipboard?.writeText);
-  const kbLockSupported =
-    secureContext &&
-    typeof navigator !== "undefined" &&
-    Boolean((navigator as Navigator & { keyboard?: { lock?: unknown } }).keyboard?.lock);
 
   const handleGripPointerDown = (e: ReactPointerEvent<HTMLButtonElement>) => {
     e.preventDefault();
@@ -378,7 +197,7 @@ export function RemoteHud({
 
       {/* Floating Auto-Hiding Draggable Top HUD */}
       <header
-        ref={headerRef}
+        inert={!hudVisible}
         onMouseEnter={onHudMouseEnter}
         onMouseLeave={onHudMouseLeave}
         style={{
@@ -400,7 +219,7 @@ export function RemoteHud({
           onDoubleClick={() => setHudOffsetX(0)}
           title={t("remote.hud.dragHandle")}
           aria-label={t("remote.hud.dragHandle")}
-          className="hidden shrink-0 cursor-grab rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-300 active:cursor-grabbing sm:inline-flex"
+          className="inline-flex shrink-0 cursor-grab rounded p-0.5 text-slate-500 hover:bg-slate-800 hover:text-slate-300 active:cursor-grabbing"
         >
           <GripVertical className="h-3.5 w-3.5" />
         </button>
@@ -411,7 +230,7 @@ export function RemoteHud({
           title={`${displayName} (${formatRustDeskId(normalizedId)})`}
         >
           <span className={`h-2 w-2 shrink-0 rounded-full ${statusDotClass}`} />
-          <span className="max-w-[95px] truncate font-semibold text-slate-100 sm:max-w-[120px]">
+          <span className="max-w-[120px] truncate font-semibold text-slate-100">
             {displayName}
           </span>
           {readOnly && (
@@ -420,9 +239,7 @@ export function RemoteHud({
               title={t("remote.hud.readOnlyTip")}
             >
               <Eye className="h-3 w-3 shrink-0" />
-              <span className="hidden sm:inline">
-                {t("remote.hud.readOnlyBadge")}
-              </span>
+              <span>{t("remote.hud.readOnlyBadge")}</span>
             </span>
           )}
           {countdownText !== null && (
@@ -440,162 +257,7 @@ export function RemoteHud({
           )}
         </div>
 
-        {/* Clickable Transport + Telemetry Pill -> Diagnostics Popover */}
-        {stage === "ready" && (
-          <div className="relative shrink-0">
-            <button
-              type="button"
-              onClick={() => setDiagOpen((v) => !v)}
-              aria-expanded={diagOpen}
-              aria-label={t("remote.hud.diagTitle")}
-              className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 font-mono text-[11px] tabular-nums transition ${
-                diagOpen
-                  ? "border-blue-500/50 bg-blue-600/20 text-blue-200"
-                  : "border-slate-700/70 bg-slate-800/75 text-slate-300 hover:bg-slate-800"
-              }`}
-              title={t("remote.hud.diagTitle")}
-            >
-              {transport ? (
-                <Wifi
-                  className={`h-3 w-3 shrink-0 ${
-                    transport === "direct" ? "text-emerald-400" : "text-cyan-400"
-                  }`}
-                />
-              ) : (
-                <Activity className="h-3 w-3 shrink-0 text-slate-400" />
-              )}
-              <span className="hidden items-center gap-1.5 md:inline-flex">
-                {stats.codec && (
-                  <span className="uppercase text-blue-300">{stats.codec}</span>
-                )}
-                <span className="text-slate-600">·</span>
-                <span>{stats.fps} fps</span>
-                {rttMs !== null && (
-                  <>
-                    <span className="text-slate-600">·</span>
-                    <span>{rttMs}ms</span>
-                  </>
-                )}
-              </span>
-            </button>
-
-            {diagOpen && (
-              <div className="absolute top-full left-0 mt-1.5 w-72 rounded-xl border border-slate-700 bg-slate-900/98 p-3 text-xs shadow-2xl backdrop-blur-xl">
-                <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-1.5 font-semibold text-slate-100">
-                  <span>{t("remote.hud.diagTitle")}</span>
-                  <span className="font-mono text-[10px] text-slate-400">
-                    {stats.width > 0 ? `${stats.width}×${stats.height}` : ""}
-                  </span>
-                </div>
-                <dl className="space-y-1.5 text-[11px]">
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-400">
-                      {t("remote.hud.diagSecureContext")}
-                    </dt>
-                    <dd
-                      className={
-                        secureContext
-                          ? "font-medium text-emerald-300"
-                          : "font-medium text-amber-300"
-                      }
-                    >
-                      {secureContext
-                        ? t("remote.hud.diagYes")
-                        : t("remote.hud.diagNo")}
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-400">
-                      {t("remote.hud.diagDecoder")}
-                    </dt>
-                    <dd className="font-mono text-blue-300">{decoderLabel}</dd>
-                  </div>
-                  {probeInfo && probeInfo.supportedCodecs.length > 0 && (
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="text-slate-400">
-                        {t("remote.hud.diagCodecs")}
-                      </dt>
-                      <dd className="font-mono uppercase text-slate-200">
-                        {probeInfo.supportedCodecs.join(", ")}
-                      </dd>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-400">
-                      {t("remote.hud.diagTransport")}
-                    </dt>
-                    <dd className="text-slate-200">
-                      {transport === "direct"
-                        ? t("remote.hud.transportDirect")
-                        : t("remote.hud.transportRelay")}
-                      {rttMs !== null ? ` (${rttMs}ms)` : ""}
-                    </dd>
-                  </div>
-                  {routeReason && (
-                    <div className="flex items-center justify-between gap-2">
-                      <dt className="text-slate-400">
-                        {t("remote.hud.diagRouteReason")}
-                      </dt>
-                      <dd
-                        className={
-                          routeReason === "web_lan_direct"
-                            ? "text-emerald-300"
-                            : "text-amber-300"
-                        }
-                      >
-                        {routeLabels[routeReason] ? t(routeLabels[routeReason]) : routeReason}
-                      </dd>
-                    </div>
-                  )}
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-400">
-                      {t("remote.hud.diagAudio")}
-                    </dt>
-                    <dd
-                      className={
-                        audioSupported ? "text-emerald-300" : "text-amber-300"
-                      }
-                    >
-                      {audioSupported
-                        ? t("remote.hud.diagYes")
-                        : t("remote.hud.diagHttpsRequired")}
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-400">
-                      {t("remote.hud.diagClipboard")}
-                    </dt>
-                    <dd
-                      className={
-                        clipboardApiReady ? "text-emerald-300" : "text-amber-300"
-                      }
-                    >
-                      {clipboardApiReady
-                        ? t("remote.hud.diagYes")
-                        : t("remote.hud.diagHttpsRequired")}
-                    </dd>
-                  </div>
-                  <div className="flex items-center justify-between gap-2">
-                    <dt className="text-slate-400">
-                      {t("remote.hud.diagKeyboardLock")}
-                    </dt>
-                    <dd
-                      className={
-                        kbLockSupported ? "text-emerald-300" : "text-slate-400"
-                      }
-                    >
-                      {kbLockSupported
-                        ? t("remote.hud.diagYes")
-                        : secureContext
-                          ? t("remote.hud.diagNo")
-                          : t("remote.hud.diagHttpsRequired")}
-                    </dd>
-                  </div>
-                </dl>
-              </div>
-            )}
-          </div>
-        )}
+        {stage === "ready" && <RemoteDiagnostics {...props} />}
 
         {/* Pinch Zoom Reset Pill */}
         {stage === "ready" && zoomScale > 1.02 && (
@@ -614,333 +276,101 @@ export function RemoteHud({
 
         <div className="mx-0.5 h-3.5 w-px shrink-0 bg-slate-700/80" />
 
-        {/* Multi-Monitor Switcher */}
-        {stage === "ready" && displays.length > 1 && (
-          <div className="relative shrink-0">
-            <button
-              type="button"
-              onClick={onToggleDisplayMenu}
-              aria-label={t("remote.hud.display")}
-              aria-expanded={displayMenuOpen}
-              className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 transition hover:bg-slate-700"
-              title={t("remote.hud.display")}
-            >
-              <Monitor className="h-3.5 w-3.5 text-blue-400" />
-              <span>#{currentDisplay + 1}</span>
-              <ChevronDown className="h-3 w-3 text-slate-400" />
-            </button>
-            {displayMenuOpen && (
-              <div className="absolute top-full left-0 mt-1.5 w-60 rounded-xl border border-slate-700 bg-slate-900 p-1 shadow-2xl">
-                {displays.map((d, idx) => {
-                  const offline = d.online === false;
-                  return (
-                    <button
-                      key={`${d.name}-${idx}`}
-                      type="button"
-                      disabled={offline}
-                      onClick={() => onSwitchDisplay(idx)}
-                      className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition disabled:cursor-not-allowed disabled:opacity-45 ${
-                        idx === currentDisplay
-                          ? "bg-blue-600/25 text-blue-200"
-                          : "text-slate-300 hover:bg-slate-800"
-                      }`}
-                    >
-                      <span className="truncate">
-                        {d.name ? `${d.name} · ` : ""}
-                        {t("remote.hud.displayItem", {
-                          index: idx + 1,
-                          width: d.width,
-                          height: d.height,
-                        })}
-                        {offline ? ` (${t("remote.hud.displayOffline")})` : ""}
-                      </span>
-                      {idx === currentDisplay && (
-                        <Check className="h-3.5 w-3.5 shrink-0" />
-                      )}
-                    </button>
-                  );
-                })}
-              </div>
-            )}
-          </div>
+        {stage === "ready" && <DisplayMenu {...props} />}
+        {stage === "ready" && <QualityMenu {...props} />}
+
+        {/* Keyboard Mode Toggle */}
+        {stage === "ready" && !readOnly && (
+          <button
+            type="button"
+            onClick={onToggleKeyInputMode}
+            aria-label={
+              keyInputMode === "map"
+                ? t("remote.hud.keyModeMap")
+                : t("remote.hud.keyModeText")
+            }
+            className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 transition ${
+              keyInputMode === "text"
+                ? "border-blue-500/50 bg-blue-600/25 text-blue-200"
+                : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
+            }`}
+            title={
+              keyInputMode === "map"
+                ? t("remote.hud.keyModeMapTip")
+                : t("remote.hud.keyModeTextTip")
+            }
+          >
+            <Keyboard className="h-3.5 w-3.5 text-emerald-400" />
+            <span className="hidden lg:inline">
+              {keyInputMode === "map"
+                ? t("remote.hud.keyModeMap")
+                : t("remote.hud.keyModeText")}
+            </span>
+          </button>
         )}
 
-        {/* Desktop-visible secondary controls (collapsed into More menu on < sm) */}
-        <div className="hidden items-center gap-1 sm:flex">
-          {/* Quality Preset Menu */}
-          {stage === "ready" && (
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                onClick={onToggleQualityMenu}
-                aria-label={t("remote.hud.quality")}
-                aria-expanded={qualityMenuOpen}
-                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 transition hover:bg-slate-700"
-                title={t("remote.hud.quality")}
-              >
-                <Gauge className="h-3.5 w-3.5 text-cyan-400" />
-                <span className="hidden lg:inline">
-                  {quality === "low"
-                    ? t("remote.hud.qualityLow")
-                    : quality === "best"
-                      ? t("remote.hud.qualityBest")
-                      : t("remote.hud.qualityBalanced")}
-                </span>
-              </button>
-              {qualityMenuOpen && (
-                <div className="absolute top-full left-0 mt-1.5 w-48 rounded-xl border border-slate-700/90 bg-slate-900/95 p-1.5 shadow-2xl backdrop-blur-md">
-                  <div className="px-1.5 pt-0.5 pb-1 text-[11px] font-medium text-slate-400">
-                    {t("remote.hud.quality")}
-                  </div>
-                  <div
-                    role="radiogroup"
-                    aria-label={t("remote.hud.quality")}
-                    className="space-y-0.5"
-                  >
-                    {(["low", "balanced", "best"] as const).map((q) => (
-                      <button
-                        key={q}
-                        type="button"
-                        role="radio"
-                        aria-checked={quality === q}
-                        onClick={() => onQualityChange(q)}
-                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors duration-150 ${
-                          quality === q
-                            ? "bg-blue-600/25 text-blue-200"
-                            : "text-slate-300 hover:bg-slate-800"
-                        }`}
-                      >
-                        <span>
-                          {q === "low"
-                            ? t("remote.hud.qualityLow")
-                            : q === "best"
-                              ? t("remote.hud.qualityBest")
-                              : t("remote.hud.qualityBalanced")}
-                        </span>
-                        {quality === q && <Check className="h-3.5 w-3.5 text-blue-300" />}
-                      </button>
-                    ))}
-                  </div>
-                  {codecSelector}
-                </div>
-              )}
-            </div>
-          )}
+        {/* Scale Fit vs 1:1 */}
+        {stage === "ready" && (
+          <button
+            type="button"
+            onClick={onToggleScaleMode}
+            aria-label={
+              scaleMode === "fit"
+                ? t("remote.hud.scaleActual")
+                : t("remote.hud.scaleFit")
+            }
+            className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 transition hover:bg-slate-700"
+            title={
+              scaleMode === "fit"
+                ? t("remote.hud.scaleActual")
+                : t("remote.hud.scaleFit")
+            }
+          >
+            <SlidersHorizontal className="h-3.5 w-3.5 text-slate-300" />
+            <span className="hidden xl:inline">
+              {scaleMode === "fit"
+                ? t("remote.hud.scaleFit")
+                : t("remote.hud.scaleActual")}
+            </span>
+          </button>
+        )}
 
-          {/* Keyboard Mode Toggle */}
-          {stage === "ready" && !readOnly && (
-            <button
-              type="button"
-              onClick={onToggleKeyInputMode}
-              aria-label={
-                keyInputMode === "map"
-                  ? t("remote.hud.keyModeMap")
-                  : t("remote.hud.keyModeText")
-              }
-              className={`inline-flex shrink-0 items-center gap-1 rounded-lg border px-2 py-1 transition ${
-                keyInputMode === "text"
-                  ? "border-blue-500/50 bg-blue-600/25 text-blue-200"
-                  : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
-              }`}
-              title={
-                keyInputMode === "map"
-                  ? t("remote.hud.keyModeMapTip")
-                  : t("remote.hud.keyModeTextTip")
-              }
-            >
-              <Keyboard className="h-3.5 w-3.5 text-emerald-400" />
-              <span className="hidden lg:inline">
-                {keyInputMode === "map"
-                  ? t("remote.hud.keyModeMap")
-                  : t("remote.hud.keyModeText")}
-              </span>
-            </button>
-          )}
+        {stage === "ready" && <ShortcutMenu {...props} />}
 
-          {/* Scale Fit vs 1:1 */}
-          {stage === "ready" && (
-            <button
-              type="button"
-              onClick={onToggleScaleMode}
-              aria-label={
-                scaleMode === "fit"
-                  ? t("remote.hud.scaleActual")
-                  : t("remote.hud.scaleFit")
-              }
-              className="inline-flex shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-800/80 px-2 py-1 text-slate-200 transition hover:bg-slate-700"
-              title={
-                scaleMode === "fit"
-                  ? t("remote.hud.scaleActual")
-                  : t("remote.hud.scaleFit")
-              }
-            >
-              <SlidersHorizontal className="h-3.5 w-3.5 text-slate-300" />
-              <span className="hidden xl:inline">
-                {scaleMode === "fit"
-                  ? t("remote.hud.scaleFit")
-                  : t("remote.hud.scaleActual")}
-              </span>
-            </button>
-          )}
-
-          {/* Shortcuts & Refresh Menu */}
-          {stage === "ready" && readOnly && (
-            <button
-              type="button"
-              onClick={onRefreshVideo}
-              aria-label={t("remote.hud.refreshVideo")}
-              className="shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-blue-300 transition hover:bg-slate-700"
-              title={t("remote.hud.refreshVideo")}
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {stage === "ready" && !readOnly && (
-            <div className="relative shrink-0">
-              <button
-                type="button"
-                onClick={onToggleShortcutMenu}
-                aria-label={t("remote.hud.shortcuts")}
-                aria-expanded={shortcutMenuOpen}
-                className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 transition ${
-                  swapCmdCtrl
-                    ? "border-amber-500/45 bg-amber-500/15 text-amber-200"
-                    : "border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
-                }`}
-                title={t("remote.hud.shortcuts")}
-              >
-                <Command className="h-3.5 w-3.5 text-amber-400" />
-                <span className="hidden xl:inline">
-                  {t("remote.hud.shortcuts")}
-                </span>
-              </button>
-              {shortcutMenuOpen && (
-                <div className="absolute top-full right-0 mt-1.5 w-60 rounded-xl border border-slate-700 bg-slate-900 p-1 shadow-2xl">
-                  {targetPlatform === "macos" ? (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onSendShortcut("cmd_space")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                      >
-                        {t("remote.hud.shortcutSpotlight")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSendShortcut("cmd_tab")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                      >
-                        {t("remote.hud.shortcutCmdTab")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSendShortcut("cmd_opt_esc")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                      >
-                        {t("remote.hud.shortcutForceQuit")}
-                      </button>
-                    </>
-                  ) : (
-                    <>
-                      {sasEnabled && (
-                        <button
-                          type="button"
-                          onClick={() => onSendShortcut("ctrl_alt_del")}
-                          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                        >
-                          {t("remote.hud.shortcutCtrlAltDel")}
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => onSendShortcut("ctrl_shift_esc")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                      >
-                        {t("remote.hud.shortcutTaskMgr")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSendShortcut("win")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                      >
-                        {t("remote.hud.shortcutWin")}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onSendShortcut("alt_tab")}
-                        className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                      >
-                        {t("remote.hud.shortcutAltTab")}
-                      </button>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => onSendShortcut("lock_screen")}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                  >
-                    {t("remote.hud.shortcutLock")}
-                  </button>
-                  <div className="my-1 h-px bg-slate-800" />
-                  <button
-                    type="button"
-                    onClick={onToggleSwapCmdCtrl}
-                    title={t("remote.hud.swapCmdCtrlTip")}
-                    className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-slate-800"
-                  >
-                    <span>{t("remote.hud.swapCmdCtrl")}</span>
-                    {swapCmdCtrl && (
-                      <Check className="h-3.5 w-3.5 text-emerald-400" />
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onRefreshVideo}
-                    className="flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs text-blue-300 hover:bg-slate-800"
-                  >
-                    <RefreshCw className="h-3.5 w-3.5" />
-                    <span>{t("remote.hud.refreshVideo")}</span>
-                  </button>
-                </div>
-              )}
-            </div>
-          )}
-
-          {/* Audio Passthrough Toggle (always visible; shows HTTPS tooltip when unsupported) */}
-          {stage === "ready" && (
-            <button
-              type="button"
-              disabled={!audioSupported}
-              onClick={onToggleAudio}
-              aria-label={
-                !audioSupported
-                  ? t("remote.hud.audioNeedsHttps")
-                  : audioEnabled
-                    ? t("remote.hud.audioMute")
-                    : t("remote.hud.audioUnmute")
-              }
-              aria-pressed={audioEnabled}
-              className={`shrink-0 rounded-lg border p-1.5 transition disabled:cursor-not-allowed disabled:opacity-40 ${
-                audioEnabled
-                  ? "border-emerald-500/50 bg-emerald-600/25 text-emerald-300"
-                  : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
-              }`}
-              title={
-                !audioSupported
-                  ? t("remote.hud.audioNeedsHttps")
-                  : audioEnabled
-                    ? t("remote.hud.audioMute")
-                    : t("remote.hud.audioUnmute")
-              }
-            >
-              {audioEnabled ? (
-                <Volume2 className="h-3.5 w-3.5" />
-              ) : (
-                <VolumeX className="h-3.5 w-3.5" />
-              )}
-            </button>
-          )}
-        </div>
+        {/* Audio Passthrough Toggle (always visible; shows HTTPS tooltip when unsupported) */}
+        {stage === "ready" && (
+          <button
+            type="button"
+            disabled={!audioSupported}
+            onClick={onToggleAudio}
+            aria-label={
+              !audioSupported
+                ? t("remote.hud.audioNeedsHttps")
+                : audioEnabled
+                  ? t("remote.hud.audioMute")
+                  : t("remote.hud.audioUnmute")
+            }
+            aria-pressed={audioEnabled}
+            className={`shrink-0 rounded-lg border p-1.5 transition disabled:cursor-not-allowed disabled:opacity-40 ${
+              audioEnabled
+                ? "border-emerald-500/50 bg-emerald-600/25 text-emerald-300"
+                : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
+            }`}
+            title={
+              !audioSupported
+                ? t("remote.hud.audioNeedsHttps")
+                : audioEnabled
+                  ? t("remote.hud.audioMute")
+                  : t("remote.hud.audioUnmute")
+            }
+          >
+            {audioEnabled ? (
+              <Volume2 className="h-3.5 w-3.5" />
+            ) : (
+              <VolumeX className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
 
         {/* File Manager Drawer Toggle */}
         {stage === "ready" && !readOnly && allowFileTransfer && (
@@ -970,7 +400,7 @@ export function RemoteHud({
             type="button"
             onClick={onOpenTerminal}
             aria-label={t("remote.hud.openTerminal")}
-            className="hidden shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-emerald-300 transition hover:bg-slate-700 hover:text-emerald-200 sm:inline-flex"
+            className="inline-flex shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-emerald-300 transition hover:bg-slate-700 hover:text-emerald-200"
             title={t("remote.hud.openTerminal")}
           >
             <TerminalIcon className="h-3.5 w-3.5" />
@@ -988,7 +418,7 @@ export function RemoteHud({
                 : t("remote.hud.privacyOn")
             }
             aria-pressed={privacyModeOn}
-            className={`hidden shrink-0 rounded-lg border p-1.5 transition sm:inline-flex ${
+            className={`inline-flex shrink-0 rounded-lg border p-1.5 transition ${
               privacyModeOn
                 ? "border-violet-500/60 bg-violet-600/30 text-violet-200"
                 : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
@@ -1062,7 +492,7 @@ export function RemoteHud({
               ? t("remote.hud.exitFullscreen")
               : t("remote.hud.fullscreen")
           }
-          className="hidden shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100 sm:inline-flex"
+          className="inline-flex shrink-0 rounded-lg border border-slate-700 bg-slate-800/80 p-1.5 text-slate-300 transition hover:bg-slate-700 hover:text-slate-100"
           title={
             isFullscreen
               ? t("remote.hud.exitFullscreen")
@@ -1087,7 +517,7 @@ export function RemoteHud({
                 : t("remote.hud.pinToolbar")
             }
             aria-pressed={hudPinned}
-            className={`hidden shrink-0 rounded-lg border p-1.5 transition sm:inline-flex ${
+            className={`inline-flex shrink-0 rounded-lg border p-1.5 transition ${
               hudPinned
                 ? "border-blue-500/50 bg-blue-600/25 text-blue-200"
                 : "border-slate-700 bg-slate-800/80 text-slate-300 hover:bg-slate-700 hover:text-slate-100"
@@ -1116,9 +546,7 @@ export function RemoteHud({
             title={t("remote.page.disconnect")}
           >
             <PowerOff className="h-3.5 w-3.5" />
-            <span className="hidden sm:inline">
-              {t("remote.page.disconnect")}
-            </span>
+            <span>{t("remote.page.disconnect")}</span>
           </button>
         ) : (
           <button

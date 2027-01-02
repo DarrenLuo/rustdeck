@@ -419,6 +419,7 @@ export default function ConsoleShell() {
     };
     const flush = () => {
       clearTimers();
+      if (document.visibilityState !== "visible") return;
       if (inFlightRef.current) {
         replayTopicsRef.current = flush;
         return;
@@ -439,15 +440,22 @@ export default function ConsoleShell() {
         disconnected = !connected;
       },
       onEvent: (kind) => {
-        if (kind === "hello" || document.visibilityState !== "visible") return;
+        if (kind === "hello") return;
         dirtyTopics.add(kind);
-        if (replayTopicsRef.current) return;
+        if (document.visibilityState !== "visible" || replayTopicsRef.current) return;
         window.clearTimeout(debounceTimer);
         debounceTimer = window.setTimeout(flush, 250);
         maxWaitTimer ??= window.setTimeout(flush, 1000);
       },
     });
+    const onVisibility = () => {
+      if (document.visibilityState !== "visible") return;
+      if (Date.now() - lastFetchedMsRef.current >= 15_000) dirtyTopics.add("all");
+      if (dirtyTopics.size) flush();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
     const stop = () => {
+      document.removeEventListener("visibilitychange", onVisibility);
       unsubscribeRef.current = null;
       replayTopicsRef.current = null;
       clearTimers();
@@ -457,7 +465,7 @@ export default function ConsoleShell() {
     return stop;
   }, [userId, sessionGeneration, autoRefresh, fetchAllData, refreshData]);
 
-  // Safety background poll (60s when SSE is live, 15s fallback when disconnected) + tab resume refresh
+  // Safety background poll (60s when SSE is live, 15s fallback when disconnected)
   useEffect(() => {
     if (userId == null || !autoRefresh) return;
     const intervalMs = sseConnected ? 60_000 : 15_000;
@@ -466,19 +474,7 @@ export default function ConsoleShell() {
         void fetchAllData("silent");
       }
     }, intervalMs);
-    const onVisibility = () => {
-      if (
-        document.visibilityState === "visible" &&
-        Date.now() - lastFetchedMsRef.current >= 15_000
-      ) {
-        void fetchAllData("silent");
-      }
-    };
-    document.addEventListener("visibilitychange", onVisibility);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisibility);
-    };
+    return () => window.clearInterval(id);
   }, [userId, sessionGeneration, autoRefresh, sseConnected, fetchAllData]);
 
   // Optional non-blocking admin check for newer GitHub releases
