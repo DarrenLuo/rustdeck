@@ -78,27 +78,29 @@ export function RemoteWatermark({ text }: RemoteWatermarkProps) {
     const layer = layerRef.current;
     if (!host || !layer) return;
 
-    const enforceStyles = (el: HTMLDivElement) => {
-      el.style.position = "fixed";
-      el.style.inset = "0";
-      el.style.pointerEvents = "none";
-      el.style.userSelect = "none";
-      el.style.zIndex = "20";
-      el.style.opacity = "1";
-      el.style.display = "block";
-      el.style.visibility = "visible";
-      el.style.backgroundImage = `url("${tileUrl}")`;
-      el.style.backgroundRepeat = "repeat";
-      el.style.backgroundSize = "380px 220px";
+    const className = layer.className;
+    const styles = {
+      position: "fixed", inset: "0px", "pointer-events": "none", "user-select": "none",
+      "z-index": "20", opacity: "1", display: "block", visibility: "visible",
+      "background-image": `url("${tileUrl}")`, "background-repeat": "repeat",
+      "background-size": "380px 220px",
+    };
+    const enforceStyles = () => {
+      if (layer.hidden) layer.removeAttribute("hidden");
+      if (layer.className !== className) layer.className = className;
+      for (const [property, value] of Object.entries(styles)) {
+        if (layer.style.getPropertyValue(property) !== value) layer.style.setProperty(property, value);
+      }
     };
 
-    enforceStyles(layer);
+    enforceStyles();
 
     const observer = new MutationObserver(() => {
       if (!host.contains(layer)) {
         host.appendChild(layer);
       }
-      enforceStyles(layer);
+      enforceStyles();
+      observer.takeRecords();
     });
     observer.observe(host, { childList: true });
     observer.observe(layer, { attributes: true, attributeFilter: ["style", "class", "hidden"] });

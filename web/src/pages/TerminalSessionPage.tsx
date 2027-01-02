@@ -92,6 +92,7 @@ export default function TerminalSessionPage({
   const [authPassword, setAuthPassword] = useState("");
   const [rememberPassword, setRememberPassword] = useState(false);
   const [auth2faCode, setAuth2faCode] = useState("");
+  const [auth2faMessage, setAuth2faMessage] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [endReason, setEndReason] = useState("");
   const [adminKicked, setAdminKicked] = useState(false);
@@ -210,6 +211,7 @@ export default function TerminalSessionPage({
   const resetAuthInputs = useCallback(() => {
     setAuthPassword("");
     setAuth2faCode("");
+    setAuth2faMessage("");
     setAuthSubmitting(false);
   }, []);
 
@@ -314,6 +316,7 @@ export default function TerminalSessionPage({
             case "tfa_check":
             case "auth_2fa_required": {
               resetAuthInputs();
+              if (typeof msg.message === "string") setAuth2faMessage(msg.message);
               setStage("auth_2fa");
               break;
             }
@@ -329,6 +332,10 @@ export default function TerminalSessionPage({
               if (pi) {
                 setPeerInfo(pi);
                 if (pi.hostname) setHostname(pi.hostname);
+              }
+              if (msg.password_saved === true) {
+                setRememberPassword(false);
+                showToastRef.current(tRef.current("remote.auth.passwordSavedToast"), "success");
               }
               setStage("ready");
               window.setTimeout(() => {
@@ -429,8 +436,10 @@ export default function TerminalSessionPage({
   }, [connect]);
 
   useEffect(() => {
+    const previousTitle = document.title;
     const titleHost = hostname || formatRustDeskId(normalizedId);
     document.title = `${titleHost} — ${t("remote.terminal.title")} — RustDeck`;
+    return () => { document.title = previousTitle; };
   }, [hostname, normalizedId, t]);
 
   const handleSubmitAuth = (e: FormEvent) => {
@@ -521,7 +530,7 @@ export default function TerminalSessionPage({
         : "";
 
   return (
-    <div className="fixed inset-0 flex flex-col bg-[#070b14] text-slate-100">
+    <div className="force-dark fixed inset-0 flex flex-col bg-[#070b14] text-slate-100">
       {/* Top Terminal Bar */}
       <header className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800/90 bg-slate-900/95 px-3 py-2 text-xs">
         <div className="flex min-w-0 items-center gap-2.5">
@@ -805,7 +814,14 @@ export default function TerminalSessionPage({
               <h2 className="text-sm font-semibold text-slate-100">
                 {t("remote.auth.2faTitle")}
               </h2>
+              {auth2faMessage && (
+                <p role="alert" className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-sm text-rose-200">
+                  {auth2faMessage}
+                </p>
+              )}
               <input
+                aria-label={t("remote.auth.2faTitle")}
+                autoComplete="one-time-code"
                 type="text"
                 inputMode="numeric"
                 value={auth2faCode}

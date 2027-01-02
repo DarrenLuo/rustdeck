@@ -217,7 +217,7 @@ test("setup disables old artifacts on edit and requires consent before exporting
   await expect(page.locator('input[readonly]')).toHaveCount(0);
 });
 
-async function socketFor(page, path) {
+async function socketFor(page, path, join) {
   const messages = [];
   let socket;
   await page.routeWebSocket("**/api/console/remote/ws?*", (ws) => {
@@ -225,9 +225,183 @@ async function socketFor(page, path) {
     ws.onMessage((raw) => messages.push(typeof raw === "string" ? JSON.parse(raw) : raw));
   });
   await page.goto(path);
+  if (join) await join();
   await expect.poll(() => messages.some((m) => m.type === "hello")).toBe(true);
   return { messages, send: (data) => socket.send(Buffer.isBuffer(data) ? data : JSON.stringify(data)) };
 }
+
+// Chrome may serialize Tailwind colors in OKLCH. Composite actual CSS colors
+// onto the dark surface before calculating the WCAG contrast ratio.
+async function expectBrightInk(locator) {
+  await expect(locator).toBeVisible();
+  await expect.poll(() => locator.evaluate((el) => {
+    const ctx = document.createElement("canvas").getContext("2d");
+    function paint(color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(0, 0, 1, 1);
+      const channels = [...ctx.getImageData(0, 0, 1, 1).data].map((byte) => {
+        const c = byte / 255;
+        return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+      });
+      return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2];
+    }
+    const surfaces = [];
+    for (let node = el; node; node = node.parentElement) {
+      surfaces.unshift(getComputedStyle(node).backgroundColor);
+    }
+    const background = surfaces.map(paint).at(-1);
+    const foreground = paint(getComputedStyle(el).color);
+    return (foreground + 0.05) / (background + 0.05);
+  })).toBeGreaterThanOrEqual(4.5);
+}
+
+test("light console keeps terminal ink bright, shows 2FA feedback and restores its original title", async (t) => {
+  const page = await setup(t);
+  await page.addInitScript(() => {
+    localStorage.setItem("rustdeck_theme", "light");
+    window.titles = [];
+    const title = Object.getOwnPropertyDescriptor(Document.prototype, "title");
+    Object.defineProperty(document, "title", {
+      get: title.get,
+      set(value) {
+        window.titles.push(value);
+        title.set.call(this, value);
+      },
+    });
+  });
+  const { send } = await socketFor(page, "/terminal/123456789");
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await expectBrightInk(page.locator("header").getByText("lab", { exact: true }));
+  send({ type: "auth_required", reason: "password_needed" });
+  await page.getByRole("checkbox").check();
+  send({ type: "auth_2fa_required", message: "Incorrect verification code" });
+  const alert = page.getByRole("alert");
+  await expect(alert).toHaveText("Incorrect verification code");
+  await expectBrightInk(alert);
+  send({ ...ready, password_saved: true });
+  await expect(page.getByText(/Saved salted authentication prehash/)).toBeVisible();
+  send({ type: "auth_required", reason: "password_needed" });
+  await expect(page.getByRole("checkbox")).not.toBeChecked();
+  send(ready);
+  await expect(page.getByRole("checkbox")).toHaveCount(0);
+  await expect(page).toHaveTitle(/Remote Terminal/);
+  await page.evaluate(() => { window.titles.length = 0; });
+  await page.getByRole("button", { name: "Back to Console" }).click();
+  await expect(page.locator("aside")).toBeVisible();
+  expect(await page.evaluate(() => window.titles[0])).toBe("RustDeck — Self-Hosted Console");
+});
+
+test("authenticated session expiry never shows guest countdown, warnings or guest termination", async (t) => {
+  const page = await setup(t);
+  const { send } = await socketFor(page, "/remote/123456789");
+  send({ ...ready, expires_at: Math.floor(Date.now() / 1000) + 50 });
+  await expect(page.getByText("lab", { exact: true })).toBeVisible();
+  await expect(page.getByTitle(/Remaining share session/)).toHaveCount(0);
+  await expect(page.getByText(/this share session/i)).toHaveCount(0);
+  send({ type: "closed", reason_code: "session_expired", reason: "Session expired" });
+  await expect(page.getByText("Remote Session Expired")).toBeVisible();
+  await expect(page.getByText("Guest Share Session Ended")).toHaveCount(0);
+});
+
+test("a guest share retains the countdown, warning and share-specific end message", async (t) => {
+  const page = await setup(t, "");
+  const share = { device_id: "123456789", expires_at: Math.floor(Date.now() / 1000) + 45 };
+  await page.route("/api/public/share/info", (route) => route.fulfill({
+    json: { ...share, status: "active", permission: "control", remaining_uses: 1 },
+  }));
+  await page.route("/api/public/share/ticket", (route) => route.fulfill({
+    json: { ...share, ticket: "guest" },
+  }));
+  const { send } = await socketFor(page, "/share#guest", () =>
+    page.getByRole("button", { name: "Join Remote Desktop" }).click());
+  send(ready);
+  await expect(page.getByTitle(/Remaining share session/)).toBeVisible();
+  await expect(page.getByText(/this share session will disconnect/i)).toBeVisible();
+  send({ type: "closed", reason_code: "share_expired", reason: "Share link expired" });
+  await expect(page.getByText("Guest Share Session Ended")).toBeVisible();
+});
+
+test("desktop diagnostics and menus switch display, quality and shortcuts", async (t) => {
+  const page = await setup(t);
+  const { send, messages } = await socketFor(page, "/remote/123456789");
+  send({ ...ready, peer_info: { ...ready.peer_info, displays: [
+    { width: 1920, height: 1080, x: 0, y: 0, scale: 1 },
+    { width: 1280, height: 720, x: 1920, y: 0, scale: 1 },
+  ] } });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  await button("Connection & Browser Diagnostics").click();
+  await expect(page.getByText("Secure Context (HTTPS)")).toBeVisible();
+  await button("Display").click();
+  await expect(page.getByText("Secure Context (HTTPS)")).toHaveCount(0);
+  await button("Display 2 (1280×720)").click();
+  await expect.poll(() => messages.find((m) => m.type === "switch_display")).toMatchObject({ display: 1 });
+  await button("Quality").click();
+  await page.getByRole("radio", { name: "Best" }).click();
+  await expect.poll(() => messages.find((m) => m.type === "set_quality")).toMatchObject({ quality: "best" });
+  await button("Shortcuts").click();
+  await button("Send Win / Meta Key").click();
+  await expect.poll(() => messages.filter((m) => m.type === "key").map((m) => m.down)).toEqual([true, false]);
+});
+
+test("rapid audio toggles share a single pending startup", async (t) => {
+  const page = await setup(t);
+  await page.addInitScript(() => {
+    window.starts = 0;
+    const resume = Promise.withResolvers();
+    window.finishResume = resume.resolve;
+    window.AudioContext = class {
+      state = "suspended";
+      createGain() { return { gain: {}, connect() {} }; }
+      resume() { ++window.starts; return resume.promise; }
+      close() {}
+    };
+  });
+  const { send, messages } = await socketFor(page, "/remote/123456789");
+  send(ready);
+  const audio = page.getByRole("button", { name: /Enable remote audio/ });
+  await audio.dblclick();
+  expect(await page.evaluate(() => window.starts)).toBe(1);
+  await page.evaluate(() => window.finishResume());
+  await expect.poll(() => messages.filter((m) => m.type === "set_audio")).toEqual([{ type: "set_audio", enabled: true }]);
+});
+
+test("watermark restores hidden, class and style changes without an observer loop", async (t) => {
+  const page = await setup(t);
+  const { send } = await socketFor(page, "/remote/123456789");
+  await page.evaluate(() => {
+    const Observer = window.MutationObserver;
+    window.MutationObserver = class extends Observer {
+      observe(target, options) {
+        if (options.attributeFilter?.includes("hidden")) window.stopWatermarkGuard = () => this.disconnect();
+        super.observe(target, options);
+      }
+    };
+  });
+  send({ ...ready, watermark: "viewer" });
+  const layer = page.locator('div[style*="data:image/png"]');
+  await expect(layer).toBeVisible();
+  const result = await layer.evaluate(async (el) => {
+    const originalClass = el.className;
+    const background = el.style.backgroundImage;
+    let changes = 0;
+    // Bound a regression so a self-triggering observer fails instead of hanging Chrome.
+    const guard = new MutationObserver(() => {
+      if (++changes > 8) window.stopWatermarkGuard();
+    });
+    guard.observe(el, { attributes: true });
+    el.className = "hidden";
+    el.style.cssText = "display:none; opacity:0; visibility:hidden";
+    el.hidden = true;
+    await new Promise(requestAnimationFrame);
+    guard.disconnect();
+    return { changes, hidden: el.hidden, restored: el.className === originalClass &&
+      el.style.backgroundImage === background && getComputedStyle(el).opacity === "1" };
+  });
+  expect(result.changes).toBeLessThanOrEqual(2);
+  expect(result.hidden).toBe(false);
+  expect(result.restored).toBe(true);
+  await expect(layer).toBeVisible();
+});
 
 test("terminal blocks input until open succeeds and retries in the same session", async (t) => {
   const page = await setup(t);
@@ -483,6 +657,31 @@ test("disconnect while awaiting a ticket aborts the request and prevents any soc
   expect(opened).toBe(false);
 });
 
+test("audit rows and details share localized web terminal and file actions", async (t) => {
+  const page = await setup(t);
+  const actions = [
+    ["web_terminal_start", "Web Terminal Start"], ["web_terminal_close", "Web Terminal End"],
+    ["web_terminal_error", "Web Terminal Error"], ["web_file_mkdir", "Create Folder"],
+    ["web_file_rename", "Rename File or Folder"], ["web_file_remove", "Delete File"],
+    ["web_file_rmdir", "Delete Folder"], ["web_file_upload", "Upload File"],
+    ["web_file_download", "Download File"],
+  ];
+  const data = actions.map(([action], index) => ({
+    id: index + 1, audit_type: action.startsWith("web_file") ? "file" : "conn", action,
+    info: { username: "alice" }, device_id: "123456789", peer_id: "web-console", created_at: 1700000000,
+  }));
+  await page.route("/api/console/audits?*", (route) => route.fulfill({ json: { data, total: data.length } }));
+  await page.goto("/audits");
+  for (const [, label] of actions) await expect(page.locator("table").getByText(label, { exact: true })).toBeVisible();
+  await page.getByRole("row").filter({ hasText: "Web Terminal Error" }).getByRole("button", { name: "Details" }).click();
+  const detail = page.getByRole("dialog");
+  await expect(detail.getByText("Web Terminal Error")).toBeVisible();
+  await page.keyboard.press("Escape");
+  await expect(detail).not.toBeVisible();
+  await page.getByRole("button", { name: "File Transfer", exact: true }).click();
+  await expect(page).toHaveURL(/type=file/);
+});
+
 test("audit deep links retain page until the query returns", async (t) => {
   const page = await setup(t);
   const pages = [];
@@ -669,6 +868,26 @@ test("audit events leave System alone and relay events refresh only signaling an
   ]);
 });
 
+test("background SSE topics flush immediately on a short tab switch", async (t) => {
+  const page = await setup(t);
+  await mockConsoleEvents(page);
+  await page.goto("/devices");
+  await page.waitForLoadState("networkidle");
+  await page.evaluate(() => {
+    window.requests.length = 0;
+    Object.defineProperty(document, "visibilityState", { value: "hidden", configurable: true });
+    document.dispatchEvent(new Event("visibilitychange"));
+    window.notify("devices");
+  });
+  await page.clock.runFor(1100);
+  expect(await page.evaluate(() => window.requests)).toEqual([]);
+  await page.evaluate(() => {
+    delete document.visibilityState;
+    document.dispatchEvent(new Event("visibilitychange"));
+  });
+  await expect.poll(() => page.evaluate(() => window.requests)).toContain("/api/console/devices");
+});
+
 test("audit ticks replay once after a slow page one load and navigation cancels count probes", async (t) => {
   const page = await setup(t);
   await mockConsoleEvents(page);
@@ -774,6 +993,7 @@ const landscapePhone = { width: 844, height: 390 };
 
 async function mobilePeer(t, viewport = portraitPhone, { platform = "Linux", readOnly = false } = {}) {
   const page = await setup(t, "original", { viewport, hasTouch: true, isMobile: true });
+  await page.addInitScript(() => localStorage.setItem("rustdeck_theme", "light"));
   const { send, messages } = await socketFor(page, "/remote/123456789");
   send({ ...ready, read_only: readOnly, peer_info: {
     ...ready.peer_info, platform, terminal_supported: true, privacy_mode_supported: true,
@@ -793,6 +1013,35 @@ async function mobilePeer(t, viewport = portraitPhone, { platform = "Linux", rea
   });
   return { page, send, messages, button, pill, surface, sheet, touch };
 }
+
+test("light console keeps mobile remote badges bright and notifications in the open dialog", async (t) => {
+  const { page, pill, sheet, button, send } = await mobilePeer(t);
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await pill.tap();
+  await expectBrightInk(button("Disconnect"));
+  await button("Privacy mode").tap();
+  send({ type: "privacy_mode", state: 2 });
+  const toast = sheet.locator("[data-rd-notifications]").getByRole("status");
+  await expect(toast).toHaveText("Remote privacy mode enabled");
+  await expect(toast).toBeInViewport();
+  await page.keyboard.press("Escape");
+  await expect(sheet).toHaveCount(0);
+  await expect(page.getByText("Remote privacy mode enabled")).toBeVisible();
+});
+
+test("portrait direct touch can pinch across the letterbox without sending mouse clicks", async (t) => {
+  const { page, button, pill, surface, messages, touch } = await mobilePeer(t);
+  await pill.tap();
+  await button("Direct touch").tap();
+  const screen = await surface.boundingBox();
+  expect(screen.y).toBeGreaterThan(150);
+  await page.touchscreen.tap(180, 120);
+  await touch("touchStart", [160, 200], [160, 400]);
+  await touch("touchMove", [160, 80], [160, 480]);
+  await touch("touchEnd");
+  await expect.poll(async () => (await surface.boundingBox()).width).toBeCloseTo(780, 0);
+  expect(messages.filter((m) => m.type === "mouse")).toEqual([]);
+});
 
 test("mobile portrait deck shares the stage, real cursor hotspot, tap deadzone and pinch focus", async (t) => {
   const { page, send, messages, button, surface, touch } = await mobilePeer(t);
@@ -876,6 +1125,15 @@ test("mobile portrait deck shares the stage, real cursor hotspot, tap deadzone a
   await touch("touchStart", [160, padMidY]);
   await expect(cursor.locator("span")).toBeVisible();
   await expect.poll(() => mouse().at(-1).mask).toBe(9);
+  await expectBrightInk(pad);
+  const beforeResize = await surface.boundingBox();
+  send({ type: "display_changed", display: {
+    display: 0, width: 1600, height: 1200, x: 0, y: 0, cursor_embedded: false,
+  } });
+  await expect.poll(async () => (await surface.boundingBox()).height).toBeCloseTo(585, 0);
+  expect((await surface.boundingBox()).x).toBeCloseTo(beforeResize.x, 0);
+  await expect(cursor.locator("span")).toBeVisible();
+  expect(mouse().at(-1).mask).toBe(9);
   await touch("touchEnd");
   await expect(cursor.locator("span")).toHaveCount(0);
   await expect.poll(() => mouse().at(-1).mask).toBe(10);
@@ -925,6 +1183,8 @@ test("mobile live keyboard commits text, IME and hotkeys once, batch waits, and 
   const live = page.getByRole("textbox", { name: "Type to send immediately" });
   await expect(live).toBeFocused();
   await expect(live).toHaveCSS("font-size", "16px");
+  await live.evaluate((el) => { el.setSelectionRange(0, 0); el.click(); });
+  await expect.poll(() => live.evaluate((el) => [el.selectionStart, el.selectionEnd])).toEqual([1, 1]);
   await page.keyboard.type("hi");
   await page.keyboard.press("Backspace");
   await page.keyboard.press("Enter");
@@ -1020,8 +1280,10 @@ test("mobile landscape stays immersive across rotation and direct touch supports
 });
 
 test("mobile view-only native scale pans with one finger without sending mouse or key commands", async (t) => {
-  const { button, pill, surface, touch, messages } = await mobilePeer(t, landscapePhone, { readOnly: true });
+  const { page, button, pill, surface, touch, messages } = await mobilePeer(t, landscapePhone, { readOnly: true });
   await pill.tap();
+  await expectBrightInk(button("Disconnect"));
+  await expectBrightInk(page.getByText("View-Only", { exact: true }));
   await expect(button("Keyboard")).toHaveCount(0);
   await expect(button("Files")).toHaveCount(0);
   await button("1:1 Native").tap();

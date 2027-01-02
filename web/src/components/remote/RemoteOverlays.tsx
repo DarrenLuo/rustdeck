@@ -16,7 +16,13 @@ import { useI18n } from "../../i18n";
 import { formatRustDeskId } from "../../utils/format";
 import type { RemoteSessionStage } from "./RemoteHud";
 
-export type RemoteEndReasonCode = "admin_kicked" | "share_expired" | null;
+const endMessages = {
+  admin_kicked: ["remote.closed.adminKickedTitle", "remote.closed.adminKickedDesc"],
+  share_expired: ["remote.closed.shareExpiredTitle", "remote.closed.shareExpiredDesc"],
+  session_expired: ["remote.closed.sessionExpiredTitle", "remote.closed.sessionExpiredDesc"],
+} as const;
+
+export type RemoteEndReasonCode = keyof typeof endMessages | null;
 
 interface RemoteOverlaysProps {
   stage: RemoteSessionStage;
@@ -111,19 +117,9 @@ export function RemoteOverlays({
   const isHardTerminated =
     endReasonCode === "admin_kicked" || endReasonCode === "share_expired";
 
-  const endTitle =
-    endReasonCode === "admin_kicked"
-      ? t("remote.closed.adminKickedTitle")
-      : endReasonCode === "share_expired"
-        ? t("remote.closed.shareExpiredTitle")
-        : t("remote.closed.title");
-
-  const endBody =
-    endReasonCode === "admin_kicked"
-      ? t("remote.closed.adminKickedDesc")
-      : endReasonCode === "share_expired"
-        ? t("remote.closed.shareExpiredDesc")
-        : endReason || t("remote.closed.defaultReason");
+  const message = endReasonCode && endMessages[endReasonCode];
+  const endTitle = message ? t(message[0]) : t("remote.closed.title");
+  const endBody = message ? t(message[1]) : endReason || t("remote.closed.defaultReason");
 
   return (
     <>

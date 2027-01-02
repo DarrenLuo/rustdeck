@@ -26,6 +26,10 @@ export function RemoteMobileBar({
   const liveRef = useRef<HTMLInputElement>(null);
   const batchRef = useRef<HTMLTextAreaElement>(null);
   const composing = useRef(false);
+
+  function anchorCaret({ currentTarget }: React.SyntheticEvent<HTMLInputElement>) {
+    if (!composing.current) currentTarget.setSelectionRange(1, 1);
+  }
   const mac = targetPlatform === "macos";
 
   useLayoutEffect(() => {
@@ -141,7 +145,9 @@ export function RemoteMobileBar({
             <input
               ref={liveRef}
               defaultValue={SENTINEL}
-              onFocus={(e) => e.currentTarget.setSelectionRange(1, 1)}
+              onFocus={anchorCaret}
+              onClick={anchorCaret}
+              onSelect={anchorCaret}
               aria-label={t("remote.mobile.liveHint")}
               autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false}
               className="peer min-h-11 w-full rounded-xl border border-white/10 bg-[#090b0f] px-3 text-base text-zinc-100 focus:border-orange-500/70 focus:outline-none sm:pointer-fine:text-sm"
@@ -157,6 +163,7 @@ export function RemoteMobileBar({
                 composing.current = false;
                 sendText(e.data);
                 e.currentTarget.value = SENTINEL;
+                e.currentTarget.setSelectionRange(1, 1);
               }}
               onInput={(e) => {
                 const event = e.nativeEvent as InputEvent;
@@ -167,6 +174,7 @@ export function RemoteMobileBar({
                   sendText(el.value.replace(SENTINEL, ""));
                 }
                 el.value = SENTINEL;
+                el.setSelectionRange(1, 1);
               }}
             />
             <span className="pointer-events-none absolute inset-x-3 top-1/2 -translate-y-1/2 truncate text-[12px] text-zinc-400 peer-focus:opacity-60">{t("remote.mobile.liveHint")}</span>

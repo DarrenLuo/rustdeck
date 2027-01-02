@@ -35,6 +35,7 @@ export function useRemoteMedia({ stage, stageRef, currentDisplay, sendWsJson }: 
 
   const engineRef = useRef<RemoteVideoEngine | null>(null);
   const audioPlayerRef = useRef<RemoteAudioPlayer | null>(null);
+  const audioPendingRef = useRef(false);
   const audioFormatRef = useRef<{ sampleRate: number; channels: number }>({
     sampleRate: 48_000,
     channels: 2,
@@ -208,7 +209,7 @@ export function useRemoteMedia({ stage, stageRef, currentDisplay, sendWsJson }: 
   }
 
   const handleToggleAudio = async () => {
-    if (!audioSupported) return;
+    if (!audioSupported || audioPendingRef.current) return;
     if (audioEnabled) {
       audioPlayerRef.current?.stop();
       setAudioEnabled(false);
@@ -222,7 +223,13 @@ export function useRemoteMedia({ stage, stageRef, currentDisplay, sendWsJson }: 
     }
     const { sampleRate, channels } = audioFormatRef.current;
     const player = audioPlayerRef.current;
-    const started = await player.start(sampleRate, channels);
+    audioPendingRef.current = true;
+    let started: boolean;
+    try {
+      started = await player.start(sampleRate, channels);
+    } finally {
+      audioPendingRef.current = false;
+    }
     if (player !== audioPlayerRef.current) {
       player.destroy();
       return;

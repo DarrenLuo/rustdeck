@@ -210,6 +210,8 @@ export const remote = {
   "remote.hud.zoomReset": "缩放 {pct}%（点击重置）",
   "remote.closed.adminKickedTitle": "会话已被管理员强制断开",
   "remote.closed.adminKickedDesc": "管理员已在控制台终止了本次远程会话。",
+  "remote.closed.sessionExpiredTitle": "远程会话已到期",
+  "remote.closed.sessionExpiredDesc": "本次远程会话已达到时长上限。请重新连接以开始新会话。",
   "remote.closed.shareExpiredTitle": "临时分享会话已结束",
   "remote.closed.shareExpiredDesc": "该临时分享链接已到期或被创建者吊销，连接已自动关闭。",
   "remote.notice.viewOnlyClick": "当前为只读观看模式，键鼠输入已禁用",

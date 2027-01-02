@@ -2,7 +2,7 @@ import { useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { Apple, Copy, Download, Info, Monitor, Shield, ShieldAlert, Terminal } from "lucide-react";
 import type { ClientConfigResponse } from "../../api/types";
 import { useI18n } from "../../i18n";
-import type { DesktopOs } from "../../utils/format";
+import { downloadTextFile, type DesktopOs } from "../../utils/format";
 import { buildProvisioningScript } from "../../utils/provisioning";
 import { useConfirm } from "../ConfirmDialog";
 import { PasswordInput } from "../PasswordInput";
@@ -91,15 +91,7 @@ export function SetupPlatformTabs({
   const handleDownloadScript = async () => {
     const script = await scriptForExport();
     if (!script) return;
-    const blob = new Blob([`${script.content}\n`], {
-      type: "text/plain;charset=utf-8",
-    });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = script.filename;
-    a.click();
-    URL.revokeObjectURL(url);
+    downloadTextFile(`${script.content}\n`, script.filename);
   };
 
   const tabs: Array<{ id: DesktopOs; label: string; Icon: typeof Monitor }> = [

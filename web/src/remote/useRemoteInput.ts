@@ -16,7 +16,7 @@ import { useI18n } from "../i18n";
 import { readStorage, writeStorage } from "../utils/storage";
 import { parseCursorBinaryPacket, type DecoderMode, type ParsedCursorData } from "./decoder";
 import {
-  buildKeyEventCmd,
+  buildKeyDownCmd,
   buildMouseButtonCmd,
   buildMouseMoveCmd,
   buildMouseWheelCmd,
@@ -238,7 +238,7 @@ export function useRemoteInput({
       ) {
         return;
       }
-      const cmd = buildKeyEventCmd(e, true, keyInputMode, targetPlatform, swapCmdCtrl);
+      const cmd = buildKeyDownCmd(e, keyInputMode, targetPlatform, swapCmdCtrl);
       if (!cmd) return;
       e.preventDefault();
       e.stopPropagation();
@@ -437,7 +437,14 @@ export function useRemoteInput({
     style.height = `${size.height}px`;
     style.transform = nativeScroll ? "none"
       : `translate3d(${origin.x}px, ${origin.y}px, 0) scale(${view.scale})`;
-    if (viewRef.current.scale !== view.scale) setZoomScale(view.scale);
+    if (cursorRef.current) cursorRef.current.style.transform = `scale(${1 / view.scale})`;
+    const previous = viewRef.current.scale;
+    if (
+      Math.round(previous * 100) !== Math.round(view.scale * 100) ||
+      (previous > 1.02) !== (view.scale > 1.02)
+    ) {
+      setZoomScale(view.scale);
+    }
     viewRef.current = view;
   }, [video, scaleMode, nativeScroll]);
 
@@ -491,6 +498,14 @@ export function useRemoteInput({
 
   useLayoutEffect(() => {
     applyView(initialViewport);
+    return () => {
+      cancelPendingMouseMove();
+      touchpad.reset();
+    };
+  }, [stage, currentDisplay, scaleMode]);
+
+  useLayoutEffect(() => {
+    touchpad.updateGesture(gesture());
     if (stage === "ready" && space.width && space.height) {
       touchpad.syncCursor(remoteCursorPosRef.current ?? {
         x: space.x + Math.round((space.width - 1) / 2),
@@ -498,11 +513,7 @@ export function useRemoteInput({
       });
       paintCursor(false);
     }
-    return () => {
-      cancelPendingMouseMove();
-      touchpad.reset();
-    };
-  }, [stage, currentDisplay, touchpad, applyView, paintCursor, cancelPendingMouseMove]);
+  }, [stage, currentDisplay, touchpad, paintCursor]);
 
   function transform(from: Point, to: Point, factor: number) {
     if (nativeScroll) return;
@@ -527,13 +538,13 @@ export function useRemoteInput({
     }
   }
 
-  function gesture(): Gesture {
+  function gesture(viewOnly = false): Gesture {
     return {
-      mode: readOnlyRef.current ? "view" : touchpadMode ? "touchpad" : "direct",
+      mode: viewOnly || readOnlyRef.current ? "view" : touchpadMode ? "touchpad" : "direct",
       space,
       transform,
-      panWithTwo: readOnlyRef.current || scaleMode === "actual" || viewRef.current.scale > 1,
-      mapPoint: ({ x, y }) => resolvePointerCoords(x, y)!,
+      panWithTwo: () => scaleMode === "actual" || viewRef.current.scale > 1,
+      mapPoint: ({ x, y }) => resolvePointerCoords(x, y),
       send(cmd) {
         if (cmd.mask === MOUSE_TYPE_MOVE) {
           const point = { x: cmd.x, y: cmd.y };
@@ -607,7 +618,8 @@ export function useRemoteInput({
       // The pointer may already have left the active document.
     }
     if (touch) {
-      touchpad.onPointerDown(e.pointerId, { x: e.clientX, y: e.clientY }, gesture());
+      const letterbox = !touchpadMode && e.currentTarget === mainRef.current;
+      touchpad.onPointerDown(e.pointerId, { x: e.clientX, y: e.clientY }, gesture(letterbox));
       return;
     }
 

@@ -39,22 +39,10 @@ import { Modal } from "../Modal";
 import { ToneBadge } from "../StatusBadge";
 import { useToast } from "../ToastProvider";
 import { useI18n } from "../../i18n";
-import { copyToClipboard, formatRustDeskId } from "../../utils/format";
+import { copyToClipboard, formatBytes, formatRustDeskId } from "../../utils/format";
 
 interface SignalingRelaySectionProps {
   refreshTick: number;
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  let idx = 0;
-  let val = bytes;
-  while (val >= 1024 && idx < units.length - 1) {
-    val /= 1024;
-    idx += 1;
-  }
-  return `${val >= 10 || idx === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[idx]}`;
 }
 
 function isValidRelayHostInput(raw: string): boolean {

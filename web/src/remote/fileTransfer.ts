@@ -227,17 +227,21 @@ export function splitPathBreadcrumbs(path: string, platform = ""): { label: stri
   return out;
 }
 
-export function formatFileSize(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  const units = ["KB", "MB", "GB", "TB"];
-  let v = bytes / 1024;
-  let u = 0;
-  while (v >= 1024 && u < units.length - 1) {
-    v /= 1024;
-    u++;
+export function droppedFiles(transfer: DataTransfer) {
+  if (!transfer.items.length) return { files: Array.from(transfer.files), skippedDir: false };
+
+  const files: File[] = [];
+  let skippedDir = false;
+  for (const item of transfer.items) {
+    if (item.kind !== "file") continue;
+    if (item.webkitGetAsEntry?.()?.isDirectory) {
+      skippedDir = true;
+      continue;
+    }
+    const file = item.getAsFile();
+    if (file) files.push(file);
   }
-  return `${v >= 100 ? v.toFixed(0) : v >= 10 ? v.toFixed(1) : v.toFixed(2)} ${units[u]}`;
+  return { files, skippedDir };
 }
 
 export function triggerBrowserBlobDownload(chunks: Uint8Array[], fileName: string): void {

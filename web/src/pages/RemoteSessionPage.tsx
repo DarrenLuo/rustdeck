@@ -44,6 +44,12 @@ interface RemoteSessionPageProps {
 type HudMenu = "shortcut" | "quality" | "display";
 const RECONNECT_DELAYS_SEC = [1, 2, 4, 8] as const;
 
+function onLetterboxTouch(handler: React.PointerEventHandler<HTMLElement>) {
+  return (event: React.PointerEvent<HTMLElement>) => {
+    if (event.pointerType === "touch" && event.target === event.currentTarget) handler(event);
+  };
+}
+
 export default function RemoteSessionPage({
   deviceId,
   guestTicket = null,
@@ -194,7 +200,7 @@ export default function RemoteSessionPage({
 
   // Proactive toast warnings at 5m and 1m before share session auto-disconnects
   useEffect(() => {
-    if (stage !== "ready" || !expiresAt) return;
+    if (!isGuest || stage !== "ready" || !expiresAt) return;
     const check = () => {
       const left = expiresAt - Math.floor(Date.now() / 1000);
       if (left <= 60 && left > 0 && !expiryWarned1mRef.current) {
@@ -209,7 +215,7 @@ export default function RemoteSessionPage({
     check();
     const id = window.setInterval(check, 10_000);
     return () => window.clearInterval(id);
-  }, [stage, expiresAt, t, showToast]);
+  }, [isGuest, stage, expiresAt, t, showToast]);
 
   const clearReconnectTimers = useCallback(() => {
     if (reconnectTimerRef.current !== null) {
@@ -277,7 +283,7 @@ export default function RemoteSessionPage({
     }
     if (typeof msg.allow_file_transfer === "boolean") setAllowFileTransfer(msg.allow_file_transfer);
     if (msg.watermark !== undefined) setWatermarkText(msg.watermark);
-    if (msg.expires_at !== undefined) setExpiresAt(msg.expires_at);
+    if (isGuest && msg.expires_at !== undefined) setExpiresAt(msg.expires_at);
 
     const displays = msg.peer_info.displays ?? [];
     const peerDisplay = msg.peer_info.current_display ?? 0;
@@ -333,7 +339,9 @@ export default function RemoteSessionPage({
     const rawReason = (msg.reason || "").trim();
     const lowerReason = rawReason.toLowerCase();
     let code: RemoteEndReasonCode = null;
-    if (
+    if (msg.reason_code === "session_expired") {
+      code = "session_expired";
+    } else if (
       msg.reason_code === "admin_kicked" ||
       lowerReason.includes("administrator") ||
       lowerReason.includes("kicked")
@@ -344,7 +352,7 @@ export default function RemoteSessionPage({
       lowerReason.includes("share link expired") ||
       lowerReason.includes("share link revoked")
     ) {
-      code = "share_expired";
+      code = isGuest ? "share_expired" : "session_expired";
     }
     setEndReasonCode(code);
     setEndReason(rawReason || t("remote.closed.defaultReason"));
@@ -561,7 +569,7 @@ export default function RemoteSessionPage({
       updateReadOnly(Boolean(ticket.read_only));
       setAllowFileTransfer(!ticket.read_only && ticket.allow_file_transfer !== false);
       setWatermarkText(ticket.watermark ?? null);
-      setExpiresAt(ticket.expires_at ?? null);
+      setExpiresAt(guestTicket?.expires_at ?? null);
       transition("connecting");
 
       startDecoder(probe.mode, signal);
@@ -684,41 +692,19 @@ export default function RemoteSessionPage({
   }
 
   const { decoderMode, videoCanvasRef, videoElementRef } = media.surface;
-  const { zoomScale, keyInputMode, mobileBarOpen, targetPlatform } = input.hud;
+  const { keyInputMode, mobileBarOpen, targetPlatform } = input.hud;
   const bitmap = input.activeCursor;
   const bitmapScale = bitmap ? Math.min(1, 22 / Math.max(bitmap.width, bitmap.height)) : 1;
   const dockVisible = isMobileViewport && portrait &&
     stage === "ready" && input.hud.touchpadMode && !readOnly;
   const deckVisible = dockVisible && deckExpanded;
-  const mainTouchHandlers = isMobileViewport && (input.hud.touchpadMode || readOnly)
-    ? {
-        onPointerDown: (e: React.PointerEvent<HTMLElement>) => {
-          if (e.pointerType === "touch" && e.target === e.currentTarget) {
-            input.pointerHandlers.onPointerDown(e);
-          }
-        },
-        onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
-          if (e.pointerType === "touch" && e.target === e.currentTarget) {
-            input.pointerHandlers.onPointerMove(e);
-          }
-        },
-        onPointerUp: (e: React.PointerEvent<HTMLElement>) => {
-          if (e.pointerType === "touch" && e.target === e.currentTarget) {
-            input.pointerHandlers.onPointerUp(e);
-          }
-        },
-        onPointerCancel: (e: React.PointerEvent<HTMLElement>) => {
-          if (e.pointerType === "touch" && e.target === e.currentTarget) {
-            input.pointerHandlers.onPointerCancel(e);
-          }
-        },
-        onLostPointerCapture: (e: React.PointerEvent<HTMLElement>) => {
-          if (e.pointerType === "touch" && e.target === e.currentTarget) {
-            input.pointerHandlers.onLostPointerCapture(e);
-          }
-        },
-      }
-    : undefined;
+  const mainTouchHandlers = isMobileViewport ? {
+    onPointerDown: onLetterboxTouch(input.pointerHandlers.onPointerDown),
+    onPointerMove: onLetterboxTouch(input.pointerHandlers.onPointerMove),
+    onPointerUp: onLetterboxTouch(input.pointerHandlers.onPointerUp),
+    onPointerCancel: onLetterboxTouch(input.pointerHandlers.onPointerCancel),
+    onLostPointerCapture: onLetterboxTouch(input.pointerHandlers.onLostPointerCapture),
+  } : undefined;
   const surfaceProps = {
     ...input.pointerHandlers,
     style: { cursor: readOnly ? "default" : input.cursor },
@@ -770,10 +756,7 @@ export default function RemoteSessionPage({
       closeMenus();
       media.changeCodecPreference(pref);
     },
-    onToggleScaleMode: () => {
-      input.hud.onResetZoom();
-      setScaleMode((m) => (m === "fit" ? "actual" : "fit"));
-    },
+    onToggleScaleMode: () => setScaleMode((m) => (m === "fit" ? "actual" : "fit")),
     onToggleShortcutMenu: () => toggleMenu("shortcut"),
     onSendShortcut: (id) => {
       closeMenus();
@@ -798,7 +781,7 @@ export default function RemoteSessionPage({
   const showMobileBar = showInputBar && mobileBarOpen;
 
   return (
-    <div className="fixed inset-0 flex h-dvh w-dvw flex-col overflow-hidden overscroll-none bg-slate-950 text-slate-100 select-none">
+    <div className="force-dark fixed inset-0 flex h-dvh w-dvw flex-col overflow-hidden overscroll-none bg-slate-950 text-slate-100 select-none">
       {!isMobileViewport && <RemoteHud {...hud} />}
 
       {/* Shared bottom-center stack so UAC banner & Local IME bar never overlap */}
@@ -899,7 +882,6 @@ export default function RemoteSessionPage({
               ref={input.cursorRef}
               aria-hidden="true"
               className="pointer-events-none absolute z-20 size-[18px] origin-top-left"
-              style={{ transform: `scale(${1 / zoomScale})` }}
             >
               {bitmap ? (
                 <img src={bitmap.dataUrl} alt="" draggable={false} className="absolute max-w-none"
