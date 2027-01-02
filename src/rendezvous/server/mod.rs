@@ -173,7 +173,9 @@ impl PeerEntry {
     }
 
     fn is_online(&self) -> bool {
-        self.transport.is_some()
+        self.transport
+            .as_ref()
+            .is_some_and(|t| !t.is_tcp() || t.is_live_tcp())
             && self
                 .last_seen
                 .is_some_and(|ts| ts.elapsed() < PEER_ONLINE_TTL)

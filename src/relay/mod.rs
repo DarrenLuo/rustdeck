@@ -9,12 +9,13 @@
 //! - Pumps raw TCP traffic bidirectionally with checked write errors, half-close draining,
 //!   idle timeout, real-time byte counters, Prometheus metrics, and live admin stream kick.
 
-use crate::hbbs_proxy::read_frame_with_limit;
+use crate::crypto::constant_time_eq;
 use crate::rendezvous::wire::{
     MAX_RELAY_HANDSHAKE_BYTES, RendezvousMsg, decode_rendezvous_message, normalize_socket_addr,
     validate_relay_uuid,
 };
 use crate::store::{IpCidr, now_ts, unmap_ipv4};
+use crate::wire_transport::{read_frame_with_limit, wait_watch_true};
 use serde::Serialize;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -75,6 +76,7 @@ struct WaitingLeg {
     addr: SocketAddr,
     peer_id: String,
     _permit: OwnedSemaphorePermit,
+    ip_guard: PerIpGuard,
     expire_handle: AbortHandle,
 }
 
@@ -97,7 +99,7 @@ struct RelayCore {
     policy: BuiltinRelayPolicy,
     waiting: Mutex<HashMap<String, WaitingLeg>>,
     active: Mutex<HashMap<String, ActiveStreamEntry>>,
-    per_ip_conns: Mutex<HashMap<IpAddr, usize>>,
+    per_ip_conns: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
     authorized_uuids: Mutex<HashMap<String, (Instant, u8)>>,
     next_gen: AtomicU64,
     total_streams_paired: AtomicU64,
@@ -121,24 +123,18 @@ impl RelayCore {
 }
 
 struct PerIpGuard {
-    core: Arc<RelayCore>,
+    counts: Arc<std::sync::Mutex<HashMap<IpAddr, usize>>>,
     ip: IpAddr,
 }
 
 impl Drop for PerIpGuard {
     fn drop(&mut self) {
-        let core = self.core.clone();
-        let ip = self.ip;
-        tokio::spawn(async move {
-            let mut map = core.per_ip_conns.lock().await;
-            if let Some(cnt) = map.get_mut(&ip) {
-                if *cnt <= 1 {
-                    map.remove(&ip);
-                } else {
-                    *cnt -= 1;
-                }
-            }
-        });
+        let mut counts = self.counts.lock().unwrap();
+        let count = counts.get_mut(&self.ip).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            counts.remove(&self.ip);
+        }
     }
 }
 
@@ -286,7 +282,7 @@ pub fn spawn_builtin_relay_server_with_policy(
         policy,
         waiting: Mutex::new(HashMap::new()),
         active: Mutex::new(HashMap::new()),
-        per_ip_conns: Mutex::new(HashMap::new()),
+        per_ip_conns: Arc::default(),
         authorized_uuids: Mutex::new(HashMap::new()),
         next_gen: AtomicU64::new(1),
         total_streams_paired: AtomicU64::new(0),
@@ -347,31 +343,25 @@ async fn run_accept_loop(
             continue;
         };
 
-        // Per-IP concurrent connection guard (exempt loopback for local Web Remote / tests)
+        // Count both legs until teardown. Local Web Remote is exempt from the cap.
         let ip = unmap_ipv4(addr.ip());
-        let ip_guard = if !ip.is_loopback() {
-            let mut map = core.per_ip_conns.lock().await;
-            let cnt = map.entry(ip).or_insert(0);
-            if *cnt >= MAX_ACTIVE_CONNS_PER_IP {
-                drop(map);
-                drop(stream);
+        let ip_guard = {
+            let mut map = core.per_ip_conns.lock().unwrap();
+            let count = map.entry(ip).or_default();
+            if !ip.is_loopback() && *count >= MAX_ACTIVE_CONNS_PER_IP {
                 continue;
             }
-            *cnt += 1;
-            drop(map);
-            Some(PerIpGuard {
-                core: core.clone(),
+            *count += 1;
+            PerIpGuard {
+                counts: core.per_ip_conns.clone(),
                 ip,
-            })
-        } else {
-            None
+            }
         };
 
         let core_clone = core.clone();
         let shut = shutdown_rx.clone();
         legs.spawn(async move {
-            let _ip_guard = ip_guard;
-            handle_relay_leg(core_clone, stream, addr, permit, shut).await;
+            handle_relay_leg(core_clone, stream, addr, permit, ip_guard, shut).await;
         });
     }
 
@@ -409,6 +399,7 @@ async fn handle_relay_leg(
     mut stream: TcpStream,
     addr: SocketAddr,
     permit: OwnedSemaphorePermit,
+    ip_guard: PerIpGuard,
     shutdown_rx: watch::Receiver<bool>,
 ) {
     crate::net_tune::configure_tcp_stream(&stream, true);
@@ -501,6 +492,7 @@ async fn handle_relay_leg(
                     addr,
                     peer_id,
                     _permit: permit,
+                    ip_guard,
                     expire_handle: expire_task.abort_handle(),
                 },
             );
@@ -511,6 +503,8 @@ async fn handle_relay_leg(
     let Some(first) = partner else {
         return;
     };
+    let _first_ip_guard = first.ip_guard;
+    let _second_ip_guard = ip_guard;
     let _first_permit = first._permit;
     let _second_permit = permit;
 
@@ -672,17 +666,43 @@ async fn pump_bidirectional(
     }
 }
 
-async fn wait_watch_true(rx: &mut watch::Receiver<bool>) {
-    let _ = rx.wait_for(|&v| v).await;
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rendezvous::wire::{RequestRelayMsg, encode_request_relay_full};
+    use crate::wire_transport::write_frame;
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    #[tokio::test]
+    async fn ip_guards_span_waiting_and_paired_legs() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop, rx) = watch::channel(false);
+        let (relay, task) =
+            spawn_builtin_relay_server(listener, addr.to_string(), false, String::new(), rx)
+                .unwrap();
+        let request = encode_request_relay_full(&RequestRelayMsg {
+            id: "123456789".to_owned(),
+            uuid: "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12".to_owned(),
+            ..Default::default()
+        });
+        let mut first = TcpStream::connect(addr).await.unwrap();
+        write_frame(&mut first, &request).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while relay.metrics_snapshot().await.waiting_peers == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(relay.core.per_ip_conns.lock().unwrap()[&addr.ip()], 1);
+
+            let mut second = TcpStream::connect(addr).await.unwrap();
+            write_frame(&mut second, &request).await.unwrap();
+            first.write_u8(42).await.unwrap();
+            assert_eq!(second.read_u8().await.unwrap(), 42);
+            assert_eq!(relay.core.per_ip_conns.lock().unwrap()[&addr.ip()], 2);
+            stop.send(true).unwrap();
+            task.await.unwrap();
+            assert!(relay.core.per_ip_conns.lock().unwrap().is_empty());
+        })
+        .await
+        .unwrap();
     }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }

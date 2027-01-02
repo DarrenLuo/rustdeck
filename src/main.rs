@@ -18,6 +18,7 @@ use rustdeck::{
         spawn_rendezvous_server,
     },
     store::{Store, parse_cidr_list},
+    wire_transport,
 };
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -222,10 +223,13 @@ async fn async_main(cli: Cli) -> Result<(), Box<dyn std::error::Error>> {
         rz_signing_key = Some(sk);
     } else if let Some((_, _, ref key_file)) = proxy_plan {
         let mut wait_rx = shutdown_tx.subscribe();
-        let sk =
-            hbbs_proxy::load_signing_key_with_wait(key_file, Duration::from_secs(30), &mut wait_rx)
-                .await?;
-        let derived_pub = hbbs_proxy::public_key_base64(&sk);
+        let sk = wire_transport::load_signing_key_with_wait(
+            key_file,
+            Duration::from_secs(30),
+            &mut wait_rx,
+        )
+        .await?;
+        let derived_pub = wire_transport::public_key_base64(&sk);
         if cfg.key.trim().is_empty() {
             cfg.key = derived_pub;
         } else if cfg.key.trim() != derived_pub {
@@ -613,6 +617,7 @@ async fn shutdown_signal(shutdown_tx: watch::Sender<bool>) {
     let ctrl_c = async {
         if let Err(err) = tokio::signal::ctrl_c().await {
             tracing::error!("Failed to install Ctrl+C handler: {err}");
+            std::future::pending::<()>().await;
         }
     };
 

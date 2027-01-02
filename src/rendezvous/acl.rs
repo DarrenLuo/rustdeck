@@ -1,9 +1,11 @@
 //! Signaling-level Zero-Trust Access Control (ACL) and deterministic multi-`hbbr` relay routing.
 
 use crate::config::RendezvousAclMode;
+use crate::crypto::constant_time_eq;
 use crate::error::AppResult;
 use crate::rendezvous::wire::build_view_only_permissions_mask;
 use crate::store::{IpCidr, RelayNode, Store, parse_cidr_list, unmap_ipv4};
+use crate::wire_transport::{is_forbidden_ip, normalize_host_for_match, parse_host_port};
 use std::collections::HashMap;
 use std::net::IpAddr;
 
@@ -76,17 +78,41 @@ impl RelayRoutingTable {
         if h.is_empty() {
             return false;
         }
-        let h_norm = normalize_host_for_compare(h);
-        if !fallback_relay.trim().is_empty() && normalize_host_for_compare(fallback_relay) == h_norm
-        {
+        let Some(h_norm) = normalize_host_for_match(h) else {
+            return false;
+        };
+        if normalize_host_for_match(fallback_relay).as_ref() == Some(&h_norm) {
             return true;
         }
         let any_healthy = self.nodes.iter().any(|n| n.enabled && n.healthy);
         self.nodes.iter().any(|n| {
             n.enabled
                 && (!any_healthy || n.healthy)
-                && normalize_host_for_compare(&n.host) == h_norm
+                && normalize_host_for_match(&n.host).as_ref() == Some(&h_norm)
         })
+    }
+
+    /// Only configured relays may point at a local service. In zero-config
+    /// mode validate the supplied authority before passing it to another peer.
+    pub(super) fn peer_relay(&self, raw: &str, fallback: &str) -> Option<String> {
+        if raw.trim().is_empty() {
+            return Some(String::new());
+        }
+        let relay = crate::store::normalize_relay_host(raw).ok()?;
+        if self.has_configured_relays(fallback) {
+            return self
+                .is_authorized_relay_host(&relay, fallback)
+                .then_some(relay);
+        }
+        let (host, _) = parse_host_port(&relay)?;
+        let ip = match host {
+            url::Host::Domain(name) => {
+                return (name != "localhost" && !name.ends_with(".localhost")).then_some(relay);
+            }
+            url::Host::Ipv4(ip) => IpAddr::V4(ip),
+            url::Host::Ipv6(ip) => IpAddr::V6(ip),
+        };
+        (!unmap_ipv4(ip).is_loopback() && !is_forbidden_ip(ip)).then_some(relay)
     }
 
     /// Deterministically selects the best relay host for `(controller_ip, peer_ip, target_group_id, target_peer_id)`.
@@ -219,15 +245,6 @@ fn deterministic_weighted_pick<'a>(
     pool[0]
 }
 
-fn normalize_host_for_compare(raw: &str) -> String {
-    let t = raw.trim().to_ascii_lowercase();
-    if let Some(stripped) = t.strip_suffix(":21117") {
-        stripped.to_string()
-    } else {
-        t
-    }
-}
-
 /// Static signaling policy loaded at startup.
 #[derive(Debug, Clone)]
 pub struct SignalingPolicy {
@@ -289,6 +306,7 @@ pub enum AclDecision {
         target_group_id: Option<i64>,
         control_permissions: Option<u64>,
         authenticated: bool,
+        is_internal: bool,
         controller_username: Option<String>,
     },
     KeyMismatch,
@@ -333,6 +351,7 @@ pub async fn evaluate_signaling_acl(
             target_group_id,
             control_permissions: None,
             authenticated: true,
+            is_internal,
             controller_username: None,
         };
     }
@@ -382,6 +401,7 @@ pub async fn evaluate_signaling_acl(
                 target_group_id,
                 control_permissions,
                 authenticated: authed_user.is_some(),
+                is_internal,
                 controller_username: authed_user.map(|u| u.username),
             }
         }
@@ -409,6 +429,7 @@ pub async fn evaluate_signaling_acl(
                 target_group_id,
                 control_permissions,
                 authenticated: true,
+                is_internal,
                 controller_username: Some(user.username),
             }
         }
@@ -423,6 +444,7 @@ pub async fn evaluate_signaling_acl(
                     target_group_id,
                     control_permissions: None,
                     authenticated: true,
+                    is_internal,
                     controller_username: Some(user.username),
                 };
             }
@@ -444,6 +466,7 @@ pub async fn evaluate_signaling_acl(
                         target_group_id: access.target_group_id,
                         control_permissions,
                         authenticated: true,
+                        is_internal,
                         controller_username: Some(user.username),
                     }
                 }
@@ -457,20 +480,29 @@ pub async fn evaluate_signaling_acl(
     }
 }
 
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peer_relays_in_zero_config_reject_local_or_invalid_authorities() {
+        let table = RelayRoutingTable::default();
+        for relay in [
+            "127.0.0.1:21117",
+            "[::1]",
+            "[::ffff:127.0.0.1]:21117",
+            "localhost",
+            "bad:0",
+            "https://relay.test",
+        ] {
+            assert_eq!(table.peer_relay(relay, ""), None, "{relay}");
+        }
+        assert_eq!(
+            table.peer_relay("relay.test:21117", "").as_deref(),
+            Some("relay.test:21117")
+        );
+        assert_eq!(table.peer_relay("", "").as_deref(), Some(""));
+    }
 
     fn make_node(
         id: i64,

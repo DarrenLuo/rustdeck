@@ -282,7 +282,7 @@ pub(super) async fn handle_punch_hole_request(
     )
     .await;
 
-    let (target_group_id, control_permissions, controller_username) = match decision {
+    let (target_group_id, control_permissions, controller_username, is_internal) = match decision {
         AclDecision::KeyMismatch => {
             core.counters
                 .punch_key_mismatch
@@ -309,8 +309,14 @@ pub(super) async fn handle_punch_hole_request(
             target_group_id,
             control_permissions,
             controller_username,
+            is_internal,
             ..
-        } => (target_group_id, control_permissions, controller_username),
+        } => (
+            target_group_id,
+            control_permissions,
+            controller_username,
+            is_internal,
+        ),
     };
 
     // Key & ACL passed — record short-TTL punch grant for subsequent RequestRelay fallback
@@ -364,11 +370,17 @@ pub(super) async fn handle_punch_hole_request(
     )
     .await;
 
-    // 3. Deterministic sticky relay selection + Split-Horizon LAN/WAN handling
+    // An authenticated local bridge reaches the peer's LAN from this server.
+    let peer_is_lan = core.policy.is_lan(peer_addr.ip());
+    let routing_ip = if is_internal && peer_is_lan {
+        peer_addr.ip()
+    } else {
+        ctrl_addr.ip()
+    };
     let relay_server = {
         let table = core.relay_table.read().await;
         table.select_relay(
-            ctrl_addr.ip(),
+            routing_ip,
             peer_addr.ip(),
             target_group_id,
             &req.id,
@@ -376,8 +388,7 @@ pub(super) async fn handle_punch_hole_request(
         )
     };
 
-    let ctrl_is_lan = core.policy.is_lan(ctrl_addr.ip());
-    let peer_is_lan = core.policy.is_lan(peer_addr.ip());
+    let ctrl_is_lan = core.policy.is_lan(routing_ip);
     let split_horizon = ctrl_is_lan ^ peer_is_lan;
     let effective_force_relay = req.force_relay || core.policy.always_relay || split_horizon;
     let effective_nat_type = if effective_force_relay {
@@ -497,23 +508,15 @@ pub(super) async fn handle_punch_hole_sent(
         return;
     }
 
-    let safe_relay = {
-        let table = core.relay_table.read().await;
-        if phs.relay_server.trim().is_empty()
-            || !table.has_configured_relays(&core.policy.default_relay_host)
-            || table.is_authorized_relay_host(&phs.relay_server, &core.policy.default_relay_host)
-        {
-            phs.relay_server
-        } else {
-            debug!(
-                peer_id = %phs.id,
-                relay = %phs.relay_server,
-                "rejected unauthorized relay_server in PunchHoleSent"
-            );
-            return;
-        }
+    let Some(safe_relay) = core
+        .relay_table
+        .read()
+        .await
+        .peer_relay(&phs.relay_server, &core.policy.default_relay_host)
+    else {
+        debug!(peer_id = %phs.id, relay = %phs.relay_server, "rejected relay_server in PunchHoleSent");
+        return;
     };
-
     let signed_pk = build_signed_peer_pk(core, &phs.version, &expected_peer_id).await;
     let resp = encode_punch_hole_response(&PunchHoleResponseMsg {
         socket_addr: encode_addr_mangle(peer_observed_addr),
@@ -572,16 +575,13 @@ pub(super) async fn handle_local_addr(
         return;
     }
 
-    let safe_relay = {
-        let table = core.relay_table.read().await;
-        if la.relay_server.trim().is_empty()
-            || !table.has_configured_relays(&core.policy.default_relay_host)
-            || table.is_authorized_relay_host(&la.relay_server, &core.policy.default_relay_host)
-        {
-            la.relay_server
-        } else {
-            return;
-        }
+    let Some(safe_relay) = core
+        .relay_table
+        .read()
+        .await
+        .peer_relay(&la.relay_server, &core.policy.default_relay_host)
+    else {
+        return;
     };
 
     let signed_pk = build_signed_peer_pk(core, &la.version, &expected_peer_id).await;
@@ -625,42 +625,44 @@ pub(super) async fn handle_request_relay(
     )
     .await;
 
-    let (target_group_id, control_permissions, authenticated, controller_username) = match decision
-    {
-        AclDecision::KeyMismatch => {
-            core.counters
-                .relay_acl_denied
-                .fetch_add(1, Ordering::Relaxed);
-            let resp = encode_relay_response(&RelayResponseMsg {
-                refuse_reason: "Key mismatch".to_string(),
-                ..Default::default()
-            });
-            let _ = send_ctrl_frame(ctrl_tx, resp).await;
-            return false;
-        }
-        AclDecision::Deny(reason) => {
-            core.counters
-                .relay_acl_denied
-                .fetch_add(1, Ordering::Relaxed);
-            let resp = encode_relay_response(&RelayResponseMsg {
-                refuse_reason: reason,
-                ..Default::default()
-            });
-            let _ = send_ctrl_frame(ctrl_tx, resp).await;
-            return false;
-        }
-        AclDecision::Allow {
-            target_group_id,
-            control_permissions,
-            authenticated,
-            controller_username,
-        } => (
-            target_group_id,
-            control_permissions,
-            authenticated,
-            controller_username,
-        ),
-    };
+    let (target_group_id, control_permissions, authenticated, controller_username, is_internal) =
+        match decision {
+            AclDecision::KeyMismatch => {
+                core.counters
+                    .relay_acl_denied
+                    .fetch_add(1, Ordering::Relaxed);
+                let resp = encode_relay_response(&RelayResponseMsg {
+                    refuse_reason: "Key mismatch".to_string(),
+                    ..Default::default()
+                });
+                let _ = send_ctrl_frame(ctrl_tx, resp).await;
+                return false;
+            }
+            AclDecision::Deny(reason) => {
+                core.counters
+                    .relay_acl_denied
+                    .fetch_add(1, Ordering::Relaxed);
+                let resp = encode_relay_response(&RelayResponseMsg {
+                    refuse_reason: reason,
+                    ..Default::default()
+                });
+                let _ = send_ctrl_frame(ctrl_tx, resp).await;
+                return false;
+            }
+            AclDecision::Allow {
+                target_group_id,
+                control_permissions,
+                authenticated,
+                controller_username,
+                is_internal,
+            } => (
+                target_group_id,
+                control_permissions,
+                authenticated,
+                controller_username,
+                is_internal,
+            ),
+        };
 
     // Close cold-RequestRelay require_key bypass in Permissive mode: require either a matching
     // licence_key, an authenticated session/internal token, or a recent key-verified PunchHole grant.
@@ -716,40 +718,34 @@ pub(super) async fn handle_request_relay(
     let relay_server = {
         let table = core.relay_table.read().await;
         let requested = req.relay_server.trim();
-        if !table.has_configured_relays(&core.policy.default_relay_host) {
-            if requested.is_empty() {
-                String::new()
-            } else {
-                match crate::store::normalize_relay_host(requested) {
-                    Ok(norm) => norm,
-                    Err(_) => {
-                        let resp = encode_relay_response(&RelayResponseMsg {
-                            refuse_reason: "Invalid relay server".to_string(),
-                            ..Default::default()
-                        });
-                        let _ = send_ctrl_frame(ctrl_tx, resp).await;
-                        return false;
-                    }
-                }
-            }
-        } else if !requested.is_empty() {
-            if table.is_authorized_relay_host(requested, &core.policy.default_relay_host) {
-                requested.to_string()
-            } else {
+        if !requested.is_empty() {
+            let Some(relay) = table.peer_relay(requested, &core.policy.default_relay_host) else {
                 core.counters
                     .relay_acl_denied
                     .fetch_add(1, Ordering::Relaxed);
                 let resp = encode_relay_response(&RelayResponseMsg {
-                    refuse_reason: "Unauthorized relay server".to_string(),
+                    refuse_reason:
+                        if table.has_configured_relays(&core.policy.default_relay_host) {
+                            "Unauthorized relay server"
+                        } else {
+                            "Invalid relay server"
+                        }
+                        .to_string(),
                     ..Default::default()
                 });
                 let _ = send_ctrl_frame(ctrl_tx, resp).await;
                 return false;
-            }
+            };
+            relay
         } else {
+            let peer_ip = peer_transport.addr().ip();
             table.select_relay(
-                ctrl_addr.ip(),
-                peer_transport.addr().ip(),
+                if is_internal && core.policy.is_lan(peer_ip) {
+                    peer_ip
+                } else {
+                    ctrl_addr.ip()
+                },
+                peer_ip,
                 target_group_id,
                 &req.id,
                 &core.policy.default_relay_host,
@@ -873,21 +869,16 @@ pub(super) async fn handle_relay_response(
         }
     }
 
-    // Reject unauthorized relay_server redirections when managed relays / default relay are configured
-    if !rr.relay_server.trim().is_empty() {
-        let table = core.relay_table.read().await;
-        if table.has_configured_relays(&core.policy.default_relay_host)
-            && !table.is_authorized_relay_host(&rr.relay_server, &core.policy.default_relay_host)
-        {
-            debug!(
-                peer_id = %expected_peer_id,
-                relay = %rr.relay_server,
-                "rejected unauthorized relay_server in RelayResponse"
-            );
-            return;
-        }
-    }
-
+    let Some(relay) = core
+        .relay_table
+        .read()
+        .await
+        .peer_relay(&rr.relay_server, &core.policy.default_relay_host)
+    else {
+        debug!(peer_id = %expected_peer_id, relay = %rr.relay_server, "rejected relay_server in RelayResponse");
+        return;
+    };
+    rr.relay_server = relay;
     if !rr.uuid.is_empty() {
         authorize_builtin_relay_uuid(core, &rr.uuid).await;
     }

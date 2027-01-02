@@ -9,12 +9,13 @@ mod input;
 mod media;
 mod protocol;
 
-pub use connect::ensure_host_port;
 pub(crate) use connect::{
     PeerReader, PeerWriter, VerifiedCredential, establish_and_handshake_peer,
     establish_and_handshake_peer_quiet,
 };
-pub(super) use connect::{is_two_factor_challenge, wait_for_peer_hash};
+pub(super) use connect::{
+    decode_saved_prehash, is_two_factor_challenge, save_password, wait_for_peer_hash,
+};
 pub(crate) use protocol::send_ws_json;
 pub use protocol::{BridgeSessionParams, RemoteNetworkTarget, SessionOutcome};
 pub(super) use protocol::{WsHeartbeat, send_ws_message, write_ws_batch};
@@ -24,11 +25,12 @@ use crate::remote::wire::{
     OptionConfig, encode_misc_capture_displays_set, encode_misc_option, encode_misc_refresh_video,
     encode_misc_switch_display, encode_misc_toggle_privacy_mode, encode_test_delay,
 };
+use crate::wire_transport::{now_millis, wait_watch_true};
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use connect::PeerConnection;
 use futures_util::StreamExt;
 use media::{AdaptiveFpsController, PeerOutput, QOS_INTERVAL, VideoFrameQueue};
-use protocol::{BrowserCmd, now_millis, peer_version_at_least, quality_to_fps, quality_to_proto};
+use protocol::{BrowserCmd, peer_version_at_least, quality_to_fps, quality_to_proto};
 use serde_json::json;
 use std::ops::ControlFlow::{Break, Continue};
 use std::sync::Arc;
@@ -87,6 +89,7 @@ pub async fn run_web_remote_bridge(
             "read_only": params.read_only,
             "allow_file_transfer": allow_file_transfer,
             "watermark": params.watermark_text,
+            "is_share": params.is_share,
             "expires_at": params.expires_at
         }),
     )
@@ -101,7 +104,7 @@ pub async fn run_web_remote_bridge(
     let video_for_commands = ws_video_tx.clone();
     let (display_tx, display_rx) = watch::channel(peer_info.current_display);
     let (peer_ctrl_tx, peer_ctrl_rx) = mpsc::channel(PEER_CTRL_QUEUE);
-    let (peer_mouse_tx, peer_mouse_rx) = watch::channel::<Option<Vec<u8>>>(None);
+    let mouse = Arc::new(input::PendingMove::default());
 
     let mut tasks = SessionTasks::default();
     tasks.writers.spawn(media::write_browser(
@@ -117,7 +120,7 @@ pub async fn run_web_remote_bridge(
     let peer_writer_task = tasks.writers.spawn(input::write_peer(
         writer,
         peer_ctrl_rx,
-        peer_mouse_rx,
+        mouse.clone(),
         ping_interval,
     ));
 
@@ -147,19 +150,19 @@ pub async fn run_web_remote_bridge(
     let final_reason = loop {
         let ws_item = tokio::select! {
             _ = &mut expiry => {
-                let reason = "Share link expired".to_string();
+                let (reason, reason_code) = expiry_reason(params.is_share);
                 let _ = ws_ctrl_tx.try_send(WsMessage::Text(
                     json!({
                         "type": "closed",
                         "reason": reason,
-                        "reason_code": "share_expired",
+                        "reason_code": reason_code,
                     })
                     .to_string()
                     .into()
                 ));
-                break reason;
+                break reason.to_owned();
             }
-            _ = wait_for_kick(&mut kick_rx) => {
+            _ = wait_watch_true(&mut kick_rx) => {
                 let reason = "Disconnected by administrator".to_string();
                 let _ = ws_ctrl_tx.try_send(WsMessage::Text(
                     json!({
@@ -217,8 +220,8 @@ pub async fn run_web_remote_bridge(
         let mut control_frame = None;
         match cmd {
             cmd @ (BrowserCmd::Mouse { .. } | BrowserCmd::Key { .. }) => {
-                if !params.read_only {
-                    control_frame = input::ordered_input(cmd, &peer_mouse_tx);
+                if !params.read_only && input::enqueue_input(cmd, &mouse, &peer_ctrl_tx).is_err() {
+                    break "Peer control queue unavailable".to_owned();
                 }
             }
             cmd @ (BrowserCmd::Clipboard { .. } | BrowserCmd::ClipboardImage { .. }) => {
@@ -327,7 +330,6 @@ pub async fn run_web_remote_bridge(
                             include_hidden,
                             store: params.store.clone(),
                         },
-                        ws_ctrl_tx.clone(),
                         ws_file_tx.clone(),
                     ));
                 }
@@ -366,7 +368,6 @@ pub async fn run_web_remote_bridge(
         ch.close().await;
     }
     drop(peer_ctrl_tx);
-    drop(peer_mouse_tx);
     drop(ws_ctrl_tx);
     drop(ws_file_tx);
     tasks.drain_writers(Duration::from_millis(250)).await;
@@ -379,19 +380,17 @@ pub async fn run_web_remote_bridge(
     })
 }
 
-pub(super) async fn wait_for_kick(kick_rx: &mut watch::Receiver<bool>) {
-    let _ = kick_rx.wait_for(|v| *v).await;
-}
+pub(super) const KICKED: (&str, &str) = ("Disconnected by administrator", "admin_kicked");
 
-pub(super) async fn close_kicked_setup(
+pub(super) async fn close_setup(
     ws: &mut WebSocket,
     transport: &str,
     route_reason: &str,
+    (reason, reason_code): (&str, &str),
 ) -> SessionOutcome {
-    let reason = "Disconnected by administrator";
     send_ws_json(
         ws,
-        json!({"type": "closed", "reason": reason, "reason_code": "admin_kicked"}),
+        json!({"type": "closed", "reason": reason, "reason_code": reason_code}),
     )
     .await;
     SessionOutcome {
@@ -402,11 +401,21 @@ pub(super) async fn close_kicked_setup(
     }
 }
 
+pub(super) fn expiry_reason(is_share: bool) -> (&'static str, &'static str) {
+    if is_share {
+        ("Share link expired", "share_expired")
+    } else {
+        ("Session expired", "session_expired")
+    }
+}
+
 pub(super) async fn wait_for_expiry(expires_at: Option<i64>) {
     match expires_at {
         Some(expiry) => {
-            let remaining = (expiry - crate::store::now_ts()).max(0) as u64;
-            tokio::time::sleep(Duration::from_secs(remaining)).await;
+            let remaining = expiry - crate::store::now_ts();
+            if remaining > 0 {
+                tokio::time::sleep(Duration::from_secs(remaining as u64)).await;
+            }
         }
         None => std::future::pending().await,
     }

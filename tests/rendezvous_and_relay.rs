@@ -11,7 +11,6 @@ use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use rand::RngCore;
 use rustdeck::build_app_with_services;
 use rustdeck::config::RendezvousAclMode;
-use rustdeck::hbbs_proxy::public_key_base64;
 use rustdeck::net_tune::{UDP_SIGNALING_BUF, bind_tuned_udp_socket, configure_tcp_stream};
 use rustdeck::relay::{
     BuiltinRelayPolicy, spawn_builtin_relay_server, spawn_builtin_relay_server_with_policy,
@@ -34,6 +33,7 @@ use rustdeck::rendezvous::{
 use rustdeck::store::{
     AddABPeerInput, DeviceGroupMember, GROUP_ROLE_VIEW_ONLY, Store, UpdateDeviceInput,
 };
+use rustdeck::wire_transport::public_key_base64;
 use serde_json::json;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -299,15 +299,26 @@ async fn client_v1_key_exchange(
 
 async fn bind_ephemeral_rendezvous_sockets()
 -> (UdpSocket, TcpListener, TcpListener, SocketAddr, SocketAddr) {
-    // Bind TCP first on port 0, then bind UDP to the exact same port for realistic 21116/tcp+udp parity
-    for _ in 0..16 {
-        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    // Windows may allocate a consecutive run of TCP ports reserved for UDP.
+    // Alternate which protocol gets the OS-selected port on a bind conflict.
+    for attempt in 0..16 {
+        let (udp, tcp) = if attempt % 2 == 0 {
+            let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let Ok(udp) = UdpSocket::bind(tcp.local_addr().unwrap()).await else {
+                continue;
+            };
+            (udp, tcp)
+        } else {
+            let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let Ok(tcp) = TcpListener::bind(udp.local_addr().unwrap()).await else {
+                continue;
+            };
+            (udp, tcp)
+        };
         let addr = tcp.local_addr().unwrap();
-        if let Ok(udp) = UdpSocket::bind(addr).await {
-            let nat = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let nat_addr = nat.local_addr().unwrap();
-            return (udp, tcp, nat, addr, nat_addr);
-        }
+        let nat = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let nat_addr = nat.local_addr().unwrap();
+        return (udp, tcp, nat, addr, nat_addr);
     }
     panic!("failed to bind matching TCP+UDP loopback port");
 }
@@ -498,6 +509,98 @@ async fn test_rendezvous_udp_registration_uuid_guard_nat_and_online_bitmap() {
 // =============================================================================
 // Test 2: Persistent TCP Peer, LAN LocalAddr, Verified UDP Punch, v1 KeyExchange + WebRTC ICE
 // =============================================================================
+
+#[tokio::test]
+async fn internal_bridge_uses_lan_peer_for_split_horizon_and_relay_cidr() {
+    let store = Store::open(":memory:").await.unwrap();
+    // Use two distinct loopback addresses to simulate a LAN peer and a local controller.
+    let cidr = "127.0.0.2/32";
+    store
+        .create_relay_node(
+            serde_json::from_value(json!({
+                "name": "LAN", "host": "lan.example.test", "cidr_rules": cidr
+            }))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (udp, tcp, nat, addr, _) = bind_ephemeral_rendezvous_sockets().await;
+    let (stop, rx) = watch::channel(false);
+    let policy = SignalingPolicy {
+        acl_mode: RendezvousAclMode::Permissive,
+        require_key: false,
+        expected_public_key: String::new(),
+        lan_cidrs: rustdeck::store::parse_cidr_list(cidr).unwrap(),
+        always_relay: false,
+        ip_allowlist: vec![],
+        ip_denylist: vec![],
+        default_relay_host: "public.example.test".to_owned(),
+        internal_web_token: generate_internal_web_token(),
+    };
+    let (handle, tasks) = spawn_rendezvous_server(
+        store,
+        generate_compliant_signing_key(),
+        policy,
+        Duration::from_secs(90),
+        udp,
+        tcp,
+        nat,
+        rx,
+    )
+    .await
+    .unwrap();
+    let peer = UdpSocket::bind("127.0.0.2:0").await.unwrap();
+    peer.connect(addr).await.unwrap();
+    let mut buf = [0u8; 2048];
+    tokio::time::timeout(Duration::from_secs(5), async {
+        peer.send(&encode_register_pk("222333444", b"uuid-lan", &[7; 32]))
+            .await
+            .unwrap();
+        let n = peer.recv(&mut buf).await.unwrap();
+        assert!(matches!(
+            decode_rendezvous_message(&buf[..n]).unwrap(),
+            RendezvousMsg::RegisterPkResponse {
+                result: REG_PK_OK,
+                ..
+            }
+        ));
+        for internal in [false, true] {
+            let mut ctrl = TcpStream::connect(addr).await.unwrap();
+            write_rd_frame(
+                &mut ctrl,
+                &encode_punch_hole_request_full(&PunchHoleRequestMsg {
+                    id: "222333444".to_owned(),
+                    token: if internal {
+                        handle.internal_web_token().to_owned()
+                    } else {
+                        String::new()
+                    },
+                    nat_type: NAT_ASYMMETRIC,
+                    ..Default::default()
+                }),
+            )
+            .await;
+            let n = peer.recv(&mut buf).await.unwrap();
+            let message = decode_rendezvous_message(&buf[..n]).unwrap();
+            match message {
+                RendezvousMsg::FetchLocalAddr(req) if internal => {
+                    assert_eq!(req.relay_server, "lan.example.test")
+                }
+                RendezvousMsg::PunchHole(req) if !internal => {
+                    assert!(req.force_relay);
+                    assert_eq!(req.relay_server, "public.example.test");
+                }
+                other => panic!("wrong split-horizon decision for internal={internal}: {other:?}"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+    stop.send(true).unwrap();
+    for task in tasks {
+        task.await.unwrap();
+    }
+}
 
 #[tokio::test]
 async fn test_rendezvous_punch_hole_tcp_udp_lan_and_webrtc_ice() {

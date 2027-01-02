@@ -2,12 +2,8 @@
 
 use super::protocol::{BrowserCmd, quality_to_fps, quality_to_proto, recv_browser_cmd};
 use super::{
-    BridgeSessionParams, RemoteNetworkTarget, SessionOutcome, close_kicked_setup, send_ws_json,
-    send_ws_message, wait_for_kick,
-};
-use crate::hbbs_proxy::{
-    DirectionCipher, FRAME_WRITE_TIMEOUT, FrameReader, KX_SPLIT_INITIATOR, KX_SPLIT_RESPONDER,
-    KX_VERSION_LATEST, derive_v1_subkey, read_frame, write_frame_with_timeout,
+    BridgeSessionParams, KICKED, RemoteNetworkTarget, SessionOutcome, close_setup, expiry_reason,
+    send_ws_json, send_ws_message, wait_for_expiry,
 };
 use crate::remote::wire::{
     OptionConfig, PeerInfo, PeerLoginOutcome, PeerLoginRequest, PeerMessage, PeerMisc,
@@ -16,6 +12,11 @@ use crate::remote::wire::{
     encode_public_key_msg, encode_punch_hole_request_with_token, encode_request_relay,
     encode_request_relay_with_token, encode_test_delay, hash_peer_password,
     hash_prehashed_password, verify_and_decode_id_pk,
+};
+use crate::wire_transport::{
+    DirectionCipher, FRAME_WRITE_TIMEOUT, FrameReader, KX_SPLIT_INITIATOR, KX_SPLIT_RESPONDER,
+    KX_VERSION_LATEST, derive_v1_subkey, is_forbidden_ip, normalize_host_for_match,
+    parse_host_port, parse_verifying_key, read_frame, wait_watch_true, write_frame_with_timeout,
 };
 use axum::extract::ws::{Message as WsMessage, WebSocket};
 use base64::Engine;
@@ -83,10 +84,14 @@ pub(super) async fn connect_and_login(
     params: &BridgeSessionParams,
     kick_rx: &mut watch::Receiver<bool>,
 ) -> Result<ControlFlow<SessionOutcome, PeerConnection>, String> {
+    let expiry = wait_for_expiry(params.expires_at);
+    tokio::pin!(expiry);
+    let expired = expiry_reason(params.is_share);
     // Browser capabilities determine the initial decoding and quality options.
     let hello = tokio::select! {
         biased;
-        _ = wait_for_kick(kick_rx) => return Ok(Break(close_kicked_setup(ws, "none", "").await)),
+        _ = &mut expiry => return Ok(Break(close_setup(ws, "none", "", expired).await)),
+        _ = wait_watch_true(kick_rx) => return Ok(Break(close_setup(ws, "none", "", KICKED).await)),
         hello = tokio::time::timeout(PEER_HANDSHAKE_TIMEOUT, recv_browser_cmd(ws)) => hello,
     };
     let (
@@ -141,7 +146,8 @@ pub(super) async fn connect_and_login(
     // Try direct LAN first, then relay. Both paths must complete the E2EE handshake.
     let (mut peer_reader, mut peer_writer, transport, route_reason) = tokio::select! {
         biased;
-        _ = wait_for_kick(kick_rx) => return Ok(Break(close_kicked_setup(ws, "none", "").await)),
+        _ = &mut expiry => return Ok(Break(close_setup(ws, "none", "", expired).await)),
+        _ = wait_watch_true(kick_rx) => return Ok(Break(close_setup(ws, "none", "", KICKED).await)),
         result = establish_and_handshake_peer(&params.peer_id, &params.network, ws) => match result {
             Ok(peer) => peer,
             Err(err) => {
@@ -156,8 +162,9 @@ pub(super) async fn connect_and_login(
 
     let (salt, challenge) = tokio::select! {
         biased;
-        _ = wait_for_kick(kick_rx) => {
-            return Ok(Break(close_kicked_setup(ws, transport, route_reason).await));
+        _ = &mut expiry => return Ok(Break(close_setup(ws, transport, route_reason, expired).await)),
+        _ = wait_watch_true(kick_rx) => {
+            return Ok(Break(close_setup(ws, transport, route_reason, KICKED).await));
         }
         result = wait_for_peer_hash(&mut peer_reader, &mut peer_writer) => match result {
             Ok(hash) => hash,
@@ -169,37 +176,18 @@ pub(super) async fn connect_and_login(
     };
 
     // Saved password, manual password, click-to-accept and 2FA share one deadline.
-    let session_id = {
-        let mut b = [0u8; 8];
-        rand::rng().fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    };
-    let login_option = OptionConfig {
+    let mut login = PeerLoginRequest::web(
+        &params.peer_id,
+        &params.viewer_username,
+        &params.viewer_display_name,
+    );
+    login.option = OptionConfig {
         image_quality: quality_to_proto(&initial_quality),
         privacy_mode: 0,
         disable_audio: 2, // Yes (muted by default; toggled on-demand via HUD)
         disable_clipboard: if params.read_only { 2 } else { 1 }, // View-only disables clipboard
         custom_fps: quality_to_fps(&initial_quality),
         supported_decoding: Some(decoding),
-    };
-
-    let build_login = |pw_bytes: Vec<u8>| -> Vec<u8> {
-        encode_login_request(&PeerLoginRequest {
-            username: params.peer_id.clone(),
-            password: pw_bytes,
-            my_id: "rustdeck-web".to_string(),
-            my_name: if params.viewer_display_name.trim().is_empty() {
-                params.viewer_username.clone()
-            } else {
-                params.viewer_display_name.clone()
-            },
-            my_platform: "Web".to_string(),
-            version: "1.4.0".to_string(),
-            session_id,
-            option: login_option.clone(),
-            file_transfer: None,
-            terminal: None,
-        })
     };
 
     let has_saved = params
@@ -227,11 +215,7 @@ pub(super) async fn connect_and_login(
     } else if auto_use_saved && let Some(ref saved) = params.saved_password {
         let trimmed = saved.trim();
         if !trimmed.is_empty() {
-            if let Ok(raw) = BASE64_STANDARD.decode(trimmed)
-                && raw.len() == 32
-            {
-                let mut arr = [0u8; 32];
-                arr.copy_from_slice(&raw);
+            if let Some(arr) = decode_saved_prehash(trimmed) {
                 pending_auto_attempts.push((
                     hash_prehashed_password(&arr, &challenge),
                     VerifiedCredential::Prehash(arr),
@@ -250,7 +234,7 @@ pub(super) async fn connect_and_login(
         let (attempt, cred) = pending_auto_attempts.remove(0);
         last_attempted_cred = cred;
         let is_approval = attempt.is_empty();
-        if let Err(err) = peer_writer.send_raw(&build_login(attempt)).await {
+        if let Err(err) = peer_writer.send_raw(&login.encode_password(attempt)).await {
             send_ws_json(ws, json!({ "type": "error", "message": err })).await;
             return Err(err);
         }
@@ -278,8 +262,9 @@ pub(super) async fn connect_and_login(
 
     let peer_info: PeerInfo = loop {
         tokio::select! {
-            _ = wait_for_kick(kick_rx) => {
-                return Ok(Break(close_kicked_setup(ws, transport, route_reason).await));
+            _ = &mut expiry => return Ok(Break(close_setup(ws, transport, route_reason, expired).await)),
+            _ = wait_watch_true(kick_rx) => {
+                return Ok(Break(close_setup(ws, transport, route_reason, KICKED).await));
             }
             _ = tokio::time::sleep_until(auth_deadline) => {
                 let err = "Authentication timed out".to_string();
@@ -312,6 +297,7 @@ pub(super) async fn connect_and_login(
                         request_approval,
                         remember_password,
                     })) => {
+                        pending_auto_attempts.clear();
                         let pw_bytes = if request_approval {
                             pending_manual_password = None;
                             want_remember_password = false;
@@ -331,7 +317,7 @@ pub(super) async fn connect_and_login(
                             }
                             bytes
                         };
-                        if let Err(err) = peer_writer.send_raw(&build_login(pw_bytes)).await {
+                        if let Err(err) = peer_writer.send_raw(&login.encode_password(pw_bytes)).await {
                             send_ws_json(ws, json!({ "type": "error", "message": err })).await;
                             return Err(err);
                         }
@@ -380,7 +366,7 @@ pub(super) async fn connect_and_login(
                             if !pending_auto_attempts.is_empty() {
                                 let (next_attempt, cred) = pending_auto_attempts.remove(0);
                                 last_attempted_cred = cred;
-                                if let Err(send_err) = peer_writer.send_raw(&build_login(next_attempt)).await {
+                                if let Err(send_err) = peer_writer.send_raw(&login.encode_password(next_attempt)).await {
                                     send_ws_json(ws, json!({ "type": "error", "message": send_err })).await;
                                     return Err(send_err);
                                 }
@@ -440,11 +426,14 @@ pub(super) async fn connect_and_login(
     };
 
     let password_saved = save_password(
-        params,
+        params.store.as_ref(),
+        params.viewer_user_id,
+        &params.peer_id,
         &peer_info,
         &salt,
-        pending_manual_password.as_deref(),
-        want_remember_password,
+        pending_manual_password
+            .as_deref()
+            .filter(|_| want_remember_password),
     )
     .await;
     Ok(Continue(PeerConnection {
@@ -454,55 +443,77 @@ pub(super) async fn connect_and_login(
         route_reason,
         peer_info,
         credential: last_attempted_cred,
-        custom_fps: login_option.custom_fps,
+        custom_fps: login.option.custom_fps,
         password_saved,
     }))
 }
 
-async fn save_password(
-    params: &BridgeSessionParams,
-    peer_info: &PeerInfo,
-    salt: &str,
-    pending_manual_password: Option<&str>,
-    want_remember_password: bool,
-) -> bool {
-    // Optional "Remember password": persist ONLY the 32-byte salted SHA-256 prehash
-    // `Base64(SHA256(password || salt))` into the viewer's personal address book (`ab_peers.hash`).
-    // Plaintext password is NEVER stored. Guest share sessions (`viewer_user_id == 0`) cannot save.
-    let mut password_saved = false;
-    if want_remember_password
-        && let Some(manual_pw) = pending_manual_password
-        && !manual_pw.is_empty()
-        && let Some(ref store) = params.store
-        && params.viewer_user_id > 0
-    {
-        let prehash = compute_peer_prehash(manual_pw, salt);
-        let prehash_b64 = BASE64_STANDARD.encode(prehash);
-        match store
-            .save_personal_peer_prehash(
-                params.viewer_user_id,
-                &params.peer_id,
-                &prehash_b64,
-                &peer_info.hostname,
-                &peer_info.platform,
-                &peer_info.username,
-            )
-            .await
-        {
-            Ok(()) => {
-                password_saved = true;
+impl PeerLoginRequest {
+    pub(in crate::remote) fn web(peer_id: &str, username: &str, display_name: &str) -> Self {
+        Self {
+            username: peer_id.to_owned(),
+            password: Vec::new(),
+            my_id: "rustdeck-web".to_owned(),
+            my_name: if display_name.trim().is_empty() {
+                username
+            } else {
+                display_name
             }
-            Err(err) => {
-                warn!(
-                    peer_id = %params.peer_id,
-                    viewer = %params.viewer_username,
-                    error = %err,
-                    "Failed to persist peer prehash to personal address book"
-                );
-            }
+            .to_owned(),
+            my_platform: "Web".to_owned(),
+            version: "1.4.0".to_owned(),
+            session_id: rand::random(),
+            option: OptionConfig {
+                disable_audio: 2,
+                disable_clipboard: 2,
+                ..Default::default()
+            },
+            file_transfer: None,
+            terminal: None,
         }
     }
-    password_saved
+
+    pub(in crate::remote) fn encode_password(&mut self, password: Vec<u8>) -> Vec<u8> {
+        self.password = password;
+        encode_login_request(self)
+    }
+}
+
+pub(in crate::remote) fn decode_saved_prehash(saved: &str) -> Option<[u8; 32]> {
+    BASE64_STANDARD.decode(saved.trim()).ok()?.try_into().ok()
+}
+
+/// Remember only a salted prehash in the authenticated viewer's address book.
+pub(in crate::remote) async fn save_password(
+    store: Option<&crate::store::Store>,
+    viewer_user_id: i64,
+    peer_id: &str,
+    peer_info: &PeerInfo,
+    salt: &str,
+    password: Option<&str>,
+) -> bool {
+    let (Some(store), Some(password)) = (store, password) else {
+        return false;
+    };
+    if viewer_user_id <= 0 {
+        return false;
+    }
+    let prehash = BASE64_STANDARD.encode(compute_peer_prehash(password, salt));
+    if let Err(err) = store
+        .save_personal_peer_prehash(
+            viewer_user_id,
+            peer_id,
+            &prehash,
+            &peer_info.hostname,
+            &peer_info.platform,
+            &peer_info.username,
+        )
+        .await
+    {
+        warn!(%peer_id, %viewer_user_id, %err, "Failed to persist peer prehash to personal address book");
+        return false;
+    }
+    true
 }
 
 pub(in crate::remote) async fn wait_for_peer_hash(
@@ -537,51 +548,9 @@ pub(in crate::remote) fn is_two_factor_challenge(message: &str) -> bool {
         .any(|marker| lower.contains(marker))
 }
 
-pub fn ensure_host_port(addr: &str, default_port: u16) -> String {
-    let trimmed = addr.trim();
-    if trimmed.is_empty() {
-        return String::new();
-    }
-    let without_scheme = trimmed
-        .strip_prefix("http://")
-        .or_else(|| trimmed.strip_prefix("https://"))
-        .or_else(|| trimmed.strip_prefix("ws://"))
-        .or_else(|| trimmed.strip_prefix("wss://"))
-        .unwrap_or(trimmed);
-    let host_part = without_scheme.split('/').next().unwrap_or(without_scheme);
-    if host_part.starts_with('[') {
-        if host_part.contains("]:") {
-            host_part.to_string()
-        } else {
-            format!("{host_part}:{default_port}")
-        }
-    } else if host_part.matches(':').count() == 1 {
-        host_part.to_string()
-    } else if host_part.contains(':') {
-        // Bare IPv6 address
-        format!("[{host_part}]:{default_port}")
-    } else {
-        format!("{host_part}:{default_port}")
-    }
-}
-
-fn extract_host_only(addr: &str) -> String {
-    let trimmed = addr.trim();
-    if let Some(rest) = trimmed.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("").to_string()
-    } else {
-        trimmed.split(':').next().unwrap_or("").to_string()
-    }
-}
-
-fn parse_verifying_key(pub_b64: &str) -> Option<VerifyingKey> {
-    let trimmed = pub_b64.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    let bytes = BASE64_STANDARD.decode(trimmed).ok()?;
-    let arr: [u8; 32] = bytes.as_slice().try_into().ok()?;
-    VerifyingKey::from_bytes(&arr).ok()
+fn ensure_host_port(addr: &str, default_port: u16) -> Result<String, String> {
+    let (host, port) = parse_host_port(addr).ok_or("Invalid server address")?;
+    Ok(format!("{host}:{}", port.unwrap_or(default_port)))
 }
 
 pub(crate) struct PeerReader {
@@ -592,7 +561,7 @@ pub(crate) struct PeerReader {
 
 impl PeerReader {
     pub(crate) async fn next_message(&mut self) -> Result<Option<PeerMessage>, String> {
-        let Some(mut frame) = self
+        let Some(frame) = self
             .frames
             .next_frame_with_limit(&mut self.read, MAX_PEER_FRAME_LEN)
             .await
@@ -600,13 +569,17 @@ impl PeerReader {
         else {
             return Ok(None);
         };
-        if let Some(ref mut cipher) = self.cipher {
-            frame = cipher.decrypt(&frame)?;
-        }
+        let decrypted;
+        let frame = if let Some(ref mut cipher) = self.cipher {
+            decrypted = cipher.decrypt(&frame)?;
+            decrypted.as_slice()
+        } else {
+            frame.as_ref()
+        };
         if frame.is_empty() {
             return Ok(Some(PeerMessage::Ignored));
         }
-        decode_peer_message(&frame).map(Some)
+        decode_peer_message(frame).map(Some)
     }
 }
 
@@ -617,13 +590,15 @@ pub(crate) struct PeerWriter {
 
 impl PeerWriter {
     pub(crate) async fn send_raw(&mut self, plaintext: &[u8]) -> Result<(), String> {
+        let encrypted;
         let payload = if let Some(ref mut cipher) = self.cipher {
-            cipher.encrypt(plaintext)?
+            encrypted = cipher.encrypt(plaintext)?;
+            encrypted.as_slice()
         } else {
-            plaintext.to_vec()
+            plaintext
         };
         if let Err(err) =
-            write_frame_with_timeout(&mut self.write, &payload, FRAME_WRITE_TIMEOUT).await
+            write_frame_with_timeout(&mut self.write, payload, FRAME_WRITE_TIMEOUT).await
         {
             // A partial frame cannot be retried safely. Close the write half
             // before reporting an error to a potentially slow browser.
@@ -650,27 +625,12 @@ async fn read_non_kx_rendezvous(stream: &mut TcpStream) -> Result<RendezvousResp
     Err("Unexpected repeated KeyExchange frames from hbbs".to_string())
 }
 
-fn is_forbidden_metadata_or_special(ip: std::net::IpAddr) -> bool {
-    let ip = crate::store::unmap_ipv4(ip);
-    match ip {
-        std::net::IpAddr::V4(v4) => {
-            v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() || v4.is_link_local() // 169.254.0.0/16 (includes cloud IMDS 169.254.169.254)
-        }
-        std::net::IpAddr::V6(v6) => {
-            let segs = v6.segments();
-            let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-            let is_aws_imds = v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x254);
-            v6.is_unspecified() || v6.is_multicast() || is_link_local || is_aws_imds
-        }
-    }
-}
-
 fn is_safe_lan_addr(addr: SocketAddr) -> bool {
     if addr.port() == 0 {
         return false;
     }
     let ip = crate::store::unmap_ipv4(addr.ip());
-    !ip.is_loopback() && !is_forbidden_metadata_or_special(ip)
+    !ip.is_loopback() && !is_forbidden_ip(ip)
 }
 
 async fn connect_via_hbbr_once(
@@ -767,11 +727,6 @@ async fn connect_via_hbbr(
     Err(last_err)
 }
 
-fn normalize_host_for_match(raw: &str) -> String {
-    let t = raw.trim().to_ascii_lowercase();
-    t.strip_suffix(":21117").unwrap_or(&t).to_string()
-}
-
 /// Resolves the relay dial target and whether loopback IPs are explicitly permitted
 /// (only true for operator-configured local overrides / in-process built-in relay).
 fn resolve_relay_target(
@@ -783,7 +738,7 @@ fn resolve_relay_target(
     if let Some(ref ov) = network.relay_override
         && !ov.trim().is_empty()
     {
-        return Ok((ensure_host_port(ov, 21117), true));
+        return Ok((ensure_host_port(ov, 21117)?, true));
     }
 
     // Rewrite to local built-in relay ONLY when signaling picked the built-in relay
@@ -799,34 +754,31 @@ fn resolve_relay_target(
         && !local_relay.trim().is_empty()
     {
         let matches_builtin = chosen.is_empty()
-            || network
-                .builtin_relay_public
-                .as_deref()
-                .filter(|p| !p.trim().is_empty())
-                .is_some_and(|p| normalize_host_for_match(p) == normalize_host_for_match(chosen))
-            || normalize_host_for_match(local_relay) == normalize_host_for_match(chosen);
+            || normalize_host_for_match(chosen).is_some_and(|host| {
+                network
+                    .builtin_relay_public
+                    .as_deref()
+                    .and_then(normalize_host_for_match)
+                    .as_ref()
+                    == Some(&host)
+                    || normalize_host_for_match(local_relay).as_ref() == Some(&host)
+            });
         if matches_builtin {
-            return Ok((ensure_host_port(local_relay, 21117), true));
+            return Ok((ensure_host_port(local_relay, 21117)?, true));
         }
     }
 
     if !chosen.is_empty() {
-        let local_hbbs = hbbs_addr
-            .parse::<SocketAddr>()
-            .map(|a| crate::store::unmap_ipv4(a.ip()).is_loopback())
-            .unwrap_or(false);
-        return Ok((ensure_host_port(chosen, 21117), local_hbbs));
+        return Ok((ensure_host_port(chosen, 21117)?, false));
     }
     if let Some(ref def) = network.default_relay
         && !def.trim().is_empty()
     {
-        return Ok((ensure_host_port(def, 21117), true));
+        return Ok((ensure_host_port(def, 21117)?, true));
     }
-    let host = extract_host_only(hbbs_addr);
-    if host.is_empty() {
-        return Err("Cannot determine hbbr relay server address".to_string());
-    }
-    Ok((ensure_host_port(&host, 21117), true))
+    let (host, _) =
+        parse_host_port(hbbs_addr).ok_or("Cannot determine hbbr relay server address")?;
+    Ok((format!("{host}:21117"), true))
 }
 
 async fn dial_hbbr(
@@ -850,10 +802,7 @@ async fn dial_hbbr(
     let mut validated: Vec<SocketAddr> = Vec::with_capacity(resolved.len());
     for sa in resolved {
         let ip = crate::store::unmap_ipv4(sa.ip());
-        if sa.port() == 0
-            || is_forbidden_metadata_or_special(ip)
-            || (!allow_loopback && ip.is_loopback())
-        {
+        if sa.port() == 0 || is_forbidden_ip(ip) || (!allow_loopback && ip.is_loopback()) {
             return Err(format!(
                 "Refusing to connect to unsafe relay address ({relay_addr} -> {sa})"
             ));
@@ -978,14 +927,14 @@ async fn establish_and_handshake_peer_inner(
     network: &RemoteNetworkTarget,
     mut ws: Option<&mut WebSocket>,
 ) -> Result<(PeerReader, PeerWriter, &'static str, &'static str), String> {
-    let hbbs_addr = ensure_host_port(&network.hbbs_addr, 21116);
-    if hbbs_addr.is_empty() {
+    if network.hbbs_addr.trim().is_empty() {
         return Err(
             "ID server (RUSTDESK_ID_SERVER or RUSTDESK_HBBS_UPSTREAM) is not configured"
                 .to_string(),
         );
     }
 
+    let hbbs_addr = ensure_host_port(&network.hbbs_addr, 21116)?;
     match query_hbbs_punch_hole(&hbbs_addr, peer_id, network).await? {
         RendezvousResponse::PunchHoleResponse {
             socket_addr,

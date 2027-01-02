@@ -7,11 +7,12 @@ use crate::{
     error::{AppError, AppResult},
     notify,
     remote::{
-        RemoteSessionMode, RemoteTicketPayload,
+        RemoteSessionMode, RemoteTicketPayload, TicketActivationError,
         peer_session::{BridgeSessionParams, RemoteNetworkTarget, run_web_remote_bridge},
         terminal_session::{TerminalSessionParams, run_web_terminal_bridge},
     },
     store::{CreateAuditInput, clean_device_id},
+    wire_transport::parse_host_port,
 };
 use axum::{
     Json,
@@ -143,26 +144,12 @@ pub async fn create_ticket(
     })))
 }
 
-fn extract_origin_host_port(origin: &str) -> Option<&str> {
-    let rest = origin
-        .trim()
-        .strip_prefix("https://")
-        .or_else(|| origin.trim().strip_prefix("http://"))?;
-    let authority = rest.split('/').next()?.trim();
-    if authority.is_empty() {
-        None
-    } else {
-        Some(authority)
+fn is_loopback_host(host: &url::Host<String>) -> bool {
+    match host {
+        url::Host::Domain(name) => name == "localhost",
+        url::Host::Ipv4(ip) => *ip == std::net::Ipv4Addr::LOCALHOST,
+        url::Host::Ipv6(ip) => ip.is_loopback(),
     }
-}
-
-fn is_loopback_authority(authority: &str) -> bool {
-    let host = if let Some(rest) = authority.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        authority.split(':').next().unwrap_or(authority)
-    };
-    host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1"
 }
 
 fn validate_ws_origin(headers: &HeaderMap, cors_origin: &str, trust_proxy: bool) -> AppResult<()> {
@@ -188,7 +175,9 @@ fn validate_ws_origin(headers: &HeaderMap, cors_origin: &str, trust_proxy: bool)
         return Ok(());
     }
 
-    let Some(origin_auth) = extract_origin_host_port(origin) else {
+    let Some(origin_auth) = parse_host_port(origin)
+        .filter(|_| origin.starts_with("https://") || origin.starts_with("http://"))
+    else {
         return Err(AppError::forbidden("Invalid WebSocket Origin header"));
     };
 
@@ -196,7 +185,7 @@ fn validate_ws_origin(headers: &HeaderMap, cors_origin: &str, trust_proxy: bool)
         headers
             .get("x-forwarded-host")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
+            .and_then(|v| v.split(',').next_back())
             .map(str::trim)
             .filter(|s| !s.is_empty())
     } else {
@@ -211,8 +200,9 @@ fn validate_ws_origin(headers: &HeaderMap, cors_origin: &str, trust_proxy: bool)
     });
 
     if let Some(host) = expected_host {
-        if origin_auth.eq_ignore_ascii_case(host)
-            || (is_loopback_authority(origin_auth) && is_loopback_authority(host))
+        if let Some(expected) = parse_host_port(host)
+            && (expected == origin_auth
+                || (is_loopback_host(&origin_auth.0) && is_loopback_host(&expected.0)))
         {
             return Ok(());
         }
@@ -242,15 +232,20 @@ pub async fn remote_ws(
         state.config.trust_proxy,
     )?;
 
-    let payload = state
+    let (payload, permit, session_guard, kick_rx) = state
         .remote_manager
-        .consume_ticket(&query.ticket)
-        .ok_or_else(|| AppError::unauthorized("Invalid or expired remote session ticket"))?;
-
-    let permit = state
-        .remote_manager
-        .try_acquire_slot_for(payload.user_id, payload.is_admin)
-        .map_err(AppError::too_many_requests)?;
+        .activate_ticket(&query.ticket)
+        .map_err(|err| match err {
+            TicketActivationError::InvalidTicket => {
+                AppError::unauthorized("Invalid or expired remote session ticket")
+            }
+            TicketActivationError::UserLimit => AppError::too_many_requests(
+                "Maximum concurrent Web Remote sessions per user reached",
+            ),
+            TicketActivationError::GlobalLimit => AppError::too_many_requests(
+                "Maximum concurrent Web Remote Control sessions reached",
+            ),
+        })?;
 
     let hbbs_addr = state.config.effective_web_remote_hbbs();
     let relay_override = state.config.effective_web_remote_relay_override();
@@ -296,7 +291,6 @@ pub async fn remote_ws(
         .on_upgrade(move |socket| async move {
             let _permit = permit;
             let is_terminal = payload.session_mode == RemoteSessionMode::Terminal;
-            let (session_guard, kick_rx) = state.remote_manager.register_active_guard(&payload);
             state.events.emit("conns");
             let conn_id = session_guard.conn_id();
             let start_action = if payload.share_id.is_some() {
@@ -400,6 +394,7 @@ pub async fn remote_ws(
                     read_only: payload.read_only,
                     allow_file_transfer: payload.allow_file_transfer,
                     watermark_text: payload.watermark_text.clone(),
+                    is_share: payload.share_id.is_some(),
                     expires_at: payload.expires_at,
                     network,
                     store: Some(state.store.clone()),
@@ -484,4 +479,24 @@ pub async fn remote_ws(
                 })
                 .await;
         }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn origin_uses_last_forwarded_host_only_for_trusted_proxy() {
+        let mut headers = HeaderMap::new();
+        headers.insert(header::HOST, "internal.test:8000".parse().unwrap());
+        headers.insert(
+            "x-forwarded-host",
+            "first.test, console.test".parse().unwrap(),
+        );
+        headers.insert(header::ORIGIN, "https://console.test".parse().unwrap());
+        assert!(validate_ws_origin(&headers, "", true).is_ok());
+        assert!(validate_ws_origin(&headers, "", false).is_err());
+        headers.insert(header::ORIGIN, "https://first.test".parse().unwrap());
+        assert!(validate_ws_origin(&headers, "", true).is_err());
+    }
 }

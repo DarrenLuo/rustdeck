@@ -16,6 +16,7 @@ pub mod remote;
 pub mod rendezvous;
 pub mod store;
 pub mod totp;
+pub mod wire_transport;
 pub mod wol;
 
 use axum::Router;

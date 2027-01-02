@@ -8,26 +8,24 @@
 //! and streaming chunks strictly in memory with bounded queues (zero server disk staging).
 
 use crate::remote::peer_session::{
-    RemoteNetworkTarget, VerifiedCredential, establish_and_handshake_peer_quiet,
+    RemoteNetworkTarget, VerifiedCredential, establish_and_handshake_peer_quiet, wait_for_peer_hash,
 };
 use crate::remote::wire::{
-    FileEntryInfo, FileTransferInit, OptionConfig, PeerFileResponse, PeerLoginOutcome,
-    PeerLoginRequest, PeerMessage, PeerMisc, decompress_zstd_bounded, encode_file_cancel,
-    encode_file_create_dir, encode_file_read_dir, encode_file_receive_request,
-    encode_file_remove_dir, encode_file_remove_file, encode_file_rename,
-    encode_file_response_block, encode_file_response_done, encode_file_send_confirm,
-    encode_file_send_request, encode_login_request, encode_test_delay, hash_peer_password,
-    hash_prehashed_password,
+    FileEntryInfo, FileTransferInit, PeerFileResponse, PeerLoginOutcome, PeerLoginRequest,
+    PeerMessage, PeerMisc, decompress_zstd_bounded, encode_file_cancel, encode_file_create_dir,
+    encode_file_read_dir, encode_file_receive_request, encode_file_remove_dir,
+    encode_file_remove_file, encode_file_rename, encode_file_response_block,
+    encode_file_response_done, encode_file_send_confirm, encode_file_send_request,
+    encode_test_delay, hash_peer_password, hash_prehashed_password,
 };
 use crate::store::{CreateAuditInput, Store};
 use axum::extract::ws::Message as WsMessage;
-use rand::RngCore;
 use serde_json::json;
 use std::collections::HashMap;
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
 const FILE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const FILE_CMD_QUEUE: usize = 64;
@@ -98,26 +96,26 @@ pub(crate) struct FileChannelConfig {
 pub(crate) struct FileChannelHandle {
     cmd_tx: mpsc::Sender<FileCmd>,
     task: JoinHandle<()>,
-    ws_ctrl_tx: mpsc::Sender<WsMessage>,
+    ws_file_tx: mpsc::Sender<WsMessage>,
 }
 
 impl FileChannelHandle {
-    pub(crate) fn spawn(
-        cfg: FileChannelConfig,
-        ws_ctrl_tx: mpsc::Sender<WsMessage>,
-        ws_file_tx: mpsc::Sender<WsMessage>,
-    ) -> Self {
+    pub(crate) fn spawn(cfg: FileChannelConfig, ws_file_tx: mpsc::Sender<WsMessage>) -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<FileCmd>(FILE_CMD_QUEUE);
-        let task = tokio::spawn(run_file_channel(
-            cfg,
-            cmd_rx,
-            ws_ctrl_tx.clone(),
-            ws_file_tx,
-        ));
+        let tx = ws_file_tx.clone();
+        let task = tokio::spawn(async move {
+            if let Err(err) = run_file_channel(cfg, cmd_rx, &tx).await {
+                emit_file(
+                    &tx,
+                    json!({ "type": "file_status", "state": "error", "message": err }),
+                )
+                .await;
+            }
+        });
         Self {
             cmd_tx,
             task,
-            ws_ctrl_tx,
+            ws_file_tx,
         }
     }
 
@@ -130,7 +128,7 @@ impl FileChannelHandle {
         // an upload block would corrupt the file, so close this channel instead.
         if self.cmd_tx.try_send(cmd).is_err() {
             self.task.abort();
-            let _ = self.ws_ctrl_tx.try_send(WsMessage::Text(
+            let _ = self.ws_file_tx.try_send(WsMessage::Text(
                 json!({
                     "type": "file_status", "state": "error",
                     "message": "File transfer queue unavailable, reopen the file channel"
@@ -167,8 +165,8 @@ fn is_safe_upload_filename(name: &str) -> bool {
         && !trimmed.contains('\0')
 }
 
-async fn emit_ctrl(ws_ctrl_tx: &mpsc::Sender<WsMessage>, payload: serde_json::Value) -> bool {
-    ws_ctrl_tx
+async fn emit_file(ws_file_tx: &mpsc::Sender<WsMessage>, payload: serde_json::Value) -> bool {
+    ws_file_tx
         .send(WsMessage::Text(payload.to_string().into()))
         .await
         .is_ok()
@@ -207,88 +205,20 @@ fn record_file_audit(
 async fn run_file_channel(
     cfg: FileChannelConfig,
     mut cmd_rx: mpsc::Receiver<FileCmd>,
-    ws_ctrl_tx: mpsc::Sender<WsMessage>,
-    ws_file_tx: mpsc::Sender<WsMessage>,
-) {
-    if !emit_ctrl(
-        &ws_ctrl_tx,
+    ws_file_tx: &mpsc::Sender<WsMessage>,
+) -> Result<(), String> {
+    if !emit_file(
+        ws_file_tx,
         json!({ "type": "file_status", "state": "connecting" }),
     )
     .await
     {
-        return;
+        return Ok(());
     }
 
-    let (mut peer_reader, mut peer_writer, transport, _route_reason) =
-        match establish_and_handshake_peer_quiet(&cfg.peer_id, &cfg.network).await {
-            Ok(ok) => ok,
-            Err(err) => {
-                warn!(peer_id = %cfg.peer_id, error = %err, "File channel transport failed");
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({ "type": "file_status", "state": "error", "message": err }),
-                )
-                .await;
-                return;
-            }
-        };
-
-    // Wait for peer Hash { salt, challenge }
-    let (salt, challenge) = loop {
-        match tokio::time::timeout(FILE_HANDSHAKE_TIMEOUT, peer_reader.next_message()).await {
-            Ok(Ok(Some(PeerMessage::Hash { salt, challenge }))) => break (salt, challenge),
-            Ok(Ok(Some(PeerMessage::TestDelay { time, from_client }))) if !from_client => {
-                if peer_writer
-                    .send_raw(&encode_test_delay(time, false))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
-            }
-            Ok(Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason))))) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({ "type": "file_status", "state": "error", "message": reason }),
-                )
-                .await;
-                return;
-            }
-            Ok(Ok(Some(_))) => {}
-            Ok(Ok(None)) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({
-                        "type": "file_status",
-                        "state": "error",
-                        "message": "Peer closed file channel before auth"
-                    }),
-                )
-                .await;
-                return;
-            }
-            Ok(Err(err)) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({ "type": "file_status", "state": "error", "message": err }),
-                )
-                .await;
-                return;
-            }
-            Err(_) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({
-                        "type": "file_status",
-                        "state": "error",
-                        "message": "Timed out waiting for file channel auth challenge"
-                    }),
-                )
-                .await;
-                return;
-            }
-        }
-    };
+    let (mut peer_reader, mut peer_writer, transport, _) =
+        establish_and_handshake_peer_quiet(&cfg.peer_id, &cfg.network).await?;
+    let (salt, challenge) = wait_for_peer_hash(&mut peer_reader, &mut peer_writer).await?;
 
     let pw_bytes = match &cfg.credential {
         VerifiedCredential::Prehash(h1) => hash_prehashed_password(h1, &challenge),
@@ -296,108 +226,35 @@ async fn run_file_channel(
         VerifiedCredential::ClickToAccept => Vec::new(),
     };
 
-    let session_id = {
-        let mut b = [0u8; 8];
-        rand::rng().fill_bytes(&mut b);
-        u64::from_le_bytes(b)
-    };
-    let login_req = encode_login_request(&PeerLoginRequest {
-        username: cfg.peer_id.clone(),
-        password: pw_bytes,
-        my_id: "rustdeck-web".to_string(),
-        my_name: if cfg.viewer_display_name.trim().is_empty() {
-            cfg.viewer_username.clone()
-        } else {
-            cfg.viewer_display_name.clone()
-        },
-        my_platform: "Web".to_string(),
-        version: "1.4.0".to_string(),
-        session_id,
-        option: OptionConfig {
-            disable_audio: 2,
-            disable_clipboard: 2,
-            ..Default::default()
-        },
-        file_transfer: Some(FileTransferInit {
-            dir: cfg.initial_path.clone(),
-            show_hidden: cfg.include_hidden,
-        }),
-        terminal: None,
+    let mut login =
+        PeerLoginRequest::web(&cfg.peer_id, &cfg.viewer_username, &cfg.viewer_display_name);
+    login.file_transfer = Some(FileTransferInit {
+        dir: cfg.initial_path.clone(),
+        show_hidden: cfg.include_hidden,
     });
+    peer_writer
+        .send_raw(&login.encode_password(pw_bytes))
+        .await?;
 
-    if let Err(err) = peer_writer.send_raw(&login_req).await {
-        let _ = emit_ctrl(
-            &ws_ctrl_tx,
-            json!({ "type": "file_status", "state": "error", "message": err }),
-        )
-        .await;
-        return;
-    }
-
-    // Wait for LoginResponse::PeerInfo
     let auth_deadline = tokio::time::Instant::now() + FILE_HANDSHAKE_TIMEOUT;
     loop {
-        let res = tokio::time::timeout_at(auth_deadline, peer_reader.next_message()).await;
-        match res {
-            Ok(Ok(Some(PeerMessage::LoginResponse(PeerLoginOutcome::PeerInfo(_))))) => break,
-            Ok(Ok(Some(PeerMessage::LoginResponse(PeerLoginOutcome::Error(err))))) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({ "type": "file_status", "state": "error", "message": err }),
-                )
-                .await;
-                return;
-            }
-            Ok(Ok(Some(PeerMessage::TestDelay { time, from_client }))) if !from_client => {
-                if peer_writer
+        let message = tokio::time::timeout_at(auth_deadline, peer_reader.next_message())
+            .await
+            .map_err(|_| "Timed out authenticating file channel")??
+            .ok_or("Peer closed file channel during login")?;
+        match message {
+            PeerMessage::LoginResponse(PeerLoginOutcome::PeerInfo(_)) => break,
+            PeerMessage::LoginResponse(PeerLoginOutcome::Error(err))
+            | PeerMessage::Misc(PeerMisc::CloseReason(err)) => return Err(err),
+            PeerMessage::TestDelay {
+                time,
+                from_client: false,
+            } => {
+                peer_writer
                     .send_raw(&encode_test_delay(time, false))
-                    .await
-                    .is_err()
-                {
-                    return;
-                }
+                    .await?;
             }
-            Ok(Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason))))) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({ "type": "file_status", "state": "error", "message": reason }),
-                )
-                .await;
-                return;
-            }
-            Ok(Ok(Some(_))) => {}
-            Ok(Ok(None)) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({
-                        "type": "file_status",
-                        "state": "error",
-                        "message": "Peer closed file channel during login"
-                    }),
-                )
-                .await;
-                return;
-            }
-            Ok(Err(err)) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({ "type": "file_status", "state": "error", "message": err }),
-                )
-                .await;
-                return;
-            }
-            Err(_) => {
-                let _ = emit_ctrl(
-                    &ws_ctrl_tx,
-                    json!({
-                        "type": "file_status",
-                        "state": "error",
-                        "message": "Timed out authenticating file channel"
-                    }),
-                )
-                .await;
-                return;
-            }
+            _ => {}
         }
     }
 
@@ -408,13 +265,13 @@ async fn run_file_channel(
         "Web Remote File Transfer channel ready"
     );
 
-    if !emit_ctrl(
-        &ws_file_tx,
+    if !emit_file(
+        ws_file_tx,
         json!({ "type": "file_status", "state": "ready", "transport": transport }),
     )
     .await
     {
-        return;
+        return Ok(());
     }
 
     // Track active upload sizes for sanity / cleanup
@@ -445,8 +302,8 @@ async fn run_file_channel(
                     }
                     FileCmd::Rename { job_id, path, new_name } => {
                         if !is_safe_upload_filename(&new_name) {
-                            let _ = emit_ctrl(
-                                &ws_ctrl_tx,
+                            let _ = emit_file(
+                                ws_file_tx,
                                 json!({ "type": "file_error", "job_id": job_id, "file_num": 0, "error": "Invalid target filename" }),
                             ).await;
                             Ok(())
@@ -489,8 +346,8 @@ async fn run_file_channel(
                     }
                     FileCmd::UploadStart { job_id, dir_path, file_name, file_size, modified_time } => {
                         if !is_safe_upload_filename(&file_name) {
-                            let _ = emit_ctrl(
-                                &ws_ctrl_tx,
+                            let _ = emit_file(
+                                ws_file_tx,
                                 json!({ "type": "file_error", "job_id": job_id, "file_num": 0, "error": "Invalid upload filename" }),
                             ).await;
                             Ok(())
@@ -519,8 +376,8 @@ async fn run_file_channel(
                                 .send_raw(&encode_file_receive_request(job_id, &dir_path, &[entry], 0, file_size))
                                 .await;
                             if res.is_ok() {
-                                let _ = emit_ctrl(
-                                    &ws_ctrl_tx,
+                                let _ = emit_file(
+                                    ws_file_tx,
                                     json!({ "type": "file_upload_ready", "job_id": job_id }),
                                 ).await;
                             }
@@ -535,8 +392,8 @@ async fn run_file_channel(
                                 .send_raw(&encode_file_response_block(job_id, 0, &data, false, blk_id))
                                 .await;
                             if res.is_ok() {
-                                let _ = emit_ctrl(
-                                    &ws_ctrl_tx,
+                                let _ = emit_file(
+                                    ws_file_tx,
                                     json!({ "type": "file_upload_ack", "job_id": job_id, "blk_id": blk_id }),
                                 ).await;
                             }
@@ -555,13 +412,7 @@ async fn run_file_channel(
                         peer_writer.send_raw(&encode_file_cancel(job_id)).await
                     }
                 };
-                if let Err(err) = wire_res {
-                    let _ = emit_ctrl(
-                        &ws_ctrl_tx,
-                        json!({ "type": "file_status", "state": "error", "message": err }),
-                    ).await;
-                    break;
-                }
+                wire_res?;
             }
             slot = ws_file_tx.reserve(), if full => {
                 if slot.is_err() {
@@ -573,8 +424,8 @@ async fn run_file_channel(
                     Ok(Some(PeerMessage::FileResponse(fr))) => {
                         match fr {
                             PeerFileResponse::Dir { id, path, entries } => {
-                                if !emit_ctrl(
-                                    &ws_file_tx,
+                                if !emit_file(
+                                    ws_file_tx,
                                     json!({
                                         "type": "file_dir",
                                         "id": id,
@@ -585,6 +436,7 @@ async fn run_file_channel(
                                     break;
                                 }
                             }
+                            PeerFileResponse::Digest {is_upload: true, ..} => continue,
                             PeerFileResponse::Digest {
                                 id,
                                 file_num,
@@ -593,8 +445,8 @@ async fn run_file_channel(
                                 ..
                             } => {
                                 // Send on ws_file_tx so meta -> 0x04 blocks -> file_done stay strictly FIFO ordered.
-                                let _ = emit_ctrl(
-                                    &ws_file_tx,
+                                let _ = emit_file(
+                                    ws_file_tx,
                                     json!({
                                         "type": "file_download_meta",
                                         "job_id": id,
@@ -605,9 +457,7 @@ async fn run_file_channel(
                                 ).await;
                                 // Confirm download from offset 0 so peer streams file blocks.
                                 let confirm = encode_file_send_confirm(id, file_num, false, 0);
-                                if peer_writer.send_raw(&confirm).await.is_err() {
-                                    break;
-                                }
+                                peer_writer.send_raw(&confirm).await?;
                             }
                             PeerFileResponse::Block {
                                 id,
@@ -620,8 +470,8 @@ async fn run_file_channel(
                                     match decompress_zstd_bounded(&data, MAX_FILE_BLOCK_DECOMPRESSED) {
                                         Ok(d) => d,
                                         Err(err) => {
-                                            let _ = emit_ctrl(
-                                                &ws_file_tx,
+                                            let _ = emit_file(
+                                                ws_file_tx,
                                                 json!({
                                                     "type": "file_error",
                                                     "job_id": id,
@@ -629,7 +479,7 @@ async fn run_file_channel(
                                                     "error": format!("Failed to decompress file chunk: {err}")
                                                 }),
                                             ).await;
-                                            if peer_writer.send_raw(&encode_file_cancel(id)).await.is_err() { return; }
+                                            peer_writer.send_raw(&encode_file_cancel(id)).await?;
                                             continue;
                                         }
                                     }
@@ -648,8 +498,8 @@ async fn run_file_channel(
                             PeerFileResponse::Done { id, file_num } => {
                                 active_uploads.remove(&id);
                                 // Strictly ordered after all preceding 0x04 download blocks on ws_file_tx.
-                                if !emit_ctrl(
-                                    &ws_file_tx,
+                                if !emit_file(
+                                    ws_file_tx,
                                     json!({
                                         "type": "file_done",
                                         "job_id": id,
@@ -661,8 +511,8 @@ async fn run_file_channel(
                             }
                             PeerFileResponse::Error { id, error, file_num } => {
                                 active_uploads.remove(&id);
-                                if !emit_ctrl(
-                                    &ws_file_tx,
+                                if !emit_file(
+                                    ws_file_tx,
                                     json!({
                                         "type": "file_error",
                                         "job_id": id,
@@ -676,33 +526,27 @@ async fn run_file_channel(
                         }
                     }
                     Ok(Some(PeerMessage::TestDelay { time, from_client })) if !from_client => {
-                        if peer_writer.send_raw(&encode_test_delay(time, false)).await.is_err() { return; }
+                        peer_writer.send_raw(&encode_test_delay(time, false)).await?;
                     }
                     Ok(Some(PeerMessage::Misc(PeerMisc::CloseReason(reason)))) => {
-                        let _ = emit_ctrl(
-                            &ws_file_tx,
+                        let _ = emit_file(
+                            ws_file_tx,
                             json!({ "type": "file_status", "state": "closed", "message": reason }),
                         ).await;
                         break;
                     }
                     Ok(Some(_)) => {}
                     Ok(None) => {
-                        let _ = emit_ctrl(
-                            &ws_file_tx,
+                        let _ = emit_file(
+                            ws_file_tx,
                             json!({ "type": "file_status", "state": "closed" }),
                         ).await;
                         break;
                     }
-                    Err(err) => {
-                        debug!(peer_id = %cfg.peer_id, error = %err, "File channel peer read error");
-                        let _ = emit_ctrl(
-                            &ws_file_tx,
-                            json!({ "type": "file_status", "state": "error", "message": err }),
-                        ).await;
-                        break;
-                    }
+                    Err(err) => return Err(err),
                 }
             }
         }
     }
+    Ok(())
 }
