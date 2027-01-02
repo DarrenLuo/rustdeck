@@ -141,6 +141,44 @@ export type RemoteServerEvent =
   | { type: "closed"; reason: string; reason_code?: string }
   | { type: "error"; message: string };
 
+export type TerminalServerEvent =
+  | {
+      type: "status";
+      stage: "connecting" | "handshaking" | "authenticating" | "waiting_approval";
+      transport?: "direct" | "relay";
+      route_reason?: string;
+    }
+  | {
+      type: "auth_required";
+      reason?: string;
+      message?: string;
+      has_saved_password?: boolean;
+      transport?: "direct" | "relay";
+      route_reason?: string;
+    }
+  | { type: "auth_waiting_accept" }
+  | { type: "auth_2fa_required" | "tfa_check"; message?: string }
+  | {
+      type: "ready";
+      transport?: "direct" | "relay";
+      route_reason?: string;
+      peer_info?: RemotePeerInfo;
+      password_saved?: boolean;
+    }
+  | {
+      type: "terminal_opened";
+      terminal_id?: number;
+      success?: boolean;
+      message?: string;
+      pid?: number;
+    }
+  | { type: "terminal_closed"; terminal_id?: number; exit_code?: number }
+  | { type: "terminal_error"; terminal_id?: number; message?: string }
+  | { type: "pong" | "rtt"; rtt_ms?: number }
+  | { type: "notice"; msgtype?: string; title?: string; text?: string }
+  | { type: "closed"; reason?: string; reason_code?: string }
+  | { type: "error"; message?: string };
+
 export async function createRemoteTicket(
   deviceId: string,
   mode: "remote" | "terminal" = "remote",

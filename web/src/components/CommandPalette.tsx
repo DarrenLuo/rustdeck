@@ -26,13 +26,7 @@ import {
   formatRustDeskId,
 } from "../utils/format";
 import { NAV_ITEMS, PAGE_TITLE_KEYS, type NavPageId } from "./navConfig";
-import {
-  lockBodyScroll,
-  popOverlay,
-  pushOverlay,
-  trapFocusKeyDown,
-  unlockBodyScroll,
-} from "./overlayManager";
+import { isOutsideRect, popOverlay, pushOverlay } from "./overlayManager";
 import { useTheme, type ThemeMode } from "./ThemeProvider";
 import { useToast } from "./ToastProvider";
 
@@ -142,7 +136,7 @@ export function CommandPalette({
   const listboxId = useId();
   const [query, setQuery] = useState("");
   const [activeId, setActiveId] = useState<string>("");
-  const panelRef = useRef<HTMLDivElement | null>(null);
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const itemRefs = useRef<Map<string, HTMLDivElement>>(new Map());
   const onCloseRef = useRef(onClose);
@@ -397,23 +391,44 @@ export function CommandPalette({
   const activeItem = activeIndex >= 0 ? items[activeIndex] : undefined;
 
   useEffect(() => {
-    if (!open) return;
+    const dialog = dialogRef.current;
+    if (!open || !dialog) return;
     setQuery("");
     setActiveId("");
-    const prevActive = document.activeElement as HTMLElement | null;
     const token = Symbol("command-palette");
-    pushOverlay(token);
-    lockBodyScroll();
+    pushOverlay(token, dialog);
+    if (!dialog.open) {
+      dialog.showModal();
+    }
 
     const frame = window.requestAnimationFrame(() => inputRef.current?.focus());
 
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      onCloseRef.current();
+    };
+    const nativeClosedBy = "closedBy" in HTMLDialogElement.prototype;
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = !nativeClosedBy && isOutsideRect(e, dialog);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (!nativeClosedBy && pressedOutside && isOutsideRect(e, dialog)) {
+        onCloseRef.current();
+      }
+      pressedOutside = false;
+    };
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("pointerdown", onPointerDown);
+    dialog.addEventListener("pointerup", onPointerUp);
+
     return () => {
       window.cancelAnimationFrame(frame);
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("pointerdown", onPointerDown);
+      dialog.removeEventListener("pointerup", onPointerUp);
+      if (dialog.open) dialog.close();
       popOverlay(token);
-      unlockBodyScroll();
-      if (prevActive && document.contains(prevActive)) {
-        window.requestAnimationFrame(() => prevActive.focus());
-      }
     };
   }, [open]);
 
@@ -427,13 +442,7 @@ export function CommandPalette({
     const onKeyDown = (e: KeyboardEvent) => {
       // Never intercept IME composition Enter/Arrow keys (e.g. Chinese Pinyin confirmation)
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        onCloseRef.current();
-      } else if (e.key === "Tab") {
-        trapFocusKeyDown(e, panelRef.current);
-      } else if (e.key === "ArrowDown") {
+      if (e.key === "ArrowDown") {
         e.preventDefault();
         if (items.length > 0) {
           const next = (activeIndex + 1) % items.length;
@@ -490,18 +499,14 @@ export function CommandPalette({
     `${listboxId}-opt-${itemId.replace(/[^a-zA-Z0-9_-]/g, "_")}`;
 
   const paletteNode = (
-    <div
-      className="modal-scrim fixed inset-0 z-[70] flex items-start justify-center p-4 pt-[10dvh] backdrop-blur-sm"
-      onMouseDown={(e) => {
-        if (e.target === e.currentTarget) onClose();
-      }}
+    <dialog
+      ref={dialogRef}
+      {...({ closedby: "any" } as Record<string, string>)}
+      aria-label={t("cmd.ariaLabel")}
+      className="rd-dialog mt-[10dvh] mb-auto w-full max-w-xl outline-none"
     >
       <div
-        ref={panelRef}
-        role="dialog"
-        aria-modal="true"
-        aria-label={t("cmd.ariaLabel")}
-        className="animate-modal-in surface-elevated flex max-h-[76dvh] w-full max-w-xl flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900"
+        className="surface-elevated flex max-h-[76dvh] w-full flex-col overflow-hidden rounded-2xl border border-slate-700/80 bg-slate-900"
       >
         <div className="flex items-center gap-2.5 border-b border-slate-800 px-4 py-3">
           <Search className="h-4 w-4 shrink-0 text-slate-400" aria-hidden="true" />
@@ -650,7 +655,7 @@ export function CommandPalette({
           <span className="hidden font-mono text-slate-400 sm:inline">RustDeck Command</span>
         </div>
       </div>
-    </div>
+    </dialog>
   );
 
   return typeof document !== "undefined" ? createPortal(paletteNode, document.body) : paletteNode;

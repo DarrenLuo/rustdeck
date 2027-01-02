@@ -818,9 +818,9 @@ test("device controls respect group roles, dialogs show errors and resizing rele
   await expect(dialog).toHaveCount(0);
   await page.setViewportSize({ width: 390, height: 820 });
   await page.getByRole("button", { name: "Open navigation menu" }).click();
-  await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe("hidden");
+  await expect(page.locator("dialog[open]")).toBeVisible();
   await page.setViewportSize({ width: 1200, height: 820 });
-  await expect.poll(() => page.evaluate(() => document.body.style.overflow)).toBe("");
+  await expect(page.locator("dialog[open]")).toHaveCount(0);
 });
 
 async function mockConsoleEvents(page) {

@@ -1,11 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, useState } from "react";
 import {
-  Activity,
   BellRing,
-  BookPlus,
   ExternalLink,
-  FileSearch,
   FolderKanban,
   Link2,
   Loader2,
@@ -14,12 +10,10 @@ import {
   Pencil,
   Plus,
   Power,
-  PowerOff,
   QrCode,
   RotateCcw,
   SlidersHorizontal,
   Terminal as TerminalIcon,
-  Trash2,
   UserCheck,
   User as UserIcon,
 } from "lucide-react";
@@ -39,6 +33,7 @@ import {
   formatTime,
 } from "../../utils/format";
 import { CopyableValue } from "../CopyableValue";
+import { DeviceActionMenu } from "./DeviceActionMenu";
 import type { NavNavigate } from "../SidebarLayout";
 import { SortHeader, type SortState } from "../SortHeader";
 import { OnlineDot, PlatformBadge, ToneBadge } from "../StatusBadge";
@@ -119,14 +114,6 @@ export function DevicesTable({
     devId: string;
     rect: { top: number; bottom: number; left: number; right: number };
   } | null>(null);
-  const [menuPos, setMenuPos] = useState<{
-    top?: number;
-    bottom?: number;
-    left: number;
-    maxHeight: number;
-    openUp: boolean;
-  } | null>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const selectAllRef = useRef<HTMLInputElement>(null);
 
@@ -142,73 +129,6 @@ export function DevicesTable({
       selectAllRef.current.indeterminate = someSelected;
     }
   }, [someSelected]);
-
-  useLayoutEffect(() => {
-    if (!menuState) {
-      setMenuPos(null);
-      return;
-    }
-    const margin = 12;
-    const gap = 6;
-    const menuWidth = menuRef.current?.offsetWidth || 224;
-    const menuHeight = menuRef.current?.offsetHeight || 280;
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-
-    const left = Math.max(
-      margin,
-      Math.min(menuState.rect.right - menuWidth, vw - menuWidth - margin),
-    );
-    const spaceBelow = vh - menuState.rect.bottom - margin;
-    const spaceAbove = menuState.rect.top - margin;
-
-    if (spaceBelow >= menuHeight + gap || spaceBelow >= spaceAbove) {
-      setMenuPos({
-        top: menuState.rect.bottom + gap,
-        left,
-        maxHeight: Math.max(120, spaceBelow - gap),
-        openUp: false,
-      });
-    } else {
-      setMenuPos({
-        bottom: vh - menuState.rect.top + gap,
-        left,
-        maxHeight: Math.max(120, spaceAbove - gap),
-        openUp: true,
-      });
-    }
-  }, [menuState]);
-
-  useEffect(() => {
-    if (!menuState) return;
-    const onPointerDown = (e: PointerEvent) => {
-      const target = e.target;
-      if (target instanceof Node && menuRef.current?.contains(target)) return;
-      if (target instanceof Node && triggerRef.current?.contains(target)) return;
-      setMenuState(null);
-    };
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        setMenuState(null);
-        triggerRef.current?.focus();
-      }
-    };
-    const onScrollOrResize = (e: Event) => {
-      const target = e.target;
-      if (target instanceof Node && menuRef.current?.contains(target)) return;
-      setMenuState(null);
-    };
-    document.addEventListener("pointerdown", onPointerDown, true);
-    window.addEventListener("keydown", onKeyDown);
-    window.addEventListener("resize", onScrollOrResize);
-    window.addEventListener("scroll", onScrollOrResize, true);
-    return () => {
-      document.removeEventListener("pointerdown", onPointerDown, true);
-      window.removeEventListener("keydown", onKeyDown);
-      window.removeEventListener("resize", onScrollOrResize);
-      window.removeEventListener("scroll", onScrollOrResize, true);
-    };
-  }, [menuState]);
 
   const canOpenTerminal = (dev: Device, canOperate: boolean) =>
     canOperate || Boolean(dev.device_group_id && groupMap.get(dev.device_group_id)?.members?.some(
@@ -421,192 +341,34 @@ export function DevicesTable({
     );
   };
 
-  const renderPortalMenu = () => {
-    if (!menuState || typeof document === "undefined") return null;
+  const renderActionMenu = () => {
+    if (!menuState) return null;
     const dev = devices.find((d) => d.id === menuState.devId);
     if (!dev) return null;
     const { canManage, canOperate, liveCount } = getDevicePerms(dev);
-    const primaryKind = getPrimaryActionKind(dev, canOperate);
-
-    const style: React.CSSProperties = menuPos
-      ? {
-          position: "fixed",
-          left: menuPos.left,
-          top: menuPos.top,
-          bottom: menuPos.bottom,
-          maxHeight: menuPos.maxHeight,
-          transformOrigin: menuPos.openUp ? "bottom right" : "top right",
-        }
-      : {
-          position: "fixed",
-          left: Math.max(12, menuState.rect.right - 224),
-          top: menuState.rect.bottom + 6,
-          visibility: "hidden",
-        };
-
-    return createPortal(
-      <div
-        ref={menuRef}
-        role="menu"
-        style={style}
-        className={`surface-elevated z-50 w-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--surface-1)] py-1 text-left text-[13px] ${
-          menuPos ? "animate-menu-in" : ""
-        }`}
-      >
-        {/* Mobile-only or compact-breakpoint shortcuts that are inline buttons on wider screens */}
-        {primaryKind !== "webRemote" &&
-          webRemoteEnabled &&
-          dev.online &&
-          dev.status !== 0 && (
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                closeMenu();
-                openWebRemoteTab(dev.id);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-2 text-cyan-300 transition hover:bg-slate-800 md:hidden"
-            >
-              <MonitorPlay className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t("remote.action.webControl")}</span>
-            </button>
-          )}
-        {primaryKind !== "connect" && (
-          <a
-            role="menuitem"
-            href={connectUrl(dev.id)}
-            onClick={closeMenu}
-            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 md:hidden"
-          >
-            <ExternalLink className="h-3.5 w-3.5 text-blue-400" aria-hidden="true" />
-            <span>{t("devices.action.connect")}</span>
-          </a>
-        )}
-        {webRemoteEnabled && canOpenTerminal(dev, canOperate) && dev.online && dev.status !== 0 && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              closeMenu();
-              openWebTerminalTab(dev.id);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-2 text-emerald-300 transition hover:bg-slate-800 md:hidden"
-          >
-            <TerminalIcon className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{t("remote.terminal.openAction")}</span>
-          </button>
-        )}
-        {webRemoteEnabled && canOperate && dev.status !== 0 && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              closeMenu();
-              onOpenShare(dev);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 xl:hidden"
-          >
-            <Link2 className="h-3.5 w-3.5 text-violet-400" aria-hidden="true" />
-            <span>{t("devices.share.actionTitle")}</span>
-          </button>
-        )}
-        {liveCount > 0 && (
-          <button
-            type="button"
-            role="menuitem"
-            onClick={() => {
-              closeMenu();
-              onOpenConns(dev);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-2 text-cyan-300 transition hover:bg-slate-800"
-          >
-            <PowerOff className="h-3.5 w-3.5" aria-hidden="true" />
-            <span>{t("devices.table.manageConns", { count: liveCount })}</span>
-          </button>
-        )}
-        {canOperate && Boolean(dev.mac_address) && dev.online && (
-          <button
-            type="button"
-            role="menuitem"
-            disabled={wakingId === dev.id}
-            onClick={() => {
-              closeMenu();
-              onWake(dev);
-            }}
-            className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 disabled:opacity-50"
-          >
-            <Power className="h-3.5 w-3.5 text-emerald-400" aria-hidden="true" />
-            <span>{t("devices.action.wake")}</span>
-          </button>
-        )}
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            closeMenu();
-            onOpenTimeline(dev);
-          }}
-          className="flex w-full items-center gap-2 px-3 py-2 text-left text-slate-200 transition hover:bg-slate-800"
-        >
-          <Activity className="h-3.5 w-3.5 shrink-0 text-emerald-400" aria-hidden="true" />
-          <span>{t("devices.timeline.actionTitle")}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            closeMenu();
-            onViewAudits(dev);
-          }}
-          className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
-        >
-          <FileSearch className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
-          <span>{t("devices.table.viewAudits")}</span>
-        </button>
-        <button
-          type="button"
-          role="menuitem"
-          onClick={() => {
-            closeMenu();
-            onOpenAb(dev);
-          }}
-          className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800"
-        >
-          <BookPlus className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-          <span>{t("devices.addToAb.title")}</span>
-        </button>
-        {canManage && (
-          <>
-            <div className="my-1 border-t border-slate-800" />
-            <button
-              type="button"
-              role="menuitem"
-              onClick={() => {
-                closeMenu();
-                onOpenEdit(dev);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-2 text-slate-200 transition hover:bg-slate-800 md:hidden"
-            >
-              <Pencil className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />
-              <span>{t("devices.action.editTitle")}</span>
-            </button>
-            <button
-              type="button"
-              role="menuitem"
-              disabled={deletingId === dev.id}
-              onClick={() => {
-                closeMenu();
-                onDelete(dev);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-2 text-rose-300 transition hover:bg-rose-500/15 disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>{t("devices.delete.confirmTitle")}</span>
-            </button>
-          </>
-        )}
-      </div>,
-      document.body,
+    return (
+      <DeviceActionMenu
+        device={dev}
+        anchorRect={menuState.rect}
+        triggerRef={triggerRef}
+        primaryKind={getPrimaryActionKind(dev, canOperate)}
+        webRemoteEnabled={webRemoteEnabled}
+        canManage={canManage}
+        canOperate={canOperate}
+        canOpenTerminal={canOpenTerminal(dev, canOperate)}
+        liveCount={liveCount}
+        waking={wakingId === dev.id}
+        deleting={deletingId === dev.id}
+        onClose={closeMenu}
+        onOpenShare={onOpenShare}
+        onOpenConns={onOpenConns}
+        onWake={onWake}
+        onOpenTimeline={onOpenTimeline}
+        onViewAudits={onViewAudits}
+        onOpenAb={onOpenAb}
+        onOpenEdit={onOpenEdit}
+        onDelete={onDelete}
+      />
     );
   };
 
@@ -1046,7 +808,7 @@ export function DevicesTable({
           </div>
         </>
       )}
-      {renderPortalMenu()}
+      {renderActionMenu()}
     </div>
   );
 }

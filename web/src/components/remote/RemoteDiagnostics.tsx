@@ -1,4 +1,3 @@
-import { useEffect, useState } from "react";
 import { Activity, Wifi } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { routeLabels } from "./remoteControlLabels";
@@ -6,19 +5,14 @@ import type { RemoteHudProps } from "./RemoteHud";
 
 type DiagnosticsProps = Pick<RemoteHudProps,
   | "transport" | "routeReason" | "decoderMode" | "probeInfo" | "audioSupported" | "stats" | "rttMs"
-  | "hudVisible" | "shortcutMenuOpen" | "qualityMenuOpen" | "displayMenuOpen"
+  | "diagMenuOpen" | "onToggleDiagMenu"
 >;
 
 export function RemoteDiagnostics({
   transport, routeReason, decoderMode, probeInfo, audioSupported, stats, rttMs,
-  hudVisible, shortcutMenuOpen, qualityMenuOpen, displayMenuOpen,
+  diagMenuOpen, onToggleDiagMenu,
 }: DiagnosticsProps) {
   const { t } = useI18n();
-  const [diagOpen, setDiagOpen] = useState(false);
-
-  useEffect(() => {
-    if (!hudVisible || shortcutMenuOpen || qualityMenuOpen || displayMenuOpen) setDiagOpen(false);
-  }, [hudVisible, shortcutMenuOpen, qualityMenuOpen, displayMenuOpen]);
 
   const decoderLabel =
     decoderMode === "mse"
@@ -38,11 +32,11 @@ export function RemoteDiagnostics({
     <div className="relative shrink-0">
       <button
         type="button"
-        onClick={() => setDiagOpen((v) => !v)}
-        aria-expanded={diagOpen}
+        onClick={onToggleDiagMenu}
+        aria-expanded={diagMenuOpen}
         aria-label={t("remote.hud.diagTitle")}
         className={`inline-flex items-center gap-1.5 rounded-lg border px-2 py-0.5 font-mono text-[11px] tabular-nums transition ${
-          diagOpen
+          diagMenuOpen
             ? "border-blue-500/50 bg-blue-600/20 text-blue-200"
             : "border-slate-700/70 bg-slate-800/75 text-slate-300 hover:bg-slate-800"
         }`}
@@ -72,7 +66,7 @@ export function RemoteDiagnostics({
         </span>
       </button>
 
-      {diagOpen && (
+      {diagMenuOpen && (
         <div className="absolute top-full left-0 mt-1.5 w-72 rounded-xl border border-slate-700 bg-slate-900/98 p-3 text-xs shadow-2xl backdrop-blur-xl">
           <div className="mb-2 flex items-center justify-between border-b border-slate-800 pb-1.5 font-semibold text-slate-100">
             <span>{t("remote.hud.diagTitle")}</span>

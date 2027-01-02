@@ -1,7 +1,6 @@
-import { useEffect, useRef, useState } from "react";
 import { Check, Copy } from "lucide-react";
 import { useI18n } from "../i18n";
-import { copyToClipboard } from "../utils/format";
+import { useCopyFeedback } from "../utils/useCopyFeedback";
 import { useToast } from "./ToastProvider";
 
 interface CopyableValueProps {
@@ -32,16 +31,7 @@ export function CopyableValue({
 }: CopyableValueProps) {
   const { t } = useI18n();
   const { showToast } = useToast();
-  const [copied, setCopied] = useState(false);
-  const timerRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    return () => {
-      if (timerRef.current !== null) {
-        window.clearTimeout(timerRef.current);
-      }
-    };
-  }, []);
+  const { copied, copy } = useCopyFeedback(1500);
 
   const text = (display ?? value).trim();
   if (!value.trim()) {
@@ -50,14 +40,11 @@ export function CopyableValue({
 
   const handleCopy = async (e: React.MouseEvent) => {
     if (stopPropagation) e.stopPropagation();
-    const ok = await copyToClipboard(value);
+    const ok = await copy(value);
     if (!ok) {
       showToast(t("common.copyFailed"), "error");
       return;
     }
-    setCopied(true);
-    if (timerRef.current !== null) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setCopied(false), 1500);
     showToast(copiedToast ?? `${t("common.copied")}: ${text}`, "success");
   };
 

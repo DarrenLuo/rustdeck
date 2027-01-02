@@ -26,15 +26,7 @@ import {
   type NavNavigate,
   type NavPageId,
 } from "./navConfig";
-import {
-  getFocusableElements,
-  isTopOverlay,
-  lockBodyScroll,
-  popOverlay,
-  pushOverlay,
-  trapFocusKeyDown,
-  unlockBodyScroll,
-} from "./overlayManager";
+import { isOutsideRect, popOverlay, pushOverlay } from "./overlayManager";
 import { RustDeckLogo } from "./RustDeckLogo";
 import { ThemeToggle } from "./ThemeProvider";
 import { useToast } from "./ToastProvider";
@@ -94,7 +86,7 @@ export function SidebarLayout({
     readStorage(SIDEBAR_COLLAPSED_KEY, false),
   );
   const [mobileOpen, setMobileOpen] = useState(false);
-  const drawerRef = useRef<HTMLElement>(null);
+  const drawerRef = useRef<HTMLDialogElement>(null);
   const isMac = detectClientOs() === "macos";
 
   const origin = window.location.origin;
@@ -122,37 +114,39 @@ export function SidebarLayout({
   }, [mobileOpen]);
 
   useEffect(() => {
-    if (!mobileOpen) return;
-    const prevActive = document.activeElement as HTMLElement | null;
+    const dialog = drawerRef.current;
+    if (!mobileOpen || !dialog) return;
     const token = Symbol("mobile-drawer");
-    pushOverlay(token);
-    lockBodyScroll();
+    pushOverlay(token, dialog);
+    if (!dialog.open) {
+      dialog.showModal();
+    }
 
-    const frame = window.requestAnimationFrame(() => {
-      const focusables = getFocusableElements(drawerRef.current);
-      focusables[0]?.focus();
-    });
-
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (!isTopOverlay(token)) return;
-      if (e.key === "Escape") {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        setMobileOpen(false);
-      } else if (e.key === "Tab") {
-        trapFocusKeyDown(e, drawerRef.current);
-      }
+    const onCancel = (e: Event) => {
+      e.preventDefault();
+      setMobileOpen(false);
     };
-    document.addEventListener("keydown", onKeyDown, true);
+    const nativeClosedBy = "closedBy" in HTMLDialogElement.prototype;
+    let pressedOutside = false;
+    const onPointerDown = (e: PointerEvent) => {
+      pressedOutside = !nativeClosedBy && isOutsideRect(e, dialog);
+    };
+    const onPointerUp = (e: PointerEvent) => {
+      if (!nativeClosedBy && pressedOutside && isOutsideRect(e, dialog)) {
+        setMobileOpen(false);
+      }
+      pressedOutside = false;
+    };
+    dialog.addEventListener("cancel", onCancel);
+    dialog.addEventListener("pointerdown", onPointerDown);
+    dialog.addEventListener("pointerup", onPointerUp);
 
     return () => {
-      window.cancelAnimationFrame(frame);
-      document.removeEventListener("keydown", onKeyDown, true);
+      dialog.removeEventListener("cancel", onCancel);
+      dialog.removeEventListener("pointerdown", onPointerDown);
+      dialog.removeEventListener("pointerup", onPointerUp);
+      if (dialog.open) dialog.close();
       popOverlay(token);
-      unlockBodyScroll();
-      if (prevActive && document.contains(prevActive)) {
-        window.requestAnimationFrame(() => prevActive.focus());
-      }
     };
   }, [mobileOpen]);
 
@@ -437,24 +431,16 @@ export function SidebarLayout({
         <div className="sticky top-0 h-dvh">{renderSidebarBody(false)}</div>
       </aside>
 
-      {/* Mobile Drawer */}
+      {/* Mobile Drawer (native top-layer <dialog>) */}
       {mobileOpen && (
-        <div
-          className="modal-scrim fixed inset-0 z-50 flex backdrop-blur-sm lg:hidden"
-          onMouseDown={(e) => {
-            if (e.target === e.currentTarget) setMobileOpen(false);
-          }}
+        <dialog
+          ref={drawerRef}
+          {...({ closedby: "any" } as Record<string, string>)}
+          aria-label={t("sidebar.openMenu")}
+          className="rd-drawer-dialog h-dvh max-h-none w-72 max-w-[85vw] border-r border-[var(--border-strong)] bg-transparent p-0 text-inherit shadow-2xl outline-none lg:hidden"
         >
-          <aside
-            ref={drawerRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={t("sidebar.openMenu")}
-            className="h-full w-72 max-w-[85vw] border-r border-[var(--border-strong)] shadow-2xl"
-          >
-            {renderSidebarBody(true)}
-          </aside>
-        </div>
+          {renderSidebarBody(true)}
+        </dialog>
       )}
 
       {/* Main content */}

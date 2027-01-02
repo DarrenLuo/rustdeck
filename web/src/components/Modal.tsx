@@ -9,7 +9,7 @@ import {
 import { createPortal } from "react-dom";
 import { AlertCircle, X } from "lucide-react";
 import { useI18n } from "../i18n";
-import { popOverlay, pushOverlay } from "./overlayManager";
+import { isOutsideRect, popOverlay, pushOverlay } from "./overlayManager";
 
 export type ModalSize = "sm" | "md" | "lg" | "xl";
 
@@ -24,7 +24,6 @@ interface ModalProps {
   children: ReactNode;
   closeOnBackdrop?: boolean;
   closeOnEscape?: boolean;
-  zIndexClass?: string;
   role?: "dialog" | "alertdialog";
   descriptionId?: string;
   initialFocusRef?: RefObject<HTMLElement | null>;
@@ -67,19 +66,6 @@ function supportsTopLayerExit(): boolean {
     typeof window !== "undefined" &&
     Boolean(window.CSS?.supports?.("overlay", "auto")) &&
     canTransitionDisplay()
-  );
-}
-
-function isOutsideRect(
-  e: PointerEvent,
-  el: HTMLElement,
-): boolean {
-  const r = el.getBoundingClientRect();
-  return (
-    e.clientX < r.left ||
-    e.clientX > r.right ||
-    e.clientY < r.top ||
-    e.clientY > r.bottom
   );
 }
 

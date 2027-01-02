@@ -70,7 +70,6 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
         onClose={() => settle(false)}
         title={options?.title ?? t("common.confirmAction")}
         size="sm"
-        zIndexClass="z-[80]"
         role="alertdialog"
         descriptionId={descId}
         closeOnBackdrop={false}

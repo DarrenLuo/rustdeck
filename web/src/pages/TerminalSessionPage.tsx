@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState, type FormEvent } from "react";
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal as XTerm } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -23,8 +23,10 @@ import {
   createRemoteTicket,
   openWebRemoteTab,
   type RemotePeerInfo,
+  type TerminalServerEvent,
 } from "../api/remote";
 import { PasswordInput } from "../components/PasswordInput";
+import type { RemoteEndReasonCode } from "../components/remote/RemoteOverlays";
 import { useForceDarkDocument } from "../components/ThemeProvider";
 import { useToast } from "../components/ToastProvider";
 import { useI18n, type TranslationKey } from "../i18n";
@@ -61,16 +63,19 @@ export default function TerminalSessionPage({
   useForceDarkDocument();
   const { t } = useI18n();
   const { showToast } = useToast();
-  const tRef = useRef(t);
-  tRef.current = t;
-  const showToastRef = useRef(showToast);
-  showToastRef.current = showToast;
+  const translateNow = useEffectEvent((...args: Parameters<typeof t>) => t(...args));
+  const notifyToast = useEffectEvent(
+    (message: string, type: Parameters<typeof showToast>[1] = "info") => {
+      showToast(message, type);
+    },
+  );
 
   const normalizedId = cleanDeviceId(deviceId);
   const termHostRef = useRef<HTMLDivElement | null>(null);
   const xtermRef = useRef<XTerm | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
+  const ticketAbortRef = useRef<AbortController | null>(null);
   const [shell, setShell] = useState<ShellState>("opening");
   const [openError, setOpenError] = useState("");
   const shellRef = useRef<ShellState>("opening");
@@ -97,7 +102,7 @@ export default function TerminalSessionPage({
   const [auth2faMessage, setAuth2faMessage] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
   const [endReason, setEndReason] = useState("");
-  const [adminKicked, setAdminKicked] = useState(false);
+  const [endReasonCode, setEndReasonCode] = useState<RemoteEndReasonCode>(null);
 
   const sendJson = useCallback((payload: unknown) => {
     const ws = wsRef.current;
@@ -117,7 +122,7 @@ export default function TerminalSessionPage({
         if (ws.readyState !== WebSocket.OPEN) throw new Error();
       }
     } catch {
-      showToastRef.current(tRef.current("remote.terminal.inputFailed"), "error");
+      notifyToast(translateNow("remote.terminal.inputFailed"), "error");
     }
   }, []);
 
@@ -219,6 +224,9 @@ export default function TerminalSessionPage({
 
   const connect = useCallback(async () => {
     const seq = ++sessionSeqRef.current;
+    ticketAbortRef.current?.abort();
+    const ticketAbort = new AbortController();
+    ticketAbortRef.current = ticketAbort;
     if (wsRef.current) {
       try {
         wsRef.current.close();
@@ -232,7 +240,7 @@ export default function TerminalSessionPage({
     setOpenError("");
     setStage("connecting");
     setEndReason("");
-    setAdminKicked(false);
+    setEndReasonCode(null);
     setAuthReason("");
     resetAuthInputs();
     setPid(null);
@@ -244,13 +252,13 @@ export default function TerminalSessionPage({
 
     if (!normalizedId) {
       setStage("error");
-      setEndReason(tRef.current("remote.error.invalidDevice"));
+      setEndReason(translateNow("remote.error.invalidDevice"));
       return;
     }
 
     try {
-      const ticketRes = await createRemoteTicket(normalizedId, "terminal");
-      if (seq !== sessionSeqRef.current) return;
+      const ticketRes = await createRemoteTicket(normalizedId, "terminal", ticketAbort.signal);
+      if (ticketAbort.signal.aborted || seq !== sessionSeqRef.current) return;
       if (ticketRes.hostname) setHostname(ticketRes.hostname);
 
       const ws = new WebSocket(buildRemoteWsUrl(ticketRes.ticket));
@@ -284,35 +292,44 @@ export default function TerminalSessionPage({
         }
         if (typeof ev.data !== "string") return;
         try {
-          const msg = JSON.parse(ev.data) as Record<string, unknown>;
+          const msg = JSON.parse(ev.data) as TerminalServerEvent;
           switch (msg.type) {
             case "status": {
-              const s = String(msg.stage || "");
               if (msg.transport === "direct" || msg.transport === "relay") {
                 setTransport(msg.transport);
               }
               if (typeof msg.route_reason === "string") {
                 setRouteReason(msg.route_reason);
               }
-              if (s === "waiting_approval") setStage("waiting_approval");
-              else if (s === "handshaking" || s === "authenticating") {
+              if (msg.stage === "waiting_approval") setStage("waiting_approval");
+              else if (msg.stage === "handshaking" || msg.stage === "authenticating") {
                 setStage("handshaking");
               } else {
                 setStage("connecting");
               }
               break;
             }
+            case "auth_waiting_accept": {
+              setAuthSubmitting(false);
+              setStage("waiting_approval");
+              break;
+            }
             case "auth_required": {
               resetAuthInputs();
-              setAuthReason(typeof msg.reason === "string" ? msg.reason : "");
+              const reasonText =
+                msg.message || (msg.reason === "wrong_password" ? translateNow("remote.auth.wrongPassword") : "");
+              setAuthReason(reasonText);
               if (msg.transport === "direct" || msg.transport === "relay") {
                 setTransport(msg.transport);
               }
               if (typeof msg.route_reason === "string") {
                 setRouteReason(msg.route_reason);
               }
-              setStage(isPeerTwoFactorChallenge(String(msg.reason) + " " + String(msg.message))
-                ? "auth_2fa" : "auth_required");
+              setStage(
+                isPeerTwoFactorChallenge(msg.reason) || isPeerTwoFactorChallenge(msg.message)
+                  ? "auth_2fa"
+                  : "auth_required",
+              );
               break;
             }
             case "tfa_check":
@@ -330,14 +347,13 @@ export default function TerminalSessionPage({
               if (typeof msg.route_reason === "string") {
                 setRouteReason(msg.route_reason);
               }
-              const pi = msg.peer_info as RemotePeerInfo | undefined;
-              if (pi) {
-                setPeerInfo(pi);
-                if (pi.hostname) setHostname(pi.hostname);
+              if (msg.peer_info) {
+                setPeerInfo(msg.peer_info);
+                if (msg.peer_info.hostname) setHostname(msg.peer_info.hostname);
               }
               if (msg.password_saved === true) {
                 setRememberPassword(false);
-                showToastRef.current(tRef.current("remote.auth.passwordSavedToast"), "success");
+                notifyToast(translateNow("remote.auth.passwordSavedToast"), "success");
               }
               setStage("ready");
               window.setTimeout(() => {
@@ -348,10 +364,7 @@ export default function TerminalSessionPage({
             }
             case "terminal_opened": {
               if (msg.success !== true) {
-                const err =
-                  typeof msg.message === "string" && msg.message
-                    ? msg.message
-                    : tRef.current("remote.terminal.openFailed");
+                const err = msg.message || translateNow("remote.terminal.openFailed");
                 changeShell("failed");
                 setOpenError(err);
               } else {
@@ -367,32 +380,43 @@ export default function TerminalSessionPage({
               setPid(null);
               setExitCode(code);
               xtermRef.current?.writeln(
-                `\r\n\x1b[33m[RustDeck] ${tRef.current("remote.terminal.processExited", { code })}\x1b[0m`,
+                `\r\n\x1b[33m[RustDeck] ${translateNow("remote.terminal.processExited", { code })}\x1b[0m`,
               );
               break;
             }
             case "terminal_error": {
-              const err =
-                typeof msg.message === "string"
-                  ? msg.message
-                  : tRef.current("remote.terminal.openFailed");
+              const err = msg.message || translateNow("remote.terminal.openFailed");
               if (shellRef.current === "opening") {
                 changeShell("failed");
                 setOpenError(err);
               } else {
-                showToastRef.current(err, "error");
+                notifyToast(err, "error");
               }
               break;
             }
-            case "pong": {
+            case "pong":
+            case "rtt": {
               if (typeof msg.rtt_ms === "number") setRttMs(msg.rtt_ms);
+              break;
+            }
+            case "notice": {
+              const text = msg.text || msg.title;
+              if (text) notifyToast(text, "info");
               break;
             }
             case "closed": {
               resetAuthInputs();
               changeShell("exited");
               setEndReason(typeof msg.reason === "string" ? msg.reason : "");
-              setAdminKicked(msg.reason_code === "admin_kicked");
+              if (msg.reason_code === "admin_kicked") {
+                setEndReasonCode("admin_kicked");
+              } else if (msg.reason_code === "session_expired") {
+                setEndReasonCode("session_expired");
+              } else if (msg.reason_code === "share_expired") {
+                setEndReasonCode("share_expired");
+              } else {
+                setEndReasonCode(null);
+              }
               setStage("closed");
               break;
             }
@@ -416,8 +440,8 @@ export default function TerminalSessionPage({
         setStage((prev) => (prev === "error" || prev === "closed" ? prev : "closed"));
       };
     } catch (err) {
-      if (seq !== sessionSeqRef.current) return;
-      setEndReason(err instanceof Error ? err.message : tRef.current("remote.error.connectionLost"));
+      if (ticketAbort.signal.aborted || seq !== sessionSeqRef.current) return;
+      setEndReason(err instanceof Error ? err.message : translateNow("remote.error.connectionLost"));
       setStage("error");
     }
   }, [normalizedId, changeShell, resetAuthInputs]);
@@ -426,6 +450,8 @@ export default function TerminalSessionPage({
     void connect();
     return () => {
       sessionSeqRef.current += 1;
+      ticketAbortRef.current?.abort();
+      ticketAbortRef.current = null;
       if (wsRef.current) {
         try {
           wsRef.current.close();
@@ -436,6 +462,17 @@ export default function TerminalSessionPage({
       }
     };
   }, [connect]);
+
+  // Warn before accidentally closing a live terminal session tab
+  useEffect(() => {
+    if (stage !== "ready" || shell !== "running") return;
+    const onBeforeUnload = (e: BeforeUnloadEvent) => {
+      e.preventDefault();
+      e.returnValue = "";
+    };
+    window.addEventListener("beforeunload", onBeforeUnload);
+    return () => window.removeEventListener("beforeunload", onBeforeUnload);
+  }, [stage, shell]);
 
   useEffect(() => {
     const previousTitle = document.title;
@@ -847,7 +884,7 @@ export default function TerminalSessionPage({
         {(stage === "closed" || stage === "error") && (
           <div className="fixed inset-0 z-30 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm">
             <div className="w-full max-w-md space-y-4 rounded-2xl border border-slate-800 bg-slate-900/95 p-6 text-center shadow-2xl">
-              {adminKicked ? (
+              {endReasonCode === "admin_kicked" || endReasonCode === "session_expired" ? (
                 <ShieldAlert className="mx-auto h-9 w-9 text-rose-400" />
               ) : stage === "error" ? (
                 <AlertTriangle className="mx-auto h-9 w-9 text-amber-400" />
@@ -856,20 +893,24 @@ export default function TerminalSessionPage({
               )}
               <div>
                 <h2 className="text-base font-semibold text-slate-100">
-                  {adminKicked
+                  {endReasonCode === "admin_kicked"
                     ? t("remote.closed.adminKickedTitle")
-                    : stage === "error"
-                      ? t("remote.closed.title")
-                      : t("remote.terminal.closedTitle")}
+                    : endReasonCode === "session_expired"
+                      ? t("remote.closed.sessionExpiredTitle")
+                      : stage === "error"
+                        ? t("remote.closed.title")
+                        : t("remote.terminal.closedTitle")}
                 </h2>
                 <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
-                  {adminKicked
+                  {endReasonCode === "admin_kicked"
                     ? t("remote.closed.adminKickedDesc")
-                    : endReason || t("remote.terminal.closedHint")}
+                    : endReasonCode === "session_expired"
+                      ? t("remote.closed.sessionExpiredDesc")
+                      : endReason || t("remote.terminal.closedHint")}
                 </p>
               </div>
               <div className="flex items-center justify-center gap-2.5">
-                {!adminKicked && (
+                {endReasonCode !== "admin_kicked" && endReasonCode !== "session_expired" && (
                   <button
                     type="button"
                     onClick={() => void connect()}

@@ -60,6 +60,7 @@ export interface RemoteHudProps {
   shortcutMenuOpen: boolean;
   qualityMenuOpen: boolean;
   displayMenuOpen: boolean;
+  diagMenuOpen: boolean;
   clipboardOpen: boolean;
   clipboardUnread: boolean;
   filesOpen: boolean;
@@ -80,6 +81,7 @@ export interface RemoteHudProps {
   onHudMouseEnter: () => void;
   onHudMouseLeave: () => void;
   onToggleDisplayMenu: () => void;
+  onToggleDiagMenu: () => void;
   onSwitchDisplay: (idx: number) => void;
   onToggleQualityMenu: () => void;
   onQualityChange: (q: RemoteQuality) => void;

@@ -42,7 +42,7 @@ interface RemoteSessionPageProps {
   onExitToConsole: () => void;
 }
 
-type HudMenu = "shortcut" | "quality" | "display";
+type HudMenu = "shortcut" | "quality" | "display" | "diag";
 const RECONNECT_DELAYS_SEC = [1, 2, 4, 8] as const;
 
 function onLetterboxTouch(handler: React.PointerEventHandler<HTMLElement>) {
@@ -733,6 +733,7 @@ export default function RemoteSessionPage({
     shortcutMenuOpen: menu === "shortcut",
     qualityMenuOpen: menu === "quality",
     displayMenuOpen: menu === "display",
+    diagMenuOpen: menu === "diag",
     clipboardOpen: clipboard.open,
     clipboardUnread: clipboard.unread,
     filesOpen: files.isOpen,
@@ -751,6 +752,7 @@ export default function RemoteSessionPage({
     },
     onHudMouseLeave: scheduleHudHide,
     onToggleDisplayMenu: () => toggleMenu("display"),
+    onToggleDiagMenu: () => toggleMenu("diag"),
     onSwitchDisplay: handleSwitchDisplay,
     onToggleQualityMenu: () => toggleMenu("quality"),
     onQualityChange: handleQualityChange,
