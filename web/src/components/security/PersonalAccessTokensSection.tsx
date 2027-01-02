@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { useMemo, useState, type FormEvent } from "react";
 import {
   Check,
   Clock,
@@ -8,6 +8,7 @@ import {
   Plus,
   Trash2,
 } from "lucide-react";
+import { useConsoleQuery } from "../../api/query";
 import {
   createApiToken,
   listApiTokens,
@@ -67,15 +68,9 @@ export function PersonalAccessTokensSection({
   refreshTick,
 }: PersonalAccessTokensSectionProps) {
   const { t } = useI18n();
-  const tRef = useRef(t);
-  tRef.current = t;
   const { showToast } = useToast();
-  const toastRef = useRef(showToast);
-  toastRef.current = showToast;
   const confirm = useConfirm();
 
-  const [tokens, setTokens] = useState<ApiTokenView[]>([]);
-  const [loading, setLoading] = useState(false);
   const [statusFilter, setStatusFilter] = useState<TokenStatusFilter>("all");
   const [modalOpen, setModalOpen] = useState(false);
   const [creating, setCreating] = useState(false);
@@ -92,36 +87,21 @@ export function PersonalAccessTokensSection({
   ]);
   const [expiresDays, setExpiresDays] = useState<number>(90);
 
-  const reqSeqRef = useRef(0);
-  const initializedRef = useRef(false);
-
-  const loadTokens = useCallback(async (silent = false) => {
-    const seq = ++reqSeqRef.current;
-    if (!silent) setLoading(true);
-    try {
-      const list = await listApiTokens();
-      if (seq !== reqSeqRef.current) return;
-      setTokens(list);
-    } catch (err) {
-      if (seq !== reqSeqRef.current) return;
-      if (!silent) {
-        toastRef.current(
-          err instanceof Error
-            ? err.message
-            : tRef.current("security.pat.loadFailed"),
-          "error",
-        );
-      }
-    } finally {
-      if (seq === reqSeqRef.current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const silent = initializedRef.current;
-    initializedRef.current = true;
-    void loadTokens(silent);
-  }, [loadTokens, refreshTick]);
+  const {
+    data: tokens,
+    loading,
+    reload: loadTokens,
+  } = useConsoleQuery<ApiTokenView[]>({
+    refreshTick,
+    initialData: [],
+    queryFn: () => listApiTokens(),
+    onError: (err) => {
+      showToast(
+        err instanceof Error ? err.message : t("security.pat.loadFailed"),
+        "error",
+      );
+    },
+  });
 
   const toggleScope = (scope: PatScope) => {
     setSelectedScopes((prev) =>

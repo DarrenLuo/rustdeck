@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState } from "react";
 import { BellRing } from "lucide-react";
 import { exportAuditsCsv, listAudits } from "../api/audits";
 import type { AuditLog } from "../api/types";
@@ -45,10 +45,9 @@ export function AuditsPage({
 }: AuditsPageProps) {
   const { t } = useI18n();
   const { showToast } = useToast();
-  const tRef = useRef(t);
-  tRef.current = t;
-  const showToastRef = useRef(showToast);
-  showToastRef.current = showToast;
+  const notifyLoadError = useEffectEvent((err: unknown) => {
+    showToast(err instanceof Error ? err.message : t("audits.loadFailed"), "error");
+  });
 
   const [audits, setAudits] = useState<AuditLog[]>([]);
   const [total, setTotal] = useState(0);
@@ -164,12 +163,7 @@ export function AuditsPage({
         if (silent) {
           console.warn("Audit refresh failed", err);
         } else {
-          showToastRef.current(
-            err instanceof Error
-              ? err.message
-              : tRef.current("audits.loadFailed"),
-            "error",
-          );
+          notifyLoadError(err);
         }
       } finally {
         if (!ctrl.signal.aborted && seq === reqSeqRef.current) {

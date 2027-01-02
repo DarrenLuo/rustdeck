@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import {
   ArrowUpDown,
   KeyRound,
@@ -11,6 +11,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { useConsoleQuery } from "../api/query";
 import {
   getTwoFaStatus,
   listSessions,
@@ -55,22 +56,12 @@ export function SecurityPage({
   onUserUpdated,
 }: SecurityPageProps) {
   const { t } = useI18n();
-  const tRef = useRef(t);
-  tRef.current = t;
   const { showToast } = useToast();
-  const toastRef = useRef(showToast);
-  toastRef.current = showToast;
   const confirm = useConfirm();
 
-  const [twoFaStatus, setTwoFaStatus] = useState<TwoFaStatus>({
-    enabled: Boolean(currentUser.totp_enabled),
-    recovery_codes_remaining: 0,
-  });
-  const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [showAllUsers, setShowAllUsers] = useState(false);
   const [sessionSearch, setSessionSearch] = useState("");
   const [sessionSort, setSessionSort] = useState<SessionSortKey>("created");
-  const [loading, setLoading] = useState(false);
 
   const [setupData, setSetupData] = useState<TwoFaSetupResponse | null>(null);
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
@@ -79,53 +70,34 @@ export function SecurityPage({
   const [revokingId, setRevokingId] = useState<number | null>(null);
   const [revokingOthers, setRevokingOthers] = useState(false);
 
-  const reqSeqRef = useRef(0);
-  const initializedRef = useRef(false);
-
-  const loadData = useCallback(
-    async (silent = false) => {
-      const seq = ++reqSeqRef.current;
-      if (!silent) setLoading(true);
-      try {
-        const [statusRes, sessionsRes] = await Promise.all([
-          getTwoFaStatus(),
-          listSessions(currentUser.is_admin && showAllUsers),
-        ]);
-        if (seq !== reqSeqRef.current) return;
-        setTwoFaStatus(statusRes);
-        setSessions(sessionsRes);
-      } catch (err) {
-        if (seq !== reqSeqRef.current) return;
-        if (!silent) {
-          toastRef.current(
-            err instanceof Error
-              ? err.message
-              : tRef.current("security.loadFailed"),
-            "error",
-          );
-        }
-      } finally {
-        if (seq === reqSeqRef.current) setLoading(false);
-      }
+  const {
+    data: { twoFaStatus, sessions },
+    loading,
+    reload: loadData,
+  } = useConsoleQuery<{ twoFaStatus: TwoFaStatus; sessions: SessionInfo[] }>({
+    deps: [currentUser.is_admin, showAllUsers],
+    refreshTick,
+    initialData: {
+      twoFaStatus: {
+        enabled: Boolean(currentUser.totp_enabled),
+        recovery_codes_remaining: 0,
+      },
+      sessions: [],
     },
-    [currentUser.is_admin, showAllUsers],
-  );
-
-  // Foreground fetch on initial mount or showAllUsers toggle
-  useEffect(() => {
-    initializedRef.current = true;
-    void loadData(false);
-  }, [loadData]);
-
-  // Silent background poll on refreshTick
-  const lastRefreshTickRef = useRef(refreshTick);
-  useEffect(() => {
-    if (refreshTick === lastRefreshTickRef.current) return;
-    lastRefreshTickRef.current = refreshTick;
-    if (initializedRef.current) {
-      void loadData(true);
-    }
-  }, [refreshTick, loadData]);
+    queryFn: async () => {
+      const [statusRes, sessionsRes] = await Promise.all([
+        getTwoFaStatus(),
+        listSessions(currentUser.is_admin && showAllUsers),
+      ]);
+      return { twoFaStatus: statusRes, sessions: sessionsRes };
+    },
+    onError: (err) => {
+      showToast(
+        err instanceof Error ? err.message : t("security.loadFailed"),
+        "error",
+      );
+    },
+  });
 
   const handleStartSetup = async () => {
     setStartingSetup(true);

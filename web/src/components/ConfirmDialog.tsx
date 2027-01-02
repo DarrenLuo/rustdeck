@@ -10,6 +10,7 @@ import {
   type ReactNode,
 } from "react";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { onSessionChange } from "../api/client";
 import { useI18n } from "../i18n";
 import { Modal } from "./Modal";
 
@@ -46,6 +47,8 @@ export function ConfirmProvider({ children }: { children: ReactNode }) {
     setOptions(null);
     resolve?.(accepted);
   }, []);
+
+  useEffect(() => onSessionChange(() => settle(false)), [settle]);
 
   const confirm = useCallback((nextOptions: ConfirmOptions): Promise<boolean> => {
     if (resolverRef.current) {

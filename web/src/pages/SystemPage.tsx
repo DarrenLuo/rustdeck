@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import {
   BellRing,
   Loader2,
@@ -7,6 +7,7 @@ import {
   Send,
   Trash2,
 } from "lucide-react";
+import { useConsoleQuery } from "../api/query";
 import {
   deleteWebhook,
   listWebhooks,
@@ -42,48 +43,27 @@ export function SystemPage({
   const { showToast } = useToast();
   const confirm = useConfirm();
 
-  const tRef = useRef(t);
-  tRef.current = t;
-  const toastRef = useRef(showToast);
-  toastRef.current = showToast;
-  const reqSeqRef = useRef(0);
-  const initializedRef = useRef(false);
-
-  const [webhooks, setWebhooks] = useState<WebhookConfig[]>([]);
-  const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<WebhookConfig | null>(null);
   const [testingIds, setTestingIds] = useState<Set<number>>(() => new Set());
   const [togglingIds, setTogglingIds] = useState<Set<number>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
 
-  const loadWebhooks = useCallback(async (silent = false) => {
-    const seq = ++reqSeqRef.current;
-    if (!silent) setLoading(true);
-    try {
-      const data = await listWebhooks();
-      if (seq !== reqSeqRef.current) return;
-      setWebhooks(data);
-    } catch (err) {
-      if (seq !== reqSeqRef.current) return;
-      if (!silent) {
-        toastRef.current(
-          err instanceof Error
-            ? err.message
-            : tRef.current("system.webhook.loadFailed"),
-          "error",
-        );
-      }
-    } finally {
-      if (seq === reqSeqRef.current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const silent = initializedRef.current;
-    initializedRef.current = true;
-    void loadWebhooks(silent);
-  }, [loadWebhooks, refreshTick]);
+  const {
+    data: webhooks,
+    loading,
+    reload: loadWebhooks,
+  } = useConsoleQuery<WebhookConfig[]>({
+    refreshTick,
+    initialData: [],
+    queryFn: () => listWebhooks(),
+    onError: (err) => {
+      showToast(
+        err instanceof Error ? err.message : t("system.webhook.loadFailed"),
+        "error",
+      );
+    },
+  });
 
   const handleToggleEnabled = async (wh: WebhookConfig) => {
     setTogglingIds((prev) => new Set(prev).add(wh.id));

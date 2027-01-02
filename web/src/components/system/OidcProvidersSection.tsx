@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import {
   Check,
   Copy,
@@ -10,6 +10,7 @@ import {
   ShieldCheck,
   Trash2,
 } from "lucide-react";
+import { useConsoleQuery } from "../../api/query";
 import {
   createOidcProvider,
   deleteOidcProvider,
@@ -31,17 +32,9 @@ interface OidcProvidersSectionProps {
 
 export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps) {
   const { t } = useI18n();
-  const tRef = useRef(t);
-  tRef.current = t;
   const { showToast } = useToast();
-  const toastRef = useRef(showToast);
-  toastRef.current = showToast;
   const confirm = useConfirm();
-  const reqSeqRef = useRef(0);
-  const initializedRef = useRef(false);
 
-  const [providers, setProviders] = useState<OidcProviderView[]>([]);
-  const [loading, setLoading] = useState(false);
   const [modalOpen, setModalOpen] = useState(false);
   const [editing, setEditing] = useState<OidcProviderView | null>(null);
   const [formError, setFormError] = useState("");
@@ -68,33 +61,21 @@ export function OidcProvidersSection({ refreshTick }: OidcProvidersSectionProps)
 
   const callbackUrl = `${window.location.origin}/api/oidc/callback`;
 
-  const loadProviders = useCallback(async (silent = false) => {
-    const seq = ++reqSeqRef.current;
-    if (!silent) setLoading(true);
-    try {
-      const list = await listOidcProviders();
-      if (seq !== reqSeqRef.current) return;
-      setProviders(list);
-    } catch (err) {
-      if (seq !== reqSeqRef.current) return;
-      if (!silent) {
-        toastRef.current(
-          err instanceof Error
-            ? err.message
-            : tRef.current("system.oidc.loadFailed"),
-          "error",
-        );
-      }
-    } finally {
-      if (seq === reqSeqRef.current) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const silent = initializedRef.current;
-    initializedRef.current = true;
-    void loadProviders(silent);
-  }, [loadProviders, refreshTick]);
+  const {
+    data: providers,
+    loading,
+    reload: loadProviders,
+  } = useConsoleQuery<OidcProviderView[]>({
+    refreshTick,
+    initialData: [],
+    queryFn: () => listOidcProviders(),
+    onError: (err) => {
+      showToast(
+        err instanceof Error ? err.message : t("system.oidc.loadFailed"),
+        "error",
+      );
+    },
+  });
 
   useEffect(() => {
     if (!modalOpen) return;

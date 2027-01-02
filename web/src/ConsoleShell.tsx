@@ -1,4 +1,4 @@
-import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { Loader2 } from "lucide-react";
 import { listAddressBooks } from "./api/addressbook";
@@ -30,7 +30,6 @@ import type {
   User,
 } from "./api/types";
 import { listUsers } from "./api/users";
-import { ConfirmProvider } from "./components/ConfirmDialog";
 import { ChangePasswordModal } from "./components/ChangePasswordModal";
 import { CommandPalette } from "./components/CommandPalette";
 import {
@@ -102,14 +101,25 @@ function PageFallback() {
   );
 }
 
+type ConsoleTopic =
+  | ConsoleSseKind
+  | "addressBooks"
+  | "groups"
+  | "strategies"
+  | "users";
+
 export default function ConsoleShell() {
   const { showToast } = useToast();
   const { t } = useI18n();
 
-  const tRef = useRef(t);
-  tRef.current = t;
-  const showToastRef = useRef(showToast);
-  showToastRef.current = showToast;
+  const notifyToast = useEffectEvent(
+    (message: string, type: Parameters<typeof showToast>[1] = "info") => {
+      showToast(message, type);
+    },
+  );
+  const translateNow = useEffectEvent(
+    (...args: Parameters<typeof t>) => t(...args),
+  );
 
   const [sessionGeneration, setSessionGeneration] = useState(() => sessionSnapshot().generation);
   const unsubscribeRef = useRef<(() => void) | null>(null);
@@ -179,7 +189,7 @@ export default function ConsoleShell() {
   useEffect(() => {
     setUnauthorizedHandler(() => {
       clearSessionState();
-      showToastRef.current(tRef.current("api.sessionExpired"), "warning");
+      notifyToast(translateNow("api.sessionExpired"), "warning");
     });
     return () => setUnauthorizedHandler(null);
   }, [clearSessionState]);
@@ -253,7 +263,7 @@ export default function ConsoleShell() {
 
   const refreshData = useCallback(async (
     mode: "silent" | "manual" | "mutation",
-    topics?: Set<ConsoleSseKind>,
+    topics?: ReadonlySet<ConsoleTopic>,
   ) => {
     const session = sessionSnapshot();
     if (!session.token) return;
@@ -269,10 +279,10 @@ export default function ConsoleShell() {
         getOverview(),
         !topics || topics.has("devices") ? listDevices() : undefined,
         !topics || topics.has("conns") ? listActiveConns() : undefined,
-        topics ? undefined : listAddressBooks(),
-        topics ? undefined : listGroups(),
-        topics ? undefined : listStrategies(),
-        topics ? undefined : listUsers(),
+        !topics || topics.has("addressBooks") ? listAddressBooks() : undefined,
+        !topics || topics.has("groups") ? listGroups() : undefined,
+        !topics || topics.has("strategies") ? listStrategies() : undefined,
+        !topics || topics.has("users") ? listUsers() : undefined,
       ]);
 
       // Discard results if session changed or a newer fetch superseded this one
@@ -301,8 +311,8 @@ export default function ConsoleShell() {
         setSyncError(true);
         if (mode === "manual") {
           const firstError = failure.reason;
-          showToastRef.current(
-            firstError instanceof Error ? firstError.message : tRef.current("api.refreshFailed"),
+          notifyToast(
+            firstError instanceof Error ? firstError.message : translateNow("api.refreshFailed"),
             "error",
           );
         }
@@ -317,7 +327,7 @@ export default function ConsoleShell() {
     } finally {
       if (seq === fetchSeqRef.current) {
         inFlightRef.current = false;
-        if (!topics) setManualRefreshing(false);
+        if (mode === "manual") setManualRefreshing(false);
         replayTopicsRef.current?.();
       }
     }
@@ -325,6 +335,11 @@ export default function ConsoleShell() {
 
   const fetchAllData = useCallback((mode: "silent" | "manual" | "mutation" = "silent") =>
     refreshData(mode), [refreshData]);
+
+  const refreshTopics = useCallback(
+    (topics: ConsoleTopic[]) => refreshData("mutation", new Set<ConsoleTopic>(topics)),
+    [refreshData],
+  );
 
   useEffect(() => onSessionStorageChange(() => {
     clearSessionState();
@@ -343,7 +358,7 @@ export default function ConsoleShell() {
         window.history.replaceState(null, "", window.location.pathname + window.location.search);
         const code = params.get("oidc_code");
         const error = params.get("oidc_error");
-        if (error) showToastRef.current(error, "error");
+        if (error) notifyToast(error, "error");
         else if (code && !params.has("oidc_token")) exchangeRef.current = exchangeWebOidcCode(code);
         if (hashChange && (!code || error || params.has("oidc_token"))) return;
       } else if (hashChange) return;
@@ -353,14 +368,14 @@ export default function ConsoleShell() {
           const result = await exchange;
           if (!active || exchange !== exchangeRef.current || !isCurrentSession(session)) return;
           if (typeof result?.access_token !== "string" || !result.access_token || !result.user) {
-            throw new Error(tRef.current("api.unauthorized"));
+            throw new Error(translateNow("api.unauthorized"));
           }
           setStoredToken(result.access_token);
           clearSessionState();
           setUser(result.user);
         } catch (err) {
           if (!active || exchange !== exchangeRef.current || !isCurrentSession(session)) return;
-          showToastRef.current(err instanceof Error ? err.message : tRef.current("api.unauthorized"), "error");
+          notifyToast(err instanceof Error ? err.message : translateNow("api.unauthorized"), "error");
         } finally {
           if (active && exchange === exchangeRef.current) exchangeRef.current = null;
         }
@@ -487,23 +502,23 @@ export default function ConsoleShell() {
       setUpdateInfo(info);
       if (force) {
         if (!info.enabled) {
-          showToastRef.current(tRef.current("dashboard.update.disabledToast"), "info");
+          notifyToast(translateNow("dashboard.update.disabledToast"), "info");
         } else if (info.offline) {
-          showToastRef.current(tRef.current("dashboard.update.offlineToast"), "warning");
+          notifyToast(translateNow("dashboard.update.offlineToast"), "warning");
         } else if (info.update_available && info.latest_version) {
-          showToastRef.current(
-            tRef.current("dashboard.update.availableToast", {
+          notifyToast(
+            translateNow("dashboard.update.availableToast", {
               version: `v${info.latest_version}`,
             }),
             "info",
           );
         } else {
-          showToastRef.current(tRef.current("dashboard.update.upToDateToast"), "success");
+          notifyToast(translateNow("dashboard.update.upToDateToast"), "success");
         }
       }
     } catch {
       if (force) {
-        showToastRef.current(tRef.current("dashboard.update.offlineToast"), "warning");
+        notifyToast(translateNow("dashboard.update.offlineToast"), "warning");
       }
     } finally {
       if (isCurrentSession(session)) setCheckingUpdates(false);
@@ -614,7 +629,7 @@ export default function ConsoleShell() {
   const webRemoteEnabled = overview?.server_info?.web_remote_enabled !== false;
 
   return (
-    <ConfirmProvider key={sessionGeneration}>
+    <>
       <SidebarLayout
         user={user}
         activePage={effectivePage}
@@ -643,7 +658,7 @@ export default function ConsoleShell() {
               activeConns={activeConns}
               initialLoading={!initialDataLoaded}
               onNavigate={navigate}
-              onRefresh={() => fetchAllData("mutation")}
+              onRefresh={() => refreshTopics(["devices", "conns"])}
             />
           )}
           {effectivePage === "devices" && (
@@ -659,7 +674,7 @@ export default function ConsoleShell() {
               initialLoading={!initialDataLoaded}
               navSeq={navSeq}
               onNavigate={navigate}
-              onRefresh={() => fetchAllData("mutation")}
+              onRefresh={() => refreshTopics(["devices", "conns", "addressBooks"])}
             />
           )}
           {effectivePage === "address-books" && (
@@ -671,7 +686,7 @@ export default function ConsoleShell() {
               webRemoteEnabled={webRemoteEnabled}
               refreshTick={refreshTick}
               onNavigate={navigate}
-              onRefreshList={() => fetchAllData("mutation")}
+              onRefreshList={() => refreshTopics(["addressBooks"])}
             />
           )}
           {effectivePage === "groups" && (
@@ -681,7 +696,7 @@ export default function ConsoleShell() {
               users={users}
               strategies={strategies}
               onNavigate={navigate}
-              onRefresh={() => fetchAllData("mutation")}
+              onRefresh={() => refreshTopics(["groups", "devices"])}
             />
           )}
           {effectivePage === "strategies" && (
@@ -689,21 +704,21 @@ export default function ConsoleShell() {
               currentUser={user}
               strategies={strategies}
               onlineTimeoutSecs={overview?.server_info?.online_timeout_secs}
-              onRefresh={() => fetchAllData("mutation")}
+              onRefresh={() => refreshTopics(["strategies", "devices", "groups"])}
             />
           )}
           {effectivePage === "security" && (
             <SecurityPage
               currentUser={user}
               refreshTick={refreshTick}
-              onUserUpdated={() => fetchAllData("mutation")}
+              onUserUpdated={() => refreshTopics([])}
             />
           )}
           {effectivePage === "users" && (
             <UsersPage
               currentUser={user}
               users={users}
-              onRefresh={() => fetchAllData("mutation")}
+              onRefresh={() => refreshTopics(["users", "groups"])}
             />
           )}
           {effectivePage === "audits" && (
@@ -745,6 +760,6 @@ export default function ConsoleShell() {
         onToggleAutoRefresh={toggleAutoRefresh}
         onLogout={handleLogout}
       />
-    </ConfirmProvider>
+    </>
   );
 }

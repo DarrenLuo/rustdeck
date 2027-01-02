@@ -1,7 +1,4 @@
 import {
-  useCallback,
-  useEffect,
-  useRef,
   useState,
   type FormEvent,
 } from "react";
@@ -20,6 +17,7 @@ import {
   Trash2,
   ZapOff,
 } from "lucide-react";
+import { useConsoleQuery } from "../../api/query";
 import {
   createRelayNode,
   deleteRelayNode,
@@ -115,17 +113,6 @@ export function SignalingRelaySection({
   const { showToast } = useToast();
   const confirm = useConfirm();
 
-  const tRef = useRef(t);
-  tRef.current = t;
-  const toastRef = useRef(showToast);
-  toastRef.current = showToast;
-  const reqSeqRef = useRef(0);
-  const mountedRef = useRef(true);
-  const initializedRef = useRef(false);
-
-  const [status, setStatus] = useState<SignalingStatusResponse | null>(null);
-  const [relays, setRelays] = useState<RelayNode[]>([]);
-  const [loading, setLoading] = useState(false);
   const [probingIds, setProbingIds] = useState<Set<number>>(() => new Set());
   const [deletingIds, setDeletingIds] = useState<Set<number>>(() => new Set());
   const [kickingUuids, setKickingUuids] = useState<Set<string>>(() => new Set());
@@ -143,46 +130,27 @@ export function SignalingRelaySection({
   const [formError, setFormError] = useState("");
   const [submitting, setSubmitting] = useState(false);
 
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-    };
-  }, []);
-
-  const loadAll = useCallback(async (silent = false) => {
-    const seq = ++reqSeqRef.current;
-    if (!silent) setLoading(true);
-    try {
+  const {
+    data: { status, relays },
+    loading,
+    reload: loadAll,
+  } = useConsoleQuery<{ status: SignalingStatusResponse | null; relays: RelayNode[] }>({
+    refreshTick,
+    initialData: { status: null, relays: [] },
+    queryFn: async () => {
       const [st, list] = await Promise.all([
         getSignalingStatus(),
         listRelayNodes(),
       ]);
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      setStatus(st);
-      setRelays(list);
-    } catch (err) {
-      if (!mountedRef.current || seq !== reqSeqRef.current) return;
-      if (!silent) {
-        toastRef.current(
-          err instanceof Error
-            ? err.message
-            : tRef.current("system.signaling.loadFailed"),
-          "error",
-        );
-      }
-    } finally {
-      if (mountedRef.current && seq === reqSeqRef.current) {
-        setLoading(false);
-      }
-    }
-  }, []);
-
-  useEffect(() => {
-    const silent = initializedRef.current;
-    initializedRef.current = true;
-    void loadAll(silent);
-  }, [loadAll, refreshTick]);
+      return { status: st, relays: list };
+    },
+    onError: (err) => {
+      showToast(
+        err instanceof Error ? err.message : t("system.signaling.loadFailed"),
+        "error",
+      );
+    },
+  });
 
   const closeModal = () => {
     if (submitting) return;

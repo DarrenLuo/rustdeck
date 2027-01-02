@@ -3,6 +3,21 @@ import { translate } from "../i18n";
 export const TOKEN_STORAGE_KEY = "rd_console_token";
 
 let sessionGeneration = 0;
+const sessionListeners = new Set<() => void>();
+
+function advanceSessionGeneration(): void {
+  sessionGeneration++;
+  for (const listener of sessionListeners) {
+    listener();
+  }
+}
+
+export function onSessionChange(callback: () => void): () => void {
+  sessionListeners.add(callback);
+  return () => {
+    sessionListeners.delete(callback);
+  };
+}
 
 export function sessionSnapshot() {
   return { token: getStoredToken(), generation: sessionGeneration };
@@ -23,7 +38,7 @@ export function onSessionStorageChange(callback: () => void) {
   const onStorage = (event: StorageEvent) => {
     if (event.key !== TOKEN_STORAGE_KEY && event.key !== null) return;
     if (event.storageArea && event.storageArea !== window.localStorage) return;
-    sessionGeneration++;
+    advanceSessionGeneration();
     callback();
   };
   window.addEventListener("storage", onStorage);
@@ -44,16 +59,16 @@ export function setStoredToken(token: string): void {
   } catch {
     throw new Error(translate("api.storageFailed"));
   }
-  sessionGeneration++;
+  advanceSessionGeneration();
 }
 
 export function clearStoredToken(): void {
-  sessionGeneration++;
   try {
     localStorage.removeItem(TOKEN_STORAGE_KEY);
   } catch {
     // Ignore storage errors
   }
+  advanceSessionGeneration();
 }
 
 export class ApiError extends Error {
