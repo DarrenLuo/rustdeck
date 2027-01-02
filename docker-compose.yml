@@ -40,11 +40,11 @@ services:
     image: rustdeck:latest
     container_name: rustdeck
     restart: unless-stopped
-    # 非 root 运行（默认 10001:10001）；TrueNAS SCALE 用户可在 .env 中设为 RUSTDESK_UID=568 RUSTDESK_GID=568 直接匹配 apps 用户
+    # 默认以非 root 用户 10001:10001 运行。修改 UID/GID 时请一并配置下方的数据目录。
     user: "${RUSTDESK_UID:-10001}:${RUSTDESK_GID:-10001}"
     security_opt:
       - no-new-privileges:true
-    logging:
+    logging: &logging
       driver: json-file
       options:
         max-size: "20m"
@@ -53,9 +53,10 @@ services:
       # 如需通过本机 Caddy/Nginx 反代且不希望公网直连明文端口，可改为 "127.0.0.1:21114:21114"
       - "${RUSTDESK_API_HOST_PORT:-21114}:21114"
     volumes:
-      # 升级时先迁移旧目录中的 SQLite 数据与密钥。仅当 ./data 不含其他服务的数据时才可改用 ./data:/data。
-      # mkdir -p ./data && chown -R 10001:10001 ./data
-      - rustdeck_data:/data
+      # 默认命名卷按 10001:10001 初始化。更改 UID/GID 时，在 .env 中将 RUSTDESK_DATA_VOLUME
+      # 设为该用户可写的专用宿主机目录（如 /mnt/tank/rustdeck-data），不要与数据库容器共用目录。
+      # 已有部署请先停机迁移 SQLite 数据与密钥，再切换挂载。
+      - "${RUSTDESK_DATA_VOLUME:-rustdeck_data}:/data"
     environment:
       # 容器内监听地址固定映射到 21114
       RUSTDESK_API_ADDR: 0.0.0.0:21114
@@ -83,7 +84,7 @@ services:
       RUSTDESK_RELAY_SERVER: ${RUSTDESK_RELAY_SERVER:-}
       RUSTDESK_KEY: ${RUSTDESK_KEY:-}
       # 可选：内置净室 Rendezvous 信令引擎 & 内置轻量中继引擎（默认关闭；使用 docker-compose.builtin.yml 一键启用并映射 21115-21117）
-      # 注意：容器内密钥路径固定为 /data/id_ed25519（保存在 rustdeck_data 卷中），防止 .env 中的相对路径写入临时容器层
+      # 容器内密钥路径固定为 /data/id_ed25519，防止 .env 中的相对路径写入临时容器层
       RUSTDESK_RENDEZVOUS_ENABLED: ${RUSTDESK_RENDEZVOUS_ENABLED:-false}
       RUSTDESK_RENDEZVOUS_ADDR: ${RUSTDESK_RENDEZVOUS_ADDR:-0.0.0.0:21116}
       RUSTDESK_RENDEZVOUS_NAT_PORT: ${RUSTDESK_RENDEZVOUS_NAT_PORT:-0}
@@ -136,6 +137,8 @@ services:
     container_name: rustdeck-postgres
     profiles: ["postgres"]
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
     environment:
       POSTGRES_DB: rustdesk
       POSTGRES_USER: rustdesk
@@ -165,6 +168,8 @@ services:
     container_name: rustdeck-mysql
     profiles: ["mysql"]
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
     environment:
       MYSQL_DATABASE: rustdesk
       MYSQL_USER: rustdesk
@@ -173,7 +178,7 @@ services:
     volumes:
       - ./data/mysql:/var/lib/mysql
     healthcheck:
-      test: ["CMD-SHELL", "MYSQL_PWD=$$MYSQL_PASSWORD mysqladmin ping -h 127.0.0.1 -u$$MYSQL_USER --silent"]
+      test: ["CMD-SHELL", 'MYSQL_PWD="$$MYSQL_PASSWORD" mysqladmin ping -h 127.0.0.1 -u"$$MYSQL_USER" --silent']
       interval: 10s
       timeout: 5s
       retries: 5
@@ -193,6 +198,8 @@ services:
     # 如需强制下发指定中继地址，可改为: command: hbbs -r your.domain.com:21117
     command: hbbs
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
     ports:
       - "21115:21115"       # TCP: NAT 类型测试 & 客户端在线绿点查询
       - "21116:21116"       # TCP: ID 注册与 TCP 打洞
@@ -215,6 +222,8 @@ services:
     profiles: ["full"]
     command: hbbr
     restart: unless-stopped
+    security_opt: ["no-new-privileges:true"]
+    logging: *logging
     ports:
       - "21117:21117"       # TCP: 中继转发服务
       # - "21119:21119"     # TCP: hbbr WebSocket 端口（RustDeck 内置 Web 远控走 21114，无需暴露此端口）

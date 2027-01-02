@@ -60,7 +60,7 @@
 | **🎛️ Strategy 策略下发与活跃连接踢断** | 内置 **24 项**客户端配置策略模板（含 RustDesk 1.5.4+ 的 Linux DRM 采集 `allow-drm-capture` 与空闲心跳间隔 `api-idle-heartbeat-interval-seconds` 及其与服务端超时的实时冲突预警），通过心跳按 `modified_at` 增量下发，支持按单设备或设备群组绑定（单设备策略优先于群组策略）并自动过滤客户端受保护项；心跳实时上报活跃远控连接 `conns`，可在控制台随时查看并一键发送 `disconnect` 强制断开指令。 |
 | **🔔 Webhook 6 渠道实时通知** | 支持 **通用 JSON (`generic`)**、**Bark**、**Telegram**、**飞书**、**钉钉**、**企业微信** 6 种渠道，覆盖远控连入、账号登录、防爆破限流、重点设备离线与恢复上线 5 类业务事件，支持控制台一键发送测试消息。 |
 | **⚡ WOL 局域网唤醒与离线关注** | 纯 Rust 实现 102 字节标准 UDP Magic Packet，支持多种 MAC 地址格式自动规范化与自定义定向广播地址，在设备列表一键唤醒休眠/关机主机；支持为重点设备开启「离线告警关注」，后台每 30 秒巡检状态变化并推送告警。 |
-| **📦 JSON 备份恢复 & CSV 审计导出** | 管理员可一键导出/导入全量配置 JSON 快照（含中继池节点、策略、群组与成员角色/水印、设备与 WOL 配置、地址簿/标签、Webhook，**绝不含用户密码哈希、TOTP 密钥或 Token**；导出快照包含解密后的地址簿保存密码与 Webhook Secret，请加密保管；导入自动幂等 Upsert）；审计日志记录登录、远控连接、文件传输与安全告警，支持数据库级分页筛选与 **UTF-8 BOM CSV** 导出（Excel 打开不乱码）。 |
+| **📦 JSON 备份恢复 & CSV 审计导出** | 管理员可导出和导入 JSON 配置快照（中继池节点、策略、群组与成员角色/水印、设备与 WOL 配置、地址簿/标签、Webhook）。默认脱敏地址簿凭据与 Webhook URL、密钥，仅在显式请求 `?include_secrets=true` 时包含这些敏感信息。**始终排除用户密码哈希、TOTP 密钥和 Token**。导入采用事务内幂等 Upsert。审计日志记录登录、远控连接、文件传输与安全告警，支持数据库级分页筛选与 **UTF-8 BOM CSV** 导出（Excel 打开不乱码）。 |
 | **📲 多端接入向导、静默部署脚本 & 扫码导入** | Web 控制台内置交互式「客户端接入」向导，即时生成 Windows / macOS / Linux 一键导入配置串、`rustdesk--<config>.exe` 免配置安装包名、`--config` 命令、**Windows (`.ps1`) / macOS (`.sh`) / Linux (`.sh`) 静默批量部署脚本**（支持自动下载安装与仅本地拼接的可选无人值守密码，一键复制或下载），以及由服务端离线渲染的高对比度 **`config=` SVG 二维码**供 Android / iOS 扫码导入。 |
 | **🎨 现代离线 Web 控制台 & SSE 实时推送** | 编译期通过 `rust-embed` 内嵌 React 19 SPA（零 CDN 依赖，支持离线内网秒开）；内置 **SSE 实时事件推送 (`/api/console/events`)**、**在线优先 A–Z 确定性稳定排序**、**直连/中继原因透视徽章**、侧栏/总览版本展示与可选的 **GitHub Release 新版本检测 (`RUSTDESK_UPDATE_CHECK`)**；提供 **中/英文多语言切换**、无闪烁 **浅色 / 深色 / 跟随系统** 三态主题切换与 **`Ctrl+K` / `⌘K` 全局命令面板**。 |
 | **🗄️ 多数据库支持 & 单二进制部署** | 基于 SeaORM 异步存储层，默认零配置嵌入式 **SQLite (WAL)**，无缝支持 **PostgreSQL** 与 **MySQL / MariaDB**；首次启动自动建表与跨方言迁移，旧版 SQLite 自动无损升级，并内置 `migrate-data` 一键跨库迁移工具。 |
@@ -201,12 +201,12 @@ docker exec rustdeck cat /data/id_ed25519.pub
 ```
 
 > [!TIP]
-> **从原有 `hbbs` 零重配平滑迁移**：只需在启动前将旧 `hbbs` 的 `id_ed25519` 与 `id_ed25519.pub` 复制进 `rustdeck_data` 卷的 `/data/` 目录（或改用宿主机目录挂载并设置 `RUSTDESK_RENDEZVOUS_KEY_FILE` 指向原密钥），所有现有桌面/移动端客户端**无需修改 Key 或任何配置**，同时立即获得跨公网真源 IP 打洞、新版 1.4.x/1.5.x+ 原生 `KeyExchange` 加密通信与信令层零信任 ACL。
->
+> **从原有 `hbbs` 零重配平滑迁移**。首次启动前，将旧 `hbbs` 的 `id_ed25519` 和 `id_ed25519.pub` 复制到 `rustdeck_data` 卷根目录或 `RUSTDESK_DATA_VOLUME` 指定的宿主机目录（容器内均为 `/data`）。确保容器用户可读取密钥，现有桌面和移动客户端**无需修改 Key 或其他配置**。
+
 > [!NOTE]
 > **非 root 安全运行与数据卷迁移**：官方镜像默认以非 root 用户 **`10001:10001`** 运行（并开启 `no-new-privileges:true`），`docker-compose.yml` 默认使用命名卷 **`rustdeck_data:/data`**，避免全新 Linux 宿主机自动创建 root 属主绑定目录导致启动无写权限。
-> - **从早期 `./data:/data` 绑定挂载升级**：升级前先将旧 `./data` 里的 `rustdesk.db*` 与 `id_ed25519*` 迁入 `rustdeck_data` 卷，或在 `docker-compose.yml` 中显式改回 `./data:/data`（请确保 `./data` 不包含 Postgres/MySQL 子目录，并执行一次 `chown -R 10001:10001 ./data`）。
-> - **TrueNAS SCALE 用户**：直接在 `.env` 中设置 `RUSTDESK_UID=568`、`RUSTDESK_GID=568`（对应 TrueNAS 内置 `apps` 用户），并确保挂载数据集归属 `apps:apps`（如从早期 root 容器升级，执行一次 `chown -R 568:568 /mnt/<pool>/<dataset>` 即可）。
+> - **从早期 `./data:/data` 绑定挂载升级**时，先停机，将 `rustdesk.db*` 和 `id_ed25519*` 迁入目标卷或目录。如果 `./data` 仅存放 RustDeck 数据，可在 `.env` 中设置 `RUSTDESK_DATA_VOLUME=./data` 继续使用，并确保容器用户有读写权限。
+> - **自定义 UID/GID** 时，默认卷的属主仍为 `10001:10001`。例如在 TrueNAS SCALE 上，先创建专用数据集并执行 `chown -R 568:568 /mnt/tank/rustdeck-data`，再在 `.env` 中同时设置 `RUSTDESK_UID=568`、`RUSTDESK_GID=568` 和 `RUSTDESK_DATA_VOLUME=/mnt/tank/rustdeck-data`。将 `tank` 换成实际存储池名。
 
 #### 2. 仅运行 RustDeck 控制平面（Standalone，默认 SQLite）
 
@@ -351,7 +351,7 @@ Copy-Item .env.example .env
 ### 方式三：从源码构建 React 19 + Rust 单二进制
 
 环境要求：
-- **Node.js >= 20.19 / 22.12**（推荐 Node 22 LTS，满足 Vite 8 要求）
+- Vite 8 构建支持 Node.js 20.19+（20.x）或 22.12+。运行 `npm run test:unit` 需要 **Node.js >= 22.12**（使用 `--experimental-strip-types`）。
 - **Rust >= 1.94**（项目使用 Rust `edition = "2024"` 与 SeaORM 2.0）；SQLite 已内置，PostgreSQL 与 MySQL 驱动均采用纯 Rust 异步 TLS 实现，无需安装系统级数据库开发库。
 
 #### 编译生产版单二进制（先构建前端，再编译 Rust）
@@ -385,8 +385,8 @@ cargo run
 # 终端 2（web 目录）：启动 Vite 开发服务器（支持 HMR 热更新，/api（含 WebSocket）与 /healthz 自动代理至 127.0.0.1:21114）
 cd web && npm run dev
 
-# 类型检查与全量自动化测试（覆盖单元测试 + 10 套领域集成测试）
-cd web && npm run typecheck && cd ..
+# 从项目根目录运行类型检查、前后端单元测试和 11 套领域集成测试
+cd web && npm run typecheck && npm run test:unit && cd ..
 cargo test --locked
 ```
 
@@ -442,6 +442,7 @@ cargo test --locked
 ```caddyfile
 rd.example.com {
     reverse_proxy 127.0.0.1:21114 {
+        flush_interval -1
         header_up X-Real-IP {remote_host}
         header_up X-Forwarded-For {remote_host}
     }
@@ -466,7 +467,7 @@ server {
     ssl_certificate_key /etc/letsencrypt/live/rd.example.com/privkey.pem;
     ssl_protocols       TLSv1.2 TLSv1.3;
 
-    client_max_body_size 16m;
+    client_max_body_size 32m;
 
     location / {
         proxy_pass http://127.0.0.1:21114;
@@ -483,7 +484,7 @@ server {
 }
 ```
 
-> 启用反向代理后，建议将 `docker-compose.yml` 中的端口映射改为 `127.0.0.1:21114:21114`（避免明文直连），并在 `.env` 中设置 **`RUSTDESK_TRUST_PROXY=true`**，确保防爆破限流与审计日志准确记录客户端真实 IP。
+> 使用上述宿主机反代时，在 `.env` 中设置 `RUSTDESK_API_HOST_PORT=127.0.0.1:21114`，将 `21114` 仅绑定到回环地址。确认只有可信反代能访问该端口后，再设置 **`RUSTDESK_TRUST_PROXY=true`** 和 `RUSTDESK_PUBLIC_URL=https://rd.example.com`（替换为实际公网来源）。
 
 ### 防火墙端口参考
 
@@ -523,7 +524,7 @@ server {
 
 - **配置快照备份**：在 **「系统与集成」**（`/system`）一键导出 `rustdeck-backup-YYYYMMDD.json`（包含中继池节点、策略、群组与成员角色/水印设置、设备与 WOL 配置、个人/共享地址簿与标签、Webhook；**绝不导出用户密码哈希、TOTP 密钥或 Token**）；导入采用事务内幂等 Upsert，适合迁移或灾备恢复。
   > [!WARNING]
-  > 导出的逻辑快照 JSON 为便于跨实例/跨主密钥迁移，包含解密后的**地址簿已保存设备密码**与 **Webhook Secret**，请务必离线加密保管，切勿上传至公开仓库或不可信存储。
+  > 默认导出会脱敏地址簿凭据、Webhook URL 和密钥。只有显式请求 `GET /api/console/backup/export?include_secrets=true` 时，快照才包含这些敏感信息，其中已保存的设备密码和 Webhook 密钥为明文。请加密并离线保管此类快照。
 - **审计日志导出**：在 **「审计日志」** 支持按类型与关键词分页检索，并一键导出带 UTF-8 BOM 的 `rustdeck-audits.csv`（最多 5,000 条，Excel 直接打开中文不乱码）。
 
 ---
@@ -600,8 +601,8 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 1. **零默认凭据安全初始化**：RustDeck 不再内置默认管理员账号密码。首次部署后请通过启动日志中的一次性 `Setup Token`（或在容器内执行 `rustdeck init-admin --password-stdin`）创建强密码管理员账号。
 2. **开启 TOTP 2FA 并离线保管恢复码**：通过控制台左侧 **「安全与 2FA」** 或顶栏状态胶囊绑定身份验证器，妥善保存 8 组一次性恢复码。
 3. **启用 HTTPS 与安全加固选项**：公网务必经由 Caddy/Nginx 443 端口提供 TLS，配置 `RUSTDESK_TRUST_PROXY=true`（直连务必保持 `false`）与 `RUSTDESK_PUBLIC_URL=https://rd.example.com`（固定 OIDC 规范回调地址），按需设置 `RUSTDESK_ALLOW_UNBOUND_REGISTER=false` 阻止公网扫描器写入陌生设备；`RUSTDESK_CORS_ORIGIN` 默认已收紧为仅同源，Webhook/OIDC 出站默认拦截回环与云元数据地址并允许局域网 RFC1918 服务（同机 `localhost` IdP/机器人可显式设置 `RUSTDESK_ALLOW_PRIVATE_OUTBOUND=true`）。
-4. **定期备份配置与密钥**：在控制台 **「系统与集成」** 定期导出逻辑快照 JSON（默认已脱敏密码与 Webhook 密钥；若勾选导出明文凭据请务必加密保存），同时备份数据库文件（或 `pg_dump`/`mysqldump`）与 Ed25519 信令密钥（内置模式为 `rustdeck_data` 卷内的 `/data/id_ed25519*`，外挂 `hbbs` 模式为 `./data/hbbs/id_ed25519*`）。
-5. **非 root 最小权限运行**：容器默认以非 root UID `10001:10001` 运行；在 TrueNAS SCALE 上可通过 `RUSTDESK_UID=568` / `RUSTDESK_GID=568` 直接对齐系统 `apps` 用户，避免以 root 权限挂载宿主机数据集。
+4. **定期备份配置与密钥**。控制台导出的 JSON 快照默认脱敏，仅在显式请求 `?include_secrets=true` 时包含敏感凭据，此时请加密保存。同时备份数据库文件（或使用 `pg_dump`/`mysqldump`）与 Ed25519 信令密钥（内置模式为容器内的 `/data/id_ed25519*`，外挂 `hbbs` 模式为 `./data/hbbs/id_ed25519*`）。
+5. **非 root 最小权限运行**。容器默认以 `10001:10001` 运行。自定义 `RUSTDESK_UID` 和 `RUSTDESK_GID` 时，将 `RUSTDESK_DATA_VOLUME` 设为该用户可写的专用宿主机目录。
 
 ---
 
@@ -663,6 +664,7 @@ docker exec -it rustdeck rustdeck reset-2fa --user admin
 | --- | --- | --- | --- |
 | `RUST_LOG` | 全局运行时 | `info` | 日志输出级别（`error` / `warn` / `info` / `debug` / `trace`） |
 | `RUSTDESK_UID` / `RUSTDESK_GID` | Docker Compose | `10001` | 容器非 root 运行 UID / GID（TrueNAS SCALE 可设为 `568` 直接匹配 `apps` 用户） |
+| `RUSTDESK_DATA_VOLUME` | Docker Compose（默认、内置全栈、Caddy） | `rustdeck_data` | 挂载到容器 `/data` 的命名卷或宿主机目录。自定义 UID/GID 时请指定该用户可写的目录。 |
 | `RUSTDESK_API_HOST_PORT` | Docker Compose | `21114` | 宿主机对外映射的 API / Web 控制台端口 |
 | `RUSTDESK_NAT_HOST_PORT` | Docker Compose (`builtin`) | `21115` | 内置全栈模式宿主机 NAT 测试与在线绿点端口 |
 | `RUSTDESK_RENDEZVOUS_HOST_PORT` | Docker Compose (`builtin`) | `21116` | 内置全栈模式宿主机信令 TCP + UDP 端口 |
@@ -716,7 +718,7 @@ rustdeck/
 │   ├── store/                  # SeaORM 多数据库存储层（SQLite / PostgreSQL / MySQL）
 │   │   ├── mod.rs              # 连接池管理、URL 规范化与自动迁移
 │   │   ├── entities/           # 20 张核心数据表实体定义（含 rendezvous_peers、relay_nodes 等）
-│   │   ├── migration/          # 跨方言 Schema 迁移（v1–v5）与旧版 SQLite 无损升级
+│   │   ├── migration/          # 跨方言 Schema 迁移（v1–v7）与旧版 SQLite 无损升级
 │   │   ├── users.rs            # 用户管理与 bcrypt 鉴权
 │   │   ├── sessions.rs         # Token 会话签发与多终端吊销
 │   │   ├── two_fa.rs           # TOTP 密钥绑定、挑战令牌与恢复码管理

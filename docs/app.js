@@ -57,6 +57,8 @@
       "deploy.tabAllInOne": "单容器全栈",
       "deploy.tabStandalone": "仅控制平面",
       "deploy.tabTruenas": "TrueNAS / 非 root",
+      "deploy.truenasEnv": "# 在 .env 中设置以下三项，将 <pool> 换成实际存储池名",
+      "deploy.truenasStart": "# 先创建 RustDeck 专用数据集，将 <pool> 换成与 .env 相同的存储池名",
       "deploy.tabBinary": "预编译单二进制",
       "deploy.setupTip":
         "启动后打开控制台「客户端接入」页面，可一键生成跨平台静默装机脚本、配置串与离线高对比度 SVG 二维码。",
@@ -93,7 +95,7 @@
       "compare.r6Rd": "Apache License 2.0（100% 净室独立实现）",
       "faq.q1": "从现有开源 hbbs 迁移到 RustDeck 内置信令，客户端需要重配吗？",
       "faq.a1":
-        "不需要。启动前将旧 hbbs 的 id_ed25519 与 id_ed25519.pub 复制到 ./data/ 目录，现有桌面与移动端客户端无需修改 Key 或任何设置即可直接切入。",
+        "不需要。首次启动前，将旧 hbbs 的 id_ed25519 和 id_ed25519.pub 复制到命名卷 rustdeck_data 的根目录（容器内 /data）。自定义 UID/GID 时，请复制到 RUSTDESK_DATA_VOLUME 指定的宿主机目录，确保容器用户可读写。",
       "faq.q2": "内网只有 HTTP 时，浏览器 Web 远控能正常使用吗？",
       "faq.a2":
         "可以。HTTPS 与 localhost 下自动使用低延迟 WebCodecs GPU 解码；普通内网 HTTP 下会自动切换为纯前端 Live WebM MSE 解码通道。",
@@ -143,6 +145,8 @@
       "deploy.tabAllInOne": "All-in-One Container",
       "deploy.tabStandalone": "Control Plane Only",
       "deploy.tabTruenas": "TrueNAS / Non-Root",
+      "deploy.truenasEnv": "# Set these in .env and replace <pool> with your pool name",
+      "deploy.truenasStart": "# Create a dedicated RustDeck dataset first. Replace <pool> as in .env",
       "deploy.tabBinary": "Prebuilt Binary",
       "deploy.setupTip":
         "After startup, open Client Setup inside the console for silent Windows, macOS, and Linux scripts, config strings, and offline SVG QR codes.",
@@ -179,7 +183,7 @@
       "compare.r6Rd": "Apache License 2.0 (100% clean-room implementation)",
       "faq.q1": "Do existing clients need reconfiguration when migrating from hbbs?",
       "faq.a1":
-        "No. Copy your id_ed25519 and id_ed25519.pub files into ./data/ before startup so desktop and mobile endpoints migrate without changing their key.",
+        "No. Before the first start, copy id_ed25519 and id_ed25519.pub from hbbs to the root of the rustdeck_data volume (/data in the container). For a custom UID/GID, copy them to the host directory set by RUSTDESK_DATA_VOLUME and give the container user read and write access.",
       "faq.q2": "Does Browser Web Remote work on plain LAN HTTP without HTTPS?",
       "faq.a2":
         "Yes. HTTPS and localhost use low-latency WebCodecs GPU decoding, while plain HTTP automatically falls back to a client-side Live WebM MSE pipeline.",

@@ -3,7 +3,7 @@
 #
 # Usage:
 #   1. Create a host dataset (e.g. /mnt/tank/apps/rustdeck) owned by apps:apps (568:568)
-#   2. Replace YOUR_DOMAIN_OR_IP and /mnt/tank/apps/rustdeck below
+#   2. Replace remote.example.com and /mnt/tank/apps/rustdeck below
 #   3. Deploy as a Custom App in TrueNAS SCALE
 #   4. Check container logs for the one-time first-run Setup Token, then open
 #      http://<truenas-ip>:21114 (or your HTTPS reverse proxy URL)
@@ -18,6 +18,11 @@ services:
     user: "568:568"
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     ports:
       - "21114:21114"      # Web Console, API & Browser Web Remote / Terminal
       - "21115:21115"      # NAT Type Test & Online Green-Dot Status
@@ -42,9 +47,10 @@ services:
       RUSTDESK_RENDEZVOUS_LAN_CIDRS: "192.168.0.0/16,10.0.0.0/8"
       RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
       RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
-      # Set RUSTDESK_TRUST_PROXY=true only if 21114 is bound to loopback or a private network
-      # and only a trusted reverse proxy can reach it.
+      # Before trusting proxy headers, set RUSTDESK_PUBLIC_URL to the HTTPS origin and
+      # restrict 21114 to the trusted proxy via loopback or an internal Docker network.
       RUSTDESK_TRUST_PROXY: "false"
+      RUSTDESK_PUBLIC_URL: ""
       RUSTDESK_WEB_REMOTE_ENABLED: "true"
       RUSTDESK_UPDATE_CHECK: "true"
     healthcheck:

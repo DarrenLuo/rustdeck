@@ -10,12 +10,22 @@
 > [!IMPORTANT]
 > **只有 `21114`（HTTP/WebSocket/SSE）走 HTTPS 反向代理！**
 > 信令与中继端口（`21115/tcp`、`21116/tcp+udp`、`21117/tcp`）使用原生 RustDesk 加密二进制协议，**请直接由路由器端口转发或直连暴露，切勿放入 HTTP 反向代理**。
+>
+> 启用 `RUSTDESK_TRUST_PROXY=true` 前，确保只有可信反代能访问 `21114`，否则直连用户可伪造来源 IP。宿主机反代应将端口绑定到 `127.0.0.1:21114:21114`。容器反代应通过专用 Docker 内部网络连接，不向宿主机发布 `21114`。同时将 `RUSTDESK_PUBLIC_URL` 设为实际 HTTPS 来源，包含非标准端口，用于校验 OIDC 回调地址。
 
 ---
 
 ## 方案一：有公网 80 / 443 端口（推荐 Caddy 一键自动证书）
 
-直接复用仓库内置模板 [docker-compose.caddy.yml](../deploy/docker-compose.caddy.yml) 与 [Caddyfile.example](../deploy/Caddyfile.example)：
+仓库内置模板 [docker-compose.caddy.yml](../deploy/docker-compose.caddy.yml) 已启用代理信任，仅在 Docker 网络内提供 `21114`。在项目根目录的 `.env` 中填写以下配置，并将示例域名替换为实际域名。
+
+```env
+RUSTDESK_PUBLIC_URL=https://remote.example.com
+RUSTDESK_ID_SERVER=remote.example.com
+RUSTDESK_RELAY_SERVER=remote.example.com
+```
+
+复制 [Caddyfile.example](../deploy/Caddyfile.example) 并使用同一域名启动服务。
 
 ```bash
 cp deploy/Caddyfile.example deploy/Caddyfile
@@ -49,7 +59,7 @@ dns_cloudflare_api_token = YOUR_CLOUDFLARE_API_TOKEN_HERE
 2. **Hosts → Proxy Hosts → Add Proxy Host**：
    - **Domain Names**：`remote.example.com`
    - **Scheme**：`http`
-   - **Forward Hostname / IP**：RustDeck 所在宿主机内网 IP 或容器名（如 `rustdeck`）
+   - **Forward Hostname / IP**：同一专用 Docker 网络中的服务名 `rustdeck`（反代运行在宿主机上时填写 `127.0.0.1`）
    - **Forward Port**：`21114`
    - **Websockets Support**：**必须开启**（否则 Web 远控与 Web 终端无法连接）
    - **SSL 标签页**：选择刚才签发的证书，开启 **Force SSL** 与 **HTTP/2 Support**。
@@ -63,10 +73,13 @@ proxy_send_timeout 3600s;
 
 ### 3. 开启 RustDeck 代理信任头
 
-在 RustDeck 的 `.env` 或 Compose 环境变量中设置：
+先让 NPM Plus 和 RustDeck 加入同一个专用 Docker 网络，并从 RustDeck 的 `ports` 中移除 `21114` 映射。若反代运行在宿主机上，则仅绑定 `127.0.0.1:21114:21114`。**不要向公网发布或转发 `21114`。**
+
+确认只有 NPM Plus 可以访问该端口后，在 RustDeck 的 `.env` 或 Compose 环境变量中设置以下两项。将域名和端口替换为浏览器实际访问的 HTTPS 地址。
 
 ```env
 RUSTDESK_TRUST_PROXY=true
+RUSTDESK_PUBLIC_URL=https://remote.example.com:8443
 ```
 
 这样 RustDeck 会准确记录反代透传的真实客户端公网 IP（用于审计日志与防爆破限流）。

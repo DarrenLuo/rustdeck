@@ -14,6 +14,11 @@ services:
     user: "${RUSTDESK_UID:-10001}:${RUSTDESK_GID:-10001}"
     security_opt:
       - no-new-privileges:true
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "3"
     ports:
       - "${RUSTDESK_API_HOST_PORT:-21114}:21114"
       - "${RUSTDESK_NAT_HOST_PORT:-21115}:21115"
@@ -34,9 +39,10 @@ services:
       RUSTDESK_RENDEZVOUS_ACL_MODE: "permissive"
       RUSTDESK_BUILTIN_RELAY_ENABLED: "true"
       RUSTDESK_BUILTIN_RELAY_ADDR: "0.0.0.0:21117"
-      # Set RUSTDESK_TRUST_PROXY=true only if 21114 is bound to loopback or a private network
-      # and only a trusted reverse proxy can reach it.
+      # Before trusting proxy headers, set RUSTDESK_PUBLIC_URL to the HTTPS origin and
+      # restrict 21114 to the trusted proxy via loopback or an internal Docker network.
       RUSTDESK_TRUST_PROXY: "${RUSTDESK_TRUST_PROXY:-false}"
+      RUSTDESK_PUBLIC_URL: "${RUSTDESK_PUBLIC_URL:-}"
       RUSTDESK_WEB_REMOTE_ENABLED: "true"
       RUSTDESK_UPDATE_CHECK: "true"
     healthcheck:
@@ -44,3 +50,4 @@ services:
       interval: 30s
       timeout: 5s
       retries: 3
+      start_period: 10s
