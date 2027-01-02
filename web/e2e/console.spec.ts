@@ -96,7 +96,7 @@ test.describe("RustDeck Console E2E Smoke", () => {
 
     // Open global Command Palette via Ctrl+K and close via Escape
     await page.keyboard.press("Control+k");
-    const dialog = page.locator('[role="dialog"]').first();
+    const dialog = page.locator("dialog[open]").first();
     await expect(dialog).toBeVisible();
     await page.keyboard.press("Escape");
     await expect(dialog).toBeHidden();
