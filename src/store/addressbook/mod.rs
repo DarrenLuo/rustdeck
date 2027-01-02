@@ -8,7 +8,7 @@ use crate::store::users::User;
 use crate::store::{Store, now_ts};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    QueryOrder, QuerySelect, QueryTrait, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -123,7 +123,7 @@ pub struct UpdateABPeerInput {
     pub rdp_username: Option<String>,
 }
 
-fn normalize_tags(tags: &[String]) -> Vec<String> {
+pub(crate) fn normalize_tags(tags: &[String]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in tags {
@@ -179,60 +179,13 @@ pub(super) async fn ab_exists_conn<C: ConnectionTrait>(db: &C, guid: &str) -> Ap
     Ok(exists)
 }
 
-async fn list_ab_shares_conn<C: ConnectionTrait>(
-    db: &C,
-    ab_guid: &str,
-) -> AppResult<Vec<AddressBookShare>> {
-    let share_rows = address_book_share::Entity::find()
-        .filter(address_book_share::Column::AbGuid.eq(ab_guid))
-        .all(db)
-        .await?;
-    if share_rows.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let user_ids: Vec<i64> = share_rows
-        .iter()
-        .map(|s| s.user_id)
-        .collect::<HashSet<_>>()
-        .into_iter()
-        .collect();
-
-    let users_map: HashMap<i64, String> = user::Entity::find()
-        .filter(user::Column::Id.is_in(user_ids))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|u| (u.id, u.username))
-        .collect();
-
-    let mut shares: Vec<AddressBookShare> = share_rows
-        .into_iter()
-        .filter_map(|s| {
-            let username = users_map.get(&s.user_id)?.clone();
-            Some(AddressBookShare {
-                user_id: s.user_id,
-                username,
-                rule: s.rule,
-            })
-        })
-        .collect();
-
-    shares.sort_by(|a, b| {
-        a.username
-            .cmp(&b.username)
-            .then_with(|| a.user_id.cmp(&b.user_id))
-    });
-    Ok(shares)
-}
-
 async fn hydrate_address_books<C: ConnectionTrait>(
     db: &C,
     models: Vec<(address_book::Model, i64)>,
     cipher: &SecretCipher,
 ) -> AppResult<Vec<AddressBook>> {
     let mut books = Vec::with_capacity(models.len());
-    for batch in models.chunks(500) {
+    for batch in models.chunks(super::QUERY_BATCH_SIZE) {
         let ids: Vec<_> = batch.iter().map(|(m, _)| m.guid.clone()).collect();
         let rows = address_book_share::Entity::find()
             .filter(address_book_share::Column::AbGuid.is_in(ids.clone()))
@@ -246,7 +199,7 @@ async fn hydrate_address_books<C: ConnectionTrait>(
             .into_iter()
             .collect();
         let mut names = HashMap::new();
-        for chunk in users.chunks(500) {
+        for chunk in users.chunks(super::QUERY_BATCH_SIZE) {
             names.extend(
                 user::Entity::find()
                     .select_only()
@@ -399,19 +352,19 @@ async fn list_shared_address_books_conn<C: ConnectionTrait>(
         .map(|s| (s.ab_guid, s.rule))
         .collect();
 
-    let mut query = address_book::Entity::find().filter(address_book::Column::IsPersonal.eq(0));
-    if share_rule_map.is_empty() {
-        query = query.filter(address_book::Column::OwnerUserId.eq(user.id));
-    } else {
-        let shared_guids: Vec<String> = share_rule_map.keys().cloned().collect();
-        query = query.filter(
+    let shared = address_book_share::Entity::find()
+        .select_only()
+        .column(address_book_share::Column::AbGuid)
+        .filter(address_book_share::Column::UserId.eq(user.id))
+        .filter(address_book_share::Column::Rule.gte(SHARE_RULE_READ))
+        .into_query();
+    let models = address_book::Entity::find()
+        .filter(address_book::Column::IsPersonal.eq(0))
+        .filter(
             Condition::any()
                 .add(address_book::Column::OwnerUserId.eq(user.id))
-                .add(address_book::Column::Guid.is_in(shared_guids)),
-        );
-    }
-
-    let models = query
+                .add(address_book::Column::Guid.in_subquery(shared)),
+        )
         .order_by_asc(address_book::Column::Name)
         .order_by_asc(address_book::Column::CreatedAt)
         .order_by_asc(address_book::Column::Guid)
@@ -446,37 +399,26 @@ async fn insert_ab_shares<C: ConnectionTrait>(
         let rule = share.rule.clamp(SHARE_RULE_READ, SHARE_RULE_FULL_CONTROL);
         deduped.insert(share.user_id, rule);
     }
-    if deduped.is_empty() {
-        return Ok(());
-    }
-
-    let target_ids: Vec<i64> = deduped.keys().copied().collect();
-    let existing_users = user::Entity::find()
-        .filter(user::Column::Id.is_in(target_ids))
-        .all(db)
-        .await?;
-
-    for u in existing_users {
-        let rule = deduped[&u.id];
-        let existing_share = address_book_share::Entity::find()
-            .filter(address_book_share::Column::AbGuid.eq(guid))
-            .filter(address_book_share::Column::UserId.eq(u.id))
-            .one(db)
+    let ids: Vec<_> = deduped.keys().copied().collect();
+    for batch in ids.chunks(crate::store::QUERY_BATCH_SIZE) {
+        let users = user::Entity::find()
+            .select_only()
+            .column(user::Column::Id)
+            .filter(user::Column::Id.is_in(batch.iter().copied()))
+            .into_tuple::<i64>()
+            .all(db)
             .await?;
-
-        if let Some(ex) = existing_share {
-            let mut active: address_book_share::ActiveModel = ex.into();
-            active.rule = Set(rule);
-            active.update(db).await?;
-        } else {
-            address_book_share::ActiveModel {
-                ab_guid: Set(guid.to_string()),
-                user_id: Set(u.id),
-                rule: Set(rule),
-            }
-            .insert(db)
-            .await?;
+        if users.is_empty() {
+            continue;
         }
+        let rows = users.into_iter().map(|id| address_book_share::ActiveModel {
+            user_id: Set(id),
+            ab_guid: Set(guid.to_owned()),
+            rule: Set(deduped[&id]),
+        });
+        address_book_share::Entity::insert_many(rows)
+            .exec_without_returning(db)
+            .await?;
     }
 
     Ok(())
@@ -502,10 +444,6 @@ impl Store {
             self.cipher(),
         )
         .await
-    }
-
-    pub async fn list_ab_shares(&self, ab_guid: &str) -> AppResult<Vec<AddressBookShare>> {
-        list_ab_shares_conn(self.db(), ab_guid.trim()).await
     }
 
     pub async fn check_ab_permission(

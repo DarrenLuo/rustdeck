@@ -2,7 +2,7 @@ use super::render_qr_svg;
 use crate::{
     api::{AppState, AuthSession, ClientIp, parse_json_body},
     error::{AppError, AppResult},
-    store::TwoFaStatus,
+    store::{CreateAuditInput, TwoFaStatus},
 };
 use axum::{
     Json,
@@ -44,9 +44,27 @@ pub async fn two_fa_status(
     Ok(Json(status))
 }
 
+async fn audit_two_fa(state: &AppState, username: &str, ip: String, action: &str) {
+    if let Err(error) = state
+        .store
+        .record_audit(CreateAuditInput {
+            audit_type: "alarm".into(),
+            peer_id: username.into(),
+            action: action.into(),
+            ip,
+            info: json!({}),
+            ..Default::default()
+        })
+        .await
+    {
+        tracing::warn!(%error, action, "Failed to record 2FA audit");
+    }
+}
+
 pub async fn two_fa_setup(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
+    ClientIp(client_ip): ClientIp,
 ) -> AppResult<Json<Value>> {
     let secret = crate::totp::generate_secret();
     state
@@ -54,6 +72,7 @@ pub async fn two_fa_setup(
         .start_totp_setup(session.user.id, &secret)
         .await?;
 
+    audit_two_fa(&state, &session.user.username, client_ip, "2fa_setup").await;
     let otpauth_uri = crate::totp::build_otpauth_uri("RustDeck", &session.user.username, &secret);
     let qr_svg = render_qr_svg(&otpauth_uri, 220)
         .map_err(|e| AppError::internal(format!("Failed to generate 2FA QR code: {e}")))?;
@@ -68,6 +87,7 @@ pub async fn two_fa_setup(
 pub async fn two_fa_enable(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
+    ClientIp(client_ip): ClientIp,
     body: Bytes,
 ) -> AppResult<Json<Value>> {
     let req: TwoFaEnableRequest = parse_json_body(&body)?;
@@ -80,6 +100,7 @@ pub async fn two_fa_enable(
         .store
         .confirm_totp_enable(session.user.id, code)
         .await?;
+    audit_two_fa(&state, &session.user.username, client_ip, "2fa_enable").await;
     Ok(Json(json!({
         "enabled": true,
         "recovery_codes": recovery_codes,
@@ -140,6 +161,7 @@ pub async fn two_fa_disable(
         .login_limiter
         .record_success(&client_ip, &session.user.username);
     state.store.disable_totp(session.user.id).await?;
+    audit_two_fa(&state, &session.user.username, client_ip, "2fa_disable").await;
     Ok(Json(json!({ "ok": true })))
 }
 

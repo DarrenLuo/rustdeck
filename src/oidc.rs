@@ -1,6 +1,6 @@
 //! OIDC / OAuth2 SSO with PKCE S256, discovery, signed ID tokens, and native RustDesk polling.
 
-use crate::{api::UserPayload, notify::validate_outbound_url, store::OidcProviderRecord};
+use crate::{notify::validate_outbound_url, store::OidcProviderRecord};
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jsonwebtoken::{
@@ -8,7 +8,7 @@ use jsonwebtoken::{
     jwk::{AlgorithmParameters, EllipticCurve, Jwk, JwkSet, KeyOperations, PublicKeyUse},
 };
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -21,6 +21,8 @@ const COMPLETION_TTL: Duration = Duration::from_secs(60);
 const FLOW_TTL: Duration = Duration::from_secs(300);
 const MAX_JWKS_ENTRIES: usize = 128;
 const PROVIDER_CACHE_TTL: Duration = Duration::from_secs(600);
+const JWKS_REFRESH_COOLDOWN: Duration = Duration::from_secs(5);
+const MAX_JSON_BYTES: usize = 256 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone)]
@@ -37,7 +39,7 @@ pub struct OidcIdentity {
     pub username: String,
     pub display_name: String,
     pub email: String,
-    pub groups: Vec<String>,
+    pub groups: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -65,12 +67,12 @@ pub struct PendingOidcFlow {
     pub created_at: Instant,
 }
 
-#[derive(Debug, Clone, Serialize)]
-pub struct NativeAuthComplete {
-    pub access_token: String,
-    #[serde(rename = "type")]
-    pub token_type: String,
-    pub user: Value,
+#[derive(Debug, Clone)]
+pub struct VerifiedLogin {
+    pub user_id: i64,
+    pub provider_name: String,
+    pub kind: OidcFlowKind,
+    pub client_ip: String,
 }
 
 #[derive(Debug, Clone)]
@@ -78,13 +80,12 @@ struct NativePollEntry {
     device_id: String,
     device_uuid: String,
     deadline: Instant,
-    outcome: Option<Result<NativeAuthComplete, String>>,
+    outcome: Option<Result<VerifiedLogin, String>>,
 }
 
 struct WebExchange {
     browser_nonce: String,
-    access_token: String,
-    user: UserPayload,
+    login: VerifiedLogin,
     deadline: Instant,
 }
 
@@ -107,6 +108,7 @@ struct CachedDiscovery {
 
 struct CachedJwks {
     keys: JwkSet,
+    last_refresh: Option<Instant>,
     fetched_at: Instant,
 }
 
@@ -124,6 +126,21 @@ pub struct OidcFlowManager {
     inner: Mutex<OidcRuntimeState>,
 }
 
+async fn read_json<T: DeserializeOwned>(mut response: reqwest::Response) -> Result<T, String> {
+    let mut body = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|_| "Failed to read OIDC response")?
+    {
+        if body.len() + chunk.len() > MAX_JSON_BYTES {
+            return Err("OIDC response exceeds 256 KiB".into());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&body).map_err(|_| "Invalid OIDC JSON response".into())
+}
+
 impl Default for OidcFlowManager {
     fn default() -> Self {
         Self::new()
@@ -134,6 +151,16 @@ impl OidcFlowManager {
     pub fn new() -> Self {
         Self {
             inner: Mutex::new(OidcRuntimeState::default()),
+        }
+    }
+
+    pub fn invalidate_provider_caches(&self, issuer: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cached) = state
+            .discovery_cache
+            .remove(issuer.trim().trim_end_matches('/'))
+        {
+            state.jwks_cache.remove(cached.doc.jwks_uri.trim());
         }
     }
 
@@ -265,13 +292,13 @@ impl OidcFlowManager {
     pub fn complete_native_poll(
         &self,
         poll_code: &str,
-        outcome: Result<NativeAuthComplete, String>,
+        outcome: Result<VerifiedLogin, String>,
     ) -> bool {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune(&mut guard, now);
         if let Some(entry) = guard.native_polls.get_mut(poll_code) {
-            entry.deadline = entry.deadline.max(now + COMPLETION_TTL);
+            entry.deadline = now + COMPLETION_TTL;
             entry.outcome = Some(outcome);
             return true;
         }
@@ -281,8 +308,7 @@ impl OidcFlowManager {
     pub fn issue_web_exchange(
         &self,
         browser_nonce: String,
-        access_token: String,
-        user: UserPayload,
+        login: VerifiedLogin,
     ) -> Option<String> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let now = Instant::now();
@@ -295,30 +321,25 @@ impl OidcFlowManager {
             code.clone(),
             WebExchange {
                 browser_nonce,
-                access_token,
-                user,
+                login,
                 deadline: now + COMPLETION_TTL,
             },
         );
         Some(code)
     }
 
-    pub fn consume_web_exchange(
-        &self,
-        code: &str,
-        browser_nonce: &str,
-    ) -> Option<(String, UserPayload)> {
+    pub fn consume_web_exchange(&self, code: &str, browser_nonce: &str) -> Option<VerifiedLogin> {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune(&mut guard, Instant::now());
         let entry = guard.web_exchanges.get(code)?;
-        if !crate::api::metrics::constant_time_eq(
+        if !crate::crypto::constant_time_eq(
             entry.browser_nonce.as_bytes(),
             browser_nonce.as_bytes(),
         ) {
             return None;
         }
         let consumed = guard.web_exchanges.remove(code)?;
-        Some((consumed.access_token, consumed.user))
+        Some(consumed.login)
     }
 
     /// Polls a native client OIDC login code.
@@ -332,7 +353,7 @@ impl OidcFlowManager {
         poll_code: &str,
         device_id: &str,
         device_uuid: &str,
-    ) -> Result<Option<NativeAuthComplete>, String> {
+    ) -> Result<Option<VerifiedLogin>, String> {
         let now = Instant::now();
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         Self::prune(&mut guard, now);
@@ -437,14 +458,22 @@ impl OidcFlowManager {
                 resp.status().as_u16()
             ));
         }
-        let doc: DiscoveryDoc = resp
-            .json()
-            .await
-            .map_err(|_| "Invalid OIDC discovery JSON")?;
+        let doc: DiscoveryDoc = read_json(resp).await?;
         if !doc.issuer.is_empty() && doc.issuer.trim_end_matches('/') != issuer {
             return Err("OIDC discovery issuer mismatch".into());
         }
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.discovery_cache.len() >= MAX_JWKS_ENTRIES
+            && !guard.discovery_cache.contains_key(issuer)
+            && let Some((oldest, _)) = guard
+                .discovery_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+        {
+            let oldest = oldest.clone();
+            let evicted = guard.discovery_cache.remove(&oldest).unwrap();
+            guard.jwks_cache.remove(evicted.doc.jwks_uri.trim());
+        }
         guard.discovery_cache.insert(
             issuer.to_owned(),
             CachedDiscovery {
@@ -464,17 +493,28 @@ impl OidcFlowManager {
         if jwks_uri.is_empty() {
             return Err("Cannot verify OIDC id_token without a JWKS URI".into());
         }
-        {
+        let refresh = {
+            let now = Instant::now();
             let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-            Self::prune(&mut state, Instant::now());
-            if let Some(cached) = state.jwks_cache.get(jwks_uri)
-                && let Some(key) = matching_jwk(&cached.keys, header)
-            {
-                return Ok(key.clone());
+            Self::prune(&mut state, now);
+            if let Some(cached) = state.jwks_cache.get_mut(jwks_uri) {
+                if let Some(key) = matching_jwk(&cached.keys, header) {
+                    return Ok(key.clone());
+                }
+                if cached
+                    .last_refresh
+                    .is_some_and(|last| now.duration_since(last) < JWKS_REFRESH_COOLDOWN)
+                {
+                    return Err("No matching OIDC signing key".into());
+                }
+                // Reserve the refresh before I/O so concurrent unknown kids share the cooldown.
+                cached.last_refresh = Some(now);
+                Some(now)
+            } else {
+                None
             }
-        }
+        };
 
-        // A new kid may signal rotation. Fetch at most once per verification.
         let response = self
             .http(jwks_uri, allow_private)
             .await?
@@ -488,7 +528,7 @@ impl OidcFlowManager {
                 response.status().as_u16()
             ));
         }
-        let keys: JwkSet = response.json().await.map_err(|_| "Invalid OIDC JWKS")?;
+        let keys: JwkSet = read_json(response).await?;
         let key = matching_jwk(&keys, header).cloned();
         let mut state = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         let cache = &mut state.jwks_cache;
@@ -502,6 +542,7 @@ impl OidcFlowManager {
             jwks_uri.to_owned(),
             CachedJwks {
                 keys,
+                last_refresh: refresh.or_else(|| key.is_none().then(Instant::now)),
                 fetched_at: Instant::now(),
             },
         );
@@ -522,6 +563,9 @@ impl OidcFlowManager {
             Algorithm::RS256
                 | Algorithm::RS384
                 | Algorithm::RS512
+                | Algorithm::PS256
+                | Algorithm::PS384
+                | Algorithm::PS512
                 | Algorithm::ES256
                 | Algorithm::ES384
                 | Algorithm::EdDSA
@@ -587,10 +631,7 @@ impl OidcFlowManager {
             ));
         }
 
-        let token_json: Value = token_resp
-            .json()
-            .await
-            .map_err(|e| format!("Invalid JSON from OIDC token endpoint: {e}"))?;
+        let token_json: Value = read_json(token_resp).await?;
 
         if let Some(err) = token_json.get("error").and_then(|v| v.as_str()) {
             let desc = token_json
@@ -633,17 +674,17 @@ impl OidcFlowManager {
                 .await
                 .map_err(|_| "OIDC userinfo request failed")?;
             if ui_resp.status().is_success() {
-                let obj = ui_resp
-                    .json::<serde_json::Map<String, Value>>()
-                    .await
-                    .map_err(|_| "Invalid OIDC userinfo response")?;
+                let obj: serde_json::Map<String, Value> = read_json(ui_resp).await?;
                 if let (Some(subject), Some(ui_sub)) = (merged_claims.get("sub"), obj.get("sub"))
                     && ui_sub != subject
                 {
                     return Err("OIDC userinfo subject mismatch".into());
                 }
                 merged_claims.extend(obj);
-            } else if merged_claims.is_empty() {
+            } else if merged_claims.is_empty()
+                || (!provider.admin_group.trim().is_empty()
+                    && !merged_claims.contains_key(groups_key(&provider.groups_claim)))
+            {
                 return Err(format!(
                     "OIDC userinfo endpoint failed with HTTP {}",
                     ui_resp.status().as_u16()
@@ -660,7 +701,7 @@ impl OidcFlowManager {
 }
 
 fn matching_jwk<'a>(set: &'a JwkSet, header: &Header) -> Option<&'a Jwk> {
-    use Algorithm::{ES256, ES384, EdDSA, RS256, RS384, RS512};
+    use Algorithm::{ES256, ES384, EdDSA, PS256, PS384, PS512, RS256, RS384, RS512};
     use AlgorithmParameters::{EllipticCurve as Ec, OctetKeyPair, RSA};
 
     let mut candidates = set.keys.iter().filter(|key| {
@@ -678,7 +719,7 @@ fn matching_jwk<'a>(set: &'a JwkSet, header: &Header) -> Option<&'a Jwk> {
             return false;
         }
         match (&key.algorithm, header.alg) {
-            (RSA(_), RS256 | RS384 | RS512) => true,
+            (RSA(_), RS256 | RS384 | RS512 | PS256 | PS384 | PS512) => true,
             (Ec(ec), ES256) => ec.curve == EllipticCurve::P256,
             (Ec(ec), ES384) => ec.curve == EllipticCurve::P384,
             (OctetKeyPair(ed), EdDSA) => ed.curve == EllipticCurve::Ed25519,
@@ -772,6 +813,13 @@ fn claim_as_string(claims: &Value, key: &str) -> Option<String> {
     }
 }
 
+fn groups_key(claim: &str) -> &str {
+    match claim.trim() {
+        "" => "groups",
+        key => key,
+    }
+}
+
 pub fn extract_identity_from_claims(
     claims: &Value,
     username_claim: &str,
@@ -803,13 +851,8 @@ pub fn extract_identity_from_claims(
 
     let display_name = claim_as_string(claims, "name").unwrap_or_else(|| username.clone());
 
-    let mut groups = Vec::new();
-    let gkey = if groups_claim.trim().is_empty() {
-        "groups"
-    } else {
-        groups_claim.trim()
-    };
-    if let Some(raw_groups) = claims.get(gkey) {
+    let groups = if let Some(raw_groups) = claims.get(groups_key(groups_claim)) {
+        let mut groups = Vec::new();
         match raw_groups {
             Value::Array(arr) => {
                 for item in arr {
@@ -827,9 +870,12 @@ pub fn extract_identity_from_claims(
                     }
                 }
             }
-            _ => {}
+            _ => return Err("Invalid OIDC groups claim".into()),
         }
-    }
+        Some(groups)
+    } else {
+        None
+    };
 
     Ok(OidcIdentity {
         subject,
@@ -921,6 +967,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn verifies_signed_rs256_ps256_and_es256_id_tokens() {
+        // Independent test vectors signed with Python cryptography. Only the public
+        // keys are retained. All tokens expire in 2100 and use the same claims.
+        let keys: JwkSet = serde_json::from_value(json!({"keys":[
+            {"kid":"R", "kty":"RSA", "e":"AQAB", "n":"uw-dfCUfS6atG-2x9OeHVksttBdJ7EOuwRinaItBH_fBGaUWlv1mtcJLD8KPJc8jRTQS8zFCO-F4XjVnfJTmE92jZBS_bVbYkp-v5ir-30FlnXc65dQTVI3Gd8hoMN5A483qxY-YdG6GXR6h8aWS5YaP7rGgWEOyzBrIJchjfAbS8kiKYCqrG4qyGYepvlgwSTpKS2xRU9ph_VXTFCuUkeHLA7Bhdypwjfx2GWOOeLOIYTNrojy7mh2JaUB8RrFkkUnymGhgpYs0K_-CkQCPC06Y_Zcyp-bqYXJ5pz6r5EMai3kQT_QOf8UyrG28k2FRvWnvmgwVYDnY2H0-EGCGJw"},
+            {"kid":"E", "kty":"EC", "crv":"P-256", "x":"UYCzBrsr6ZniXuOr6bbwyKRO7xZmTd2m78NAp49i5kk", "y":"ZI0Bs_lpcPOqK8q-4jVUvCLUWEDGxuqptV5e8u-ZUkk"}
+        ]})).unwrap();
+        let manager = OidcFlowManager::new();
+        let uri = "https://idp.example.org/keys";
+        manager.inner.lock().unwrap().jwks_cache.insert(
+            uri.into(),
+            CachedJwks {
+                keys,
+                fetched_at: Instant::now(),
+                last_refresh: None,
+            },
+        );
+        for jwt in [
+            "eyJhbGciOiJSUzI1NiIsImtpZCI6IlIifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLm9yZyIsInN1YiI6InJlYWRlciIsImF1ZCI6ImNsaWVudCIsIm5vbmNlIjoibiIsImV4cCI6NDEwMjQ0NDgwMH0.M1Sy0BugcROhRjOMhSxSEIo02uKF3AZeG1lgrWo6C6-eXjzsM6f__oVBKlDzE_ZFIq2g8b2cWzhyHBqA1atwRNVqS_9fjlsc_9B7DEH29KHZn58Hle3fRHqEO1Qa28gFD2nvKUsZ7XwX0t4-XvkZBS5qfHODDqvZUqWCl4e5nDLJCXdm0iMPvYP0jQ4UHzMn4BXoTi2fVgookNs6XRo6xCAqAjCBXhb9epf7ADQ6lEhGbd6ej8Y4-KPCXt3TUG21ON-AddCyDG-ycr3r7rJRCK3-vc9W3CkP-7w6sme5JkLC9BfnZ4NQ2zh2W--Xf3-SQwqguwNnruXVrfofH7fgNw",
+            "eyJhbGciOiJQUzI1NiIsImtpZCI6IlIifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLm9yZyIsInN1YiI6InJlYWRlciIsImF1ZCI6ImNsaWVudCIsIm5vbmNlIjoibiIsImV4cCI6NDEwMjQ0NDgwMH0.awhA1F8rx14HBTeTDwVccyN24G6ACdjdRKTGCTE783_-h8Iq8QK2uD-PtsjTyR2rQRNNvE6s2uvrS8mEQw7I49-bGkDFBKpmTrsPMJS_-RfdA4W9y66m3tH6htYX5QcP4LjLdf9e4jST1weDntuAnZ1Ldfrgrmx40ye6UfdY3bNNP58R2UJZegA4KB-rpoGOm4GeDdCrAJrOMHId3CxhLMuC8ILa8d-Rh7V4ZMZYyQWg32-Niky9LmavwqsvK_PZcB4nS_3Jk-0_wSBZzdLkyxB5_spBBYvAaJR5VS3vvr9LjyWufKDsHvoM0y0VtoPhxtQeYxnke0KcsqKlnz9sDw",
+            "eyJhbGciOiJFUzI1NiIsImtpZCI6IkUifQ.eyJpc3MiOiJodHRwczovL2lkcC5leGFtcGxlLm9yZyIsInN1YiI6InJlYWRlciIsImF1ZCI6ImNsaWVudCIsIm5vbmNlIjoibiIsImV4cCI6NDEwMjQ0NDgwMH0.Xciv5aRBS2j06oIWrH3T-rNmIaJ9AYo_lH9BWGwebJF3F_-PqROf7Ys0KAk2oro6CEl0SDsDCakuSd9OdCAwrA",
+        ] {
+            let claims = manager
+                .verify_id_token(jwt, uri, &provider(), "n", false)
+                .await
+                .unwrap();
+            assert_eq!(claims["sub"], "reader");
+        }
+    }
+
+    #[tokio::test]
     async fn jwks_cache_expires_and_refetch_checks_outbound_policy() {
         let manager = OidcFlowManager::new();
         let uri = "http://127.0.0.1/keys";
@@ -931,6 +1008,7 @@ mod tests {
                 uri.into(),
                 CachedJwks {
                     keys: JwkSet::default(),
+                    last_refresh: None,
                     fetched_at: now,
                 },
             );
@@ -987,22 +1065,60 @@ mod tests {
     }
 
     #[test]
+    fn provider_cache_invalidation_drops_discovery_and_signing_keys() {
+        let manager = OidcFlowManager::new();
+        let issuer = "https://idp.example.org";
+        let uri = format!("{issuer}/keys");
+        {
+            let mut state = manager.inner.lock().unwrap();
+            state.discovery_cache.insert(
+                issuer.to_owned(),
+                CachedDiscovery {
+                    doc: DiscoveryDoc {
+                        jwks_uri: uri.clone(),
+                        ..Default::default()
+                    },
+                    fetched_at: Instant::now(),
+                },
+            );
+            state.jwks_cache.insert(
+                uri,
+                CachedJwks {
+                    keys: JwkSet::default(),
+                    fetched_at: Instant::now(),
+                    last_refresh: None,
+                },
+            );
+        }
+        manager.invalidate_provider_caches(&format!("{issuer}/"));
+        let state = manager.inner.lock().unwrap();
+        assert!(state.discovery_cache.is_empty() && state.jwks_cache.is_empty());
+    }
+
+    #[tokio::test]
+    async fn oversized_json_is_rejected_before_deserialization() {
+        let bytes = format!("{}null", " ".repeat(MAX_JSON_BYTES));
+        let response = reqwest::Response::from(axum::http::Response::new(bytes));
+        assert!(
+            read_json::<Value>(response)
+                .await
+                .unwrap_err()
+                .contains("256 KiB")
+        );
+    }
+
+    #[test]
     fn web_exchange_expires_even_with_a_valid_cookie() {
         let manager = OidcFlowManager::new();
-        let user = UserPayload {
-            id: 1,
-            name: "user".into(),
-            display_name: String::new(),
-            email: String::new(),
-            note: String::new(),
-            avatar: String::new(),
-            status: 1,
-            is_admin: false,
-            totp_enabled: false,
+        let login = VerifiedLogin {
+            user_id: 1,
+            provider_name: "corp".into(),
+            kind: OidcFlowKind::Web {
+                browser_nonce: "browser".into(),
+            },
+            client_ip: String::new(),
         };
-        let code = manager
-            .issue_web_exchange("browser".into(), "session".into(), user)
-            .unwrap();
+        let code = manager.issue_web_exchange("browser".into(), login).unwrap();
         manager
             .inner
             .lock()
@@ -1084,7 +1200,7 @@ mod tests {
         assert_eq!(id.subject, "user-uuid-42");
         assert_eq!(id.username, "alice");
         assert_eq!(id.display_name, "Alice Zhang");
-        assert_eq!(id.groups, vec!["engineering", "rustdeck-admins"]);
+        assert_eq!(id.groups.unwrap(), vec!["engineering", "rustdeck-admins"]);
 
         // GitHub-style numeric id + login
         let gh = json!({

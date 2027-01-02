@@ -108,6 +108,14 @@ async fn test_envelope_encryption_at_rest_and_cli_key_rotation() {
     assert_eq!(report1.oidc_providers, 1);
     assert_eq!(report1.address_books, 1);
     assert_eq!(report1.ab_peers, 1);
+    assert_eq!(
+        run_encrypt_secrets(&store_plain, "", key1)
+            .await
+            .unwrap()
+            .total(),
+        0
+    );
+    assert!(run_encrypt_secrets(&store_plain, "", key2).await.is_err());
 
     // Reading with plaintext (disabled) cipher MUST fail loudly once encrypted!
     assert!(
@@ -286,7 +294,7 @@ async fn test_scoped_pat_least_privilege_and_revocation() {
         Method::PUT,
         "/api/console/devices/500001",
         Some(&admin_token),
-        Some(json!({ "mac_address": "11:22:33:44:55:66", "wol_broadcast": "127.0.0.1:9" })),
+        Some(json!({ "mac_address": "11:22:33:44:55:66", "wol_broadcast": "192.0.2.255:9009" })),
     )
     .await;
 
@@ -612,7 +620,7 @@ async fn test_fleet_batch_operations_and_device_availability_timeline() {
         Method::PUT,
         "/api/console/devices/600001",
         Some(&admin_token),
-        Some(json!({ "mac_address": "AA:BB:CC:11:22:33", "wol_broadcast": "127.0.0.1:9" })),
+        Some(json!({ "mac_address": "AA:BB:CC:11:22:33", "wol_broadcast": "192.0.2.255:9009" })),
     )
     .await;
 
@@ -946,7 +954,13 @@ async fn session_storage_upgrade_and_revocation() {
         .await
         .unwrap();
     assert!(store.validate_token(&other).await.is_err());
-    assert!(store.get_tfa_challenge(&challenge).await.is_err());
+    assert!(
+        store
+            .consume_tfa_challenge_attempt(&challenge)
+            .await
+            .unwrap()
+            .is_none()
+    );
     assert!(store.list_sessions(Some(u.id), &raw).await.unwrap()[0].is_current);
     store.delete_token(&raw).await.unwrap();
     assert!(store.validate_token(&raw).await.is_err());
@@ -970,24 +984,24 @@ async fn oidc_binding_and_last_admin() {
     };
     let p = s.create_oidc_provider(input.clone()).await.unwrap();
     let rec = s.get_oidc_provider_by_name("first").await.unwrap().unwrap();
-    let user = s
-        .resolve_or_provision_oidc_user(&rec, "Original", "one", "", "", &["root".into()])
+    let (user, _) = s
+        .resolve_or_provision_oidc_user(&rec, "Original", "one", "", "", Some(&["root".into()]))
         .await
         .unwrap();
     assert!(user.is_admin);
     // Two concurrent callbacks for a different subject must share one link,
     // even when the preferred username is already an administrator's.
     let (a, b) = tokio::join!(
-        s.resolve_or_provision_oidc_user(&rec, "Another", "one", "", "", &[]),
-        s.resolve_or_provision_oidc_user(&rec, "Another", "one", "", "", &[]),
+        s.resolve_or_provision_oidc_user(&rec, "Another", "one", "", "", Some(&[])),
+        s.resolve_or_provision_oidc_user(&rec, "Another", "one", "", "", Some(&[])),
     );
-    let second = a.unwrap();
-    assert_eq!(second.id, b.unwrap().id);
+    let (second, _) = a.unwrap();
+    assert_eq!(second.id, b.unwrap().0.id);
     assert_ne!(second.id, user.id);
     assert_eq!(second.username, "one_2");
     assert!(!second.is_admin);
     assert!(
-        s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", &[])
+        s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", Some(&[]))
             .await
             .is_err()
     );
@@ -1000,9 +1014,10 @@ async fn oidc_binding_and_last_admin() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", &["root".into()])
+        s.resolve_or_provision_oidc_user(&rec, "Original", "two", "", "", Some(&["root".into()]))
             .await
             .unwrap()
+            .0
             .id,
         user.id
     );
@@ -1012,9 +1027,16 @@ async fn oidc_binding_and_last_admin() {
     let mut forged = rec.clone();
     forged.issuer = "https://changed.test".into();
     assert!(
-        s.resolve_or_provision_oidc_user(&forged, "Original", "two", "", "", &["root".into()])
-            .await
-            .is_err()
+        s.resolve_or_provision_oidc_user(
+            &forged,
+            "Original",
+            "two",
+            "",
+            "",
+            Some(&["root".into()])
+        )
+        .await
+        .is_err()
     );
     // Explicit issuer migration updates existing links cleanly so admins can migrate domains/HTTPS
     input.migrate_links_on_issuer_change = true;
@@ -1025,10 +1047,18 @@ async fn oidc_binding_and_last_admin() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        s.resolve_or_provision_oidc_user(&migrated, "Original", "two", "", "", &["root".into()])
-            .await
-            .unwrap()
-            .id,
+        s.resolve_or_provision_oidc_user(
+            &migrated,
+            "Original",
+            "two",
+            "",
+            "",
+            Some(&["root".into()])
+        )
+        .await
+        .unwrap()
+        .0
+        .id,
         user.id
     );
     let other = s
@@ -1054,17 +1084,17 @@ async fn claims_and_shares_are_conditional() {
         .unwrap();
     let timeout = std::time::Duration::from_secs(90);
     s.record_heartbeat("123", "bound", "", true).await.unwrap();
-    // Mismatched non-empty UUID is rejected; omitted/empty UUID remains compatible with legacy clients
+    // Bound devices require their UUID for all heartbeat mutations.
     assert_eq!(
         s.record_heartbeat("123", "spoofed", "", true)
             .await
             .unwrap(),
         HeartbeatOutcome::Rejected
     );
-    assert!(matches!(
+    assert_eq!(
         s.record_heartbeat("123", "", "", true).await.unwrap(),
-        HeartbeatOutcome::Accepted { .. }
-    ));
+        HeartbeatOutcome::Rejected
+    );
     let (one, two) = tokio::join!(
         s.claim_device_atomic(&a, "123", timeout),
         s.claim_device_atomic(&b, "123", timeout)
@@ -1154,7 +1184,7 @@ async fn backup_identity_redaction_and_legacy_validation() {
             .is_err()
     );
     let (page, total) = s
-        .list_ab_peers_paginated(&personal.guid, 2, 1)
+        .list_ab_peers_paginated(&personal.guid, 2, 1, &root)
         .await
         .unwrap();
     assert_eq!((page[0].id.as_str(), total), ("2", 2));
@@ -1444,24 +1474,7 @@ async fn overview_counts_match_fleet_lists_and_live_session_visibility() {
 
     let remote = Arc::new(RemoteSessionManager::new(4));
     for (device, actor) in [("102", &root), ("103", &root), ("external", &viewer)] {
-        remote.register_active(&rustdeck::remote::RemoteTicketPayload {
-            user_id: actor.id,
-            auth_session_id: None,
-            username: actor.username.clone(),
-            display_name: actor.display_name.clone(),
-            is_admin: actor.is_admin,
-            device_id: device.into(),
-            device_hostname: String::new(),
-            saved_password: None,
-            client_ip: String::new(),
-            read_only: false,
-            allow_file_transfer: false,
-            watermark_text: None,
-            expires_at: None,
-            share_id: None,
-            share_creator_user_id: None,
-            session_mode: rustdeck::remote::RemoteSessionMode::Desktop,
-        });
+        remote.register_active(&test_remote_ticket(actor, device));
     }
     let token = s.create_token(viewer.id, "", "", 1).await.unwrap();
     let app = build_app_with_remote_manager(s, test_config(), None, remote);
@@ -1770,4 +1783,160 @@ async fn retention_keeps_latest_baseline_and_active_peers() {
     assert_eq!(peers[0].peer_id, "recent");
     drop((db, s));
     let _ = std::fs::remove_file(path);
+}
+
+#[tokio::test]
+async fn healthcheck_bypasses_unreachable_proxy() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/healthz", listener.local_addr().unwrap());
+    let app = axum::Router::new().route(
+        "/healthz",
+        axum::routing::get(|| async { axum::Json(json!({"status":"ok"})) }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let output = tokio::task::spawn_blocking(move || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rustdeck"))
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("ALL_PROXY", "http://127.0.0.1:1")
+            .env_remove("NO_PROXY")
+            .args(["healthcheck", "--url", &url])
+            .output()
+            .unwrap()
+    })
+    .await
+    .unwrap();
+    server.abort();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn test_remote_ticket(
+    actor: &rustdeck::store::User,
+    device: &str,
+) -> rustdeck::remote::RemoteTicketPayload {
+    rustdeck::remote::RemoteTicketPayload {
+        user_id: actor.id,
+        auth_session_id: None,
+        username: actor.username.clone(),
+        display_name: actor.display_name.clone(),
+        is_admin: actor.is_admin,
+        device_id: device.into(),
+        device_hostname: String::new(),
+        saved_password: None,
+        client_ip: String::new(),
+        read_only: false,
+        allow_file_transfer: false,
+        watermark_text: None,
+        expires_at: None,
+        share_id: None,
+        share_creator_user_id: None,
+        session_mode: rustdeck::remote::RemoteSessionMode::Desktop,
+    }
+}
+
+#[tokio::test]
+async fn permission_changes_kick_affected_web_remote_sessions() {
+    use rustdeck::{build_app_with_remote_manager, remote::RemoteSessionManager};
+    use std::sync::Arc;
+    let (_, store) = setup_app_with_config(test_config()).await;
+    let admin = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let actor = store
+        .create_user("operator", "password", "", "", "", true)
+        .await
+        .unwrap();
+    let token = store.create_token(admin.id, "", "", 1).await.unwrap();
+    let remote = Arc::new(RemoteSessionManager::new(10));
+    let app = build_app_with_remote_manager(store.clone(), test_config(), None, remote.clone());
+    let user_url = format!("/api/console/users/{}", actor.id);
+    let (_, demoted) = remote.register_active(&test_remote_ticket(&actor, "123"));
+    let (_, unaffected) = remote.register_active(&test_remote_ticket(&admin, "999"));
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &user_url,
+        Some(&token),
+        Some(json!({"is_admin":false})),
+    )
+    .await;
+    assert!(*demoted.borrow());
+    let actor = store.get_user_by_id(actor.id).await.unwrap();
+    let group = store
+        .create_device_group("Fleet", "", &[actor.id], None)
+        .await
+        .unwrap();
+    let group_url = format!("/api/console/groups/{}", group.id);
+    let (_, downgraded) = remote.register_active(&test_remote_ticket(&actor, "123"));
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &group_url,
+        Some(&token),
+        Some(json!({
+            "name":"Fleet", "members":[{"user_id":actor.id,"role":"view_only"}]
+        })),
+    )
+    .await;
+    assert!(*downgraded.borrow());
+
+    store
+        .record_heartbeat("123", "bound", "", true)
+        .await
+        .unwrap();
+    let (_, claimed) = remote.register_active(&test_remote_ticket(&actor, "123"));
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/123/claim",
+        Some(&token),
+        None,
+    )
+    .await;
+    assert!(*claimed.borrow());
+    let (_, assigned) = remote.register_active(&test_remote_ticket(&actor, "123"));
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/devices/batch",
+        Some(&token),
+        Some(json!({
+            "device_ids":["123"], "action":"assign_group", "group_id":group.id
+        })),
+    )
+    .await;
+    assert!(*assigned.borrow());
+    let (_, removed) = remote.register_active(&test_remote_ticket(&actor, "123"));
+    expect_ok_json(&app, Method::DELETE, &group_url, Some(&token), None).await;
+    assert!(*removed.borrow());
+
+    let mut guest = test_remote_ticket(&actor, "456");
+    guest.user_id = -1;
+    guest.share_id = Some(10);
+    guest.share_creator_user_id = Some(actor.id);
+    let (_, disabled) = remote.register_active(&guest);
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &user_url,
+        Some(&token),
+        Some(json!({"status":0})),
+    )
+    .await;
+    assert!(*disabled.borrow());
+    let (_, deleted) = remote.register_active(&guest);
+    expect_ok_json(&app, Method::DELETE, &user_url, Some(&token), None).await;
+    assert!(*deleted.borrow());
+    assert!(!*unaffected.borrow());
+    let snapshot = store.export_backup().await.unwrap();
+    expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/console/backup/import",
+        Some(&token),
+        Some(json!(snapshot)),
+    )
+    .await;
+    assert!(*unaffected.borrow());
 }

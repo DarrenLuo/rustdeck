@@ -162,11 +162,13 @@ impl Store {
         let tx = self.db().begin().await?;
 
         let names_vec: Vec<String> = to_remove.iter().cloned().collect();
-        ab_tag::Entity::delete_many()
-            .filter(ab_tag::Column::AbGuid.eq(ab_guid))
-            .filter(ab_tag::Column::Name.is_in(names_vec))
-            .exec(&tx)
-            .await?;
+        for batch in names_vec.chunks(crate::store::QUERY_BATCH_SIZE) {
+            ab_tag::Entity::delete_many()
+                .filter(ab_tag::Column::AbGuid.eq(ab_guid))
+                .filter(ab_tag::Column::Name.is_in(batch.iter().cloned()))
+                .exec(&tx)
+                .await?;
+        }
 
         let peers = ab_peer::Entity::find()
             .filter(ab_peer::Column::AbGuid.eq(ab_guid))

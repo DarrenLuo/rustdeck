@@ -72,35 +72,35 @@ async fn hydrate_groups<C: ConnectionTrait>(
         .into_iter()
         .collect();
 
-    let strategies_map: HashMap<i64, String> = if strategy_ids.is_empty() {
-        HashMap::new()
-    } else {
-        strategy::Entity::find()
-            .filter(strategy::Column::Id.is_in(strategy_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|s| (s.id, s.name))
-            .collect()
-    };
+    let strategies_map: HashMap<i64, String> = crate::store::find_in_batches(
+        db,
+        strategy::Entity::find(),
+        strategy::Column::Id,
+        &strategy_ids,
+    )
+    .await?
+    .into_iter()
+    .map(|s| (s.id, s.name))
+    .collect();
 
-    let relays_map: HashMap<i64, String> = if relay_ids.is_empty() {
-        HashMap::new()
-    } else {
-        relay_node::Entity::find()
-            .filter(relay_node::Column::Id.is_in(relay_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|r| (r.id, r.name))
-            .collect()
-    };
+    let relays_map: HashMap<i64, String> = crate::store::find_in_batches(
+        db,
+        relay_node::Entity::find(),
+        relay_node::Column::Id,
+        &relay_ids,
+    )
+    .await?
+    .into_iter()
+    .map(|r| (r.id, r.name))
+    .collect();
 
-    let access_rows = device_group_access::Entity::find()
-        .filter(device_group_access::Column::GroupId.is_in(group_ids.clone()))
-        .order_by_asc(device_group_access::Column::UserId)
-        .all(db)
-        .await?;
+    let access_rows = super::find_in_batches(
+        db,
+        device_group_access::Entity::find().order_by_asc(device_group_access::Column::UserId),
+        device_group_access::Column::GroupId,
+        &group_ids,
+    )
+    .await?;
     let mut access_map: HashMap<i64, Vec<DeviceGroupMember>> = HashMap::new();
     for row in access_rows {
         access_map
@@ -112,17 +112,20 @@ async fn hydrate_groups<C: ConnectionTrait>(
             });
     }
 
-    let device_counts: HashMap<i64, i64> = device::Entity::find()
-        .select_only()
-        .column(device::Column::DeviceGroupId)
-        .column_as(device::Column::Id.count(), "cnt")
-        .filter(device::Column::DeviceGroupId.is_in(group_ids))
-        .group_by(device::Column::DeviceGroupId)
-        .into_tuple::<(i64, i64)>()
-        .all(db)
-        .await?
-        .into_iter()
-        .collect();
+    let mut device_counts = HashMap::new();
+    for batch in group_ids.chunks(super::QUERY_BATCH_SIZE) {
+        device_counts.extend(
+            device::Entity::find()
+                .select_only()
+                .column(device::Column::DeviceGroupId)
+                .column_as(device::Column::Id.count(), "cnt")
+                .filter(device::Column::DeviceGroupId.is_in(batch.iter().copied()))
+                .group_by(device::Column::DeviceGroupId)
+                .into_tuple::<(i64, i64)>()
+                .all(db)
+                .await?,
+        );
+    }
 
     let groups = models
         .into_iter()
@@ -181,39 +184,51 @@ async fn insert_group_access_members<C: ConnectionTrait>(
     for m in members {
         role_by_uid.insert(m.user_id, normalize_group_role(&m.role));
     }
-    if role_by_uid.is_empty() {
-        return Ok(());
-    }
-    let unique_ids: Vec<i64> = role_by_uid.keys().copied().collect();
-
-    let existing_users = user::Entity::find()
-        .filter(user::Column::Id.is_in(unique_ids))
-        .all(db)
-        .await?;
-
-    for u in existing_users {
-        let role = role_by_uid
-            .get(&u.id)
-            .copied()
-            .unwrap_or(GROUP_ROLE_CONTROL);
-        let exists = device_group_access::Entity::find()
-            .filter(device_group_access::Column::GroupId.eq(group_id))
-            .filter(device_group_access::Column::UserId.eq(u.id))
-            .one(db)
-            .await?
-            .is_some();
-        if !exists {
-            device_group_access::ActiveModel {
-                group_id: Set(group_id),
-                user_id: Set(u.id),
-                role: Set(role.to_string()),
-            }
-            .insert(db)
+    let ids: Vec<_> = role_by_uid.keys().copied().collect();
+    for batch in ids.chunks(crate::store::QUERY_BATCH_SIZE) {
+        let users = user::Entity::find()
+            .select_only()
+            .column(user::Column::Id)
+            .filter(user::Column::Id.is_in(batch.iter().copied()))
+            .into_tuple::<i64>()
+            .all(db)
             .await?;
+        if users.is_empty() {
+            continue;
         }
+        let rows = users
+            .into_iter()
+            .map(|id| device_group_access::ActiveModel {
+                user_id: Set(id),
+                group_id: Set(group_id),
+                role: Set(role_by_uid[&id].to_owned()),
+            });
+        device_group_access::Entity::insert_many(rows)
+            .exec_without_returning(db)
+            .await?;
     }
 
     Ok(())
+}
+
+async fn non_admin_members(
+    db: &impl ConnectionTrait,
+    group_id: i64,
+) -> AppResult<Vec<DeviceGroupMember>> {
+    let rows = device_group_access::Entity::find()
+        .inner_join(user::Entity)
+        .filter(device_group_access::Column::GroupId.eq(group_id))
+        .filter(user::Column::IsAdmin.eq(0))
+        .lock_exclusive()
+        .all(db)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| DeviceGroupMember {
+            user_id: row.user_id,
+            role: normalize_group_role(&row.role).to_owned(),
+        })
+        .collect())
 }
 
 impl Store {
@@ -343,6 +358,7 @@ impl Store {
             None,
         )
         .await
+        .map(|(group, _)| group)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -355,7 +371,7 @@ impl Store {
         strategy_id: Option<i64>,
         watermark_enabled: Option<bool>,
         relay_node_id: Option<Option<i64>>,
-    ) -> AppResult<DeviceGroup> {
+    ) -> AppResult<(DeviceGroup, Vec<DeviceGroupMember>)> {
         let name = name.trim();
         if name.is_empty() {
             return Err(AppError::bad_request("Device group name is required"));
@@ -405,6 +421,7 @@ impl Store {
         }
         active.update(&tx).await?;
 
+        let previous = non_admin_members(&tx, group_id).await?;
         device_group_access::Entity::delete_many()
             .filter(device_group_access::Column::GroupId.eq(group_id))
             .exec(&tx)
@@ -413,17 +430,20 @@ impl Store {
 
         let group = get_device_group_conn(&tx, group_id).await?;
         tx.commit().await?;
-        Ok(group)
+        Ok((group, previous))
     }
 
-    pub async fn delete_device_group(&self, group_id: i64) -> AppResult<()> {
+    pub async fn delete_device_group(&self, group_id: i64) -> AppResult<Vec<i64>> {
+        let tx = self.db().begin().await?;
+        let previous = non_admin_members(&tx, group_id).await?;
         let res = device_group::Entity::delete_by_id(group_id)
-            .exec(self.db())
+            .exec(&tx)
             .await?;
         if res.rows_affected == 0 {
             return Err(AppError::not_found("Device group not found"));
         }
-        Ok(())
+        tx.commit().await?;
+        Ok(previous.into_iter().map(|member| member.user_id).collect())
     }
 
     pub async fn get_device_group(&self, group_id: i64) -> AppResult<DeviceGroup> {
@@ -447,20 +467,8 @@ impl Store {
             return self.list_device_groups().await;
         }
 
-        let group_ids: Vec<i64> = device_group_access::Entity::find()
-            .filter(device_group_access::Column::UserId.eq(viewer.id))
-            .all(self.db())
-            .await?
-            .into_iter()
-            .map(|r| r.group_id)
-            .collect();
-
-        if group_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
         let models = device_group::Entity::find()
-            .filter(device_group::Column::Id.is_in(group_ids))
+            .filter(device_group::Column::Id.in_subquery(super::devices::user_group_ids(viewer.id)))
             .order_by_asc(device_group::Column::Name)
             .order_by_asc(device_group::Column::Id)
             .all(self.db())

@@ -1,10 +1,10 @@
 use super::{Device, HeartbeatOutcome, LoginDeviceUpsert, SysinfoUpsert, hydrate_devices};
 use crate::error::{AppError, AppResult};
-use crate::store::entities::{ab_peer, device, device_group_access};
+use crate::store::entities::{device, device_group_access};
 use crate::store::{Store, clean_device_id, non_empty_or, normalize_platform, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QuerySelect, Set,
-    TransactionTrait, sea_query::Expr,
+    TransactionTrait,
 };
 use std::time::Duration;
 
@@ -24,8 +24,8 @@ impl Store {
 
         let now = now_ts();
         let in_uuid = input.uuid.trim();
-        let in_hostname = input.hostname.trim();
-        let in_os = input.os.trim();
+        let in_hostname = crate::store::truncate_chars(input.hostname.trim(), 255);
+        let in_os = crate::store::truncate_chars(input.os.trim(), 255);
         let in_platform = normalize_platform(in_os);
         let in_ip = input.ip.trim();
 
@@ -157,9 +157,7 @@ impl Store {
         Ok(Some(dev))
     }
 
-    /// Upserts full device hardware/OS telemetry from `/api/sysinfo` and syncs
-    /// live `username`, `hostname`, and `platform` to any matching `ab_peers`.
-    ///
+    /// Live metadata is overlaid on peers at read time, after checking viewer access.
     /// Returns `Ok(true)` if the device was created or updated, or `Ok(false)` if
     /// rejected because the device does not exist and `!allow_unbound_register`, or
     /// because an existing device's bound `uuid` does not match `input.uuid`.
@@ -175,13 +173,13 @@ impl Store {
 
         let now = now_ts();
         let in_uuid = input.uuid.trim();
-        let in_hostname = input.hostname.trim();
-        let in_os_username = input.os_username.trim();
-        let in_os = input.os.trim();
+        let in_hostname = crate::store::truncate_chars(input.hostname.trim(), 255);
+        let in_os_username = crate::store::truncate_chars(input.os_username.trim(), 255);
+        let in_os = crate::store::truncate_chars(input.os.trim(), 255);
         let in_platform = normalize_platform(in_os);
-        let in_cpu = input.cpu.trim();
+        let in_cpu = crate::store::truncate_chars(input.cpu.trim(), 255);
         let in_memory = input.memory.trim();
-        let in_version = input.version.trim();
+        let in_version = crate::store::truncate_chars(input.version.trim(), 64);
         let in_ip = input.ip.trim();
 
         let tx = self.db().begin().await?;
@@ -265,21 +263,6 @@ impl Store {
             active.insert(&tx).await?;
         }
 
-        // An omitted field must leave each book's own value intact.
-        let mut peers = ab_peer::Entity::update_many()
-            .filter(ab_peer::Column::PeerId.eq(&clean_id))
-            .col_expr(ab_peer::Column::UpdatedAt, Expr::value(now));
-        for (column, value) in [
-            (ab_peer::Column::Username, in_os_username),
-            (ab_peer::Column::Hostname, in_hostname),
-            (ab_peer::Column::Platform, in_platform.as_str()),
-        ] {
-            if !value.is_empty() {
-                peers = peers.col_expr(column, Expr::value(value));
-            }
-        }
-        peers.exec(&tx).await?;
-
         tx.commit().await?;
         Ok(true)
     }
@@ -313,9 +296,7 @@ impl Store {
 
         let outcome = if let Some(ex) = existing {
             let ex_uuid = ex.uuid.trim();
-            // Reject explicit UUID spoofing, while still allowing legacy clients that omit
-            // `uuid` on heartbeat to maintain online presence without changing the stored UUID.
-            if !ex_uuid.is_empty() && !in_uuid.is_empty() && ex_uuid != in_uuid {
+            if !ex_uuid.is_empty() && ex_uuid != in_uuid {
                 tracing::warn!(
                     device_id = %clean_id,
                     "Rejected heartbeat due to UUID mismatch"
@@ -474,14 +455,14 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::AddABPeerInput;
+    use crate::store::{AddABPeerInput, entities::ab_peer};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
 
     #[tokio::test]
-    async fn sysinfo_updates_matching_address_books_once_and_preserves_empty_fields() {
+    async fn sysinfo_does_not_copy_private_metadata_into_stored_peers() {
         let mut store = Store::open(":memory:").await.unwrap();
         store
             .upsert_device_sysinfo(
@@ -538,14 +519,14 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(peer_queries.load(Ordering::Relaxed), 1);
+        assert_eq!(peer_queries.load(Ordering::Relaxed), 0);
 
         // Read the stored rows directly, since list_ab_peers overlays live device data.
         let peers = ab_peer::Entity::find().all(store.db()).await.unwrap();
         assert_eq!(peers.len(), 2);
         for peer in peers {
-            assert_eq!(peer.hostname, "new-host");
-            assert_eq!(peer.platform, "Linux");
+            assert_eq!(peer.hostname, "old-host");
+            assert_eq!(peer.platform, "Windows");
             assert_eq!(peer.username, peer.alias);
         }
     }

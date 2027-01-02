@@ -260,10 +260,15 @@ pub async fn update_audit(
         return Err(AppError::bad_request("Missing guid"));
     }
     let note = req.note.unwrap_or_default();
+    let note = if session.is_none() {
+        crate::store::truncate_chars(note.trim(), 2048)
+    } else {
+        note.trim()
+    };
     // Apply authorization on the UPDATE itself so concurrent changes in group
     // membership, device ownership or the note cannot invalidate a prior read.
     let mut update = Entity::update_many()
-        .col_expr(Column::Note, Expr::value(note.trim().to_owned()))
+        .col_expr(Column::Note, Expr::value(note))
         .filter(Column::Guid.eq(guid));
     if let Some(session) = session {
         if !session.user.is_admin {
@@ -288,6 +293,7 @@ pub async fn update_audit(
     } else {
         let now = crate::store::now_ts();
         update = update
+            .filter(Column::AuditType.is_in(["conn", "file"]))
             .filter(Column::Note.eq(""))
             .filter(Column::CreatedAt.between(now - 86_400, now));
     }
@@ -370,7 +376,13 @@ async fn record_audit_event(
     let mut route_reason = String::new();
     let mut read_only = false;
 
-    if audit_type == "conn" {
+    let managed_conn = audit_type == "conn"
+        && state
+            .store
+            .get_device_signaling_target(&device_id)
+            .await?
+            .is_some_and(|target| target.status == 1);
+    if managed_conn {
         // Resolve signaling-issued `conn_audit_ref` if echoed by the controlled peer
         let audit_ref = value_to_string(info.get("conn_audit_ref"));
         if !audit_ref.is_empty()
@@ -504,9 +516,8 @@ async fn record_audit_event(
         && raw_action.eq_ignore_ascii_case("new")
         && peer_id.is_empty()
         && peer_name.is_empty();
-    let should_notify_conn = audit_type == "conn"
-        && !action.eq_ignore_ascii_case("close")
-        && !is_preliminary_unauthed_new;
+    let should_notify_conn =
+        managed_conn && !action.eq_ignore_ascii_case("close") && !is_preliminary_unauthed_new;
     let notify_device_id = if should_notify_conn {
         device_id.clone()
     } else {
@@ -560,7 +571,7 @@ async fn record_audit_event(
         .await?;
 
     state.events.emit("audits");
-    if audit_type == "conn" {
+    if managed_conn {
         state.events.emit("conns");
     }
 

@@ -1,7 +1,8 @@
-use crate::error::{AppError, AppResult};
+use super::truncate_chars;
+use crate::error::AppResult;
 use crate::store::entities::{audit_log, device, device_group_access};
 use crate::store::{Store, clean_device_id, now_ts};
-use sea_orm::sea_query::{BinOper, Expr, Func, SimpleExpr};
+use sea_orm::sea_query::{Expr, Func, LikeExpr, SimpleExpr};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, EntityTrait, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
@@ -57,11 +58,12 @@ pub struct AuditQuery {
 }
 
 fn lower_like_expr(col: audit_log::Column, lower_pattern: &str) -> SimpleExpr {
-    SimpleExpr::Binary(
-        Box::new(SimpleExpr::from(Func::lower(Expr::col(col)))),
-        BinOper::Like,
-        Box::new(Expr::value(lower_pattern.to_string())),
-    )
+    use sea_orm::ExprTrait;
+    let escaped = lower_pattern
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_");
+    Expr::from(Func::lower(Expr::col(col))).like(LikeExpr::new(format!("%{escaped}%")).escape('\\'))
 }
 
 fn model_to_audit(m: audit_log::Model) -> AuditLog {
@@ -93,7 +95,7 @@ impl Store {
         &self,
         input: CreateAuditInput,
     ) -> AppResult<(String, bool)> {
-        let nonce = input.nonce.trim().to_string();
+        let nonce = truncate_chars(input.nonce.trim(), 128).to_owned();
         // Serialize only nonced deduplication in-process rather than hammering a global
         // SQL lock table on every audit insert.
         let _nonce_guard = if nonce.is_empty() {
@@ -124,12 +126,12 @@ impl Store {
             id: NotSet,
             guid: Set(guid.clone()),
             audit_type: Set(input.audit_type.trim().to_string()),
-            device_id: Set(device_id),
-            peer_id: Set(peer_id),
+            device_id: Set(truncate_chars(&device_id, 64).to_owned()),
+            peer_id: Set(truncate_chars(&peer_id, 64).to_owned()),
             conn_id: Set(input.conn_id),
             session_id: Set(input.session_id),
-            action: Set(input.action.trim().to_string()),
-            ip: Set(input.ip.trim().to_string()),
+            action: Set(truncate_chars(input.action.trim(), 64).to_owned()),
+            ip: Set(truncate_chars(input.ip.trim(), 64).to_owned()),
             info_json: Set(info_json),
             note: Set(input.note.trim().to_string()),
             nonce: Set(nonce),
@@ -137,23 +139,6 @@ impl Store {
         };
         active.insert(self.db()).await?;
         Ok((guid, true))
-    }
-
-    /// Updates the note on an existing audit log identified by `guid`.
-    pub async fn update_audit_note(&self, guid: &str, note: &str) -> AppResult<()> {
-        let guid = guid.trim();
-        if guid.is_empty() {
-            return Err(AppError::bad_request("Audit guid is required"));
-        }
-        audit_log::Entity::update_many()
-            .col_expr(
-                audit_log::Column::Note,
-                Expr::value(note.trim().to_string()),
-            )
-            .filter(audit_log::Column::Guid.eq(guid))
-            .exec(self.db())
-            .await?;
-        Ok(())
     }
 
     /// Lists recent audit logs (newest first).
@@ -286,23 +271,18 @@ impl Store {
             .filter(|s| !s.is_empty())
         {
             let lower = kw.to_lowercase();
-            let pattern = format!("%{lower}%");
             let mut kw_cond = Condition::any()
-                .add(lower_like_expr(audit_log::Column::DeviceId, &pattern))
-                .add(lower_like_expr(audit_log::Column::PeerId, &pattern))
-                .add(lower_like_expr(audit_log::Column::Ip, &pattern))
-                .add(lower_like_expr(audit_log::Column::Action, &pattern))
-                .add(lower_like_expr(audit_log::Column::Note, &pattern))
-                .add(lower_like_expr(audit_log::Column::InfoJson, &pattern));
+                .add(lower_like_expr(audit_log::Column::DeviceId, &lower))
+                .add(lower_like_expr(audit_log::Column::PeerId, &lower))
+                .add(lower_like_expr(audit_log::Column::Ip, &lower))
+                .add(lower_like_expr(audit_log::Column::Action, &lower))
+                .add(lower_like_expr(audit_log::Column::Note, &lower))
+                .add(lower_like_expr(audit_log::Column::InfoJson, &lower));
             let compact = clean_device_id(&lower);
             if !compact.is_empty() && compact != lower {
-                let compact_pattern = format!("%{compact}%");
                 kw_cond = kw_cond
-                    .add(lower_like_expr(
-                        audit_log::Column::DeviceId,
-                        &compact_pattern,
-                    ))
-                    .add(lower_like_expr(audit_log::Column::PeerId, &compact_pattern));
+                    .add(lower_like_expr(audit_log::Column::DeviceId, &compact))
+                    .add(lower_like_expr(audit_log::Column::PeerId, &compact));
             }
             select = select.filter(kw_cond);
         }

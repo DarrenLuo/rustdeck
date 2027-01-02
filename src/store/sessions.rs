@@ -209,9 +209,14 @@ impl Store {
         // Throttle last_used_at updates to at most once per 60s to avoid SQLite WAL
         // write amplification on every authenticated GET request.
         if now.saturating_sub(tok_model.last_used_at) >= 60 {
-            let mut active: token::ActiveModel = tok_model.into();
-            active.last_used_at = Set(now);
-            active.update(self.db()).await?;
+            token::Entity::update_many()
+                .col_expr(
+                    token::Column::LastUsedAt,
+                    sea_orm::sea_query::Expr::value(now),
+                )
+                .filter(token::Column::Id.eq(session_id))
+                .exec(self.db())
+                .await?;
         }
 
         Ok(TokenSession {
@@ -227,13 +232,6 @@ impl Store {
 
     pub async fn revoke_token(&self, token_str: &str) -> AppResult<()> {
         self.delete_token(token_str).await
-    }
-    pub async fn list_user_sessions(
-        &self,
-        user_id: i64,
-        current_token: &str,
-    ) -> AppResult<Vec<SessionInfo>> {
-        self.list_sessions(Some(user_id), current_token).await
     }
     pub async fn delete_token(&self, token_str: &str) -> AppResult<()> {
         let token_str = token_str.trim();
@@ -272,10 +270,13 @@ impl Store {
         }
 
         let user_ids: HashSet<i64> = tokens.iter().map(|t| t.user_id).collect();
-        let users = user::Entity::find()
-            .filter(user::Column::Id.is_in(user_ids))
-            .all(self.db())
-            .await?;
+        let users = super::find_in_batches(
+            self.db(),
+            user::Entity::find(),
+            user::Column::Id,
+            &user_ids.into_iter().collect::<Vec<_>>(),
+        )
+        .await?;
         let username_map: HashMap<i64, String> =
             users.into_iter().map(|u| (u.id, u.username)).collect();
 

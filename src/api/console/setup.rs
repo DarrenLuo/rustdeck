@@ -1,3 +1,4 @@
+use crate::crypto::constant_time_eq;
 use crate::{
     api::{AppState, ClientIp, UserPayload, parse_json_body},
     error::{AppError, AppResult},
@@ -80,17 +81,6 @@ fn normalize_setup_token(raw: &str) -> String {
         .filter(|c| !c.is_whitespace() && *c != '-')
         .map(|c| c.to_ascii_uppercase())
         .collect()
-}
-
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
 }
 
 #[derive(Debug, Deserialize)]

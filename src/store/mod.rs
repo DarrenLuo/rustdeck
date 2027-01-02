@@ -5,6 +5,7 @@ pub mod devices;
 pub mod entities;
 pub mod groups;
 pub mod live_conns;
+mod maintenance;
 pub mod migration;
 pub mod oidc;
 pub mod pat;
@@ -142,7 +143,23 @@ impl Store {
             opts.max_connections(max_c).min_connections(min_c);
         }
 
-        let db = Database::connect(opts).await?;
+        let mut attempts = 1;
+        let started = tokio::time::Instant::now();
+        let db = loop {
+            match Database::connect(opts.clone()).await {
+                Ok(db) => break db,
+                Err(sea_orm::DbErr::Conn(_))
+                    if !is_sqlite
+                        && attempts < 10
+                        && started.elapsed() < Duration::from_secs(18) =>
+                {
+                    tracing::warn!(attempts, "Database unavailable, retrying in 2 seconds");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    attempts += 1;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
 
         if db.get_database_backend() == DatabaseBackend::Sqlite {
             db.execute_unprepared("PRAGMA busy_timeout = 5000;").await?;
@@ -276,6 +293,34 @@ fn extract_sqlite_file_path(url: &str) -> Option<String> {
         return None;
     }
     Some(path_part.replace("%20", " "))
+}
+
+const QUERY_BATCH_SIZE: usize = 500;
+
+async fn find_in_batches<E: EntityTrait, T: Clone + Into<sea_orm::Value>>(
+    db: &impl ConnectionTrait,
+    query: sea_orm::Select<E>,
+    column: E::Column,
+    ids: &[T],
+) -> AppResult<Vec<E::Model>> {
+    let mut rows = Vec::new();
+    for batch in ids.chunks(QUERY_BATCH_SIZE) {
+        rows.extend(
+            query
+                .clone()
+                .filter(column.is_in(batch.iter().cloned()))
+                .all(db)
+                .await?,
+        );
+    }
+    Ok(rows)
+}
+
+pub(crate) fn truncate_chars(value: &str, limit: usize) -> &str {
+    match value.char_indices().nth(limit) {
+        Some((end, _)) => &value[..end],
+        None => value,
+    }
 }
 
 pub(crate) fn now_ts() -> i64 {

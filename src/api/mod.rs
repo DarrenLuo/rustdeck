@@ -776,6 +776,11 @@ async fn security_headers_middleware(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    if !is_api {
+        headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self' ws: wss:; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+        ));
+    }
     headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
     headers.insert(
         header::REFERRER_POLICY,
@@ -867,9 +872,18 @@ pub fn router(state: AppState) -> Router {
         .route("/api/sysinfo", post(device::sysinfo))
         .route("/api/sysinfo_ver", post(device::sysinfo_ver))
         .route("/api/heartbeat", post(device::heartbeat))
-        .route("/api/audit/conn", post(device::audit_conn))
-        .route("/api/audit/file", post(device::audit_file))
-        .route("/api/audit/alarm", post(device::audit_alarm))
+        .route(
+            "/api/audit/conn",
+            post(device::audit_conn).layer(DefaultBodyLimit::max(max_body_bytes.min(64 * 1024))),
+        )
+        .route(
+            "/api/audit/file",
+            post(device::audit_file).layer(DefaultBodyLimit::max(max_body_bytes.min(64 * 1024))),
+        )
+        .route(
+            "/api/audit/alarm",
+            post(device::audit_alarm).layer(DefaultBodyLimit::max(max_body_bytes.min(64 * 1024))),
+        )
         .route("/api/audit", put(device::update_audit))
         // RustDesk Accessible Groups / Users / Peers
         .route(

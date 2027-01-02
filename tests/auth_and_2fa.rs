@@ -174,6 +174,18 @@ async fn test_totp_2fa_native_login_recovery_and_admin_reset() {
         .collect();
     assert_eq!(recovery_codes.len(), 8);
 
+    for action in ["setup", "enable"] {
+        let (status, body, _) = post_json(
+            &app,
+            &format!("/api/console/2fa/{action}"),
+            Some(&admin_token),
+            Some(json!({"code":valid_totp})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.get("secret").is_none() && body.get("recovery_codes").is_none());
+    }
+
     // 4. Status check -> enabled: true, recovery_codes_remaining: 8
     let st = expect_ok_json(
         &app,
@@ -603,4 +615,36 @@ async fn test_login_rate_limit_and_sessions_management() {
     let rem_list = remaining["data"].as_array().unwrap();
     assert_eq!(rem_list.len(), 1);
     assert_eq!(rem_list[0]["is_current"], true);
+}
+
+#[tokio::test]
+async fn concurrent_challenge_attempts_reserve_exactly_five_slots() {
+    let (_, store) = common::setup_app_with_config(common::test_config()).await;
+    let admin = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let secret = store
+        .create_tfa_challenge(admin.id, "", "", "", "", "", 60)
+        .await
+        .unwrap();
+    let mut requests = tokio::task::JoinSet::new();
+    for _ in 0..20 {
+        let store = store.clone();
+        let secret = secret.clone();
+        requests.spawn(async move {
+            store
+                .consume_tfa_challenge_attempt(&secret)
+                .await
+                .unwrap()
+                .map(|c| c.attempts)
+        });
+    }
+    let mut reserved: Vec<_> = requests.join_all().await.into_iter().flatten().collect();
+    reserved.sort_unstable();
+    assert_eq!(reserved, [1, 2, 3, 4, 5]);
+    assert!(
+        store
+            .consume_tfa_challenge_attempt(&secret)
+            .await
+            .unwrap()
+            .is_none()
+    );
 }

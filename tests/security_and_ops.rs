@@ -109,6 +109,9 @@ async fn test_security_headers_and_trust_proxy_enforcement() {
         "https://console.example.com"
     );
 
+    let csp = headers[header::CONTENT_SECURITY_POLICY].to_str().unwrap();
+    assert!(csp.contains("script-src 'self';") && csp.contains("frame-ancestors 'none'"));
+
     // Disallowed CORS origin must not receive Access-Control-Allow-Origin
     let (status, evil_headers, _) = send_raw_with_headers(
         &app,
@@ -202,7 +205,7 @@ async fn test_security_headers_and_trust_proxy_enforcement() {
 async fn test_unbound_register_guard_and_uuid_spoof_protection() {
     let mut cfg = test_config();
     cfg.allow_unbound_register = false;
-    let (app, _store) = setup_app_with_config(cfg).await;
+    let (app, store) = setup_app_with_config(cfg).await;
 
     let admin_token = login_as(&app, "admin", "admin123456").await;
 
@@ -312,6 +315,36 @@ async fn test_unbound_register_guard_and_uuid_spoof_protection() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(text, "ID_NOT_FOUND");
 
+    let policy = store
+        .create_strategy("Heartbeat", "", &Default::default())
+        .await
+        .unwrap();
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        "/api/console/devices/444555666",
+        Some(&admin_token),
+        Some(json!({"strategy_id":policy.id})),
+    )
+    .await;
+    store.queue_disconnect("444555666", 44);
+    let (status, reply, _) =
+        post_heartbeat(&app, None, json!({"id":"444555666","uuid":"","conns":[77]})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(reply, json!({}));
+    let admin = store.get_user_by_username("admin").await.unwrap().unwrap();
+    assert!(
+        store
+            .list_active_connections(&admin, Duration::from_secs(90))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let (_, reply, _) =
+        post_heartbeat(&app, None, json!({"id":"444555666","uuid":"real-uuid"})).await;
+    assert_eq!(reply["disconnect"], json!([44]));
+    assert!(reply.get("strategy").is_some());
+
     // Spoofed heartbeat with mismatched UUID also must not corrupt device
     let (status, _, _) = post_heartbeat(
         &app,
@@ -348,6 +381,14 @@ async fn test_device_wol_and_watch_offline_fields() {
     let (app, store) = setup_app_with_config(test_config()).await;
     let admin_token = login_as(&app, "admin", "admin123456").await;
 
+    let (status, _, _) = post_json(
+        &app,
+        "/api/console/devices",
+        Some(&admin_token),
+        Some(json!({"id":"700100200","wol_broadcast":"127.0.0.1:9"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     // 1. Create device with hyphenated lowercase MAC, custom broadcast, and watch_offline=true
     let created = expect_ok_json(
         &app,
@@ -361,15 +402,23 @@ async fn test_device_wol_and_watch_offline_fields() {
             "note": "wakeable node",
             "add_to_ab": false,
             "mac_address": "aa-bb-cc-dd-ee-ff",
-            "wol_broadcast": "127.0.0.1:9",
+            "wol_broadcast": "192.0.2.255:9009",
             "watch_offline": true
         })),
     )
     .await;
     assert_eq!(created["mac_address"], "AA:BB:CC:DD:EE:FF");
-    assert_eq!(created["wol_broadcast"], "127.0.0.1:9");
+    assert_eq!(created["wol_broadcast"], "192.0.2.255:9009");
     assert_eq!(created["watch_offline"], true);
 
+    let (status, _, _) = put_json(
+        &app,
+        "/api/console/devices/700100200",
+        Some(&admin_token),
+        Some(json!({"wol_broadcast":"169.254.1.2:9"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
     // 2. Verify GET /api/console/devices returns canonical MAC & watch_offline
     let devs = expect_ok_json(
         &app,
@@ -386,7 +435,7 @@ async fn test_device_wol_and_watch_offline_fields() {
         .find(|d| d["id"] == "700100200")
         .expect("WOL-Server in list");
     assert_eq!(dev["mac_address"], "AA:BB:CC:DD:EE:FF");
-    assert_eq!(dev["wol_broadcast"], "127.0.0.1:9");
+    assert_eq!(dev["wol_broadcast"], "192.0.2.255:9009");
     assert_eq!(dev["watch_offline"], true);
 
     // Invalid MAC on update is rejected with 400
@@ -411,7 +460,7 @@ async fn test_device_wol_and_watch_offline_fields() {
     .await;
     assert_eq!(wol_resp["ok"], true);
     assert_eq!(wol_resp["mac_address"], "AA:BB:CC:DD:EE:FF");
-    assert_eq!(wol_resp["target"], "127.0.0.1:9");
+    assert_eq!(wol_resp["target"], "192.0.2.255:9009");
 
     // 4. Device without MAC returns 400 on WOL
     expect_ok_json(
@@ -542,6 +591,10 @@ async fn webhook_policy_and_provider_errors_are_enforced_at_delivery() {
     assert!(body.contains("errcode=40013"), "{body}");
     assert!(rx.try_recv().is_ok());
 
+    store
+        .record_heartbeat("123456", "bound", "", true)
+        .await
+        .unwrap();
     for _ in 0..2 {
         expect_ok_json(
             &app,
@@ -599,6 +652,45 @@ async fn audit_note_authorization_and_first_write_window() {
         )
         .await;
     }
+    for route in ["conn", "alarm", "file"] {
+        let (status, _, _) = post_json(
+            &app,
+            &format!("/api/audit/{route}"),
+            None,
+            Some(json!({"id":"500001","data":"x".repeat(65536)})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let unknown = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/audit/conn",
+        None,
+        Some(json!({"id":"unknown","conn_id":100,"action":"new","peer_id":"peer"})),
+    )
+    .await;
+    assert!(unknown["guid"].is_string());
+    assert!(store.get_live_conn_meta("unknown", 100).is_none());
+    let alarm = expect_ok_json(
+        &app,
+        Method::POST,
+        "/api/audit/alarm",
+        None,
+        Some(json!({"id":"500001","action":"alarm"})),
+    )
+    .await;
+    assert_eq!(
+        put_json(
+            &app,
+            "/api/audit",
+            None,
+            Some(json!({"guid":alarm["guid"],"note":"x"}))
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
     let make_note = |id| json!({"id":id, "action":"new"});
     let other = expect_ok_json(
         &app,
@@ -1709,7 +1801,7 @@ async fn test_cli_reset_password_reset_2fa_and_migrate_data() {
             "device_group_id": grp_id,
             "add_to_ab": false,
             "mac_address": "aa:bb:cc:11:22:33",
-            "wol_broadcast": "127.0.0.1:9",
+            "wol_broadcast": "192.0.2.255:9009",
             "watch_offline": true
         })),
     )
@@ -2565,7 +2657,7 @@ async fn test_cli_migrate_data_copies_all_20_tables() {
             "oidc.migrated",
             "OIDC User",
             "oidc@example.com",
-            &[],
+            None,
         )
         .await
         .unwrap();
@@ -2593,6 +2685,22 @@ async fn test_cli_migrate_data_copies_all_20_tables() {
         .await
         .unwrap();
 
+    // Exercise the page boundary and noncontiguous history IDs.
+    use sea_orm::{ConnectionTrait, Database};
+    let source = Database::connect(url_a.clone()).await.unwrap();
+    source.execute_unprepared(
+        "WITH RECURSIVE seq(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM seq WHERE n < 5001)
+         INSERT INTO audit_logs (id,guid,audit_type,device_id,peer_id,conn_id,session_id,action,ip,info_json,note,nonce,created_at)
+         SELECT n*2, 'event-'||n, 'conn', '314159265', '', 0, 0, 'open', '', '{}', '', '', n FROM seq"
+    ).await.unwrap();
+    source
+        .execute_unprepared(
+            "INSERT INTO device_status_events (id,device_id,status,ip,recorded_at)
+         SELECT id,'history-test','online','',created_at FROM audit_logs",
+        )
+        .await
+        .unwrap();
+    source.close().await.unwrap();
     drop(store_a);
 
     // Run migrate-data
@@ -2605,7 +2713,8 @@ async fn test_cli_migrate_data_copies_all_20_tables() {
     assert_eq!(counts.oidc_providers, 1);
     assert_eq!(counts.oidc_user_links, 1);
     assert_eq!(counts.api_tokens, 1);
-    assert_eq!(counts.device_status_events, 1);
+    assert_eq!(counts.device_status_events, 5002);
+    assert_eq!(counts.audit_logs, 5001);
     assert_eq!(counts.rendezvous_peers, 1);
 
     // Verify migrated DB B contains all rows & foreign key links intact

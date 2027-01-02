@@ -4,7 +4,8 @@ use super::{
 };
 use crate::crypto::{PURPOSE_AB_PASSWORD, SecretCipher};
 use crate::error::{AppError, AppResult};
-use crate::store::devices::Device;
+use crate::store::User;
+use crate::store::devices::{Device, peer_metadata_scope};
 use crate::store::entities::{ab_peer, device};
 use crate::store::{Store, clean_device_id, non_empty_or, normalize_platform, now_ts};
 use sea_orm::{
@@ -132,6 +133,14 @@ pub(super) async fn upsert_ab_peer_conn<C: ConnectionTrait>(
 
 impl Store {
     pub async fn list_ab_peers(&self, ab_guid: &str) -> AppResult<Vec<AbPeer>> {
+        self.list_ab_peers_for(ab_guid, None).await
+    }
+
+    pub(crate) async fn list_ab_peers_for(
+        &self,
+        ab_guid: &str,
+        viewer: Option<&User>,
+    ) -> AppResult<Vec<AbPeer>> {
         let ab_guid = ab_guid.trim();
         let peer_rows = ab_peer::Entity::find()
             .filter(ab_peer::Column::AbGuid.eq(ab_guid))
@@ -140,7 +149,7 @@ impl Store {
             .all(self.db())
             .await?;
 
-        self.hydrate_peers(peer_rows).await
+        self.hydrate_peers(peer_rows, viewer).await
     }
 
     pub async fn list_ab_peers_paginated(
@@ -148,6 +157,7 @@ impl Store {
         guid: &str,
         page: usize,
         page_size: usize,
+        viewer: &User,
     ) -> AppResult<(Vec<AbPeer>, u64)> {
         let q = ab_peer::Entity::find().filter(ab_peer::Column::AbGuid.eq(guid.trim()));
         let total = q.clone().count(self.db()).await?;
@@ -163,9 +173,13 @@ impl Store {
             .limit(size.min(total))
             .all(self.db())
             .await?;
-        Ok((self.hydrate_peers(rows).await?, total))
+        Ok((self.hydrate_peers(rows, Some(viewer)).await?, total))
     }
-    async fn hydrate_peers(&self, peer_rows: Vec<ab_peer::Model>) -> AppResult<Vec<AbPeer>> {
+    async fn hydrate_peers(
+        &self,
+        peer_rows: Vec<ab_peer::Model>,
+        viewer: Option<&User>,
+    ) -> AppResult<Vec<AbPeer>> {
         if peer_rows.is_empty() {
             return Ok(Vec::new());
         }
@@ -177,17 +191,18 @@ impl Store {
             .into_iter()
             .collect();
 
-        let mut device_map = HashMap::new();
-        for ids in peer_ids.chunks(500) {
-            device_map.extend(
-                device::Entity::find()
-                    .filter(device::Column::DeviceId.is_in(ids.iter().cloned()))
-                    .all(self.db())
-                    .await?
-                    .into_iter()
-                    .map(|d| (d.device_id.clone(), d)),
-            );
+        let mut devices = device::Entity::find();
+        if let Some(user) = viewer
+            && !user.is_admin
+        {
+            devices = devices.filter(peer_metadata_scope(user.id));
         }
+        let device_map: HashMap<_, _> =
+            crate::store::find_in_batches(self.db(), devices, device::Column::DeviceId, &peer_ids)
+                .await?
+                .into_iter()
+                .map(|d| (d.device_id.clone(), d))
+                .collect();
 
         let mut peers = Vec::with_capacity(peer_rows.len());
         for p in peer_rows {
@@ -457,11 +472,13 @@ impl Store {
         }
 
         let tx = self.db().begin().await?;
-        ab_peer::Entity::delete_many()
-            .filter(ab_peer::Column::AbGuid.eq(ab_guid))
-            .filter(ab_peer::Column::PeerId.is_in(clean_ids))
-            .exec(&tx)
-            .await?;
+        for batch in clean_ids.chunks(crate::store::QUERY_BATCH_SIZE) {
+            ab_peer::Entity::delete_many()
+                .filter(ab_peer::Column::AbGuid.eq(ab_guid))
+                .filter(ab_peer::Column::PeerId.is_in(batch.iter().cloned()))
+                .exec(&tx)
+                .await?;
+        }
         tx.commit().await?;
         Ok(())
     }

@@ -2,7 +2,7 @@ use super::deserialize_double_option;
 use crate::{
     api::{AppState, AuthSession, parse_json_body, parse_optional_json_body},
     error::{AppError, AppResult},
-    store::{AddABPeerInput, Device, SHARE_RULE_READ_WRITE, UpdateDeviceInput, clean_device_id},
+    store::{AddABPeerInput, Device, UpdateDeviceInput, clean_device_id},
 };
 use axum::{
     Json,
@@ -89,6 +89,14 @@ pub async fn list_devices(
     Ok(Json(json!({ "data": devices })))
 }
 
+fn validate_broadcast(raw: Option<String>) -> AppResult<Option<String>> {
+    raw.map(|addr| {
+        crate::wol::resolve_broadcast_target(&addr)?;
+        Ok(addr.trim().to_owned())
+    })
+    .transpose()
+}
+
 fn normalize_optional_mac(raw: Option<String>) -> AppResult<Option<String>> {
     match raw {
         None => Ok(None),
@@ -117,7 +125,7 @@ pub async fn create_device(
     }
 
     let mac_address = normalize_optional_mac(req.mac_address)?;
-    let wol_broadcast = req.wol_broadcast.map(|s| s.trim().to_string());
+    let wol_broadcast = validate_broadcast(req.wol_broadcast)?;
     let watch_offline = req.watch_offline;
 
     let (user_id, group_id) = if session.user.is_admin {
@@ -207,7 +215,7 @@ pub async fn update_device(
 
     let req: UpdateDeviceRequest = parse_json_body(&body)?;
     let mac_address = normalize_optional_mac(req.mac_address)?;
-    let wol_broadcast = req.wol_broadcast.map(|s| s.trim().to_string());
+    let wol_broadcast = validate_broadcast(req.wol_broadcast)?;
 
     let input = if session.user.is_admin {
         UpdateDeviceInput {
@@ -239,7 +247,10 @@ pub async fn update_device(
         .store
         .update_device(&device_id, input, timeout)
         .await?;
-    if updated.status != 1 {
+    if updated.status != 1
+        || existing.user_id != updated.user_id
+        || existing.device_group_id != updated.device_group_id
+    {
         state.remote_manager.kick_sessions_by_device(&device_id);
     }
     Ok(Json(updated))
@@ -252,10 +263,13 @@ pub async fn claim_device(
 ) -> AppResult<Json<Device>> {
     let device_id = clean_device_id(&id);
     let timeout = state.config.online_timeout();
-    let updated = state
+    let (updated, changed_owner) = state
         .store
         .claim_device_atomic(&session.user, &device_id, timeout)
         .await?;
+    if changed_owner {
+        state.remote_manager.kick_sessions_by_device(&device_id);
+    }
 
     state
         .store
@@ -295,12 +309,7 @@ pub async fn add_device_to_ab(
         .filter(|s| !s.is_empty())
     {
         Some(guid) => {
-            let (_ab, rule) = state.store.check_ab_permission(guid, &session.user).await?;
-            if rule < SHARE_RULE_READ_WRITE {
-                return Err(AppError::forbidden(
-                    "No write permission for target address book",
-                ));
-            }
+            crate::api::ab::check_peer_write(&state, &session.user, guid, &device_id).await?;
             guid.to_string()
         }
         None => state.store.ensure_personal_ab(session.user.id).await?.guid,
@@ -719,7 +728,10 @@ pub async fn batch_devices(
 
         match result {
             Ok(()) => {
-                if (action == "set_status" && req.status == Some(0)) || action == "delete" {
+                if (action == "set_status" && req.status == Some(0))
+                    || action == "delete"
+                    || (action == "assign_group" && req.group_id != Some(existing.device_group_id))
+                {
                     state.remote_manager.kick_sessions_by_device(&device_id);
                 }
                 succeeded.push(device_id);

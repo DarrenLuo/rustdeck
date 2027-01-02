@@ -30,35 +30,7 @@ pub struct AbPageQuery {
 }
 
 #[derive(Debug, Default, Deserialize)]
-struct AddPeerPayload {
-    #[serde(default)]
-    id: Option<String>,
-    #[serde(default)]
-    hash: Option<String>,
-    #[serde(default)]
-    password: Option<String>,
-    #[serde(default)]
-    username: Option<String>,
-    #[serde(default)]
-    hostname: Option<String>,
-    #[serde(default)]
-    platform: Option<String>,
-    #[serde(default)]
-    alias: Option<String>,
-    #[serde(default)]
-    tags: Option<Vec<Value>>,
-    #[serde(default)]
-    note: Option<String>,
-    #[serde(default, rename = "forceAlwaysRelay")]
-    force_always_relay: Option<Value>,
-    #[serde(default, rename = "rdpPort")]
-    rdp_port: Option<String>,
-    #[serde(default, rename = "rdpUsername")]
-    rdp_username: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct UpdatePeerPayload {
+struct PeerPayload {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
@@ -105,7 +77,7 @@ struct TagRenamePayload {
 struct LegacyAbInnerPayload {
     #[serde(default)]
     tags: Option<Vec<Value>>,
-    peers: Vec<AddPeerPayload>,
+    peers: Vec<PeerPayload>,
     #[serde(default)]
     tag_colors: Option<Value>,
 }
@@ -169,7 +141,7 @@ pub async fn list_peers(
     let (page, page_size) = parse_page_params(query.current.as_deref(), query.page_size.as_deref());
     let (data, total) = state
         .store
-        .list_ab_peers_paginated(guid, page, page_size)
+        .list_ab_peers_paginated(guid, page, page_size, &session.user)
         .await?;
 
     Ok(Json(json!({
@@ -195,22 +167,38 @@ pub async fn list_tags(
     Ok(Json(tags))
 }
 
+pub(super) async fn check_peer_write(
+    state: &AppState,
+    user: &crate::store::User,
+    guid: &str,
+    id: &str,
+) -> AppResult<()> {
+    let (ab, rule) = state.store.check_ab_permission(guid, user).await?;
+    if rule < SHARE_RULE_READ_WRITE {
+        return Err(AppError::forbidden("No write permission for address book"));
+    }
+    if !ab.is_personal
+        && !user.is_admin
+        && let Some(device) = state.store.get_device_signaling_target(id).await?
+        && device.user_id != Some(user.id)
+        && !state.store.can_user_manage_device(user, id).await?
+    {
+        return Err(AppError::forbidden(
+            "Device management permission required to share this peer",
+        ));
+    }
+    Ok(())
+}
+
 pub async fn add_peer(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
     Path(guid): Path<String>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
-    let (_ab, rule) = state
-        .store
-        .check_ab_permission(&guid, &session.user)
-        .await?;
-    if rule < SHARE_RULE_READ_WRITE {
-        return Err(AppError::forbidden("No write permission for address book"));
-    }
-
-    let req: AddPeerPayload = parse_json_body(&body)?;
+    let req: PeerPayload = parse_json_body(&body)?;
     let input = req.into_add_input()?;
+    check_peer_write(&state, &session.user, &guid, &input.id).await?;
     state.store.upsert_ab_peer(&guid, input).await?;
 
     // CRITICAL: RustDesk `_jsonDecodeActionResp` treats any non-empty body as an error!
@@ -223,20 +211,13 @@ pub async fn update_peer(
     Path(guid): Path<String>,
     body: Bytes,
 ) -> AppResult<impl IntoResponse> {
-    let (_ab, rule) = state
-        .store
-        .check_ab_permission(&guid, &session.user)
-        .await?;
-    if rule < SHARE_RULE_READ_WRITE {
-        return Err(AppError::forbidden("No write permission for address book"));
-    }
-
-    let req: UpdatePeerPayload = parse_json_body(&body)?;
+    let req: PeerPayload = parse_json_body(&body)?;
     let id = clean_device_id(req.id.as_deref().unwrap_or(""));
     if id.is_empty() {
         return Err(AppError::bad_request("Missing peer id"));
     }
 
+    check_peer_write(&state, &session.user, &guid, &id).await?;
     let input = UpdateABPeerInput {
         id,
         hash: req.hash,
@@ -400,7 +381,10 @@ pub async fn legacy_get(
     AuthSession(session): AuthSession,
 ) -> AppResult<Json<Value>> {
     let ab = state.store.ensure_personal_ab(session.user.id).await?;
-    let peers = state.store.list_ab_peers(&ab.guid).await?;
+    let peers = state
+        .store
+        .list_ab_peers_for(&ab.guid, Some(&session.user))
+        .await?;
     let tags = state.store.list_ab_tags(&ab.guid).await?;
 
     let tag_names: Vec<String> = tags.iter().map(|t| t.name.clone()).collect();
@@ -479,7 +463,7 @@ pub async fn legacy_post(
     Ok((StatusCode::OK, ""))
 }
 
-impl AddPeerPayload {
+impl PeerPayload {
     fn into_add_input(self) -> AppResult<AddABPeerInput> {
         let id = clean_device_id(self.id.as_deref().unwrap_or(""));
         if id.is_empty() {

@@ -7,7 +7,7 @@ use crate::{
     api::{AppState, AuthSession, ClientIp, UserPayload, console::require_admin, parse_json_body},
     error::{AppError, AppResult},
     notify,
-    oidc::{NativeAuthComplete, OidcFlowKind, build_authorization_url, percent_encode},
+    oidc::{OidcFlowKind, VerifiedLogin, build_authorization_url, percent_encode},
     store::{CreateAuditInput, LoginDeviceUpsert, UpsertOidcProviderInput, clean_device_id},
 };
 use axum::{
@@ -190,11 +190,11 @@ pub async fn web_exchange(
         .find_map(|pair| pair.trim_start().strip_prefix("rustdeck_oidc_nonce="))
         .ok_or_else(invalid)?;
     let secure = resolve_public_base_url(&headers, &state.config, None)?.starts_with("https://");
-    let (access_token, user) = state
+    let login = state
         .oidc_flows
         .consume_web_exchange(&req.code, browser_nonce)
         .ok_or_else(invalid)?;
-    state.metrics.record_login_success();
+    let (access_token, user) = finish_login(&state, login).await?;
     Ok((
         [(header::SET_COOKIE, nonce_cookie("", secure, 0))],
         Json(json!({ "access_token": access_token, "user": user })),
@@ -439,7 +439,7 @@ pub async fn callback(
         }
     };
 
-    let user = match state
+    let (user, was_admin) = match state
         .store
         .resolve_or_provision_oidc_user(
             &provider,
@@ -447,7 +447,7 @@ pub async fn callback(
             &identity.username,
             &identity.display_name,
             &identity.email,
-            &identity.groups,
+            identity.groups.as_deref(),
         )
         .await
     {
@@ -455,7 +455,54 @@ pub async fn callback(
         Err(err) => return fail_response(err.to_string()),
     };
 
-    let (eff_device_id, eff_device_uuid, eff_device_name, eff_device_os, eff_ip) = match &flow.kind
+    if was_admin && !user.is_admin {
+        state.remote_manager.kick_sessions_by_user(user.id);
+    }
+    let login = VerifiedLogin {
+        user_id: user.id,
+        provider_name: provider.name,
+        kind: flow.kind.clone(),
+        client_ip,
+    };
+    match &flow.kind {
+        OidcFlowKind::Web { browser_nonce } => {
+            let Some(code) = state
+                .oidc_flows
+                .issue_web_exchange(browser_nonce.clone(), login)
+            else {
+                return fail_response("Too many pending OIDC exchanges".to_owned());
+            };
+            Redirect::temporary(&format!("/#oidc_code={code}")).into_response()
+        }
+        OidcFlowKind::Native { poll_code, .. } => {
+            if !state.oidc_flows.complete_native_poll(poll_code, Ok(login)) {
+                return fail_response("Native sign-in expired. Please try again.".into());
+            }
+            render_native_callback_html(
+                true,
+                "Sign-In Complete",
+                "You are now signed in to RustDeck. You may close this browser tab and return to the RustDesk app.",
+            ).into_response()
+        }
+    }
+}
+
+// Only issue a persistent session after the browser nonce or native device binding
+// has been checked and the short-lived completion has been consumed.
+async fn finish_login(state: &AppState, login: VerifiedLogin) -> AppResult<(String, UserPayload)> {
+    let provider = state
+        .store
+        .get_oidc_provider_by_name(&login.provider_name)
+        .await?
+        .filter(|p| p.enabled)
+        .ok_or_else(|| AppError::forbidden("OIDC provider is disabled or removed"))?;
+    let user = state.store.get_user_by_id(login.user_id).await?;
+    if user.status != 1 {
+        return Err(AppError::forbidden("User account is disabled"));
+    }
+    let is_web = matches!(login.kind, OidcFlowKind::Web { .. });
+    let client_ip = login.client_ip;
+    let (eff_device_id, eff_device_uuid, eff_device_name, eff_device_os, eff_ip) = match &login.kind
     {
         OidcFlowKind::Web { .. } => (
             String::new(),
@@ -484,7 +531,7 @@ pub async fn callback(
         ),
     };
 
-    let token = match state
+    let token = state
         .store
         .create_token_with_meta(
             user.id,
@@ -495,11 +542,7 @@ pub async fn callback(
             &eff_ip,
             state.config.token_ttl_days(),
         )
-        .await
-    {
-        Ok(t) => t,
-        Err(err) => return fail_response(format!("Failed to issue session token: {err}")),
-    };
+        .await?;
 
     if !eff_device_id.is_empty()
         && let Ok(Some(dev)) = state
@@ -521,52 +564,6 @@ pub async fn callback(
             .ensure_device_in_personal_ab(user.id, &dev)
             .await;
     }
-
-    let response = match &flow.kind {
-        OidcFlowKind::Web { browser_nonce } => {
-            let Some(code) = state.oidc_flows.issue_web_exchange(
-                browser_nonce.clone(),
-                token.clone(),
-                UserPayload::from(&user),
-            ) else {
-                let _ = state.store.revoke_token(&token).await;
-                return fail_response("Too many pending OIDC exchanges".to_owned());
-            };
-            Redirect::temporary(&format!("/#oidc_code={code}")).into_response()
-        }
-        OidcFlowKind::Native { poll_code, .. } => {
-            let user_payload = UserPayload::from(&user);
-            let user_val = json!({
-                "name": user_payload.name,
-                "display_name": user_payload.display_name,
-                "email": user_payload.email,
-                "note": user_payload.note,
-                "avatar": user_payload.avatar,
-                "status": user_payload.status,
-                "is_admin": user_payload.is_admin,
-                "info": {},
-                "third_auth_type": provider.name,
-            });
-            if !state.oidc_flows.complete_native_poll(
-                poll_code,
-                Ok(NativeAuthComplete {
-                    access_token: token.clone(),
-                    token_type: "access_token".to_string(),
-                    user: user_val,
-                }),
-            ) {
-                let _ = state.store.revoke_token(&token).await;
-                return fail_response("Native sign-in expired. Please try again.".into());
-            }
-            state.metrics.record_login_success();
-            render_native_callback_html(
-                true,
-                "Sign-In Complete",
-                "You are now signed in to RustDeck. You may close this browser tab and return to the RustDesk app.",
-            )
-            .into_response()
-        }
-    };
 
     let _ = state
         .store
@@ -613,7 +610,8 @@ pub async fn callback(
         "OIDC authentication succeeded"
     );
 
-    response
+    state.metrics.record_login_success();
+    Ok((token, UserPayload::from(user)))
 }
 
 /// `GET /api/oidc/auth-query` — Official RustDesk native client OIDC polling endpoint.
@@ -636,7 +634,25 @@ pub async fn native_auth_query(
         .oidc_flows
         .poll_native(&params.code, &clean_id, params.uuid.trim())
     {
-        Ok(Some(auth_body)) => Ok(Json(auth_body).into_response()),
+        Ok(Some(login)) => {
+            let provider_name = login.provider_name.clone();
+            let (access_token, user_payload) = finish_login(&state, login).await?;
+            let user_val = json!({
+                "name": user_payload.name,
+                "display_name": user_payload.display_name,
+                "email": user_payload.email,
+                "note": user_payload.note,
+                "avatar": user_payload.avatar,
+                "status": user_payload.status,
+                "is_admin": user_payload.is_admin,
+                "info": {},
+                "third_auth_type": provider_name,
+            });
+            Ok(Json(
+                json!({"access_token": access_token, "type": "access_token", "user": user_val}),
+            )
+            .into_response())
+        }
         Ok(None) => Ok(Json(json!({ "error": "No authed oidc is found" })).into_response()),
         Err(msg) => Ok(Json(json!({ "error": msg })).into_response()),
     }
@@ -674,7 +690,13 @@ pub async fn admin_update_provider(
 ) -> AppResult<Json<Value>> {
     require_admin(&session)?;
     let req: UpsertOidcProviderInput = parse_json_body(&body)?;
-    let updated = state.store.update_oidc_provider(id, req).await?;
+    let (updated, previous_issuer) = state.store.update_oidc_provider(id, req).await?;
+    state
+        .oidc_flows
+        .invalidate_provider_caches(&previous_issuer);
+    if updated.issuer != previous_issuer {
+        state.oidc_flows.invalidate_provider_caches(&updated.issuer);
+    }
     Ok(Json(json!(updated)))
 }
 
@@ -684,6 +706,7 @@ pub async fn admin_delete_provider(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     require_admin(&session)?;
-    state.store.delete_oidc_provider(id).await?;
+    let issuer = state.store.delete_oidc_provider(id).await?;
+    state.oidc_flows.invalidate_provider_caches(&issuer);
     Ok(Json(json!({ "ok": true })))
 }

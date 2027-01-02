@@ -616,3 +616,106 @@ async fn test_shared_ab_and_device_group_permissions_across_users() {
         "explicit null device_group_id must clear group"
     );
 }
+
+#[tokio::test]
+async fn full_control_cannot_delegate_managed_peers_or_edit_shares() {
+    let (app, store) = common::setup_app_with_config(common::test_config()).await;
+    let admin = store.get_user_by_username("admin").await.unwrap().unwrap();
+    let editor = store
+        .create_user("editor", "password", "", "", "", false)
+        .await
+        .unwrap();
+    let token = login_as(&app, "editor", "password").await;
+    let shared = store
+        .create_shared_address_book(
+            admin.id,
+            "Fleet",
+            "",
+            "",
+            &[rustdeck::store::AddressBookShare {
+                user_id: editor.id,
+                username: editor.username.clone(),
+                rule: rustdeck::store::SHARE_RULE_FULL_CONTROL,
+            }],
+        )
+        .await
+        .unwrap();
+    let guid = &shared.guid;
+    let id = "987654321";
+    store
+        .create_manual_device(
+            id,
+            "private-host",
+            "Linux",
+            "",
+            Some(admin.id),
+            None,
+            std::time::Duration::from_secs(90),
+        )
+        .await
+        .unwrap();
+    for (method, action) in [(Method::POST, "add"), (Method::PUT, "update")] {
+        let (status, _, _) = common::send_json(
+            &app,
+            method,
+            &format!("/api/ab/peer/{action}/{guid}"),
+            Some(&token),
+            Some(json!({"id":id})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    let url = format!("/api/console/address-books/{guid}");
+    let (status, _, _) = common::put_json(
+        &app,
+        &url,
+        Some(&token),
+        Some(json!({"name":"Fleet", "shares":[]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    expect_ok_json(
+        &app,
+        Method::PUT,
+        &url,
+        Some(&token),
+        Some(json!({"name":"Renamed"})),
+    )
+    .await;
+    assert!(
+        store
+            .resolve_web_remote_access(&editor, id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let personal = store.ensure_personal_ab(editor.id).await.unwrap();
+    let path = format!("/api/ab/peer/add/{}", personal.guid);
+    expect_ok_empty_json(
+        &app,
+        Method::POST,
+        &path,
+        Some(&token),
+        Some(json!({"id":id,"hostname":"local-alias"})),
+    )
+    .await;
+    let peers = fetch_ab_peers(&app, &token, &personal.guid).await;
+    let peer = find_peer(&peers, id);
+    assert_eq!(peer["same_server"], false);
+    assert_eq!(peer["hostname"], "local-alias");
+    assert_eq!(peer["platform"], "");
+
+    let admin_token = login_as(&app, "admin", "admin123456").await;
+    expect_ok_empty_json(
+        &app,
+        Method::POST,
+        &format!("/api/ab/peer/add/{guid}"),
+        Some(&admin_token),
+        Some(json!({"id":id})),
+    )
+    .await;
+    let visible = fetch_ab_peers(&app, &token, &personal.guid).await;
+    assert_eq!(find_peer(&visible, id)["hostname"], "private-host");
+    assert_eq!(find_peer(&visible, id)["same_server"], true);
+}

@@ -1,6 +1,6 @@
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{device, device_group, strategy};
-use crate::store::{Store, clean_device_id, now_ts};
+use crate::store::{Store, now_ts};
 use sea_orm::sea_query::Expr;
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait,
@@ -331,50 +331,6 @@ impl Store {
             AppError::internal(format!("Invalid options for strategy {id}: {err}"))
         })?;
         Ok(Some((revision, sanitize_strategy_options(&options))))
-    }
-
-    /// Resolves the effective strategy for `device_id`: direct device assignment
-    /// takes precedence, falling back to its device group's strategy.
-    pub async fn get_effective_strategy_for_device(
-        &self,
-        device_id: &str,
-    ) -> AppResult<Option<Strategy>> {
-        let clean_id = clean_device_id(device_id);
-        if clean_id.is_empty() {
-            return Ok(None);
-        }
-
-        let Some(dev) = device::Entity::find()
-            .filter(device::Column::DeviceId.eq(&clean_id))
-            .one(self.db())
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        let effective_id = if let Some(sid) = dev.strategy_id {
-            Some(sid)
-        } else if let Some(gid) = dev.device_group_id {
-            device_group::Entity::find_by_id(gid)
-                .one(self.db())
-                .await?
-                .and_then(|g| g.strategy_id)
-        } else {
-            None
-        };
-
-        let Some(strategy_id) = effective_id else {
-            return Ok(None);
-        };
-
-        let Some(model) = strategy::Entity::find_by_id(strategy_id)
-            .one(self.db())
-            .await?
-        else {
-            return Ok(None);
-        };
-
-        Ok(Some(hydrate_strategy(self.db(), model).await?))
     }
 }
 

@@ -42,6 +42,7 @@ async fn test_multi_db_compat_and_v100_features() {
         "sqlite"
     };
 
+    let db_url = cfg.effective_database_url();
     let (app, store) = setup_app_with_config(cfg).await;
     let admin_token = login_as(&app, "admin", "admin123456").await;
 
@@ -393,15 +394,15 @@ async fn test_multi_db_compat_and_v100_features() {
         .unwrap()
         .unwrap();
     assert_eq!(provider.client_secret, secret);
-    let linked = store
-        .resolve_or_provision_oidc_user(&provider, "Subject", "ci1", "", "", &[])
+    let (linked, _) = store
+        .resolve_or_provision_oidc_user(&provider, "Subject", "ci1", "", "", None)
         .await
         .unwrap();
     match store
-        .resolve_or_provision_oidc_user(&provider, "subject", "ci2", "", "", &[])
+        .resolve_or_provision_oidc_user(&provider, "subject", "ci2", "", "", None)
         .await
     {
-        Ok(other) => assert_ne!(other.id, linked.id),
+        Ok((other, _)) => assert_ne!(other.id, linked.id),
         Err(rustdeck::error::AppError::Forbidden(_)) => {}
         Err(error) => panic!("Unexpected OIDC error {error}"),
     }
@@ -424,6 +425,108 @@ async fn test_multi_db_compat_and_v100_features() {
     let backup = store.export_backup_with_options(false).await.unwrap();
     assert!(backup.secrets_redacted);
     assert!(backup.webhooks.iter().all(|w| w.secret.is_empty()));
+    let report = store.import_backup(backup, admin.id).await.unwrap();
+    assert_eq!(report.devices, 2);
+    assert_eq!(store.get_webhook(hook.id).await.unwrap().secret, secret);
+    store.cleanup_expired_records(30).await.unwrap();
+    let next = rustdeck::crypto::SecretCipher::from_master_key_str(&"34".repeat(32)).unwrap();
+    let rotated = store
+        .reencrypt_all_secrets_with_options(store.cipher(), &next, false)
+        .await
+        .unwrap();
+    assert!(rotated.webhooks > 0 && rotated.ab_peers > 0 && rotated.oidc_providers > 0);
+    let store = store.with_cipher(next);
+    assert_eq!(store.get_webhook(hook.id).await.unwrap().secret, secret);
+    assert_eq!(
+        store.list_ab_peers(&book.guid).await.unwrap()[0].password,
+        secret
+    );
+
+    for invalid in ["a".repeat(65), "bad\u{0007}name".into()] {
+        assert!(matches!(
+            store
+                .create_user(&invalid, "pass1234", "", "", "", false)
+                .await,
+            Err(rustdeck::error::AppError::BadRequest(_))
+        ));
+    }
+    let long = "\u{754c}".repeat(300);
+    store
+        .record_audit(rustdeck::store::CreateAuditInput {
+            audit_type: "alarm".into(),
+            device_id: long.clone(),
+            peer_id: long.clone(),
+            action: long.clone(),
+            ip: long.clone(),
+            nonce: long.clone(),
+            note: r"literal_%\suffix".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let (logs, total) = store
+        .list_audit_logs_paginated(AuditQuery {
+            keyword: Some(r"_%\".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, 1);
+    for field in [
+        &logs[0].device_id,
+        &logs[0].peer_id,
+        &logs[0].action,
+        &logs[0].ip,
+    ] {
+        assert_eq!(field.chars().count(), 64);
+    }
+    store
+        .upsert_device_sysinfo(
+            rustdeck::store::SysinfoUpsert {
+                device_id: "880000002".into(),
+                uuid: "mu-2".into(),
+                hostname: long.clone(),
+                os_username: long.clone(),
+                os: long.clone(),
+                cpu: long.clone(),
+                version: long,
+                ..Default::default()
+            },
+            false,
+        )
+        .await
+        .unwrap();
+    let device = store
+        .get_device_by_device_id("880000002", Duration::from_secs(90))
+        .await
+        .unwrap();
+    for field in [
+        &device.hostname,
+        &device.os_username,
+        &device.os,
+        &device.cpu,
+    ] {
+        assert_eq!(field.chars().count(), 255);
+    }
+    assert_eq!(device.version.chars().count(), 64);
+
+    // Exercise the driver's real constraint error, bypassing store-level prechecks.
+    use sea_orm::{ConnectOptions, ConnectionTrait, Database};
+    let mut options = ConnectOptions::new(rustdeck::config::normalize_database_url(&db_url));
+    options.max_connections(1);
+    let db = Database::connect(options).await.unwrap();
+    db.execute_unprepared("CREATE TEMPORARY TABLE unique_test (id INTEGER PRIMARY KEY)")
+        .await
+        .unwrap();
+    let insert = "INSERT INTO unique_test (id) VALUES (1)";
+    db.execute_unprepared(insert).await.unwrap();
+    let error = db.execute_unprepared(insert).await.unwrap_err();
+    assert!(matches!(
+        rustdeck::error::AppError::from(error),
+        rustdeck::error::AppError::Conflict(_)
+    ));
+    db.close().await.unwrap();
+
     store
         .list_audit_logs_paginated(AuditQuery {
             allowed_device_ids: Some((880000001..880000501).map(|i| i.to_string()).collect()),

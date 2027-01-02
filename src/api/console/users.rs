@@ -105,7 +105,7 @@ pub async fn update_user(
     let new_password = req.password.filter(|p| !p.is_empty());
     let password_changed = new_password.is_some();
 
-    let user = state
+    let (user, was_admin) = state
         .store
         .update_user(
             id,
@@ -119,7 +119,10 @@ pub async fn update_user(
             },
         )
         .await?;
-    if user.status != 1 || password_changed {
+    if user.status != 1 {
+        state.remote_manager.kick_sessions_by_share_creator(user.id);
+    }
+    if user.status != 1 || password_changed || (was_admin && !user.is_admin) {
         state.remote_manager.kick_sessions_by_user(user.id);
     }
     Ok(Json(user))
@@ -136,6 +139,7 @@ pub async fn delete_user(
     }
     state.store.delete_user(id).await?;
     state.remote_manager.kick_sessions_by_user(id);
+    state.remote_manager.kick_sessions_by_share_creator(id);
     Ok(Json(json!({ "ok": true })))
 }
 

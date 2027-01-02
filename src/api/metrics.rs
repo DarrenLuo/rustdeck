@@ -6,6 +6,7 @@
 //! 3. `Authorization: Bearer <rdk_pat_...>` carrying `metrics:read` (or `admin`) scope
 //! 4. Interactive admin Bearer token
 
+use crate::crypto::constant_time_eq;
 use crate::{
     api::{AppState, ClientIp, extract_bearer_token},
     error::{AppError, AppResult},
@@ -16,17 +17,6 @@ use axum::{
     http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
-
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
 
 pub async fn prometheus_metrics(
     State(state): State<AppState>,

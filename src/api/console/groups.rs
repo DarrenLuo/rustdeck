@@ -27,17 +27,11 @@ struct GroupUpsertRequest {
     #[serde(default)]
     watermark_enabled: Option<bool>,
     /// `None` = omitted (keep existing on update), `Some(None)` = clear, `Some(Some(id))` = bind.
-    #[serde(default, deserialize_with = "deserialize_optional_nullable_i64")]
+    #[serde(
+        default,
+        deserialize_with = "crate::api::console::deserialize_double_option"
+    )]
     relay_node_id: Option<Option<i64>>,
-}
-
-fn deserialize_optional_nullable_i64<'de, D>(
-    deserializer: D,
-) -> Result<Option<Option<i64>>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    Ok(Some(Option::<i64>::deserialize(deserializer)?))
 }
 
 fn resolve_members(req: &GroupUpsertRequest) -> Vec<DeviceGroupMember> {
@@ -97,6 +91,14 @@ pub async fn create_group(
     Ok(Json(group))
 }
 
+fn role_rank(role: &str) -> u8 {
+    match role {
+        crate::store::GROUP_ROLE_MANAGE => 2,
+        GROUP_ROLE_CONTROL => 1,
+        _ => 0,
+    }
+}
+
 pub async fn update_group(
     State(state): State<AppState>,
     AuthSession(session): AuthSession,
@@ -110,7 +112,7 @@ pub async fn update_group(
         return Err(AppError::bad_request("Group name is required"));
     }
     let members = resolve_members(&req);
-    let group = state
+    let (group, previous) = state
         .store
         .update_device_group_full(
             id,
@@ -122,6 +124,19 @@ pub async fn update_group(
             req.relay_node_id,
         )
         .await?;
+    let roles: std::collections::HashMap<_, _> = group
+        .members
+        .iter()
+        .map(|m| (m.user_id, m.role.as_str()))
+        .collect();
+    for member in previous {
+        if roles
+            .get(&member.user_id)
+            .is_none_or(|&role| role_rank(role) < role_rank(&member.role))
+        {
+            state.remote_manager.kick_sessions_by_user(member.user_id);
+        }
+    }
     super::refresh_relay_table(&state).await;
     Ok(Json(group))
 }
@@ -132,7 +147,10 @@ pub async fn delete_group(
     Path(id): Path<i64>,
 ) -> AppResult<Json<Value>> {
     require_admin(&session)?;
-    state.store.delete_device_group(id).await?;
+    let removed_members = state.store.delete_device_group(id).await?;
+    for user_id in removed_members {
+        state.remote_manager.kick_sessions_by_user(user_id);
+    }
     super::refresh_relay_table(&state).await;
     Ok(Json(json!({ "ok": true })))
 }

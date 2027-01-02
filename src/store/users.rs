@@ -1,12 +1,12 @@
 use crate::error::{AppError, AppResult};
-use crate::store::entities::{device, device_group_access, token, user};
+use crate::store::entities::{device, token, user};
 use crate::store::{Store, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, PaginatorTrait, QueryFilter,
     QueryOrder, Set, TransactionTrait,
 };
+use sea_orm::{Condition, QuerySelect, QueryTrait};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::sync::OnceLock;
 
 const BCRYPT_COST: u32 = 10;
@@ -254,6 +254,11 @@ impl Store {
         if username.is_empty() {
             return Err(AppError::bad_request("Username is required"));
         }
+        if username.chars().count() > 64 || username.chars().any(char::is_control) {
+            return Err(AppError::bad_request(
+                "Username must be at most 64 characters and contain no control characters",
+            ));
+        }
         let password_hash = hash_password(password).await?;
         let display_name = display_name.trim().to_string();
         let email = email.trim().to_string();
@@ -361,42 +366,22 @@ impl Store {
         viewer: &User,
         status_filter: Option<i64>,
     ) -> AppResult<Vec<User>> {
-        if viewer.is_admin {
-            let mut query = user::Entity::find();
-            if let Some(status) = status_filter {
-                query = query.filter(user::Column::Status.eq(status));
-            }
-            let models = query
-                .order_by_asc(user::Column::Username)
-                .order_by_asc(user::Column::Id)
-                .all(self.db())
-                .await?;
-            return Ok(models.into_iter().map(model_to_user).collect());
+        let mut query = user::Entity::find();
+        if !viewer.is_admin {
+            let owners = device::Entity::find()
+                .select_only()
+                .column(device::Column::UserId)
+                .filter(
+                    device::Column::DeviceGroupId
+                        .in_subquery(super::devices::user_group_ids(viewer.id)),
+                )
+                .into_query();
+            query = query.filter(
+                Condition::any()
+                    .add(user::Column::Id.eq(viewer.id))
+                    .add(user::Column::Id.in_subquery(owners)),
+            );
         }
-
-        let access_rows = device_group_access::Entity::find()
-            .filter(device_group_access::Column::UserId.eq(viewer.id))
-            .all(self.db())
-            .await?;
-        let accessible_group_ids: Vec<i64> = access_rows.into_iter().map(|r| r.group_id).collect();
-
-        let mut allowed_user_ids = HashSet::new();
-        allowed_user_ids.insert(viewer.id);
-
-        if !accessible_group_ids.is_empty() {
-            let devs = device::Entity::find()
-                .filter(device::Column::DeviceGroupId.is_in(accessible_group_ids))
-                .filter(device::Column::UserId.is_not_null())
-                .all(self.db())
-                .await?;
-            for d in devs {
-                if let Some(uid) = d.user_id {
-                    allowed_user_ids.insert(uid);
-                }
-            }
-        }
-
-        let mut query = user::Entity::find().filter(user::Column::Id.is_in(allowed_user_ids));
         if let Some(status) = status_filter {
             query = query.filter(user::Column::Status.eq(status));
         }
@@ -409,7 +394,7 @@ impl Store {
         Ok(models.into_iter().map(model_to_user).collect())
     }
 
-    pub async fn update_user(&self, id: i64, input: UpdateUserInput) -> AppResult<User> {
+    pub async fn update_user(&self, id: i64, input: UpdateUserInput) -> AppResult<(User, bool)> {
         let new_hash = match input.new_password.as_deref() {
             Some(pw) => Some(hash_password(pw).await?),
             None => None,
@@ -471,7 +456,7 @@ impl Store {
         }
 
         tx.commit().await?;
-        Ok(model_to_user(updated))
+        Ok((model_to_user(updated), was_active_admin))
     }
 
     pub async fn delete_user(&self, id: i64) -> AppResult<()> {
@@ -539,7 +524,7 @@ impl Store {
 
         let valid = verify_password(old_password, &existing.password_hash).await?;
         if !valid {
-            return Err(AppError::bad_request("Current password is incorrect"));
+            return Err(AppError::unauthorized("Current password is incorrect"));
         }
 
         let new_hash = hash_password(new_password).await?;

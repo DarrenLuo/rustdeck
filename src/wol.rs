@@ -78,20 +78,24 @@ pub fn build_magic_packet(mac: [u8; 6]) -> [u8; 102] {
     packet
 }
 
-fn resolve_broadcast_target(broadcast_addr: &str) -> AppResult<SocketAddr> {
+pub(crate) fn resolve_broadcast_target(broadcast_addr: &str) -> AppResult<SocketAddr> {
     let trimmed = broadcast_addr.trim();
     if trimmed.is_empty() {
         return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), 9));
     }
-    if let Ok(addr) = trimmed.parse::<SocketAddr>() {
-        return Ok(addr);
+    let addr = trimmed
+        .parse::<SocketAddr>()
+        .or_else(|_| trimmed.parse::<IpAddr>().map(|ip| SocketAddr::new(ip, 9)))
+        .map_err(|_| AppError::bad_request("WOL broadcast must be an IP address or IP:port"))?;
+    let ip = addr.ip().to_canonical();
+    let link_local = match ip {
+        IpAddr::V4(v4) => v4.is_link_local(),
+        IpAddr::V6(v6) => v6.is_unicast_link_local(),
+    };
+    if ip.is_loopback() || ip.is_unspecified() || link_local {
+        return Err(AppError::bad_request("Invalid WOL broadcast destination"));
     }
-    if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        return Ok(SocketAddr::new(ip, 9));
-    }
-    Err(AppError::bad_request(format!(
-        "Invalid WOL broadcast address '{trimmed}': must be an IP address or IP:port"
-    )))
+    Ok(addr)
 }
 
 /// Sends a Wake-on-LAN Magic Packet via async UDP broadcast and returns `(canonical_mac, target)`.
@@ -190,10 +194,17 @@ mod tests {
                 .to_string(),
             "192.168.1.255:7"
         );
-        assert_eq!(
-            resolve_broadcast_target("127.0.0.1:9").unwrap().to_string(),
-            "127.0.0.1:9"
-        );
+        for addr in [
+            "127.0.0.1:9",
+            "0.0.0.0",
+            "169.254.1.2",
+            "[::1]:7",
+            "::",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(resolve_broadcast_target(addr).is_err(), "{addr}");
+        }
         assert!(resolve_broadcast_target("example.com:9").is_err());
         assert!(resolve_broadcast_target("evil.internal").is_err());
     }

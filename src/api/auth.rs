@@ -141,18 +141,14 @@ pub async fn login(
             return Err(AppError::bad_request("Invalid verification code"));
         }
 
-        let challenge = match state.store.get_tfa_challenge(&secret).await {
-            Ok(c) => c,
-            Err(AppError::Unauthorized(_)) | Err(AppError::NotFound(_)) => {
-                state
-                    .login_limiter
-                    .record_failure(&client_ip, &trimmed_username);
-                state.metrics.record_login_failure();
-                return Err(AppError::bad_request(
-                    "Verification session expired, please login again",
-                ));
-            }
-            Err(err) => return Err(err),
+        let Some(challenge) = state.store.consume_tfa_challenge_attempt(&secret).await? else {
+            state
+                .login_limiter
+                .record_failure(&client_ip, &trimmed_username);
+            state.metrics.record_login_failure();
+            return Err(AppError::bad_request(
+                "Verification session expired, please login again",
+            ));
         };
 
         let user = match state.store.get_user_by_id(challenge.user_id).await {
@@ -226,7 +222,10 @@ pub async fn login(
             .await?;
 
         if !verified {
-            let _ = state.store.increment_tfa_challenge_attempt(&secret).await;
+            state
+                .store
+                .discard_exhausted_challenge(challenge.attempts, &secret)
+                .await?;
             state.login_limiter.record_failure(&eff_ip, &user.username);
             if !client_ip.is_empty() && client_ip != eff_ip {
                 state

@@ -57,6 +57,7 @@ pub async fn import_backup(
     require_admin(&session)?;
     let snapshot: BackupSnapshot = parse_json_body(&body)?;
     let report = state.store.import_backup(snapshot, session.user.id).await?;
+    state.remote_manager.kick_all_sessions();
     super::refresh_relay_table(&state).await;
     Ok(Json(json!({
         "ok": true,

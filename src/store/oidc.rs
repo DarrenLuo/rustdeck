@@ -374,7 +374,7 @@ impl Store {
         &self,
         id: i64,
         input: UpsertOidcProviderInput,
-    ) -> AppResult<OidcProviderView> {
+    ) -> AppResult<(OidcProviderView, String)> {
         let (slug, display, client_id) = validate_provider_input(&input)?;
         let tx = self
             .guarded_transaction(super::WriteGuard::Accounts)
@@ -469,6 +469,7 @@ impl Store {
                 .exec(&tx)
                 .await?;
         }
+        let old_issuer = existing.issuer.clone();
         let mut active: oidc_provider::ActiveModel = existing.into();
         active.name = Set(slug);
         active.display_name = Set(display);
@@ -495,10 +496,10 @@ impl Store {
 
         let updated = active.update(&tx).await?;
         tx.commit().await?;
-        Ok(model_to_view(updated))
+        Ok((model_to_view(updated), old_issuer))
     }
 
-    pub async fn delete_oidc_provider(&self, id: i64) -> AppResult<()> {
+    pub async fn delete_oidc_provider(&self, id: i64) -> AppResult<String> {
         let tx = self
             .guarded_transaction(super::WriteGuard::Accounts)
             .await?;
@@ -512,7 +513,7 @@ impl Store {
             .await?;
         oidc_provider::Entity::delete_by_id(id).exec(&tx).await?;
         tx.commit().await?;
-        Ok(())
+        Ok(existing.issuer)
     }
 
     /// Resolves an authenticated OIDC identity `(provider.name, subject)` to a local [`User`],
@@ -527,8 +528,8 @@ impl Store {
         preferred_username: &str,
         display_name: &str,
         email: &str,
-        groups: &[String],
-    ) -> AppResult<User> {
+        groups: Option<&[String]>,
+    ) -> AppResult<(User, bool)> {
         let sub = subject;
         if sub.chars().count() > 191 {
             return Err(AppError::unauthorized("OIDC subject exceeds storage limit"));
@@ -541,6 +542,7 @@ impl Store {
 
         let admin_by_group = !provider.admin_group.trim().is_empty()
             && groups
+                .unwrap_or_default()
                 .iter()
                 .any(|g| g.trim().eq_ignore_ascii_case(provider.admin_group.trim()));
 
@@ -571,6 +573,8 @@ impl Store {
                 || current.issuer.trim().trim_end_matches('/') != issuer
                 || current.client_id != provider.client_id
                 || current.admin_group != provider.admin_group
+                || current.groups_claim != provider.groups_claim
+                || current.userinfo_url != provider.userinfo_url
                 || current.token_url != provider.token_url
                 || current.auth_url != provider.auth_url
             {
@@ -605,7 +609,11 @@ impl Store {
                 return Err(AppError::forbidden("User account is disabled"));
             }
             let mut u = super::users::model_to_user(model.clone());
-            if !current.admin_group.trim().is_empty() && u.is_admin != admin_by_group {
+            let was_admin = u.is_admin;
+            if groups.is_some()
+                && !current.admin_group.trim().is_empty()
+                && u.is_admin != admin_by_group
+            {
                 if u.is_admin {
                     super::users::require_other_admin(&tx, u.id).await?;
                 }
@@ -616,7 +624,7 @@ impl Store {
                 u.is_admin = admin_by_group;
             }
             tx.commit().await?;
-            return Ok(u);
+            return Ok((u, was_admin));
         }
         if current.auto_create_users == 0 {
             return Err(AppError::forbidden(
@@ -637,7 +645,7 @@ impl Store {
         let now = now_ts();
 
         let mut candidate = base_name.clone();
-        for suffix in 2..=99 {
+        for suffix in 2..=100 {
             let taken = user::Entity::find()
                 .filter(user::Column::Username.eq(&candidate))
                 .exists(&tx)
@@ -645,7 +653,11 @@ impl Store {
             if !taken {
                 break;
             }
-            candidate = format!("{base_name}_{suffix}");
+            candidate = if suffix <= 99 {
+                format!("{base_name}_{suffix}")
+            } else {
+                format!("{base_name}_{}", hex::encode(rand::random::<[u8; 5]>()))
+            };
         }
 
         let clean_display = if display_name.trim().is_empty() {
@@ -689,6 +701,6 @@ impl Store {
         .await?;
 
         tx.commit().await?;
-        self.get_user_by_id(created_user.id).await
+        Ok((super::users::model_to_user(created_user), false))
     }
 }

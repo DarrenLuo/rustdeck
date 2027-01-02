@@ -1,12 +1,8 @@
-use crate::crypto::{
-    PURPOSE_AB_PASSWORD, PURPOSE_OIDC_CLIENT_SECRET, PURPOSE_TOTP_SECRET, PURPOSE_WEBHOOK_SECRET,
-    SecretCipher,
-};
+use crate::crypto::{PURPOSE_AB_PASSWORD, PURPOSE_WEBHOOK_SECRET};
 use crate::error::{AppError, AppResult};
 use crate::store::entities::{
-    ab_peer, ab_tag, address_book, address_book_share, api_token, audit_log, device, device_group,
-    device_group_access, oidc_provider, relay_node, remote_share, rendezvous_peer, strategy,
-    tfa_challenge, token, user, webhook_config,
+    ab_peer, ab_tag, address_book, address_book_share, device, device_group, device_group_access,
+    relay_node, strategy, user, webhook_config,
 };
 use crate::store::relays::{normalize_relay_host, parse_cidr_list};
 use crate::store::strategies::sanitize_strategy_options;
@@ -15,8 +11,8 @@ use crate::store::{
     SHARE_RULE_FULL_CONTROL, SHARE_RULE_READ, Store, clean_device_id, normalize_platform, now_ts,
 };
 use sea_orm::{
-    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter,
-    QueryOrder, QuerySelect, Set, TransactionTrait,
+    ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, EntityTrait, QueryFilter, QueryOrder,
+    QuerySelect, Set,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -271,124 +267,7 @@ fn is_zero(v: &usize) -> bool {
     *v == 0
 }
 
-fn normalize_backup_tags(tags: &[String]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for t in tags {
-        let trimmed = t.trim();
-        if !trimmed.is_empty() && seen.insert(trimmed.to_string()) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
 impl Store {
-    /// Deletes expired auth tokens, expired 2FA challenges, and (when
-    /// `audit_retention_days > 0`) audit logs older than the retention window.
-    pub async fn cleanup_expired_records(
-        &self,
-        audit_retention_days: i64,
-    ) -> AppResult<CleanupReport> {
-        let now = now_ts();
-
-        let tok_res = token::Entity::delete_many()
-            .filter(token::Column::ExpiresAt.lt(now))
-            .exec(self.db())
-            .await?;
-
-        let chal_res = tfa_challenge::Entity::delete_many()
-            .filter(tfa_challenge::Column::ExpiresAt.lt(now))
-            .exec(self.db())
-            .await?;
-
-        let old_audits = if audit_retention_days > 0 {
-            let cutoff = now.saturating_sub(audit_retention_days.saturating_mul(86_400));
-            let aud_res = audit_log::Entity::delete_many()
-                .filter(audit_log::Column::CreatedAt.lt(cutoff))
-                .exec(self.db())
-                .await?;
-            // Keep the state in effect at the start of the retained interval.
-            // The derived table also avoids MySQL's target-table restriction.
-            let sql=format!("DELETE FROM device_status_events WHERE id IN (
-                SELECT id FROM (SELECT id, ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY recorded_at DESC,id DESC) AS rn
-                FROM device_status_events WHERE recorded_at < {cutoff}) ranked WHERE rn>1)");
-            if let Err(err) = self.db().execute_unprepared(&sql).await {
-                tracing::warn!(%err,"Failed to prune old device status events");
-            }
-            aud_res.rows_affected
-        } else {
-            0
-        };
-
-        // Prune stale rendezvous_peers (>180 days inactive) & expired/revoked remote_shares (>30 days)
-        let stale_peer_cutoff = now.saturating_sub(180 * 86_400);
-        if let Err(err) = rendezvous_peer::Entity::delete_many()
-            .filter(rendezvous_peer::Column::LastSeenAt.lt(stale_peer_cutoff))
-            .exec(self.db())
-            .await
-        {
-            tracing::warn!(%err,"Failed to prune stale rendezvous peers");
-        }
-        let stale_share_cutoff = now.saturating_sub(30 * 86_400);
-        use api_token::Column as Pat;
-        use sea_orm::Condition;
-        if let Err(err) = api_token::Entity::delete_many()
-            .filter(
-                Condition::any()
-                    .add(
-                        Condition::all()
-                            .add(Pat::ExpiresAt.gt(0))
-                            .add(Pat::ExpiresAt.lt(stale_share_cutoff)),
-                    )
-                    .add(
-                        Condition::all()
-                            .add(Pat::Revoked.ne(0))
-                            .add(Pat::CreatedAt.lt(stale_share_cutoff)),
-                    ),
-            )
-            .exec(self.db())
-            .await
-        {
-            tracing::warn!(%err,"Failed to prune expired API tokens");
-        }
-        if let Err(err) = remote_share::Entity::delete_many()
-            .filter(
-                sea_orm::Condition::any()
-                    .add(remote_share::Column::ExpiresAt.lt(stale_share_cutoff))
-                    .add(
-                        sea_orm::Condition::all()
-                            .add(remote_share::Column::Revoked.ne(0))
-                            .add(remote_share::Column::CreatedAt.lt(stale_share_cutoff)),
-                    ),
-            )
-            .exec(self.db())
-            .await
-        {
-            tracing::warn!(%err,"Failed to prune old shares");
-        }
-
-        Ok(CleanupReport {
-            expired_tokens: tok_res.rows_affected,
-            expired_challenges: chal_res.rows_affected,
-            old_audits,
-        })
-    }
-
-    /// Revokes all active auth tokens belonging to `user_id`.
-    pub async fn revoke_all_user_sessions(&self, user_id: i64) -> AppResult<u64> {
-        let res = token::Entity::delete_many()
-            .filter(token::Column::UserId.eq(user_id))
-            .exec(self.db())
-            .await?;
-        Ok(res.rows_affected)
-    }
-
-    /// Alias for `revoke_all_user_sessions`.
-    pub async fn delete_all_tokens_for_user(&self, user_id: i64) -> AppResult<u64> {
-        self.revoke_all_user_sessions(user_id).await
-    }
-
     /// Exports a portable JSON inventory snapshot inside a single transaction
     /// (excluding user password hashes, TOTP secrets, recovery codes, and auth tokens;
     /// note that saved address-book device passwords and webhook secrets are decrypted
@@ -1292,7 +1171,7 @@ impl Store {
                 if clean_peer_id.is_empty() {
                     continue;
                 }
-                let clean_tags = normalize_backup_tags(&peer.tags);
+                let clean_tags = crate::store::addressbook::normalize_tags(&peer.tags);
                 let tags_json =
                     serde_json::to_string(&clean_tags).unwrap_or_else(|_| "[]".to_string());
                 let norm_platform = {
@@ -1431,122 +1310,6 @@ impl Store {
         }
 
         report.skipped_users = skipped_user_set.into_iter().collect();
-        tx.commit().await?;
-        Ok(report)
-    }
-
-    /// Re-encrypts all sensitive database columns in a single transaction:
-    /// decrypts each row using `old_cipher` (transparently passing through legacy plaintext)
-    /// and writes ciphertext encrypted with `new_cipher` (or plaintext if `new_cipher` is disabled).
-    pub async fn reencrypt_all_secrets(
-        &self,
-        old_cipher: &SecretCipher,
-        new_cipher: &SecretCipher,
-    ) -> AppResult<ReencryptReport> {
-        self.reencrypt_all_secrets_with_options(old_cipher, new_cipher, false)
-            .await
-    }
-    pub async fn reencrypt_all_secrets_with_options(
-        &self,
-        old_cipher: &SecretCipher,
-        new_cipher: &SecretCipher,
-        allow_plaintext_decrypt: bool,
-    ) -> AppResult<ReencryptReport> {
-        if old_cipher.is_enabled() && !new_cipher.is_enabled() && !allow_plaintext_decrypt {
-            return Err(AppError::bad_request(
-                "Refusing to decrypt secrets to plaintext without --allow-plaintext-decrypt",
-            ));
-        }
-        let mut report = ReencryptReport::default();
-        let tx = self.db().begin().await?;
-
-        // 1. Users TOTP secrets
-        let users = user::Entity::find().all(&tx).await?;
-        for u in users {
-            let mut changed = false;
-            let mut new_totp = u.totp_secret.clone();
-            let mut new_pending = u.totp_pending_secret.clone();
-            if !u.totp_secret.trim().is_empty() {
-                let plain = old_cipher.decrypt(PURPOSE_TOTP_SECRET, u.totp_secret.trim())?;
-                new_totp = new_cipher.encrypt(PURPOSE_TOTP_SECRET, &plain)?;
-                changed = true;
-            }
-            if !u.totp_pending_secret.trim().is_empty() {
-                let plain =
-                    old_cipher.decrypt(PURPOSE_TOTP_SECRET, u.totp_pending_secret.trim())?;
-                new_pending = new_cipher.encrypt(PURPOSE_TOTP_SECRET, &plain)?;
-                changed = true;
-            }
-            if changed {
-                let mut active: user::ActiveModel = u.into();
-                active.totp_secret = Set(new_totp);
-                active.totp_pending_secret = Set(new_pending);
-                active.update(&tx).await?;
-                report.users_totp += 1;
-            }
-        }
-
-        // 2. Webhook secrets
-        let webhooks = webhook_config::Entity::find().all(&tx).await?;
-        for w in webhooks {
-            if !w.secret.trim().is_empty() {
-                let plain = old_cipher.decrypt(PURPOSE_WEBHOOK_SECRET, w.secret.trim())?;
-                let next = new_cipher.encrypt(PURPOSE_WEBHOOK_SECRET, &plain)?;
-                let mut active: webhook_config::ActiveModel = w.into();
-                active.secret = Set(next);
-                active.update(&tx).await?;
-                report.webhooks += 1;
-            }
-        }
-
-        // 3. OIDC provider client secrets
-        let providers = oidc_provider::Entity::find().all(&tx).await?;
-        for p in providers {
-            if !p.client_secret.trim().is_empty() {
-                let plain =
-                    old_cipher.decrypt(PURPOSE_OIDC_CLIENT_SECRET, p.client_secret.trim())?;
-                let next = new_cipher.encrypt(PURPOSE_OIDC_CLIENT_SECRET, &plain)?;
-                let mut active: oidc_provider::ActiveModel = p.into();
-                active.client_secret = Set(next);
-                active.update(&tx).await?;
-                report.oidc_providers += 1;
-            }
-        }
-
-        // 4. Address book default passwords inside `info` JSON
-        let books = address_book::Entity::find().all(&tx).await?;
-        for b in books {
-            let mut info: serde_json::Value =
-                serde_json::from_str(&b.info).unwrap_or_else(|_| serde_json::json!({}));
-            if let Some(raw_pw) = info.get("password").and_then(|v| v.as_str())
-                && !raw_pw.trim().is_empty()
-            {
-                let plain = old_cipher.decrypt(PURPOSE_AB_PASSWORD, raw_pw.trim())?;
-                let next = new_cipher.encrypt(PURPOSE_AB_PASSWORD, &plain)?;
-                if let Some(obj) = info.as_object_mut() {
-                    obj.insert("password".to_string(), serde_json::Value::String(next));
-                }
-                let info_str = serde_json::to_string(&info).unwrap_or_else(|_| "{}".to_string());
-                let mut active: address_book::ActiveModel = b.into();
-                active.info = Set(info_str);
-                active.update(&tx).await?;
-                report.address_books += 1;
-            }
-        }
-
-        // 5. Address book peer passwords
-        let peers = ab_peer::Entity::find().all(&tx).await?;
-        for p in peers {
-            if !p.password.trim().is_empty() {
-                let plain = old_cipher.decrypt(PURPOSE_AB_PASSWORD, p.password.trim())?;
-                let next = new_cipher.encrypt(PURPOSE_AB_PASSWORD, &plain)?;
-                let mut active: ab_peer::ActiveModel = p.into();
-                active.password = Set(next);
-                active.update(&tx).await?;
-                report.ab_peers += 1;
-            }
-        }
-
         tx.commit().await?;
         Ok(report)
     }

@@ -1,21 +1,16 @@
+mod access;
+mod overview;
 mod sync;
 
-use crate::crypto::PURPOSE_AB_PASSWORD;
+pub(super) use access::{fleet_scope, peer_metadata_scope, user_group_ids};
+
 use crate::error::{AppError, AppResult};
-use crate::store::entities::{
-    ab_peer, address_book, address_book_share, audit_log, device, device_group,
-    device_group_access, strategy, user,
-};
+use crate::store::entities::{device, device_group, device_group_access, strategy, user};
 use crate::store::users::User;
-use crate::store::{
-    AdminOverviewCounts, GROUP_ROLE_VIEW_ONLY, SHARE_RULE_READ, Store, clean_device_id,
-    format_peer_os, normalize_group_role, normalize_platform, now_ts,
-};
-use sea_orm::sea_query::SelectStatement;
+use crate::store::{Store, clean_device_id, format_peer_os, normalize_platform, now_ts};
 use sea_orm::{
     ActiveModelTrait, ActiveValue::NotSet, ColumnTrait, Condition, ConnectionTrait, EntityTrait,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, SelectExt, Set,
-    TransactionTrait,
+    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -75,6 +70,7 @@ pub struct SignalingAccess {
 #[derive(Debug, Clone, Copy)]
 pub struct DeviceSignalingTarget {
     pub status: i32,
+    pub user_id: Option<i64>,
     pub device_group_id: Option<i64>,
 }
 
@@ -161,41 +157,34 @@ async fn hydrate_devices<C: ConnectionTrait>(
         .into_iter()
         .collect();
 
-    let users_map: HashMap<i64, String> = if user_ids.is_empty() {
-        HashMap::new()
-    } else {
-        user::Entity::find()
-            .filter(user::Column::Id.is_in(user_ids))
-            .all(db)
+    let users_map: HashMap<i64, String> =
+        crate::store::find_in_batches(db, user::Entity::find(), user::Column::Id, &user_ids)
             .await?
             .into_iter()
             .map(|u| (u.id, u.username))
-            .collect()
-    };
+            .collect();
 
-    let groups_map: HashMap<i64, String> = if group_ids.is_empty() {
-        HashMap::new()
-    } else {
-        device_group::Entity::find()
-            .filter(device_group::Column::Id.is_in(group_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|g| (g.id, g.name))
-            .collect()
-    };
+    let groups_map: HashMap<i64, String> = crate::store::find_in_batches(
+        db,
+        device_group::Entity::find(),
+        device_group::Column::Id,
+        &group_ids,
+    )
+    .await?
+    .into_iter()
+    .map(|g| (g.id, g.name))
+    .collect();
 
-    let strategies_map: HashMap<i64, String> = if strategy_ids.is_empty() {
-        HashMap::new()
-    } else {
-        strategy::Entity::find()
-            .filter(strategy::Column::Id.is_in(strategy_ids))
-            .all(db)
-            .await?
-            .into_iter()
-            .map(|s| (s.id, s.name))
-            .collect()
-    };
+    let strategies_map: HashMap<i64, String> = crate::store::find_in_batches(
+        db,
+        strategy::Entity::find(),
+        strategy::Column::Id,
+        &strategy_ids,
+    )
+    .await?
+    .into_iter()
+    .map(|s| (s.id, s.name))
+    .collect();
 
     let devices = models
         .into_iter()
@@ -257,244 +246,7 @@ async fn hydrate_devices<C: ConnectionTrait>(
     Ok(devices)
 }
 
-fn user_group_ids(user_id: i64) -> SelectStatement {
-    device_group_access::Entity::find()
-        .select_only()
-        .column(device_group_access::Column::GroupId)
-        .filter(device_group_access::Column::UserId.eq(user_id))
-        .into_query()
-}
-
-// Fleet lists and counts include ownership and group grants. A shared book
-// can grant access to a specific peer without adding it to this inventory.
-pub(super) fn fleet_scope(user_id: i64) -> Condition {
-    Condition::any()
-        .add(device::Column::UserId.eq(user_id))
-        .add(device::Column::DeviceGroupId.in_subquery(user_group_ids(user_id)))
-}
-
 impl Store {
-    pub async fn count_user_overview_stats(
-        &self,
-        user: &User,
-        online_timeout: Duration,
-    ) -> AppResult<AdminOverviewCounts> {
-        if user.is_admin {
-            return self.count_admin_overview_stats(online_timeout).await;
-        }
-        let now = now_ts();
-        let cutoff = now.saturating_sub(online_timeout.as_secs() as i64);
-        let devices = device::Entity::find().filter(fleet_scope(user.id));
-        let total_devices = devices.clone().count(self.db()).await?;
-        let online_devices = devices
-            .clone()
-            .filter(device::Column::LastSeenAt.gt(0))
-            .filter(device::Column::LastSeenAt.gte(cutoff))
-            .count(self.db())
-            .await?;
-        let owners = device::Entity::find()
-            .select_only()
-            .column(device::Column::UserId)
-            .filter(device::Column::DeviceGroupId.in_subquery(user_group_ids(user.id)))
-            .into_query();
-        let total_users = user::Entity::find()
-            .filter(user::Column::Status.eq(1))
-            .filter(
-                Condition::any()
-                    .add(user::Column::Id.eq(user.id))
-                    .add(user::Column::Id.in_subquery(owners)),
-            )
-            .count(self.db())
-            .await?;
-        let shares = address_book_share::Entity::find()
-            .select_only()
-            .column(address_book_share::Column::AbGuid)
-            .filter(address_book_share::Column::UserId.eq(user.id))
-            .into_query();
-        let shared_books = address_book::Entity::find()
-            .filter(address_book::Column::IsPersonal.eq(0))
-            .filter(
-                Condition::any()
-                    .add(address_book::Column::OwnerUserId.eq(user.id))
-                    .add(address_book::Column::Guid.in_subquery(shares)),
-            )
-            .count(self.db())
-            .await?;
-        let total_groups = device_group::Entity::find()
-            .filter(device_group::Column::Id.in_subquery(user_group_ids(user.id)))
-            .count(self.db())
-            .await?;
-        let total_strategies = strategy::Entity::find().count(self.db()).await?;
-        // Match AuditQuery's allowed_user_id and allowed_username scopes
-        // without fetching and parsing a page of audit payloads.
-        let allowed = devices
-            .select_only()
-            .column(device::Column::DeviceId)
-            .into_query();
-        let activity = Condition::all()
-            .add(audit_log::Column::AuditType.ne("login"))
-            .add(
-                Condition::any()
-                    .add(audit_log::Column::DeviceId.in_subquery(allowed.clone()))
-                    .add(audit_log::Column::PeerId.in_subquery(allowed)),
-            );
-        let logins = Condition::all()
-            .add(audit_log::Column::AuditType.eq("login"))
-            .add(audit_log::Column::PeerId.eq(user.username.trim()));
-        let total_audits = audit_log::Entity::find()
-            .filter(Condition::any().add(activity).add(logins))
-            .count(self.db())
-            .await?;
-        let active: Vec<_> = self
-            .lock_runtime()
-            .active_conns
-            .iter()
-            .filter(|(_, entry)| entry.updated_at >= cutoff)
-            .map(|(id, entry)| (id.clone(), entry.conn_ids.len() as u64))
-            .collect();
-        let ids: Vec<_> = active.iter().map(|(id, _)| id.as_str()).collect();
-        let visible = self.visible_connection_devices(user.id, &ids).await?;
-        let native_active_connections = active
-            .into_iter()
-            .filter(|(id, _)| visible.contains(id))
-            .map(|(_, count)| count)
-            .sum();
-        Ok(AdminOverviewCounts {
-            total_devices,
-            online_devices,
-            total_users,
-            total_address_books: shared_books + 1,
-            total_groups,
-            total_strategies,
-            total_audits,
-            native_active_connections,
-        })
-    }
-
-    pub(crate) async fn visible_connection_devices(
-        &self,
-        user_id: i64,
-        device_ids: &[&str],
-    ) -> AppResult<HashSet<String>> {
-        let mut visible = HashSet::new();
-        for batch in device_ids.chunks(500) {
-            visible.extend(
-                device::Entity::find()
-                    .select_only()
-                    .column(device::Column::DeviceId)
-                    .filter(fleet_scope(user_id))
-                    .filter(device::Column::DeviceId.is_in(batch.iter().copied()))
-                    .into_tuple::<String>()
-                    .all(self.db())
-                    .await?,
-            );
-        }
-        Ok(visible)
-    }
-
-    pub async fn can_user_view_device(&self, user: &User, device_id: &str) -> AppResult<bool> {
-        Ok(user.is_admin
-            || self
-                .managed_device_access(user, device_id, false)
-                .await?
-                .is_some())
-    }
-
-    pub async fn resolve_signaling_access(
-        &self,
-        user: &User,
-        device_id: &str,
-    ) -> AppResult<Option<SignalingAccess>> {
-        self.managed_device_access(user, device_id, true).await
-    }
-
-    async fn managed_device_access(
-        &self,
-        user: &User,
-        device_id: &str,
-        require_enabled: bool,
-    ) -> AppResult<Option<SignalingAccess>> {
-        let id = clean_device_id(device_id);
-        let mut target = device::Entity::find().filter(device::Column::DeviceId.eq(&id));
-        if require_enabled {
-            target = target.filter(device::Column::Status.eq(1));
-        }
-        let Some((owner, target_group_id)) = target
-            .select_only()
-            .column(device::Column::UserId)
-            .column(device::Column::DeviceGroupId)
-            .into_tuple::<(Option<i64>, Option<i64>)>()
-            .one(self.db())
-            .await?
-        else {
-            return Ok(None);
-        };
-        let access = |read_only| SignalingAccess {
-            read_only,
-            target_group_id,
-        };
-        if user.is_admin || owner == Some(user.id) {
-            return Ok(Some(access(false)));
-        }
-        // An explicit group view-only grant takes precedence over shared books.
-        if let Some(group) = target_group_id
-            && let Some(role) = device_group_access::Entity::find_by_id((group, user.id))
-                .select_only()
-                .column(device_group_access::Column::Role)
-                .into_tuple::<String>()
-                .one(self.db())
-                .await?
-        {
-            return Ok(Some(access(
-                normalize_group_role(&role) == GROUP_ROLE_VIEW_ONLY,
-            )));
-        }
-
-        // For managed peers only an active admin or the device owner can delegate access.
-        let mut authority = Condition::any().add(
-            Condition::all()
-                .add(user::Column::IsAdmin.ne(0))
-                .add(user::Column::Status.eq(1)),
-        );
-        if let Some(owner) = owner {
-            authority = authority.add(address_book::Column::OwnerUserId.eq(owner));
-        }
-        let shared = address_book::Entity::find()
-            .inner_join(address_book_share::Entity)
-            .inner_join(ab_peer::Entity)
-            .inner_join(user::Entity)
-            .filter(address_book::Column::IsPersonal.eq(0))
-            .filter(address_book_share::Column::UserId.eq(user.id))
-            .filter(address_book_share::Column::Rule.gte(SHARE_RULE_READ))
-            .filter(ab_peer::Column::PeerId.eq(id))
-            .filter(authority)
-            .exists(self.db())
-            .await?;
-        Ok(shared.then(|| access(false)))
-    }
-
-    pub async fn get_device_signaling_target(
-        &self,
-        device_id: &str,
-    ) -> AppResult<Option<DeviceSignalingTarget>> {
-        let Some((status, device_group_id)) = device::Entity::find()
-            .select_only()
-            .column(device::Column::Status)
-            .column(device::Column::DeviceGroupId)
-            .filter(device::Column::DeviceId.eq(clean_device_id(device_id)))
-            .into_tuple::<(i64, Option<i64>)>()
-            .one(self.db())
-            .await?
-        else {
-            return Ok(None);
-        };
-        Ok(Some(DeviceSignalingTarget {
-            status: i32::try_from(status)
-                .map_err(|_| AppError::internal("Invalid device status"))?,
-            device_group_id,
-        }))
-    }
-
     pub async fn get_device_by_device_id(
         &self,
         device_id: &str,
@@ -562,240 +314,6 @@ impl Store {
         self.populate_active_conn_counts(&mut devices, now, online_timeout);
         sort_devices_stably(&mut devices);
         Ok(devices)
-    }
-
-    /// Resolves whether `viewer` is permitted to start a Web Remote Control session to
-    /// `device_id` under RustDeck's RBAC rules (admin = any device; regular user = owned
-    /// device, authorized device group, or peer inside a personal/shared address book)
-    /// and returns any best-match saved password/hash from accessible address books.
-    pub async fn resolve_web_remote_access(
-        &self,
-        viewer: &User,
-        device_id: &str,
-    ) -> AppResult<Option<WebRemoteAccess>> {
-        self.resolve_web_remote_access_conn(self.db(), viewer, device_id)
-            .await
-    }
-    pub(super) async fn resolve_web_remote_access_conn<C: ConnectionTrait>(
-        &self,
-        db: &C,
-        viewer: &User,
-        device_id: &str,
-    ) -> AppResult<Option<WebRemoteAccess>> {
-        let clean_id = clean_device_id(device_id);
-        if clean_id.is_empty() {
-            return Ok(None);
-        }
-
-        let dev_opt = device::Entity::find()
-            .filter(device::Column::DeviceId.eq(&clean_id))
-            .one(db)
-            .await?;
-
-        // Disabled managed devices are always blocked from Web Remote Control.
-        if let Some(ref dev) = dev_opt
-            && dev.status != 1
-        {
-            return Ok(None);
-        }
-
-        let is_managed_device = dev_opt.is_some();
-        let mut allowed = viewer.is_admin;
-        let mut can_control = viewer.is_admin;
-        let mut can_manage = viewer.is_admin;
-        let mut watermark_enabled = false;
-        let mut explicit_group_view_only = false;
-
-        if let Some(ref dev) = dev_opt {
-            if dev.user_id == Some(viewer.id) {
-                allowed = true;
-                can_control = true;
-                can_manage = true;
-            }
-            if let Some(gid) = dev.device_group_id {
-                if let Some(grp) = device_group::Entity::find_by_id(gid).one(db).await?
-                    && grp.watermark_enabled != 0
-                {
-                    watermark_enabled = true;
-                }
-                if !viewer.is_admin
-                    && let Some(access_row) = device_group_access::Entity::find()
-                        .filter(device_group_access::Column::UserId.eq(viewer.id))
-                        .filter(device_group_access::Column::GroupId.eq(gid))
-                        .one(db)
-                        .await?
-                {
-                    allowed = true;
-                    match crate::store::groups::normalize_group_role(&access_row.role) {
-                        crate::store::groups::GROUP_ROLE_MANAGE => {
-                            can_control = true;
-                            can_manage = true;
-                        }
-                        crate::store::groups::GROUP_ROLE_CONTROL => {
-                            can_control = true;
-                        }
-                        _ => {
-                            // view_only: allowed = true, can_control stays false unless viewer owns device
-                            if dev.user_id != Some(viewer.id) {
-                                explicit_group_view_only = true;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-
-        // Gather address books owned by or shared with the viewer
-        let owned_abs = address_book::Entity::find()
-            .filter(address_book::Column::OwnerUserId.eq(viewer.id))
-            .all(db)
-            .await?;
-        let share_rows = address_book_share::Entity::find()
-            .filter(address_book_share::Column::UserId.eq(viewer.id))
-            .all(db)
-            .await?;
-        let shared_guids: HashSet<String> = share_rows.iter().map(|s| s.ab_guid.clone()).collect();
-        let shared_abs = if shared_guids.is_empty() {
-            Vec::new()
-        } else {
-            address_book::Entity::find()
-                .filter(address_book::Column::Guid.is_in(shared_guids.iter().cloned()))
-                .all(db)
-                .await?
-        };
-
-        // Determine which owners of shared address books are administrators (needed to ensure
-        // non-admins cannot bypass fleet RBAC via self-created or cross-shared address books).
-        let shared_owner_ids: HashSet<i64> = shared_abs
-            .iter()
-            .filter(|ab| ab.is_personal == 0)
-            .map(|ab| ab.owner_user_id)
-            .collect();
-        let admin_ab_owners: HashSet<i64> = if shared_owner_ids.is_empty() {
-            HashSet::new()
-        } else {
-            user::Entity::find()
-                .filter(user::Column::Id.is_in(shared_owner_ids))
-                .all(db)
-                .await?
-                .into_iter()
-                .filter(|u| u.is_admin != 0 && u.status == 1)
-                .map(|u| u.id)
-                .collect()
-        };
-
-        let mut ab_map: HashMap<String, address_book::Model> = HashMap::new();
-        for ab in owned_abs.into_iter().chain(shared_abs) {
-            ab_map.insert(ab.guid.clone(), ab);
-        }
-
-        let mut personal_pw: Option<String> = None;
-        let mut shared_pw: Option<String> = None;
-        let mut ab_hostname = String::new();
-        let mut ab_platform = String::new();
-
-        if !ab_map.is_empty() {
-            let guids: Vec<String> = ab_map.keys().cloned().collect();
-            let peers = ab_peer::Entity::find()
-                .filter(ab_peer::Column::AbGuid.is_in(guids))
-                .filter(ab_peer::Column::PeerId.eq(&clean_id))
-                .order_by_asc(ab_peer::Column::AbGuid)
-                .all(db)
-                .await?;
-
-            for peer in peers {
-                let ab = ab_map.get(&peer.ab_guid);
-                // Managed-device RBAC:
-                // - A user's own address books (personal OR self-created shared) NEVER bypass
-                //   fleet RBAC for managed devices they don't already own.
-                // - An address book explicitly shared WITH the viewer authorizes a managed device
-                //   only if its owner actually has authority over that device (active admin or
-                //   device owner), and never escalates an explicit `view_only` group restriction.
-                let grants_managed_via_shared_ab = ab.is_some_and(|a| {
-                    a.is_personal == 0
-                        && shared_guids.contains(&a.guid)
-                        && (admin_ab_owners.contains(&a.owner_user_id)
-                            || dev_opt
-                                .as_ref()
-                                .is_some_and(|d| d.user_id == Some(a.owner_user_id)))
-                });
-                if !is_managed_device || grants_managed_via_shared_ab {
-                    allowed = true;
-                    if !explicit_group_view_only {
-                        can_control = true;
-                    }
-                }
-                if ab_hostname.is_empty() {
-                    if !peer.alias.trim().is_empty() {
-                        ab_hostname = peer.alias.trim().to_string();
-                    } else if !peer.hostname.trim().is_empty() {
-                        ab_hostname = peer.hostname.trim().to_string();
-                    }
-                }
-                if ab_platform.is_empty() && !peer.platform.trim().is_empty() {
-                    ab_platform = peer.platform.trim().to_string();
-                }
-
-                let ab = ab_map.get(&peer.ab_guid);
-                let is_personal = ab.is_some_and(|a| a.is_personal != 0);
-                let ab_default_pw = ab
-                    .and_then(|a| serde_json::from_str::<serde_json::Value>(&a.info).ok())
-                    .and_then(|v| {
-                        v.get("password")
-                            .and_then(|p| p.as_str())
-                            .map(|s| s.trim().to_string())
-                    })
-                    .filter(|s| !s.is_empty());
-                let ab_default_pw = match ab_default_pw {
-                    Some(raw) => Some(self.cipher().decrypt(PURPOSE_AB_PASSWORD, &raw)?),
-                    None => None,
-                };
-
-                let candidate = if !peer.password.trim().is_empty() {
-                    Some(
-                        self.cipher()
-                            .decrypt(PURPOSE_AB_PASSWORD, peer.password.trim())?,
-                    )
-                } else if !peer.hash.trim().is_empty() {
-                    Some(peer.hash.trim().to_string())
-                } else {
-                    ab_default_pw
-                };
-
-                if let Some(pw) = candidate {
-                    if is_personal && personal_pw.is_none() {
-                        personal_pw = Some(pw);
-                    } else if !is_personal && shared_pw.is_none() {
-                        shared_pw = Some(pw);
-                    }
-                }
-            }
-        }
-
-        if !allowed {
-            return Ok(None);
-        }
-
-        let hostname = dev_opt
-            .as_ref()
-            .map(|d| d.hostname.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ab_hostname);
-        let platform = dev_opt
-            .as_ref()
-            .map(|d| d.platform.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or(ab_platform);
-
-        Ok(Some(WebRemoteAccess {
-            device_id: clean_id,
-            hostname,
-            platform,
-            saved_password: personal_pw.or(shared_pw),
-            read_only: !can_control,
-            can_manage,
-            watermark_enabled,
-        }))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -889,7 +407,7 @@ impl Store {
         viewer: &User,
         device_id: &str,
         online_timeout: Duration,
-    ) -> AppResult<Device> {
+    ) -> AppResult<(Device, bool)> {
         use sea_orm::{QueryTrait, sea_query::Expr};
         let id = clean_device_id(device_id);
         let now = now_ts();
@@ -927,11 +445,13 @@ impl Store {
         if update.exec(&tx).await?.rows_affected != 1 {
             return Err(AppError::forbidden("Device cannot be claimed"));
         }
-        if existing.user_id != Some(viewer.id) {
+        let changed_owner = existing.user_id != Some(viewer.id);
+        if changed_owner {
             super::shares::revoke_device_shares(&tx, &id).await?;
         }
         tx.commit().await?;
-        self.get_device_by_device_id(&id, online_timeout).await
+        let device = self.get_device_by_device_id(&id, online_timeout).await?;
+        Ok((device, changed_owner))
     }
 
     pub async fn update_device(
@@ -1046,7 +566,7 @@ impl Store {
         let cutoff = now_ts().saturating_sub(online_timeout.as_secs() as i64);
         let mut online_ids = HashSet::new();
         // Chunk IN-clauses so SQLite's bind parameter limit (999) is never exceeded.
-        for chunk in peer_ids.chunks(500) {
+        for chunk in peer_ids.chunks(super::QUERY_BATCH_SIZE) {
             let rows: Vec<String> = device::Entity::find()
                 .select_only()
                 .column(device::Column::DeviceId)

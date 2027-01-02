@@ -100,7 +100,7 @@ async fn test_group_fine_grained_roles_and_watermark() {
         Some(json!({
             "device_group_id": group_id,
             "mac_address": "AA:BB:CC:DD:EE:FF",
-            "wol_broadcast": "127.0.0.1:9"
+            "wol_broadcast": "192.0.2.255:9009"
         })),
     )
     .await;
@@ -575,6 +575,9 @@ async fn mock_oidc_token(
         "groups": grant.groups,
     });
     match form.code.as_str() {
+        "userinfo_unavailable" | "groups_missing" => {
+            claims.as_object_mut().unwrap().remove("groups");
+        }
         "expired" => claims["exp"] = json!(common::now_unix_secs() - 120),
         "premature" => claims["nbf"] = json!(common::now_unix_secs() + 120),
         "wrong_audience" => claims["aud"] = json!(["different-client"]),
@@ -635,6 +638,12 @@ async fn mock_oidc_userinfo(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
     let code = auth.strip_prefix("Bearer mock_at_").unwrap_or("");
+    if code == "userinfo_unavailable" {
+        return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({})));
+    }
+    if code == "groups_missing" {
+        return (StatusCode::OK, Json(json!({"sub":"test-subject"})));
+    }
     let grant = {
         let map = st.codes.lock().unwrap();
         map.get(code).cloned()
@@ -770,6 +779,7 @@ async fn setup_oidc_with_overrides(discover: bool) -> (Router, Store, MockIdpSta
             client_secret: Some(idp.expected_client_secret.clone()),
             enabled: true,
             auto_create_users: true,
+            admin_group: "admins".into(),
             ..Default::default()
         })
         .await
@@ -789,7 +799,11 @@ async fn mock_web_callback(app: &Router, idp: &MockIdpState, code: &str) -> (Hea
             sub: "test-subject".into(),
             preferred_username: "test.sso".into(),
             email: "test@example.org".into(),
-            groups: vec![],
+            groups: if code == "admin_login" {
+                vec!["admins".into()]
+            } else {
+                vec![]
+            },
         },
     );
     let (status, callback, _) = send_empty(
@@ -871,6 +885,46 @@ async fn oidc_without_jwks_rejects_id_tokens_but_allows_oauth_userinfo() {
 }
 
 #[tokio::test]
+async fn oidc_missing_groups_preserves_admin_and_abandoned_callbacks_issue_no_session() {
+    let (app, store, idp) = setup_oidc_with_overrides(true).await;
+    let (start, callback) = mock_web_callback(&app, &idp, "admin_login").await;
+    let user = store
+        .get_user_by_username("test.sso")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(user.is_admin);
+    assert!(
+        store
+            .list_sessions(Some(user.id), "")
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    web_login_token(&app, &start, &callback).await;
+    let (_, callback) = mock_web_callback(&app, &idp, "userinfo_unavailable").await;
+    assert!(
+        callback[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("oidc_error=")
+    );
+    assert!(store.get_user_by_id(user.id).await.unwrap().is_admin);
+    let (_, callback) = mock_web_callback(&app, &idp, "groups_missing").await;
+    assert!(
+        callback[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("oidc_code=")
+    );
+    assert!(store.get_user_by_id(user.id).await.unwrap().is_admin);
+    assert_eq!(
+        store.list_sessions(Some(user.id), "").await.unwrap().len(),
+        1
+    );
+}
+
+#[tokio::test]
 async fn oidc_signed_login_caches_jwks_and_refreshes_once_on_key_rotation() {
     let (app, store, idp) = setup_oidc_with_overrides(true).await;
     for code in ["first", "cached"] {
@@ -891,6 +945,14 @@ async fn oidc_signed_login_caches_jwks_and_refreshes_once_on_key_rotation() {
         web_login_token(&app, &start, &callback).await;
         assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 2);
     }
+    let (_, callback) = mock_web_callback(&app, &idp, "unknown_kid").await;
+    assert!(
+        callback[header::LOCATION]
+            .to_str()
+            .unwrap()
+            .contains("oidc_error=")
+    );
+    assert_eq!(idp.jwks_requests.load(Ordering::Relaxed), 2);
 }
 
 #[tokio::test]

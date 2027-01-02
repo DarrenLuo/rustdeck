@@ -18,6 +18,7 @@ use std::fmt;
 use xsalsa20poly1305::{KeyInit, XSalsa20Poly1305, aead::Aead};
 
 pub const ENC_V1_PREFIX: &str = "enc:v1:";
+pub const PURPOSE_AB_PASSWORD: &str = "ab_password";
 pub const PURPOSE_TOTP_SECRET: &str = "totp_secret";
 pub const PURPOSE_WEBHOOK_SECRET: &str = "webhook_secret";
 pub const PURPOSE_OIDC_CLIENT_SECRET: &str = "oidc_client_secret";
@@ -33,7 +34,6 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     }
     diff == 0
 }
-pub const PURPOSE_AB_PASSWORD: &str = "ab_password";
 
 #[derive(Clone, Default)]
 pub struct SecretCipher {
@@ -115,17 +115,21 @@ impl SecretCipher {
     }
 
     /// Encrypts `plaintext` under the domain-separated subkey for `purpose`.
-    /// Empty strings and already-encrypted (`enc:v1:...`) strings are returned unchanged.
-    /// When encryption is disabled, returns `plaintext` as-is.
+    /// Treat the entire input as plaintext, including any reserved prefix.
     pub fn encrypt(&self, purpose: &str, plaintext: &str) -> AppResult<String> {
         // MySQL TEXT is limited to 65,535 bytes, including encoding overhead.
         if plaintext.len() > u16::MAX as usize {
             return Err(AppError::bad_request("Secret exceeds TEXT storage limit"));
         }
-        if plaintext.is_empty() || Self::is_encrypted(plaintext) {
+        if plaintext.is_empty() {
             return Ok(plaintext.to_string());
         }
         let Some(ref master) = self.key else {
+            if Self::is_encrypted(plaintext) {
+                return Err(AppError::bad_request(
+                    "Secret value cannot start with reserved prefix 'enc:v1:'",
+                ));
+            }
             return Ok(plaintext.to_string());
         };
 
@@ -247,5 +251,18 @@ mod tests {
         );
         // Empty stays empty
         assert_eq!(key_a.encrypt(PURPOSE_TOTP_SECRET, "").unwrap(), "");
+    }
+
+    #[test]
+    fn reserved_prefix_is_literal_only_when_encrypted() {
+        let cipher = SecretCipher::from_master_key_str(&hex::encode([42; 32])).unwrap();
+        let value = "enc:v1:user-password";
+        let stored = cipher.encrypt(PURPOSE_AB_PASSWORD, value).unwrap();
+        assert_ne!(stored, value);
+        assert_eq!(cipher.decrypt(PURPOSE_AB_PASSWORD, &stored).unwrap(), value);
+        assert!(matches!(
+            SecretCipher::disabled().encrypt(PURPOSE_AB_PASSWORD, value),
+            Err(AppError::BadRequest(_))
+        ));
     }
 }

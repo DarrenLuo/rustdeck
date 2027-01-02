@@ -36,6 +36,8 @@ fn normalize_recovery_code(code: &str) -> String {
         .collect()
 }
 
+const ALREADY_ENABLED: &str = "Two-factor authentication is already enabled; disable it first";
+
 impl Store {
     pub async fn get_two_fa_status(&self, user_id: i64) -> AppResult<TwoFaStatus> {
         let model = user::Entity::find_by_id(user_id)
@@ -62,11 +64,20 @@ impl Store {
             .await?
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
-        let mut active: user::ActiveModel = existing.into();
-        let stored_pending = self.cipher().encrypt(PURPOSE_TOTP_SECRET, secret)?;
-        active.totp_pending_secret = Set(stored_pending);
-        active.updated_at = Set(now_ts());
-        active.update(self.db()).await?;
+        if existing.totp_enabled != 0 {
+            return Err(AppError::conflict(ALREADY_ENABLED));
+        }
+        let stored = self.cipher().encrypt(PURPOSE_TOTP_SECRET, secret)?;
+        let result = user::Entity::update_many()
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::TotpEnabled.eq(0))
+            .col_expr(user::Column::TotpPendingSecret, Expr::value(stored))
+            .col_expr(user::Column::UpdatedAt, Expr::value(now_ts()))
+            .exec(self.db())
+            .await?;
+        if result.rows_affected != 1 {
+            return Err(AppError::conflict(ALREADY_ENABLED));
+        }
         Ok(())
     }
 
@@ -76,6 +87,9 @@ impl Store {
             .await?
             .ok_or_else(|| AppError::not_found("User not found"))?;
 
+        if existing.totp_enabled != 0 {
+            return Err(AppError::conflict(ALREADY_ENABLED));
+        }
         let raw_pending = existing.totp_pending_secret.trim();
         let pending_secret = self
             .cipher()
@@ -112,25 +126,26 @@ impl Store {
         let hashes_json = serde_json::to_string(&hashes)
             .map_err(|e| AppError::internal(format!("Failed to serialize recovery codes: {e}")))?;
 
-        let now = now_ts();
-        let tx = self.db().begin().await?;
-        let latest = user::Entity::find_by_id(user_id)
-            .one(&tx)
-            .await?
-            .ok_or_else(|| AppError::not_found("User not found"))?;
-
-        let stored_totp = self
+        // Only promote the pending secret we verified, even if setup changed during hashing.
+        let stored = self
             .cipher()
             .encrypt(PURPOSE_TOTP_SECRET, &pending_secret)?;
-        let mut active: user::ActiveModel = latest.into();
-        active.totp_secret = Set(stored_totp);
-        active.totp_pending_secret = Set(String::new());
-        active.totp_enabled = Set(1);
-        active.recovery_codes_json = Set(hashes_json);
-        active.updated_at = Set(now);
-        active.update(&tx).await?;
-        tx.commit().await?;
-
+        let result = user::Entity::update_many()
+            .filter(user::Column::Id.eq(user_id))
+            .filter(user::Column::TotpEnabled.eq(0))
+            .filter(user::Column::TotpPendingSecret.eq(raw_pending))
+            .col_expr(user::Column::TotpSecret, Expr::value(stored))
+            .col_expr(user::Column::TotpPendingSecret, Expr::value(""))
+            .col_expr(user::Column::TotpEnabled, Expr::value(1))
+            .col_expr(user::Column::RecoveryCodesJson, Expr::value(hashes_json))
+            .col_expr(user::Column::UpdatedAt, Expr::value(now_ts()))
+            .exec(self.db())
+            .await?;
+        if result.rows_affected != 1 {
+            return Err(AppError::conflict(
+                "Two-factor setup changed during verification",
+            ));
+        }
         Ok(recovery_codes)
     }
 
@@ -282,52 +297,13 @@ impl Store {
         Ok(secret)
     }
 
-    pub async fn get_tfa_challenge(&self, secret: &str) -> AppResult<TfaChallenge> {
+    /// Reserve one of the five attempts before any password hashing. Keep the row
+    /// until success or expiry so a sixth request cannot cancel a valid fifth attempt.
+    pub async fn consume_tfa_challenge_attempt(
+        &self,
+        secret: &str,
+    ) -> AppResult<Option<TfaChallenge>> {
         let secret = secret.trim();
-        if secret.is_empty() {
-            return Err(AppError::unauthorized(
-                "Verification session invalid or expired",
-            ));
-        }
-
-        let Some(model) = tfa_challenge::Entity::find_by_id(secret.to_string())
-            .one(self.db())
-            .await?
-        else {
-            return Err(AppError::unauthorized(
-                "Verification session invalid or expired",
-            ));
-        };
-
-        let now = now_ts();
-        if model.expires_at <= now || model.attempts >= MAX_TFA_CHALLENGE_ATTEMPTS {
-            let _ = tfa_challenge::Entity::delete_by_id(secret.to_string())
-                .exec(self.db())
-                .await;
-            return Err(AppError::unauthorized(
-                "Verification session expired, please login again",
-            ));
-        }
-
-        Ok(TfaChallenge {
-            secret: model.secret,
-            user_id: model.user_id,
-            device_id: model.device_id,
-            device_uuid: model.device_uuid,
-            device_name: model.device_name,
-            device_os: model.device_os,
-            ip: model.ip,
-            attempts: model.attempts,
-            expires_at: model.expires_at,
-        })
-    }
-
-    pub async fn increment_tfa_challenge_attempt(&self, secret: &str) -> AppResult<i64> {
-        let secret = secret.trim();
-        if secret.is_empty() {
-            return Ok(MAX_TFA_CHALLENGE_ATTEMPTS);
-        }
-
         let now = now_ts();
         let tx = self.db().begin().await?;
         let res = tfa_challenge::Entity::update_many()
@@ -341,32 +317,49 @@ impl Store {
             .exec(&tx)
             .await?;
 
-        if res.rows_affected == 0 {
-            tfa_challenge::Entity::delete_by_id(secret.to_string())
+        if res.rows_affected != 1 {
+            tfa_challenge::Entity::delete_many()
+                .filter(tfa_challenge::Column::Secret.eq(secret))
+                .filter(tfa_challenge::Column::ExpiresAt.lte(now))
                 .exec(&tx)
                 .await?;
             tx.commit().await?;
-            return Ok(MAX_TFA_CHALLENGE_ATTEMPTS);
+            return Ok(None);
         }
-
-        let attempts = tfa_challenge::Entity::find_by_id(secret.to_string())
+        let model = tfa_challenge::Entity::find_by_id(secret.to_owned())
             .one(&tx)
             .await?
-            .map(|m| m.attempts)
-            .unwrap_or(MAX_TFA_CHALLENGE_ATTEMPTS);
+            .expect("updated challenge exists in the same transaction");
+        tx.commit().await?;
+        Ok(Some(TfaChallenge {
+            secret: model.secret,
+            user_id: model.user_id,
+            device_id: model.device_id,
+            device_uuid: model.device_uuid,
+            device_name: model.device_name,
+            device_os: model.device_os,
+            ip: model.ip,
+            attempts: model.attempts,
+            expires_at: model.expires_at,
+        }))
+    }
 
-        if attempts >= MAX_TFA_CHALLENGE_ATTEMPTS {
-            tfa_challenge::Entity::delete_by_id(secret.to_string())
-                .exec(&tx)
+    pub(crate) async fn discard_exhausted_challenge(
+        &self,
+        attempts: i64,
+        secret: &str,
+    ) -> AppResult<()> {
+        if attempts == MAX_TFA_CHALLENGE_ATTEMPTS {
+            tfa_challenge::Entity::delete_by_id(secret.to_owned())
+                .exec(self.db())
                 .await?;
         }
-        tx.commit().await?;
-        Ok(attempts)
+        Ok(())
     }
 
     /// Atomically consumes a valid 2FA challenge. Fails with `Unauthorized` if the
     /// challenge was already consumed concurrently, expired, or exceeded max attempts.
-    pub async fn consume_tfa_challenge(&self, secret: &str) -> AppResult<()> {
+    pub(crate) async fn consume_tfa_challenge(&self, secret: &str) -> AppResult<()> {
         let secret = secret.trim();
         if secret.is_empty() {
             return Err(AppError::unauthorized(
@@ -377,7 +370,6 @@ impl Store {
         let res = tfa_challenge::Entity::delete_many()
             .filter(tfa_challenge::Column::Secret.eq(secret))
             .filter(tfa_challenge::Column::ExpiresAt.gt(now))
-            .filter(tfa_challenge::Column::Attempts.lt(MAX_TFA_CHALLENGE_ATTEMPTS))
             .exec(self.db())
             .await?;
         if res.rows_affected != 1 {

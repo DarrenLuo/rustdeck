@@ -257,11 +257,12 @@ pub async fn change_password(
                 .kick_sessions_by_user_except_session(session.user.id, session.session_id);
             Ok(Json(json!({ "ok": true })))
         }
-        Err(err) => {
+        Err(AppError::Unauthorized(message)) => {
             state
                 .login_limiter
                 .record_failure(&client_ip, &session.user.username);
-            Err(err)
+            Err(AppError::bad_request(message))
         }
+        Err(err) => Err(err),
     }
 }

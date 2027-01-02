@@ -119,6 +119,11 @@ pub async fn update_address_book(
     }
 
     let req: UpdateAddressBookRequest = parse_json_body(&body)?;
+    if req.shares.is_some() && !session.user.is_admin && existing.owner_id != session.user.id {
+        return Err(AppError::forbidden(
+            "Only owner or admin can edit address book shares",
+        ));
+    }
     let name = req.name.trim();
     if name.is_empty() {
         return Err(AppError::bad_request("Address book name is required"));
@@ -173,7 +178,10 @@ pub async fn address_book_detail(
         return Err(AppError::forbidden("No read permission for address book"));
     }
 
-    let peers = state.store.list_ab_peers(&guid).await?;
+    let peers = state
+        .store
+        .list_ab_peers_for(&guid, Some(&session.user))
+        .await?;
     let tags = state.store.list_ab_tags(&guid).await?;
 
     Ok(Json(json!({
