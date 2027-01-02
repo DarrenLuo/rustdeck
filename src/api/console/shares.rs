@@ -342,6 +342,7 @@ async fn issue_guest_ticket(
         watermark_text: watermark_text.clone(),
         expires_at: Some(grant.expires_at),
         share_id: Some(grant.share_id),
+        share_creator_user_id: Some(grant.created_by_user_id),
         session_mode: crate::remote::RemoteSessionMode::Desktop,
     }) {
         Ok(ticket) => ticket,

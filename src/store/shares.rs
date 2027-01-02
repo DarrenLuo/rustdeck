@@ -86,6 +86,7 @@ pub struct PublicShareInfo {
 #[derive(Debug, Clone)]
 pub struct ConsumedShareGrant {
     pub share_id: i64,
+    pub created_by_user_id: i64,
     pub device_id: String,
     pub device_hostname: String,
     pub platform: String,
@@ -428,6 +429,7 @@ impl Store {
         let platform = access.platform;
         let label = share.label;
         let share_id = share.id;
+        let created_by_user_id = share.created_by_user_id;
         let expires_at = share.expires_at;
         let now = now_ts();
         use remote_share::Column as Share;
@@ -448,6 +450,7 @@ impl Store {
         tx.commit().await?;
         Ok(ConsumedShareGrant {
             share_id,
+            created_by_user_id,
             device_id,
             device_hostname: hostname,
             platform,

@@ -124,6 +124,7 @@ pub async fn create_ticket(
             watermark_text: watermark_text.clone(),
             expires_at: (session.expires_at > 0).then_some(session.expires_at),
             share_id: None,
+            share_creator_user_id: None,
             session_mode,
         })
         .map_err(AppError::too_many_requests)?;

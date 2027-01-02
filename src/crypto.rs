@@ -21,6 +21,18 @@ pub const ENC_V1_PREFIX: &str = "enc:v1:";
 pub const PURPOSE_TOTP_SECRET: &str = "totp_secret";
 pub const PURPOSE_WEBHOOK_SECRET: &str = "webhook_secret";
 pub const PURPOSE_OIDC_CLIENT_SECRET: &str = "oidc_client_secret";
+
+/// Constant-time byte slice comparison for tokens, secrets, and bearer headers.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
 pub const PURPOSE_AB_PASSWORD: &str = "ab_password";
 
 #[derive(Clone, Default)]

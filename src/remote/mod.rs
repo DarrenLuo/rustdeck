@@ -55,6 +55,7 @@ pub struct RemoteTicketPayload {
     pub watermark_text: Option<String>,
     pub expires_at: Option<i64>,
     pub share_id: Option<i64>,
+    pub share_creator_user_id: Option<i64>,
     pub session_mode: RemoteSessionMode,
 }
 
@@ -77,6 +78,7 @@ impl fmt::Debug for RemoteTicketPayload {
             .field("allow_file_transfer", &self.allow_file_transfer)
             .field("expires_at", &self.expires_at)
             .field("share_id", &self.share_id)
+            .field("share_creator_user_id", &self.share_creator_user_id)
             .finish()
     }
 }
@@ -114,6 +116,7 @@ struct ActiveSessionEntry {
     viewer_username: String,
     viewer_ip: String,
     share_id: Option<i64>,
+    share_creator_user_id: Option<i64>,
     read_only: bool,
     session_mode: RemoteSessionMode,
     transport: String,
@@ -330,6 +333,7 @@ impl RemoteSessionManager {
                 viewer_username: payload.username.clone(),
                 viewer_ip: payload.client_ip.clone(),
                 share_id: payload.share_id,
+                share_creator_user_id: payload.share_creator_user_id,
                 read_only: payload.read_only,
                 session_mode: payload.session_mode,
                 transport: "web_remote".to_string(),
@@ -436,9 +440,20 @@ impl RemoteSessionManager {
         )
     }
 
+    pub fn kick_sessions_by_share_creator(&self, creator_user_id: i64) -> usize {
+        self.kick_matching(
+            |ticket| ticket.share_creator_user_id == Some(creator_user_id),
+            |session| session.share_creator_user_id == Some(creator_user_id),
+        )
+    }
+
+    pub fn kick_all_sessions(&self) -> usize {
+        self.kick_matching(|_| true, |_| true)
+    }
+
     /// Gracefully kicks all active Web Remote sessions and clears pending tickets on server shutdown.
     pub fn shutdown_all(&self) {
-        self.kick_matching(|_| true, |_| true);
+        self.kick_all_sessions();
     }
 
     /// Lists active Web Remote sessions visible to the viewer (admins see all; regular users
@@ -528,6 +543,7 @@ mod tests {
             watermark_text: None,
             expires_at: None,
             share_id: None,
+            share_creator_user_id: None,
             session_mode: RemoteSessionMode::Desktop,
         }
     }

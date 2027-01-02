@@ -1459,6 +1459,7 @@ async fn overview_counts_match_fleet_lists_and_live_session_visibility() {
             watermark_text: None,
             expires_at: None,
             share_id: None,
+            share_creator_user_id: None,
             session_mode: rustdeck::remote::RemoteSessionMode::Desktop,
         });
     }

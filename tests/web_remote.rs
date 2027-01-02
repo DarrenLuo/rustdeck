@@ -480,6 +480,7 @@ async fn start_bridge(session_mode: RemoteSessionMode, expires_at: Option<i64>) 
             watermark_text: None,
             expires_at,
             share_id: None,
+            share_creator_user_id: None,
             session_mode,
         })
         .unwrap();
